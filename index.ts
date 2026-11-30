@@ -198,7 +198,8 @@ import {
 	type LifecycleTodo,
 	type RequestWorkSnapshot,
 } from "./harness/request-lifecycle.ts";
-import { RequestProgress, changesFiles } from "./harness/request-progress.ts";
+import { RequestProgress, pathOfCall } from "./harness/request-progress.ts";
+import { fileFingerprint, workspaceFingerprint } from "./harness/workspace-fingerprint.ts";
 import {
 	REQUEST_RECOVERY_COMMAND_NAME,
 	RequestStallHost,
@@ -1993,16 +1994,18 @@ let requestLifecycle: RequestLifecycleController | null = null;
  * evidence that a chunk which edits files is working, even when the todo
  * list of the request does not change.
  */
-const requestProgress = new RequestProgress();
-
-/**
- * The calls of the session that are running, by their id.
- *
- * The map remembers whether a call changes a file. The call is remembered
- * when it begins and forgotten when it ends, so the map stays as small as
- * the number of calls that run at the same time.
- */
-const progressCalls = new Map<string, boolean>();
+const requestProgress = new RequestProgress({
+	// The fingerprint of the state that a call may change. A call that names
+	// its file is fingerprinted on that file alone, a shell call on the
+	// state of the workspace. The digest says whether the state changed,
+	// never what the state is.
+	fingerprint: (toolName, input) => {
+		const root = _piSessionCwd || process.cwd();
+		const file = pathOfCall(toolName, input);
+		if (file) return fileFingerprint(root, file);
+		return workspaceFingerprint(root);
+	},
+});
 
 /**
  * The row of the footer that names the pause of the request.
@@ -3606,13 +3609,15 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					toolName: String(toolEvent.toolName ?? ""),
 					input: toolEvent.input,
 				});
-				// The call is remembered by its id: only the result says
-				// whether the call changed a file.
+				// The state before the call is read now, so the difference to
+				// the state after the call is the change of the call. The
+				// text of the call is not the proof, the state is.
 				const toolCallId = String(toolEvent.toolCallId ?? "");
 				if (toolCallId) {
-					progressCalls.set(
+					requestProgress.beginCall(
 						toolCallId,
-						changesFiles(String(toolEvent.toolName ?? ""), toolEvent.input),
+						String(toolEvent.toolName ?? ""),
+						toolEvent.input,
 					);
 				}
 			} catch (error) {
@@ -3633,14 +3638,14 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					isError?: boolean;
 					durationMs?: number;
 				};
-				// A call that changed a file is the progress of the request.
-				// A call that failed changed nothing, so it is not progress.
-				const toolCallId = String(toolEvent.toolCallId ?? "");
-				const changed = progressCalls.get(toolCallId);
-				progressCalls.delete(toolCallId);
-				if (changed && toolEvent.isError !== true) {
-					requestProgress.noteChange();
-				}
+				// A call that changed the state is the progress of the
+				// request. A call that failed changed nothing that can be
+				// shown, and a call that left the state as it was is not
+				// progress either.
+				requestProgress.endCall(
+					String(toolEvent.toolCallId ?? ""),
+					toolEvent.isError === true,
+				);
 				// The guard of the exploration observes the read and the search.
 				// It speaks at a safe boundary and it never authorises anything.
 				try {
@@ -13273,7 +13278,6 @@ issue is not authorized work of the current request).
 		// one, so the evidence is forgotten with it.
 		resetProgress: () => {
 			requestProgress.reset();
-			progressCalls.clear();
 		},
 		dispatch: (instruction, decision) =>
 			// The continuation goes through the guarded path of the todos:

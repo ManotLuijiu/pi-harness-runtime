@@ -124,19 +124,34 @@ test("the progress of the request reaches the lifecycle", () => {
 	);
 });
 
-test("a call that changed a file is the progress of the request", () => {
+test("a call that changed the state is the progress of the request", () => {
 	const call = around(indexSource, 'pi.on("tool_call"');
 	assert.ok(call, "the calls of the agent are observed");
 	assert.match(
 		call,
-		/changesFiles\(/,
-		"the call is classified by whether it changes a file",
+		/requestProgress\.beginCall\(/,
+		"the state before the call is read when the call begins",
 	);
 	const end = around(indexSource, 'pi.on("tool_execution_end"');
 	assert.ok(end, "the end of a call is observed");
 	assert.match(
 		end,
-		/requestProgress\.noteChange\(\)/,
-		"a call that ended without an error counts as progress",
+		/requestProgress\.endCall\(/,
+		"the state after the call decides whether the call was progress",
+	);
+	// The text of a call is not the proof, the state is: the fingerprint of
+	// the file of a call and the fingerprint of the workspace are the
+	// evidence.
+	const reader = around(indexSource, "const requestProgress = new RequestProgress({");
+	assert.ok(reader, "the progress of the request is built");
+	assert.match(
+		reader,
+		/fileFingerprint\(/,
+		"the file of a call is fingerprinted",
+	);
+	assert.match(
+		reader,
+		/workspaceFingerprint\(/,
+		"the state of the workspace is fingerprinted",
 	);
 });

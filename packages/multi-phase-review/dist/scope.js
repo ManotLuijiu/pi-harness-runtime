@@ -7,6 +7,8 @@
  * review can run per module.
  */
 import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 /** Directories that never belong to a review scope. */
 export const EXCLUDED_SCOPE_PREFIXES = [
     "node_modules",
@@ -46,6 +48,37 @@ function runGit(root, args) {
         return { ok: false, stdout: "" };
     }
 }
+/**
+ * Run a diff of Git.
+ *
+ * A diff that compares two files outside the repository (`--no-index`)
+ * exits with 1 when the files differ. That is the difference the reviewer
+ * wants to see, not a failure, so the output of such a diff is kept.
+ */
+function runGitDiff(root, args) {
+    // A diff that compares two files outside the repository resolves its
+    // paths against the working directory, so the comparison runs in the
+    // workspace itself.
+    const outside = args.includes("--no-index");
+    try {
+        const result = spawnSync("git", outside ? args : ["-C", root, ...args], {
+            cwd: outside ? root : undefined,
+            encoding: "utf8",
+            timeout: 20_000,
+            shell: false,
+            maxBuffer: 16 * 1024 * 1024,
+        });
+        if (result.error)
+            return { ok: false, stdout: "" };
+        const status = result.status ?? 0;
+        if (status !== 0 && status !== 1)
+            return { ok: false, stdout: "" };
+        return { ok: true, stdout: result.stdout ?? "" };
+    }
+    catch {
+        return { ok: false, stdout: "" };
+    }
+}
 /** Is the workspace a Git repository? */
 export function isGitRepository(root) {
     const result = runGit(root, ["rev-parse", "--is-inside-work-tree"]);
@@ -62,22 +95,56 @@ export function revisionExists(root, revision) {
     return runGit(root, ["cat-file", "-e", `${revision}^{commit}`]).ok;
 }
 /**
- * The content hash of the files of the workspace.
+ * The state of a file that was absent when the task started.
  *
- * The hash is the Git blob hash, so it is the same for the same content. A
- * file that cannot be hashed has no hash: it changed in a way that the
- * baseline cannot describe.
+ * A file that does not exist is not a file with an unknown content: the
+ * difference decides whether a path is a change of the task (it was added)
+ * or the state that came before it (it was already gone).
+ */
+export const ABSENT_STATE = "absent";
+/**
+ * The state of a file whose content could not be read.
+ *
+ * An unknown state is never a clean state: the scope keeps the file and
+ * says that the state could not be read.
+ */
+export const UNKNOWN_STATE = "unknown";
+/** Is the state the marker of a file that is absent? */
+export function isAbsentState(state) {
+    return state === ABSENT_STATE;
+}
+/** Is the state the marker of a file whose content could not be read? */
+export function isUnknownState(state) {
+    return state === UNKNOWN_STATE;
+}
+/**
+ * Is the state the content of a file?
+ *
+ * A content state is the hash of the content. The markers of an absent and
+ * of an unknown file are not content, and they never collide with a hash.
+ */
+function isContentState(state) {
+    return (typeof state === "string" &&
+        state.length > 0 &&
+        state !== ABSENT_STATE &&
+        state !== UNKNOWN_STATE);
+}
+/**
+ * The state of the files of the workspace.
+ *
+ * Every file gets a state: the hash of its content, the marker of a file
+ * that is absent, or the marker of a file whose content could not be read.
+ * The state of a file that cannot be read is not the state of a file that
+ * is gone: the first is unknown, the second is absent.
  *
  * With `write` the blobs are stored in the object database of the
  * repository (the way `git stash` stores its content). The content of the
  * task that starts then stays readable, so the diff of the task can be shown
  * against the state it started from.
  */
-export function hashOfFiles(root, files, options = {}) {
-    const hashes = new Map();
-    const args = options.write
-        ? ["hash-object", "-w", "--"]
-        : ["hash-object", "--"];
+export function stateOfFiles(root, files, options = {}) {
+    const states = new Map();
+    const args = options.write ? ["hash-object", "-w", "--"] : ["hash-object", "--"];
     const chunkSize = 100;
     for (let start = 0; start < files.length; start += chunkSize) {
         const chunk = files.slice(start, start + chunkSize);
@@ -91,24 +158,37 @@ export function hashOfFiles(root, files, options = {}) {
             chunk.forEach((file, index) => {
                 const hash = lines[index] ?? "";
                 if (hash)
-                    hashes.set(file, hash);
+                    states.set(file, hash);
             });
             continue;
         }
         // A file that cannot be read takes a line of the output with it, so
         // the hashes of the batch no longer belong to the files of the
-        // batch. The files are hashed one by one then: the hash of another
-        // file would describe the wrong file.
+        // batch. The files are hashed one by one then: the state of
+        // another file would describe the wrong file.
         for (const file of chunk) {
-            const single = runGit(root, [...args, file]);
-            if (!single.ok)
-                continue;
-            const hash = single.stdout.trim();
-            if (hash)
-                hashes.set(file, hash);
+            states.set(file, stateOfFile(root, file, options));
         }
     }
-    return hashes;
+    return states;
+}
+/**
+ * The state of one file.
+ *
+ * A file that does not exist is absent. A file that exists but cannot be
+ * hashed is unknown: the difference matters, because a file that is gone
+ * is a change that the task can explain, and a file whose content cannot
+ * be read is a state that nobody can explain.
+ */
+function stateOfFile(root, file, options) {
+    if (!existsSync(join(root, file)))
+        return ABSENT_STATE;
+    const args = options.write ? ["hash-object", "-w", "--"] : ["hash-object", "--"];
+    const result = runGit(root, [...args, file]);
+    if (!result.ok)
+        return UNKNOWN_STATE;
+    const hash = result.stdout.trim();
+    return hash ? hash : UNKNOWN_STATE;
 }
 /**
  * The files that are changed in the workspace.
@@ -118,7 +198,11 @@ export function hashOfFiles(root, files, options = {}) {
  */
 function changedFiles(root, revision) {
     const files = new Set();
-    const diff = runGit(root, ["diff", "--name-only", revision ?? "HEAD"]);
+    // The rename detection of Git reports a rename as one path, so the
+    // path that is gone would not be part of the scope. The paths are
+    // reported without the detection: a rename is a deletion and an
+    // addition, and both have to be reviewed.
+    const diff = runGit(root, ["diff", "--no-renames", "--name-only", revision ?? "HEAD"]);
     if (diff.ok) {
         for (const line of diff.stdout.split("\n")) {
             const file = line.trim();
@@ -152,9 +236,12 @@ export function captureBaseline(root) {
         return { revision: null, dirty: {} };
     const revision = currentRevision(root);
     const dirty = {};
-    const hashes = hashOfFiles(root, changedFiles(root, revision), { write: true });
-    for (const [file, hash] of hashes)
-        dirty[file] = hash;
+    // The state of every file that was already changed is kept, also the
+    // state of a file that was already gone: a task that restores such a
+    // file has to be able to tell that it added it.
+    const states = stateOfFiles(root, changedFiles(root, revision), { write: true });
+    for (const [file, state] of states)
+        dirty[file] = state;
     return { revision, dirty };
 }
 /** The module a file belongs to (the review chunk it is grouped in). */
@@ -232,16 +319,23 @@ export function collectScope(root, startRevision, baselineFiles) {
     const candidates = candidateFiles(root, revision, baselineFiles);
     if (candidates.reason)
         return { ...empty, reason: candidates.reason };
-    // The current content of the files the baseline knew.
-    const currentHashes = hashOfFiles(root, Object.keys(baselineFiles ?? {}));
+    // The current state of every candidate: the content, the absence or
+    // the state that could not be read. The state is measured over all the
+    // candidates and not only over the files of the baseline: a file that
+    // the baseline did not know is a file that the task may have changed.
+    const currentStates = stateOfFiles(root, candidates.files);
     const scopeFiles = candidates.files
         .filter((file) => isReviewablePath(file))
-        .filter((file) => changedSinceSnapshot(file, baselineFiles, currentHashes))
+        .filter((file) => changedSinceSnapshot(file, baselineFiles, currentStates))
         .sort((a, b) => a.localeCompare(b));
-    const deletedFiles = scopeFiles.filter((file) => !currentHashes.has(file));
+    // A file that the task deleted is a file that was there and is gone
+    // now. A file that was never there is not deleted, and a file whose
+    // state could not be read is not a file that the task deleted.
+    const deletedFiles = scopeFiles.filter((file) => isAbsentState(currentStates.get(file)) &&
+        existedBefore(root, file, revision, baselineFiles));
     const evidence = {};
     for (const file of scopeFiles) {
-        evidence[file] = evidenceOf(file, revision, baselineFiles, currentHashes);
+        evidence[file] = evidenceOf(root, file, revision, baselineFiles, currentStates);
     }
     return {
         files: scopeFiles,
@@ -252,7 +346,7 @@ export function collectScope(root, startRevision, baselineFiles) {
         metrics: {
             files: scopeFiles.length,
             modules: countModules(scopeFiles),
-            changedLines: changedLinesOfTask(root, scopeFiles, revision, baselineFiles),
+            changedLines: changedLinesOfTask(root, scopeFiles, revision, baselineFiles, currentStates),
         },
         evidence,
         deletedFiles,
@@ -268,7 +362,7 @@ export function collectScope(root, startRevision, baselineFiles) {
  */
 function candidateFiles(root, revision, baselineFiles) {
     const files = new Set();
-    const diff = runGit(root, ["diff", "--name-only", revision]);
+    const diff = runGit(root, ["diff", "--no-renames", "--name-only", revision]);
     if (!diff.ok) {
         return { files: [], reason: `the diff against ${revision} could not be read` };
     }
@@ -292,6 +386,18 @@ function candidateFiles(root, revision, baselineFiles) {
     return { files: [...files] };
 }
 /**
+ * Was the file there when the task started?
+ *
+ * The snapshot knows the files that were already changed, and the revision
+ * knows the files that were committed. A file that neither of them knows
+ * was not there, so it cannot be a file that the task deleted.
+ */
+function existedBefore(root, file, revision, baselineFiles) {
+    if (isContentState(baselineFiles?.[file]))
+        return true;
+    return runGit(root, ["cat-file", "-e", `${revision}:${file}`]).ok;
+}
+/**
  * Did the task change the file since the baseline of the task?
  *
  * A file that was already changed when the task started is the work of the
@@ -300,12 +406,24 @@ function candidateFiles(root, revision, baselineFiles) {
  * A file the baseline did not know is a change of the task, because it came
  * from the diff or from the untracked files.
  */
-function changedSinceSnapshot(file, baselineFiles, currentHashes) {
-    const baselineHash = baselineFiles?.[file];
-    if (!baselineHash)
+function changedSinceSnapshot(file, baselineFiles, currentStates) {
+    const baselineState = baselineFiles?.[file];
+    // The baseline did not know the file: the diff against the revision or
+    // the untracked files prove that the task changed it.
+    if (baselineState === undefined)
         return true;
-    // A file that is gone has no hash: the task deleted it.
-    return currentHashes.get(file) !== baselineHash;
+    // The state at the start of the task could not be read: it is not
+    // known to be clean, so the file stays in the scope.
+    if (isUnknownState(baselineState))
+        return true;
+    const currentState = currentStates.get(file);
+    // The file was absent when the task started: it is a change of the
+    // task when it is there now.
+    if (isAbsentState(baselineState))
+        return !isAbsentState(currentState);
+    // The file had content: the task changed it when the content differs
+    // or when the file is gone.
+    return currentState !== baselineState;
 }
 /**
  * The command that shows the change of a file of the task.
@@ -314,14 +432,49 @@ function changedSinceSnapshot(file, baselineFiles, currentHashes) {
  * file that was already changed is shown against the snapshot it started
  * from, and a file that the task deleted is shown with its deleted content.
  */
-function evidenceOf(file, revision, baselineFiles, currentHashes) {
-    const blob = baselineFiles?.[file];
-    if (!blob)
-        return `git diff ${revision} -- ${file}`;
-    if (!currentHashes.has(file)) {
-        return `git show ${blob}  # the file was deleted by the task`;
+function evidenceOf(root, file, revision, baselineFiles, currentStates) {
+    const baselineState = baselineFiles?.[file];
+    const currentState = currentStates.get(file);
+    // The task deleted the file: the content it had is the evidence of
+    // what is gone.
+    if (isAbsentState(currentState)) {
+        if (isContentState(baselineState)) {
+            return `git show ${baselineState}  # the file was deleted by the task`;
+        }
+        if (runGit(root, ["cat-file", "-e", `${revision}:${file}`]).ok) {
+            return `git show ${revision}:${file}  # the file was deleted by the task`;
+        }
+        return `git log --oneline -- ${file}  # the file is gone and was not there when the task started`;
     }
-    return `git diff ${blob} -- ${file}`;
+    // The file had content when the task started: the patch against the
+    // snapshot is the change of the task.
+    if (isContentState(baselineState)) {
+        if (showsContent(root, ["diff", baselineState, "--", file])) {
+            return `git diff ${baselineState} -- ${file}`;
+        }
+        return addedFileEvidence(root, file, revision);
+    }
+    // The file was absent when the task started, or the state of the task
+    // before it could not be read: the file is new for the task.
+    return addedFileEvidence(root, file, revision);
+}
+/**
+ * The evidence of a file that the task added.
+ *
+ * A file that the revision of the task knows shows its addition in the
+ * diff against the revision. Git does not show the content of a file that
+ * it does not track, so such a file is shown against an empty baseline: the
+ * reviewer sees the content of the new file instead of an empty output.
+ */
+function addedFileEvidence(root, file, revision) {
+    if (showsContent(root, ["diff", revision, "--", file])) {
+        return `git diff ${revision} -- ${file}`;
+    }
+    return `git diff --no-index -- /dev/null ${file}`;
+}
+/** Does the diff show something? */
+function showsContent(root, args) {
+    return runGitDiff(root, args).stdout.trim().length > 0;
 }
 /**
  * The changed lines of the task, measured against the snapshot.
@@ -331,27 +484,44 @@ function evidenceOf(file, revision, baselineFiles, currentHashes) {
  * the snapshot: the change of the task is the difference between the content
  * of the snapshot and the content now, not the whole history of the file.
  */
-function changedLinesOfTask(root, files, revision, baselineFiles) {
-    const snapshotFiles = files.filter((file) => baselineFiles?.[file]);
-    const plainFiles = files.filter((file) => !baselineFiles?.[file]);
+function changedLinesOfTask(root, files, revision, baselineFiles, currentStates) {
     let lines = 0;
-    if (plainFiles.length > 0) {
-        const numstat = runGit(root, ["diff", "--numstat", revision, "--", ...plainFiles]);
-        if (numstat.ok)
-            lines += parseNumstat(numstat.stdout);
-    }
-    for (const file of snapshotFiles) {
-        const blob = baselineFiles?.[file];
-        if (!blob)
-            continue;
-        const numstat = runGit(root, ["diff", "--numstat", blob, "--", file]);
-        if (numstat.ok && numstat.stdout.trim()) {
-            lines += parseNumstat(numstat.stdout);
+    for (const file of files) {
+        const baselineState = baselineFiles?.[file];
+        if (isContentState(baselineState)) {
+            // The file is gone: the task deleted it, so every line of the
+            // snapshot is gone with it.
+            if (isAbsentState(currentStates.get(file))) {
+                lines += blobLineCount(root, baselineState);
+                continue;
+            }
+            const numstat = runGit(root, ["diff", "--numstat", baselineState, "--", file]);
+            if (numstat.ok && numstat.stdout.trim()) {
+                lines += parseNumstat(numstat.stdout);
+                continue;
+            }
+            // The content is the same: the task changed nothing.
             continue;
         }
-        // The file is gone: the task deleted it, so every line of the
-        // snapshot is gone with it.
-        lines += blobLineCount(root, blob);
+        // The file is new for the task. The revision of the task knows it:
+        // the changed lines are the lines of the diff against the revision.
+        const plain = runGit(root, ["diff", "--numstat", revision, "--", file]);
+        if (plain.ok && plain.stdout.trim()) {
+            lines += parseNumstat(plain.stdout);
+            continue;
+        }
+        // Git does not count a file that it does not track: the lines of
+        // the file are the lines of the task.
+        const noIndex = runGitDiff(root, [
+            "diff",
+            "--numstat",
+            "--no-index",
+            "--",
+            "/dev/null",
+            file,
+        ]);
+        if (noIndex.ok && noIndex.stdout.trim())
+            lines += parseNumstat(noIndex.stdout);
     }
     return lines;
 }

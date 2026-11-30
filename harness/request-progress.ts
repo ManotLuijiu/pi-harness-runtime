@@ -7,9 +7,14 @@
  * from a loop.
  *
  * The harness observes the tool calls of the request and counts the ones
- * that changed a file. The counter is the bounded evidence of the
- * progress: it is a number, it belongs to the request, and a change of it
- * means that the request moved.
+ * that changed the state of the workspace. The counter is the bounded
+ * evidence of the progress: it is a number, it belongs to the request, and
+ * a change of it means that the request moved.
+ *
+ * The text of a call is never the proof. A command that prints the word
+ * "rm" does not remove a file, and a command that removes nothing does not
+ * move the request. The text of a call only says whether the state has to
+ * be looked at; the state before and after the call decides.
  *
  * The counter is not a judgement about the quality of the work. A call
  * that changed a file counts, even when the change was wrong: the
@@ -18,55 +23,128 @@
  */
 
 /**
- * The tools that change a file by themselves.
+ * The tools that write into a file by themselves.
  */
 const FILE_TOOLS = new Set(["edit", "write"]);
 
 /**
- * The commands of a shell call that change a file.
- *
- * A shell call is not a change by itself: `ls` and `cat` read, `rm` and
- * `git checkout` write. The list names the commands that write, so a
- * reading call is never counted as progress.
+ * The shell calls that may write into a file.
  */
-const MUTATING_COMMANDS = [
-	/\brm\b/,
-	/\bmv\b/,
-	/\bcp\b/,
-	/\bmkdir\b/,
-	/\btouch\b/,
-	/\bchmod\b/,
-	/\bchown\b/,
-	/\bln\b/,
-	/\btruncate\b/,
-	/\btee\b/,
-	/\bpatch\b/,
-	/\bsed\b[^|;&]*\s-i\b/,
-	/\bgit\s+(checkout|switch|restore|apply|add|commit|reset|stash|clean|merge|rebase|cherry-pick)\b/,
-	/\b(bun|npm|pnpm|yarn|pip|apt-get)\s+(install|add|remove)\b/,
-];
+const SHELL_TOOLS = new Set(["bash", "powershell", "shell"]);
 
 /**
- * The shell calls that write into a file.
+ * The commands that only read.
+ *
+ * A call that only reads does not have to be verified: it cannot change
+ * the state. Every other call is verified, so a change through a command
+ * that nobody knows is still seen.
  */
-const MUTATING_SHELL_TOOLS = new Set(["bash", "powershell", "shell"]);
+const READ_ONLY_COMMANDS = new Set([
+	"ls",
+	"cat",
+	"head",
+	"tail",
+	"grep",
+	"egrep",
+	"fgrep",
+	"rg",
+	"ag",
+	"wc",
+	"stat",
+	"file",
+	"pwd",
+	"echo",
+	"printf",
+	"date",
+	"whoami",
+	"id",
+	"uname",
+	"which",
+	"type",
+	"env",
+	"printenv",
+	"ps",
+	"sleep",
+	"true",
+	"false",
+	"test",
+	"basename",
+	"dirname",
+	"realpath",
+	"readlink",
+	"du",
+	"df",
+	"tree",
+	"jq",
+	"man",
+	"help",
+	"diff",
+	"cmp",
+	"md5sum",
+	"sha256sum",
+	"nl",
+	"cut",
+	"tr",
+	"paste",
+	"comm",
+	"od",
+	"xxd",
+	"strings",
+	"uptime",
+	"hostname",
+	"less",
+	"more",
+	"seq",
+	"tac",
+	"rev",
+]);
 
 /**
- * Does the call change a file?
- *
- * The answer is about the call, not about the result: the harness counts
- * the change when the call ends without an error, so a call that failed
- * changed nothing.
+ * The Git commands that only read.
  */
-export function changesFiles(toolName: string, input?: unknown): boolean {
+const READ_ONLY_GIT = new Set([
+	"status",
+	"log",
+	"diff",
+	"show",
+	"branch",
+	"remote",
+	"rev-parse",
+	"ls-files",
+	"blame",
+	"describe",
+	"shortlog",
+	"cat-file",
+	"config",
+	"tag",
+	"whatchanged",
+	"diff-tree",
+	"show-ref",
+	"name-rev",
+	"grep",
+	"reflog",
+]);
+
+/**
+ * May the call change a file?
+ *
+ * The answer is not a proof: it only says that the state of the workspace
+ * has to be looked at. A call that only reads is cheap to skip, and every
+ * other call is verified by the fingerprint of the state, so a command
+ * that only prints the word "rm" never counts as progress.
+ */
+export function mightChangeFiles(toolName: string, input?: unknown): boolean {
 	const name = (toolName ?? "").trim();
+	// The tools that write into a file write into it themselves.
 	if (FILE_TOOLS.has(name)) return true;
-	if (!MUTATING_SHELL_TOOLS.has(name)) return false;
+	if (!SHELL_TOOLS.has(name)) return false;
 	const command = commandOf(input);
 	if (!command) return false;
 	// A redirection writes into a file.
 	if (/(?:^|[^0-9a-zA-Z_>\-])>{1,2}\s*[^\s|&;]/.test(command)) return true;
-	return MUTATING_COMMANDS.some((pattern) => pattern.test(command));
+	const parts = commandParts(command);
+	if (parts.length === 0) return false;
+	return parts.some((part) => !isReadOnlyPart(part));
 }
 
 /**
@@ -83,6 +161,86 @@ function commandOf(input: unknown): string {
 }
 
 /**
+ * The parts of a command line.
+ *
+ * The quoted text is data, not a command: "echo 'rm'" prints a word, it
+ * does not remove a file. A command line can hold several parts, and every
+ * part has its own command.
+ */
+function commandParts(command: string): string[][] {
+	const withoutText = command
+		.replace(/'[^']*'/g, " ")
+		.replace(/"[^"]*"/g, " ");
+	return withoutText
+		.split(/[;&|\n]+/)
+		.map((part) => part.trim())
+		.filter(Boolean)
+		.map((part) =>
+			part
+				.split(/[^A-Za-z0-9_.\-/]+/)
+				.filter(Boolean)
+				.map((word) => word.replace(/^.*\//, "").toLowerCase()),
+		)
+		.filter((words) => words.length > 0);
+}
+
+/**
+ * Does the part of a command line only read?
+ *
+ * The command of a part is its first word. An option and an environment
+ * assignment are not commands.
+ */
+function isReadOnlyPart(words: string[]): boolean {
+	const commandWords = words.filter(
+		(word) => !word.includes("=") && !word.startsWith("-"),
+	);
+	const command = commandWords[0] ?? "";
+	if (command === "git") return READ_ONLY_GIT.has(commandWords[1] ?? "");
+	return READ_ONLY_COMMANDS.has(command);
+}
+
+/**
+ * The path of the file that a call writes into.
+ *
+ * The tools of Pi name the file they write ("path"), so the fingerprint of
+ * a structured call is the fingerprint of that one file.
+ */
+export function pathOfCall(toolName: string, input?: unknown): string | undefined {
+	const name = (toolName ?? "").trim();
+	if (!FILE_TOOLS.has(name)) return undefined;
+	if (!input || typeof input !== "object") return undefined;
+	const record = input as Record<string, unknown>;
+	for (const key of ["path", "file", "filePath"]) {
+		const value = record[key];
+		if (typeof value === "string" && value.trim()) return value.trim();
+	}
+	return undefined;
+}
+
+/**
+ * Reads the fingerprint of the state that a call may change.
+ *
+ * The fingerprint is read before and after the call: the difference of the
+ * two is the change of the call.
+ */
+export type FingerprintReader = (
+	toolName: string,
+	input: unknown,
+) => string;
+
+export interface RequestProgressOptions {
+	/** Reads the fingerprint of the state that a call may change. */
+	fingerprint: FingerprintReader;
+}
+
+/** A call that is running. */
+interface RunningCall {
+	toolName: string;
+	input: unknown;
+	before: string;
+}
+
+/**
  * The progress of the request that is running.
  *
  * The counter is bounded in size and it belongs to the request: a new
@@ -91,6 +249,46 @@ function commandOf(input: unknown): string {
  */
 export class RequestProgress {
 	private count = 0;
+	private readonly options: RequestProgressOptions;
+	private readonly running = new Map<string, RunningCall>();
+
+	constructor(options: RequestProgressOptions) {
+		this.options = options;
+	}
+
+	/**
+	 * A call begins.
+	 *
+	 * The state before the call is read now, so the difference to the
+	 * state after the call is the change of the call. A call that cannot
+	 * change a file is not watched at all.
+	 */
+	beginCall(callId: string, toolName: string, input: unknown): void {
+		if (!callId) return;
+		if (!mightChangeFiles(toolName, input)) return;
+		this.running.set(callId, {
+			toolName,
+			input,
+			before: this.options.fingerprint(toolName, input),
+		});
+	}
+
+	/**
+	 * A call ended.
+	 *
+	 * A call that failed changed nothing that can be shown. A call that
+	 * succeeded but left the state as it was is not progress either: the
+	 * text of the call is not the proof, the state is.
+	 */
+	endCall(callId: string, isError: boolean): void {
+		const call = this.running.get(callId);
+		if (!call) return;
+		this.running.delete(callId);
+		if (isError) return;
+		const after = this.options.fingerprint(call.toolName, call.input);
+		if (after === call.before) return;
+		this.noteChange();
+	}
 
 	/**
 	 * A call changed a file.
@@ -118,9 +316,11 @@ export class RequestProgress {
 	 * A new request of the human begins.
 	 *
 	 * The progress of the old request is its own: the new one starts with
-	 * an empty counter.
+	 * an empty counter. The calls that are running belong to the old
+	 * request as well, so their change says nothing about the new one.
 	 */
 	reset(): void {
 		this.count = 0;
+		this.running.clear();
 	}
 }

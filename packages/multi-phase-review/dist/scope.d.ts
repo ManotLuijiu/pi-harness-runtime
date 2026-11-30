@@ -39,18 +39,38 @@ export interface TaskBaseline {
     dirty: Record<string, string>;
 }
 /**
- * The content hash of the files of the workspace.
+ * The state of a file that was absent when the task started.
  *
- * The hash is the Git blob hash, so it is the same for the same content. A
- * file that cannot be hashed has no hash: it changed in a way that the
- * baseline cannot describe.
+ * A file that does not exist is not a file with an unknown content: the
+ * difference decides whether a path is a change of the task (it was added)
+ * or the state that came before it (it was already gone).
+ */
+export declare const ABSENT_STATE = "absent";
+/**
+ * The state of a file whose content could not be read.
+ *
+ * An unknown state is never a clean state: the scope keeps the file and
+ * says that the state could not be read.
+ */
+export declare const UNKNOWN_STATE = "unknown";
+/** Is the state the marker of a file that is absent? */
+export declare function isAbsentState(state: string | undefined): boolean;
+/** Is the state the marker of a file whose content could not be read? */
+export declare function isUnknownState(state: string | undefined): boolean;
+/**
+ * The state of the files of the workspace.
+ *
+ * Every file gets a state: the hash of its content, the marker of a file
+ * that is absent, or the marker of a file whose content could not be read.
+ * The state of a file that cannot be read is not the state of a file that
+ * is gone: the first is unknown, the second is absent.
  *
  * With `write` the blobs are stored in the object database of the
  * repository (the way `git stash` stores its content). The content of the
  * task that starts then stays readable, so the diff of the task can be shown
  * against the state it started from.
  */
-export declare function hashOfFiles(root: string, files: string[], options?: {
+export declare function stateOfFiles(root: string, files: string[], options?: {
     write?: boolean;
 }): Map<string, string>;
 /**

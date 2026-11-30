@@ -6,10 +6,11 @@
  */
 
 import { describe, it, expect } from "bun:test";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+	ABSENT_STATE,
 	captureBaseline,
 	chunkScope,
 	collectScope,
@@ -244,12 +245,177 @@ describe("collectScope against the snapshot of the task", () => {
 	});
 });
 
+describe("the truth of the scope", () => {
+	/** A repository with one committed file. */
+	function withFeature(body: (root: string) => void): void {
+		withRepository((root) => {
+			mkdirSync(join(root, "packages", "app"), { recursive: true });
+			writeFileSync(join(root, "packages", "app", "feature.ts"), "export const x = 1;\n");
+			git(root, "add", "-A");
+			git(root, "commit", "-qm", "base");
+			body(root);
+		});
+	}
+
+	/**
+	 * Run the evidence of a file and return what the reviewer would see.
+	 *
+	 * The command is a Git invocation with an optional comment at its end,
+	 * so the comment is cut and the arguments are run in the workspace.
+	 */
+	function runEvidence(root: string, command: string): string {
+		const args = command
+			.split("#")[0]
+			.trim()
+			.split(/\s+/)
+			.filter(Boolean);
+		if (args.length === 0) return "";
+		const result = spawnSync(args[0] as string, args.slice(1), {
+			cwd: root,
+			encoding: "utf8",
+		});
+		return result.stdout ?? "";
+	}
+
+	it("does not declare an ordinary tracked modification as deleted", () => {
+		withFeature((root) => {
+			const baseline = captureBaseline(root);
+			writeFileSync(join(root, "packages", "app", "feature.ts"), "export const x = 2;\n");
+
+			const scope = collectScope(root, baseline.revision, baseline.dirty);
+			expect(scope.files).toContain("packages/app/feature.ts");
+			expect(scope.deletedFiles ?? []).not.toContain("packages/app/feature.ts");
+		});
+	});
+
+	it("does not declare a new file as deleted", () => {
+		withFeature((root) => {
+			const baseline = captureBaseline(root);
+			writeFileSync(join(root, "packages", "app", "new.ts"), "export const y = 1;\n");
+
+			const scope = collectScope(root, baseline.revision, baseline.dirty);
+			expect(scope.files).toContain("packages/app/new.ts");
+			expect(scope.deletedFiles ?? []).not.toContain("packages/app/new.ts");
+		});
+	});
+
+	it("shows the patch of an ordinary tracked modification", () => {
+		withFeature((root) => {
+			const baseline = captureBaseline(root);
+			writeFileSync(join(root, "packages", "app", "feature.ts"), "export const x = 2;\n");
+
+			const scope = collectScope(root, baseline.revision, baseline.dirty);
+			const shown = runEvidence(root, scope.evidence?.["packages/app/feature.ts"] ?? "");
+			expect(shown).toContain("export const x = 2;");
+			expect(shown).toContain("export const x = 1;");
+		});
+	});
+
+	it("shows the content of a new file", () => {
+		withFeature((root) => {
+			const baseline = captureBaseline(root);
+			writeFileSync(join(root, "packages", "app", "new.ts"), "export const y = 1;\n");
+
+			const scope = collectScope(root, baseline.revision, baseline.dirty);
+			const shown = runEvidence(root, scope.evidence?.["packages/app/new.ts"] ?? "");
+			expect(shown).toContain("export const y = 1;");
+		});
+	});
+
+	it("shows the content of a file that the task deleted", () => {
+		withFeature((root) => {
+			const baseline = captureBaseline(root);
+			rmSync(join(root, "packages", "app", "feature.ts"));
+
+			const scope = collectScope(root, baseline.revision, baseline.dirty);
+			expect(scope.files).toContain("packages/app/feature.ts");
+			expect(scope.deletedFiles ?? []).toContain("packages/app/feature.ts");
+			const shown = runEvidence(root, scope.evidence?.["packages/app/feature.ts"] ?? "");
+			expect(shown).toContain("export const x = 1;");
+		});
+	});
+
+	it("covers both paths of a rename", () => {
+		withFeature((root) => {
+			const baseline = captureBaseline(root);
+			git(root, "mv", "packages/app/feature.ts", "packages/app/renamed.ts");
+
+			const scope = collectScope(root, baseline.revision, baseline.dirty);
+			expect(scope.files).toContain("packages/app/renamed.ts");
+			expect(scope.files).toContain("packages/app/feature.ts");
+			expect(scope.deletedFiles ?? []).toContain("packages/app/feature.ts");
+			const shown = runEvidence(root, scope.evidence?.["packages/app/renamed.ts"] ?? "");
+			expect(shown).toContain("export const x = 1;");
+		});
+	});
+
+	it("shows only the change of the task for a file that was already changed", () => {
+		withFeature((root) => {
+			// The work before the task leaves the file changed.
+			writeFileSync(join(root, "packages", "app", "feature.ts"), "export const x = 2;\n");
+			const baseline = captureBaseline(root);
+
+			// The task changes the file further: the patch shows the change
+			// of the task, not the whole history of the file.
+			writeFileSync(join(root, "packages", "app", "feature.ts"), "export const x = 3;\n");
+
+			const scope = collectScope(root, baseline.revision, baseline.dirty);
+			const shown = runEvidence(root, scope.evidence?.["packages/app/feature.ts"] ?? "");
+			expect(shown).toContain("export const x = 3;");
+			expect(shown).toContain("export const x = 2;");
+			expect(shown).not.toContain("export const x = 1;");
+		});
+	});
+
+	it("counts the lines of a new file", () => {
+		withFeature((root) => {
+			const baseline = captureBaseline(root);
+			writeFileSync(join(root, "packages", "app", "new.ts"), "export const y = 1;\n");
+
+			const scope = collectScope(root, baseline.revision, baseline.dirty);
+			expect(scope.metrics.changedLines).toBeGreaterThan(0);
+		});
+	});
+
+	it("keeps the file that was already gone when the task started", () => {
+		withFeature((root) => {
+			// The work before the task deletes the file.
+			rmSync(join(root, "packages", "app", "feature.ts"));
+			const baseline = captureBaseline(root);
+			// The baseline keeps the path of the file that was already gone:
+			// a file that cannot be hashed is not a file that is unknown.
+			expect(baseline.dirty["packages/app/feature.ts"]).toBe(ABSENT_STATE);
+
+			// The task restores the file to the committed content: there is
+			// no diff, the file is not untracked and the baseline knows the
+			// path, so the task added it.
+			writeFileSync(join(root, "packages", "app", "feature.ts"), "export const x = 1;\n");
+
+			const scope = collectScope(root, baseline.revision, baseline.dirty);
+			expect(scope.files).toContain("packages/app/feature.ts");
+			expect(scope.deletedFiles ?? []).not.toContain("packages/app/feature.ts");
+			expect(scope.metrics.changedLines).toBeGreaterThan(0);
+			const shown = runEvidence(root, scope.evidence?.["packages/app/feature.ts"] ?? "");
+			expect(shown).toContain("export const x = 1;");
+		});
+	});
+
+	it("drops a file that was already gone and stays gone", () => {
+		withFeature((root) => {
+			rmSync(join(root, "packages", "app", "feature.ts"));
+			const baseline = captureBaseline(root);
+
+			const scope = collectScope(root, baseline.revision, baseline.dirty);
+			expect(scope.files).not.toContain("packages/app/feature.ts");
+		});
+	});
+});
+
 describe("parseNumstat", () => {
 	it("adds the changed lines", () => {
 		expect(parseNumstat("3\t1\tindex.ts\n0\t0\tother.ts\n")).toBe(4);
 	});
 });
-
 describe("chunkScope", () => {
 	it("splits the scope by module", () => {
 		const chunks = chunkScope([
