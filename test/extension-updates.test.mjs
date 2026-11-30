@@ -27,6 +27,17 @@ const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const changelogPath = join(repoRoot, "CHANGELOG.md");
 const changelog = readFileSync(changelogPath, "utf-8");
 
+/**
+ * The expectations of these tests follow the changelog of the tree and the
+ * version of the manifest, so a release never breaks them: the version that a
+ * release writes into the manifest is the version of the newest entry of the
+ * changelog.
+ */
+const manifestVersion = JSON.parse(
+	readFileSync(join(repoRoot, "package.json"), "utf-8"),
+).version;
+const entries = parseReleaseNotes(changelog);
+
 const PATCH_HEADING =
 	"### [1.1.532](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.531...v1.1.532) (2026-11-27)";
 const MINOR_HEADING =
@@ -111,50 +122,58 @@ test("the changelog of the repository is written the way the host reads it", () 
 	}
 });
 
-test("the native parser of the host reads the changelog of the repository", async (t) => {
-	const hostChangelog =
-		"/home/frappe/.pi/agent/install/releases/1.6.1/node_modules/@earendil-works/pi-coding-agent/dist/utils/changelog.js";
-	if (!existsSync(hostChangelog)) {
-		t.skip("the host of Pi is not installed on this machine");
-		return;
-	}
-	const host = await import(hostChangelog);
-	const entries = host.parseChangelog(changelogPath);
-	const ours = parseReleaseNotes(changelog);
-	assert.deepEqual(
-		entries.map((entry) => `${entry.major}.${entry.minor}.${entry.patch}`),
-		ours.map((entry) => entry.version),
-		"the host has to read the same releases as the runtime",
-	);
-});
+const HOST_CHANGELOG =
+	"/home/frappe/.pi/agent/install/releases/1.6.1/node_modules/@earendil-works/pi-coding-agent/dist/utils/changelog.js";
+
+test(
+	"the native parser of the host reads the changelog of the repository",
+	{
+		skip: existsSync(HOST_CHANGELOG)
+			? false
+			: "the host of Pi is not installed on this machine",
+	},
+	async () => {
+		const host = await import(HOST_CHANGELOG);
+		const entries = host.parseChangelog(changelogPath);
+		const ours = parseReleaseNotes(changelog);
+		assert.deepEqual(
+			entries.map((entry) => `${entry.major}.${entry.minor}.${entry.patch}`),
+			ours.map((entry) => entry.version),
+			"the host has to read the same releases as the runtime",
+		);
+	},
+);
 
 test("a first install shows no notes", () => {
 	assert.deepEqual(newerReleaseNotes(changelog, undefined), []);
 	assert.deepEqual(newerReleaseNotes(changelog, ""), []);
 });
 
+test("the newest release of the changelog is the version of the package", () => {
+	assert.equal(entries[0].version, manifestVersion);
+});
+
 test("one upgrade shows the notes of the new version", () => {
-	const notes = newerReleaseNotes(changelog, "1.1.530");
+	const notes = newerReleaseNotes(changelog, entries[1].version);
 	assert.deepEqual(
 		notes.map((entry) => entry.version),
-		["1.1.531"],
+		[entries[0].version],
 	);
 });
 
 test("the versions that were skipped are shown", () => {
-	const notes = newerReleaseNotes(changelog, "1.1.528");
+	const notes = newerReleaseNotes(changelog, entries[3].version);
 	assert.deepEqual(
 		notes.map((entry) => entry.version),
-		["1.1.531", "1.1.530", "1.1.529"],
+		[entries[0].version, entries[1].version, entries[2].version],
 	);
 });
 
 test("the same version shows nothing", () => {
-	assert.deepEqual(newerReleaseNotes(changelog, "1.1.531"), []);
+	assert.deepEqual(newerReleaseNotes(changelog, entries[0].version), []);
 });
 
 test("a downgrade shows nothing", () => {
-	assert.deepEqual(newerReleaseNotes(changelog, "1.1.532"), []);
 	assert.deepEqual(newerReleaseNotes(changelog, "9.0.0"), []);
 });
 
@@ -168,8 +187,8 @@ test("a missing changelog shows nothing", () => {
 });
 
 test("the notes carry the name of the runtime", () => {
-	const rendered = renderReleaseNotes(changelog, "pi-harness-runtime", "1.1.530");
-	assert.ok(rendered.startsWith("## pi-harness-runtime [1.1.531]"));
+	const rendered = renderReleaseNotes(changelog, "pi-harness-runtime", entries[1].version);
+	assert.ok(rendered.startsWith(`## pi-harness-runtime [${entries[0].version}]`));
 	assert.ok(!rendered.includes("pi-harness-runtime pi-harness-runtime"));
 });
 
