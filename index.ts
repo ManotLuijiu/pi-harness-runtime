@@ -48,7 +48,17 @@ import {
 	resolveRecipientSelection,
 } from "./harness/plan-handoff-recipient-selection.ts";
 import { ExplorationGuardRuntime } from "./harness/exploration-guard-runtime.ts";
-import { jevDecisionStatus, notifyJevHumanRequired } from "./harness/jev-decision-feedback.ts";
+import {
+	jevDecisionOutcome,
+	jevDecisionStatus,
+	notifyJevHumanRequired,
+	type JevApplicationState,
+} from "./harness/jev-decision-feedback.ts";
+import {
+	createJevDecisionStore,
+	jevDecisionRecordLabel,
+	type JevDecisionRecord,
+} from "./harness/jev-decision-record.ts";
 import {
 	buildJevApprovalContinuation,
 	decideApprovalResume,
@@ -151,6 +161,10 @@ import {
 } from "./harness/pi-retry-policy.ts";
 import { ProviderRecoveryRuntime } from "./harness/provider-recovery-runtime.ts";
 import { confirmedQuotaReset } from "./harness/provider-quota-reset.ts";
+import {
+	capturedQuotaReset,
+	isCaptureSource,
+} from "./harness/quota-capture-exhaustion.ts";
 import { mergeMirrorRecord } from "./harness/mirror-record-merge.ts";
 import { onOptionalEvent } from "./harness/optional-event.ts";
 import { registerExplorationContext } from "./harness/exploration-context.ts";
@@ -731,6 +745,15 @@ const PROVIDER_BLOCKED_ACTION_ID = "provider-blocked";
  * resumes when the user pauses the work.
  */
 let providerRecoveryRuntime: ProviderRecoveryRuntime | null = null;
+/**
+ * The decisions of the judge.
+ *
+ * The row of the footer is transient: it says what runs now and it is
+ * cleared when the run settles. The record is what stays: it keeps the
+ * decision, its reason and what happened to the action of the decision, so
+ * the claim of a row is never the only fact about it.
+ */
+const jevDecisions = createJevDecisionStore();
 /**
  * The consultation of the session.
  *
@@ -4116,9 +4139,39 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 		sharedState.updateAutoContinueStatus = updateAutoContinueStatus;
 
 		// Update auto-continue status in TUI footer
-		function showJevDecision(evaluation: import("./packages/jev-judge/dist/wait-lifecycle.js").WaitEvaluation): void {
-			_currentAutoContinueState = jevDecisionStatus(evaluation);
+		function showJevDecision(
+			evaluation: import("./packages/jev-judge/dist/wait-lifecycle.js").WaitEvaluation,
+			application?: JevApplicationState,
+		): void {
+			_currentAutoContinueState = jevDecisionStatus(evaluation, application);
 			_setAutoContinueStatus?.(_currentAutoContinueState);
+		}
+
+		/**
+		 * Record the decision of the judge and show it.
+		 *
+		 * The record keeps three things apart: what the judge decided, why,
+		 * and what happened to the action of the decision. The row of the
+		 * footer shows the record; it is not the record.
+		 */
+		function recordJevDecision(
+			evaluation: import("./packages/jev-judge/dist/wait-lifecycle.js").WaitEvaluation,
+			application: JevApplicationState,
+			options?: { requestId?: string; action?: string; detail?: string },
+		): JevDecisionRecord {
+			const record = jevDecisions.record({
+				requestId: options?.requestId ?? evaluation.requestId,
+				outcome: jevDecisionOutcome(evaluation),
+				reason:
+					evaluation.error?.message ||
+					evaluation.reasoning ||
+					evaluation.policyApplied,
+				action: options?.action ?? evaluation.selectedOption,
+				application,
+				detail: options?.detail,
+			});
+			showJevDecision(evaluation, application);
+			return record;
 		}
 
 		function updateAutoContinueStatus(
@@ -4351,6 +4404,9 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			pendingActionTicker.stop();
 			pendingActions.clear();
 			providerRecovery.clear();
+			// The decisions die with the session: a restart does not inherit
+			// a decision of another session.
+			jevDecisions.clear();
 			// The pending resumes die with the session: a restart does not
 			// inherit a countdown, a blocked provider, or a resume that would
 			// inject itself into the new session.
@@ -5362,7 +5418,9 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				(sharedState.todoContinuationController as any)?.explicitPause?.();
 				// The wait is over: the work is paused until a human answers.
 				clearWait();
-				showJevDecision(evaluation);
+				// The record keeps the decision and its reason: the action of
+				// the decision waits for the human, so it is blocked.
+				recordJevDecision(evaluation, "blocked", { requestId });
 				if (requestId) {
 					void notifyJevHumanRequired({
 						question: { requestId, text: questionText ?? "Please answer the pending question.",
@@ -5378,6 +5436,10 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 						}, { approveLabel: "Continue", rejectLabel: "Not yet" })) ?? []) as NotificationResult[],
 						onFailure: (message) => {
 							logToFile("[auto-continue]", message);
+							// The record keeps the reason of the blocked
+							// action: the notification did not reach the
+							// channel the question waits for.
+							jevDecisions.markApplication(requestId, "blocked", message);
 							showJevDecision({ ...evaluation, reasoning: `${message}; answer in this session` });
 						},
 					});
@@ -5458,9 +5520,11 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					clearWait();
 					updateAutoContinueStatus("IDLE");
 				}
-				showJevDecision(evaluation);
 				// The refusal of the judge is asked of the human. The
-				// question of the judge is closed, so a linked question
+				// record keeps the decision: the action of the decision is
+				// blocked until a human answers.
+				recordJevDecision(evaluation, "blocked", { requestId });
+				// The question of the judge is closed, so a linked question
 				// with a fresh id carries the buttons: live buttons on a
 				// resolved request would be a lie. The work stays blocked
 				// until the human answers.
@@ -5489,8 +5553,9 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			);
 			logQuestionTransition(requestId, "applied", outcome);
 
-			// Update status to continuing
-			showJevDecision(evaluation);
+			// The decision is recorded before it is applied: the record
+			// says that the judge decided, not that the work continues.
+			const decision = recordJevDecision(evaluation, "decided", { requestId });
 
 			// The steer names the selected option, the scope and the
 			// reasoning of the decision. A bare "continue with the
@@ -5507,7 +5572,20 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				waitedMinutes: Math.round(waitMinutes),
 				deadlineMinutes: MIN_WAIT_MINUTES,
 			});
-			pi.sendUserMessage(instruction, { deliverAs: "steer" });
+			try {
+				pi.sendUserMessage(instruction, { deliverAs: "steer" });
+			} catch (error) {
+				// The action did not reach the host: the record says so, and
+				// the row must not claim that the work continues.
+				const detail = error instanceof Error ? error.message : String(error);
+				jevDecisions.mark(decision, "failed", detail);
+				showJevDecision(evaluation, "failed");
+				throw error;
+			}
+			// The action reached the host. Only now may the row claim that
+			// the work continues.
+			jevDecisions.mark(decision, "dispatched");
+			showJevDecision(evaluation, "dispatched");
 			// The question is closed: the wait and the countdown of
 			// the wait are over with it.
 			clearWait();
@@ -5571,7 +5649,12 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				const message = result.evaluation.error?.message ?? "the evaluation failed";
 				logToFile("[auto-continue]", "The evaluation of the question failed:", message);
 				_inferenceInProgress = false;
-				showJevDecision(result.evaluation);
+				// Nothing was decided: the record says that the evaluation
+				// failed, and the action of the decision never started.
+				recordJevDecision(result.evaluation, "failed", {
+					requestId: result.evaluation.requestId,
+					detail: message,
+				});
 				// The question is still open: the work must not continue
 				// behind it. The pause ends when the question is answered
 				// (a channel answer resumes it) or cancelled (a reply of
@@ -6340,7 +6423,19 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			// returns to idle, unless the handler below dispatches the next
 			// continuation.
 			if (_continuation.settle()) {
-				updateAutoContinueStatus("IDLE");
+				// The turn that the decision started has settled: the work
+				// really continued. The record keeps that fact, and the row
+				// shows the decision instead of claiming that nothing runs.
+				// The row of a question that waits for an answer belongs to
+				// that question, so it is left alone.
+				const applied = jevDecisions.markLatest("applied");
+				if (applied?.application.state === "applied" && !pendingCountdown.active) {
+					const label = jevDecisionRecordLabel(applied);
+					_currentAutoContinueState = label;
+					_setAutoContinueStatus?.(label);
+				} else {
+					updateAutoContinueStatus("IDLE");
+				}
 			}
 
 			// A question whose work is done is obsolete. It must not block
@@ -10749,6 +10844,18 @@ issue is not authorized work of the current request).
 				Date.now(),
 			);
 		},
+		captureResetEvidence: (provider) => {
+			// A capture that worked observed the quota of the provider. It
+			// needs no failed request: an empty window that a capture saw is
+			// the same fact as a rejected request.
+			//
+			// A failed refresh does not certify its own write, and the
+			// selector validates the age, the provider and the reset on the
+			// row itself.
+			const mirror = mirrorStore.readProvider(provider.toLowerCase());
+			if (!quotaCaptureController.allowsEvidence(provider, mirror?.synced_at)) return undefined;
+			return capturedQuotaReset(provider, mirror, Date.now());
+		},
 		weeklyExhaustionEvidence: (failure, provider) => {
 			// Reuse valid recent evidence even if this refresh failed; stale
 			// or incomplete rows are rejected by the selector, never guessed.
@@ -11609,6 +11716,7 @@ issue is not authorized work of the current request).
 		});
 		mirrorStore.writeProvider(provider, merged);
 		notifyQuotaLowRemaining(provider, merged);
+		reconcileQuotaResetFromCapture(provider, record);
 		if (footerSetStatus) {
 			refreshFooterStatus(
 				footerSetStatus,
@@ -11618,6 +11726,35 @@ issue is not authorized work of the current request).
 				() => lastActiveProvider,
 			);
 		}
+	}
+
+	/**
+	 * Arm the countdown of a reset that a capture observed.
+	 *
+	 * A capture that shows an empty allowance is the same fact as a
+	 * rejected request, and the harness knows it before the next request
+	 * fails. The countdown is the countdown of the recovery: the runtime
+	 * owns the timer, the row of the pending actions and the dispatch, so
+	 * the work waits for the reset instead of spending the budget of the
+	 * short retries on a provider whose account is blocked.
+	 *
+	 * A signal of the TUI is not a capture: it names no window and it
+	 * proves no quota. A manual row is what a human wrote down.
+	 */
+	function reconcileQuotaResetFromCapture(
+		provider: ProviderId,
+		record: Omit<import("./mirror.js").ProviderMirrorRecord, "provider">,
+	): void {
+		if (!isCaptureSource(record.source)) return;
+		// The capture worked: its row is the newest observation of the
+		// provider, so an older failed refresh does not refuse it.
+		quotaCaptureController.noteSuccess(provider);
+		const armed = providerRecoveryRuntime?.scheduleQuotaResetFromCapture(provider) ?? false;
+		if (!armed) return;
+		logToFile(
+			"[pi-harness]",
+			`The quota capture shows an empty allowance: the reset countdown of ${provider} is armed`,
+		);
 	}
 
 	/**

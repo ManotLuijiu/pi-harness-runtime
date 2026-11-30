@@ -107,6 +107,19 @@ export class QuotaCaptureController {
 	}
 
 	/**
+	 * Remember that a capture of the provider worked.
+	 *
+	 * The refresh of the footer captures the quota without the controller.
+	 * Its row is the newest observation of the provider, so it replaces the
+	 * outcome of an earlier failed capture: a capture that worked is not
+	 * refused because an older one failed.
+	 */
+	noteSuccess(provider: string): void {
+		const key = provider.toLowerCase();
+		this.record(key, true, this.now());
+	}
+
+	/**
 	 * Start the capture of a quota failure.
 	 *
 	 * A capture that is running for the same provider is not started again,
