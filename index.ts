@@ -199,7 +199,10 @@ import {
 	type RequestWorkSnapshot,
 } from "./harness/request-lifecycle.ts";
 import { RequestProgress, pathOfCall } from "./harness/request-progress.ts";
-import { fileFingerprint, workspaceFingerprint } from "./harness/workspace-fingerprint.ts";
+import {
+	fileObservation,
+	WorkspaceObserver,
+} from "./harness/workspace-fingerprint.ts";
 import {
 	REQUEST_RECOVERY_COMMAND_NAME,
 	RequestStallHost,
@@ -1988,6 +1991,30 @@ function acknowledgeRequestContinuation(message: {
 let requestLifecycle: RequestLifecycleController | null = null;
 
 /**
+ * The observers of the state of the workspace.
+ *
+ * The observer keeps the manifest of the paths it has seen, so a call
+ * reads the content of the files that changed and not the content of the
+ * whole workspace. Every path of the workspace stays in the manifest, so
+ * no file can become invisible by standing behind another one.
+ *
+ * The observer belongs to the root of the workspace: a session that works
+ * in another root gets another observer.
+ */
+const workspaceObservers = new Map<string, WorkspaceObserver>();
+
+/**
+ * The observer of the state of the workspace of a root.
+ */
+function workspaceObserver(root: string): WorkspaceObserver {
+	const known = workspaceObservers.get(root);
+	if (known) return known;
+	const observer = new WorkspaceObserver(root);
+	workspaceObservers.set(root, observer);
+	return observer;
+}
+
+/**
  * The progress of the request that is running.
  *
  * The counter counts the calls that changed a file. It is the bounded
@@ -1995,15 +2022,15 @@ let requestLifecycle: RequestLifecycleController | null = null;
  * list of the request does not change.
  */
 const requestProgress = new RequestProgress({
-	// The fingerprint of the state that a call may change. A call that names
-	// its file is fingerprinted on that file alone, a shell call on the
-	// state of the workspace. The digest says whether the state changed,
-	// never what the state is.
+	// The observation of the state that a call may change. A call that names
+	// its file is observed on that file alone, a shell call on the state of
+	// the workspace. The observation says whether the state changed, never
+	// what the state is, and it says how much of the workspace it covered.
 	fingerprint: (toolName, input) => {
 		const root = _piSessionCwd || process.cwd();
 		const file = pathOfCall(toolName, input);
-		if (file) return fileFingerprint(root, file);
-		return workspaceFingerprint(root);
+		if (file) return fileObservation(root, file);
+		return workspaceObserver(root).observe();
 	},
 });
 
@@ -13274,6 +13301,10 @@ issue is not authorized work of the current request).
 		// not change, so it is not labeled as a request that did not
 		// progress.
 		progress: () => requestProgress.token(),
+		// The reason of an observation that could not see the whole
+		// workspace. A pause that follows such an observation is not a
+		// verified no-progress, and the reason says so.
+		progressObservation: () => requestProgress.observationReason(),
 		// The progress of the previous request says nothing about the new
 		// one, so the evidence is forgotten with it.
 		resetProgress: () => {

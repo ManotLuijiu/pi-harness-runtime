@@ -122,6 +122,11 @@ test("the progress of the request reaches the lifecycle", () => {
 		/progress: \(\) => requestProgress\.token\(\)/,
 		"the lifecycle knows the progress of the request",
 	);
+	assert.match(
+		region,
+		/progressObservation: \(\) => requestProgress\.observationReason\(\)/,
+		"the lifecycle knows the limit of the observation of the workspace",
+	);
 });
 
 test("a call that changed the state is the progress of the request", () => {
@@ -139,19 +144,26 @@ test("a call that changed the state is the progress of the request", () => {
 		/requestProgress\.endCall\(/,
 		"the state after the call decides whether the call was progress",
 	);
-	// The text of a call is not the proof, the state is: the fingerprint of
-	// the file of a call and the fingerprint of the workspace are the
+	// The text of a call is not the proof, the state is: the observation of
+	// the file of a call and the observation of the workspace are the
 	// evidence.
 	const reader = around(indexSource, "const requestProgress = new RequestProgress({");
 	assert.ok(reader, "the progress of the request is built");
 	assert.match(
 		reader,
-		/fileFingerprint\(/,
-		"the file of a call is fingerprinted",
+		/fileObservation\(/,
+		"the file of a call is observed",
 	);
 	assert.match(
 		reader,
-		/workspaceFingerprint\(/,
-		"the state of the workspace is fingerprinted",
+		/workspaceObserver\(root\)\.observe\(\)/,
+		"the state of the workspace is observed",
+	);
+	// The observer of the workspace keeps its manifest, so no path of the
+	// workspace can become invisible.
+	assert.match(
+		indexSource,
+		/new WorkspaceObserver\(root\)/,
+		"the observer of the workspace is kept",
 	);
 });

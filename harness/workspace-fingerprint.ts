@@ -1,29 +1,45 @@
 /**
- * The fingerprint of the state of the workspace.
+ * The observation of the state of the workspace.
  *
  * The harness observes the calls of the agent to know whether a request
- * moves. The observation has to be cheap, bounded and blind: it says
+ * moves. The observation has to be cheap, bounded and truthful: it says
  * whether the state changed, never what the state is, and it never carries
  * the content of a file.
  *
- * A fingerprint of a file is the hash of its content, so a rewrite with the
- * same content leaves the fingerprint as it was. A fingerprint of the
- * workspace is a digest of the state that the work of the agent changes:
- * the patch of the tracked files and the paths and the content hashes of
- * the untracked files. The paths of the harness itself are left out, so a
- * write of the tracker does not look like the work of the agent.
+ * An observation also says how much of the workspace it covered. An
+ * observation that could not read a part of the workspace is not evidence
+ * that the workspace did not change: the coverage and the reason belong to
+ * the observation, so the caller can tell a verified no-change from a
+ * change that nobody could see.
+ *
+ * The observation is bounded in two ways. A file is read completely only
+ * while it is small enough, and the number of bytes that one observation
+ * reads is limited. A file that was not read is measured by its size and
+ * its time instead, and the observation says that it was limited. A read
+ * that fails is not a measurement at all: the observation is unknown, and
+ * an unknown observation never passes for an unchanged workspace.
+ *
+ * The observation keeps a manifest of the paths it has seen. A path whose
+ * size and time are unchanged keeps its measure, so an observation reads
+ * the content of the files that changed instead of the content of the
+ * whole workspace. Every path of the workspace stays in the manifest, so
+ * no file can become invisible by standing behind another one.
  */
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { readFileSync, statSync, existsSync } from "node:fs";
+import type { Stats } from "node:fs";
 import { isAbsolute, join } from "node:path";
 
 /** The paths that belong to the harness and not to the work of the agent. */
 const DEFAULT_OWNED_PATHS = [".beads/"];
 
-/** The largest number of files whose content a fingerprint reads. */
-const DEFAULT_MAX_FILES = 200;
+/** The largest number of bytes that are read for one file. */
+const DEFAULT_MAX_FILE_BYTES = 4 * 1024 * 1024;
+
+/** The largest number of bytes that one observation reads. */
+const DEFAULT_MAX_TOTAL_BYTES = 16 * 1024 * 1024;
 
 /** The state of a file that does not exist. */
 const ABSENT = "absent";
@@ -31,16 +47,41 @@ const ABSENT = "absent";
 /** The state of a file whose content could not be read. */
 const UNKNOWN = "unknown";
 
+/** The state of a file whose content was not read completely. */
+const LIMITED = "limited";
+
 export interface FingerprintOptions {
-	/** The largest number of files whose content is read. */
-	maxFiles?: number;
+	/** The largest number of bytes that are read for one file. */
+	maxFileBytes?: number;
+	/** The largest number of bytes that one observation reads. */
+	maxTotalBytes?: number;
 	/** The paths that belong to the harness and not to the agent. */
 	ownedPaths?: string[];
+}
+
+/**
+ * What an observation saw.
+ */
+export interface Observation {
+	/** The digest of the observed state. */
+	digest: string;
+	/**
+	 * How much of the workspace the observation covered.
+	 *
+	 * - `complete`: every path was measured by its content.
+	 * - `limited`: some paths were measured by their size and their time,
+	 *   because their content was not read.
+	 * - `unknown`: a read failed, so the state is not known.
+	 */
+	coverage: "complete" | "limited" | "unknown";
+	/** The reason of a limited or unknown observation. */
+	reason?: string;
 }
 
 interface GitResult {
 	ok: boolean;
 	stdout: string;
+	error?: string;
 }
 
 function runGit(root: string, args: string[]): GitResult {
@@ -51,11 +92,85 @@ function runGit(root: string, args: string[]): GitResult {
 			shell: false,
 			maxBuffer: 16 * 1024 * 1024,
 		});
-		if (result.error || result.status !== 0) return { ok: false, stdout: "" };
+		if (result.error) return { ok: false, stdout: "", error: result.error.message };
+		if (result.status !== 0) {
+			const stderr = (result.stderr ?? "").trim().split("\n")[0] ?? "";
+			return {
+				ok: false,
+				stdout: "",
+				error: stderr || `git ${args[0]} failed with the status ${result.status}`,
+			};
+		}
 		return { ok: true, stdout: result.stdout ?? "" };
-	} catch {
-		return { ok: false, stdout: "" };
+	} catch (error) {
+		return { ok: false, stdout: "", error: oneLine(error) };
 	}
+}
+
+/** The message of an error, on one line. */
+function oneLine(error: unknown): string {
+	const message = error instanceof Error ? error.message : String(error);
+	return message.split("\n")[0] ?? message;
+}
+
+/**
+ * Is the file not there?
+ *
+ * A file that is not there and a file that could not be read are two
+ * different facts: the first is a state of the workspace, the second is a
+ * failure of the observation.
+ */
+function isMissing(error: unknown): boolean {
+	return (
+		typeof error === "object" &&
+		error !== null &&
+		(error as { code?: string }).code === "ENOENT"
+	);
+}
+
+/** The digest of the content of a file. */
+function hashOfFile(target: string): string | undefined {
+	try {
+		const hash = createHash("sha256");
+		hash.update(readFileSync(target));
+		return hash.digest("hex");
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * The patch of the tracked files of a repository.
+ *
+ * A repository without a commit has no HEAD, so the patch of the staged
+ * and of the unstaged changes is the state of the tracked files.
+ */
+function trackedDiff(top: string): GitResult {
+	const head = runGit(top, ["diff", "HEAD"]);
+	if (head.ok) return head;
+	const staged = runGit(top, ["diff", "--cached"]);
+	const unstaged = runGit(top, ["diff"]);
+	if (!staged.ok || !unstaged.ok) return head;
+	return { ok: true, stdout: `${staged.stdout}\n${unstaged.stdout}` };
+}
+
+/** Is the path a path of the harness itself? */
+function isOwned(path: string, ownedPaths: string[]): boolean {
+	return ownedPaths.some((owned) => path === owned || path.startsWith(owned));
+}
+
+/**
+ * The measure of one path of the workspace.
+ */
+interface Measure {
+	/** The size of the file. */
+	size: number;
+	/** The time of the file. */
+	mtimeMs: number;
+	/** Whether the measure is the content of the file or only its state. */
+	kind: "content" | "metadata";
+	/** The content hash of the file, or the state that stands for it. */
+	value: string;
 }
 
 /**
@@ -63,54 +178,261 @@ function runGit(root: string, args: string[]): GitResult {
  *
  * The fingerprint is the hash of the content, so a file that is rewritten
  * with the same content keeps its fingerprint. A file that does not exist
- * and a file whose content cannot be read have their own state, because
+ * and a file whose content could not be read have their own state, because
  * the difference decides whether a call changed something.
  */
-export function fileFingerprint(root: string, file: string): string {
+export function fileFingerprint(
+	root: string,
+	file: string,
+	maxBytes: number = DEFAULT_MAX_FILE_BYTES,
+): string {
 	const target = isAbsolute(file) ? file : join(root, file);
-	if (!existsSync(target)) return ABSENT;
-	const result = runGit(root, ["hash-object", "--", file]);
-	if (!result.ok) return UNKNOWN;
-	const hash = result.stdout.trim();
-	return hash ? hash : UNKNOWN;
+	try {
+		const stat = statSync(target);
+		if (!stat.isFile()) return ABSENT;
+		if (stat.size > maxBytes) return LIMITED;
+		return hashOfFile(target) ?? UNKNOWN;
+	} catch (error) {
+		return isMissing(error) ? ABSENT : UNKNOWN;
+	}
 }
 
 /**
- * The fingerprint of the state of the workspace.
+ * The observation of one file.
  *
- * The fingerprint is a digest: it says whether the state changed, never
- * what the state is. The patch of the tracked files and the content of the
- * untracked files are the state that the work of the agent changes, and
- * the number of files that are read is bounded.
+ * The observation of a file is complete when the content was read. A file
+ * that is too large is measured by its state, and the observation says
+ * that it was limited; a file that could not be read leaves the
+ * observation unknown.
+ */
+export function fileObservation(root: string, file: string): Observation {
+	const fingerprint = fileFingerprint(root, file);
+	if (fingerprint === UNKNOWN) {
+		return {
+			digest: "",
+			coverage: "unknown",
+			reason: `the file ${file} could not be read`,
+		};
+	}
+	if (fingerprint === LIMITED) {
+		let state = "";
+		try {
+			const stat = statSync(isAbsolute(file) ? file : join(root, file));
+			state = `${stat.size}:${stat.mtimeMs}`;
+		} catch {
+			state = "unknown";
+		}
+		return {
+			digest: `limited:${state}`,
+			coverage: "limited",
+			reason: `the file ${file} is too large to be read completely`,
+		};
+	}
+	return { digest: fingerprint, coverage: "complete" };
+}
+
+/**
+ * The observer of the state of the workspace.
+ *
+ * The observer keeps the manifest of the paths it has seen, so an
+ * observation reads the content of the files that changed and not the
+ * content of the whole workspace. Every path of the workspace stays in
+ * the manifest: no file becomes invisible by standing behind another one.
+ */
+export class WorkspaceObserver {
+	private readonly root: string;
+	private readonly maxFileBytes: number;
+	private readonly maxTotalBytes: number;
+	private readonly ownedPaths: string[];
+	private readonly manifest = new Map<string, Measure>();
+
+	constructor(root: string, options: FingerprintOptions = {}) {
+		this.root = root;
+		this.maxFileBytes = Math.max(1, options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES);
+		this.maxTotalBytes = Math.max(1, options.maxTotalBytes ?? DEFAULT_MAX_TOTAL_BYTES);
+		this.ownedPaths = options.ownedPaths ?? DEFAULT_OWNED_PATHS;
+	}
+
+	/**
+	 * Observe the state of the workspace.
+	 *
+	 * The observation says how much of the workspace it covered, so a
+	 * change that nobody could see is never reported as a workspace that
+	 * did not change.
+	 */
+	observe(): Observation {
+		const top = this.top();
+		if (!top) {
+			return {
+				digest: "",
+				coverage: "unknown",
+				reason: "the workspace is not inside a repository",
+			};
+		}
+		const tracked = trackedDiff(top);
+		if (!tracked.ok) {
+			return {
+				digest: "",
+				coverage: "unknown",
+				reason: `the patch of the tracked files could not be read: ${tracked.error}`,
+			};
+		}
+		const untracked = runGit(top, ["ls-files", "--others", "--exclude-standard"]);
+		if (!untracked.ok) {
+			return {
+				digest: "",
+				coverage: "unknown",
+				reason: `the untracked files could not be read: ${untracked.error}`,
+			};
+		}
+		const paths = untracked.stdout
+			.split("\n")
+			.map((line) => line.trim())
+			.filter(Boolean)
+			.filter((path) => !isOwned(path, this.ownedPaths));
+
+		const budget = { left: this.maxTotalBytes };
+		const digest = createHash("sha256");
+		digest.update(tracked.stdout);
+		let limited = 0;
+		for (const path of paths) {
+			const measure = this.measureOf(top, path, budget);
+			if (!measure) {
+				return {
+					digest: "",
+					coverage: "unknown",
+					reason: `the file ${path} could not be read`,
+				};
+			}
+			if (measure.kind === "metadata") limited += 1;
+			digest.update(`\n${path}:${measure.value}`);
+		}
+		if (limited === 0) {
+			return { digest: digest.digest("hex"), coverage: "complete" };
+		}
+		return {
+			digest: digest.digest("hex"),
+			coverage: "limited",
+			reason: `${limited} of ${paths.length} untracked files are measured by their size and their time, because their content was not read`,
+		};
+	}
+
+	/**
+	 * The root of the repository of the workspace.
+	 */
+	private top(): string | undefined {
+		const result = runGit(this.root, ["rev-parse", "--show-toplevel"]);
+		if (!result.ok) return undefined;
+		const top = result.stdout.trim();
+		return top || undefined;
+	}
+
+	/**
+	 * The measure of one path of the workspace.
+	 *
+	 * A path whose size and time are unchanged keeps the measure it has,
+	 * so the content is read only when it changed. A path that was
+	 * measured by its state stays measured by its state, so the digests
+	 * of two observations always describe the same things.
+	 */
+	private measureOf(
+		top: string,
+		path: string,
+		budget: { left: number },
+	): Measure | undefined {
+		const target = join(top, path);
+		let stat: Stats;
+		try {
+			stat = statSync(target);
+		} catch (error) {
+			if (!isMissing(error)) return undefined;
+			// The path is not there any more: the absence is a state of the
+			// workspace, not a failure of the observation.
+			return this.measureAbsent(path);
+		}
+		const known = this.manifest.get(path);
+		if (
+			known &&
+			known.size === stat.size &&
+			known.mtimeMs === stat.mtimeMs
+		) {
+			return known;
+		}
+		if (known && known.kind === "metadata") {
+			return this.measureByState(path, stat.size, stat.mtimeMs);
+		}
+		if (stat.isFile() && stat.size <= this.maxFileBytes && budget.left >= stat.size) {
+			const hash = hashOfFile(target);
+			if (!hash) {
+				// The file was not there any more: the absence is a state of
+				// the workspace, not a failure of the observation.
+				if (!existsSync(target)) return this.measureAbsent(path);
+				return undefined;
+			}
+			budget.left -= stat.size;
+			const measure: Measure = {
+				size: stat.size,
+				mtimeMs: stat.mtimeMs,
+				kind: "content",
+				value: `c:${hash}`,
+			};
+			this.manifest.set(path, measure);
+			return measure;
+		}
+		return this.measureByState(path, stat.size, stat.mtimeMs);
+	}
+
+	/**
+	 * The measure of a path that is not there any more.
+	 */
+	private measureAbsent(path: string): Measure {
+		const measure: Measure = {
+			size: 0,
+			mtimeMs: 0,
+			kind: "metadata",
+			value: "x:absent",
+		};
+		this.manifest.set(path, measure);
+		return measure;
+	}
+
+	/**
+	 * The measure of a path whose content was not read.
+	 */
+	private measureByState(path: string, size: number, mtimeMs: number): Measure {
+		const measure: Measure = {
+			size,
+			mtimeMs,
+			kind: "metadata",
+			value: `m:${size}:${mtimeMs}`,
+		};
+		this.manifest.set(path, measure);
+		return measure;
+	}
+}
+
+/**
+ * The observation of the workspace, read once.
+ *
+ * The observer of the session keeps its manifest, so the harness reads the
+ * state of the workspace through the observer. This function is for the
+ * one-shot reads: it has no manifest and reads the content of every path.
+ */
+export function workspaceObservation(
+	root: string,
+	options: FingerprintOptions = {},
+): Observation {
+	return new WorkspaceObserver(root, options).observe();
+}
+
+/**
+ * The digest of the state of the workspace.
+ *
+ * The digest says whether the state changed, never what the state is.
  */
 export function workspaceFingerprint(
 	root: string,
 	options: FingerprintOptions = {},
 ): string {
-	const maxFiles = Math.max(1, options.maxFiles ?? DEFAULT_MAX_FILES);
-	const ownedPaths = options.ownedPaths ?? DEFAULT_OWNED_PATHS;
-
-	const tracked = runGit(root, ["diff", "HEAD"]);
-	const untracked = runGit(root, ["ls-files", "--others", "--exclude-standard"]);
-	// The paths of Git are relative to the root of the repository, which is
-	// not the workspace itself when the workspace is a part of it.
-	const top = runGit(root, ["rev-parse", "--show-toplevel"]).stdout.trim() || root;
-	const paths = untracked.stdout
-		.split("\n")
-		.map((line) => line.trim())
-		.filter(Boolean)
-		.filter((path) => !isOwned(path, ownedPaths))
-		.slice(0, maxFiles);
-
-	const digest = createHash("sha256");
-	digest.update(tracked.stdout);
-	for (const path of paths) {
-		digest.update(`\n${path}:${fileFingerprint(top, path)}`);
-	}
-	return digest.digest("hex");
-}
-
-/** Is the path a path of the harness itself? */
-function isOwned(path: string, ownedPaths: string[]): boolean {
-	return ownedPaths.some((owned) => path === owned || path.startsWith(owned));
+	return workspaceObservation(root, options).digest;
 }

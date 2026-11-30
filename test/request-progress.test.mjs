@@ -5,6 +5,11 @@
  * working, even when the todo list does not change. The tests are about
  * the evidence: a call counts only when the state of the workspace
  * changed, never because the text of the call looks like a change.
+ *
+ * The observation of the workspace has to cover every path that the work
+ * of the agent can change. An observation that could not read a part of
+ * the workspace says so, and it never passes for a workspace that did not
+ * change.
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -20,13 +25,15 @@ import {
 } from "../harness/request-progress.ts";
 import {
 	fileFingerprint,
+	fileObservation,
+	WorkspaceObserver,
 	workspaceFingerprint,
 } from "../harness/workspace-fingerprint.ts";
 
 /**
- * A tracker whose fingerprint is under the control of the test.
+ * A tracker whose observation is under the control of the test.
  *
- * The fingerprint is what the tracker reads before and after a call: the
+ * The observation is what the tracker reads before and after a call: the
  * test decides what the state looks like.
  */
 function tracker(state = { value: "before" }) {
@@ -34,7 +41,7 @@ function tracker(state = { value: "before" }) {
 	const progress = new RequestProgress({
 		fingerprint: (toolName, input) => {
 			reads.push({ toolName, input });
-			return state.value;
+			return { digest: state.value, coverage: "complete" };
 		},
 	});
 	return { progress, reads, state };
@@ -150,6 +157,61 @@ test("a new request starts with an empty counter", () => {
 	assert.equal(progress.changeCount, 0);
 });
 
+test("an observation that could not read the workspace is not a no-progress", () => {
+	const progress = new RequestProgress({
+		fingerprint: () => ({
+			digest: "",
+			coverage: "unknown",
+			reason: "the read of the files failed",
+		}),
+	});
+	progress.beginCall("call-1", "write", { path: "a.ts" });
+	progress.endCall("call-1", false);
+	// Nothing can be said about the change, so nothing is counted.
+	assert.equal(progress.changeCount, 0);
+	// The reason is truthful: the caller can tell the pause apart from a
+	// verified no-progress.
+	assert.match(progress.observationReason(), /read of the files failed/);
+});
+
+test("an observation that was limited says so", () => {
+	const progress = new RequestProgress({
+		fingerprint: () => ({
+			digest: "same",
+			coverage: "limited",
+			reason: "the content of 3 files was not read",
+		}),
+	});
+	progress.beginCall("call-1", "write", { path: "a.ts" });
+	progress.endCall("call-1", false);
+	assert.match(progress.observationReason(), /content of 3 files/);
+});
+
+test("an observation that saw everything has no reason", () => {
+	const { progress } = tracker();
+	progress.beginCall("call-1", "write", { path: "a.ts" });
+	progress.endCall("call-1", false);
+	assert.equal(progress.observationReason(), undefined);
+});
+
+test("two observations that covered a different amount are not comparable", () => {
+	let reads = 0;
+	const progress = new RequestProgress({
+		fingerprint: () => {
+			reads += 1;
+			return reads === 1
+				? { digest: "before", coverage: "complete" }
+				: { digest: "after", coverage: "limited", reason: "the budget was spent" };
+		},
+	});
+	progress.beginCall("call-1", "write", { path: "a.ts" });
+	progress.endCall("call-1", false);
+	// The digests describe a different amount of the workspace, so the
+	// difference between them proves nothing.
+	assert.equal(progress.changeCount, 0);
+	assert.match(progress.observationReason(), /budget was spent/);
+});
+
 /**
  * A workspace with a repository of its own.
  */
@@ -168,6 +230,29 @@ function workspace() {
 	execFileSync("git", ["add", "a.ts"], { cwd: root, stdio: "ignore" });
 	execFileSync("git", ["commit", "-m", "first"], { cwd: root, stdio: "ignore" });
 	return root;
+}
+
+/**
+ * A workspace with many untracked files.
+ */
+function workspaceWithUntracked(count) {
+	const root = workspace();
+	for (let index = 0; index < count; index += 1) {
+		const name = `untracked-${String(index).padStart(3, "0")}.txt`;
+		writeFileSync(join(root, name), `content ${index}\n`);
+	}
+	return root;
+}
+
+/**
+ * A tracker that observes the workspace of a root.
+ */
+function workspaceTracker(root) {
+	const observer = new WorkspaceObserver(root);
+	const progress = new RequestProgress({
+		fingerprint: () => observer.observe(),
+	});
+	return { progress, observer };
 }
 
 test("the fingerprint of a file follows its content", () => {
@@ -220,11 +305,12 @@ test("the fingerprint of the workspace follows the state", () => {
 test("the tracker counts a real change of the workspace", () => {
 	const root = workspace();
 	try {
+		const observer = new WorkspaceObserver(root);
 		const progress = new RequestProgress({
-			fingerprint: (_toolName, input) => {
-				const file = pathOfCall("write", input);
-				if (file) return fileFingerprint(root, file);
-				return workspaceFingerprint(root);
+			fingerprint: (toolName, input) => {
+				const file = pathOfCall(toolName, input);
+				if (file) return fileObservation(root, file);
+				return observer.observe();
 			},
 		});
 		// A write with the same content changes nothing.
@@ -241,6 +327,146 @@ test("the tracker counts a real change of the workspace", () => {
 		progress.beginCall("call-3", "bash", { command: "echo 'rm'" });
 		progress.endCall("call-3", false);
 		assert.equal(progress.changeCount, 1);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("the observation of the workspace covers every path", () => {
+	const root = workspaceWithUntracked(201);
+	try {
+		const observer = new WorkspaceObserver(root);
+		const observation = observer.observe();
+		assert.equal(observation.coverage, "complete");
+		// The observation names the paths of the workspace, not a prefix of
+		// them: a change behind the prefix is still a change.
+		const { progress } = workspaceTracker(root);
+		for (const name of ["untracked-000.txt", "untracked-100.txt", "untracked-200.txt"]) {
+			const before = progress.changeCount;
+			progress.beginCall(`call-${name}`, "bash", { command: "python3 -c 'pass'" });
+			writeFileSync(join(root, name), "changed\n");
+			progress.endCall(`call-${name}`, false);
+			assert.equal(
+				progress.changeCount,
+				before + 1,
+				`the change of ${name} is progress`,
+			);
+		}
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("an addition and a deletion of an untracked file are progress", () => {
+	const root = workspaceWithUntracked(5);
+	try {
+		const { progress } = workspaceTracker(root);
+		progress.beginCall("call-1", "bash", { command: "python3 -c 'pass'" });
+		writeFileSync(join(root, "untracked-new.txt"), "new\n");
+		progress.endCall("call-1", false);
+		assert.equal(progress.changeCount, 1);
+
+		progress.beginCall("call-2", "bash", { command: "python3 -c 'pass'" });
+		rmSync(join(root, "untracked-new.txt"));
+		progress.endCall("call-2", false);
+		assert.equal(progress.changeCount, 2);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("a rewrite with the same content is not progress", () => {
+	const root = workspaceWithUntracked(5);
+	try {
+		const { progress } = workspaceTracker(root);
+		progress.beginCall("call-1", "bash", { command: "python3 -c 'pass'" });
+		writeFileSync(join(root, "untracked-001.txt"), "content 1\n");
+		progress.endCall("call-1", false);
+		assert.equal(progress.changeCount, 0);
+		assert.equal(progress.token(), "");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("a change of a tracked file is progress", () => {
+	const root = workspaceWithUntracked(5);
+	try {
+		const { progress } = workspaceTracker(root);
+		progress.beginCall("call-1", "bash", { command: "python3 -c 'pass'" });
+		writeFileSync(join(root, "a.ts"), "changed\n");
+		progress.endCall("call-1", false);
+		assert.equal(progress.changeCount, 1);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("the observation says how much of the workspace it covered", () => {
+	const root = workspaceWithUntracked(5);
+	try {
+		const complete = new WorkspaceObserver(root).observe();
+		assert.equal(complete.coverage, "complete");
+		assert.equal(complete.reason, undefined);
+
+		// A workspace whose content does not fit into the budget is
+		// measured by the size and the time of its files, and the
+		// observation says so.
+		const limited = new WorkspaceObserver(root, { maxTotalBytes: 4 }).observe();
+		assert.equal(limited.coverage, "limited");
+		assert.match(limited.reason, /not read/);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("a repository without a commit is observed", () => {
+	const root = mkdtempSync(join(tmpdir(), "harness-progress-"));
+	try {
+		execFileSync("git", ["init"], { cwd: root, stdio: "ignore" });
+		const observer = new WorkspaceObserver(root);
+		const observation = observer.observe();
+		assert.equal(observation.coverage, "complete");
+		// A new file is a change of the state, also without a commit.
+		writeFileSync(join(root, "a.ts"), "one\n");
+		const after = observer.observe();
+		assert.notEqual(after.digest, observation.digest);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("a workspace that cannot be read is an unknown observation", () => {
+	const root = mkdtempSync(join(tmpdir(), "harness-progress-"));
+	try {
+		const observation = new WorkspaceObserver(root).observe();
+		assert.equal(observation.coverage, "unknown");
+		assert.equal(observation.digest, "");
+		assert.ok(observation.reason && observation.reason.length > 0);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("an unknown observation keeps the loop bounded", () => {
+	const root = workspace();
+	try {
+		const progress = new RequestProgress({
+			fingerprint: () => ({
+				digest: "",
+				coverage: "unknown",
+				reason: "the workspace is not inside a repository",
+			}),
+		});
+		// The token does not change, so the budget of the continuations of
+		// the request still spends and the request does not spin.
+		for (let round = 0; round < 3; round += 1) {
+			progress.beginCall(`call-${round}`, "write", { path: "a.ts" });
+			progress.endCall(`call-${round}`, false);
+		}
+		assert.equal(progress.token(), "");
+		assert.equal(progress.changeCount, 0);
+		assert.match(progress.observationReason(), /not inside a repository/);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

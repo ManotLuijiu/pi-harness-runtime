@@ -501,6 +501,18 @@ export interface RequestLifecycleOptions {
 	 */
 	progress?: () => string;
 	/**
+	 * The reason of an observation that could not see the whole workspace.
+	 *
+	 * The harness observes the files of the workspace to know whether the
+	 * request moves. An observation that could not read a part of the
+	 * workspace is not a verified no-progress: the reason says that the
+	 * observation was limited, so a pause names what was seen and what
+	 * was not.
+	 *
+	 * The reason is empty when the workspace was observed completely.
+	 */
+	progressObservation?: () => string | undefined;
+	/**
 	 * Forgets the progress of the previous request.
 	 *
 	 * The evidence of the progress belongs to the request that collected
@@ -922,8 +934,16 @@ export class RequestLifecycleController {
 	 * The reason names what was observed: the work did not change, and the
 	 * files did not change either when the harness could see them. It also
 	 * names the budget, because the budget is what the human has to lift.
+	 *
+	 * When the harness could not see the whole workspace, the reason names
+	 * that limit instead of claiming a verified no-change: the files may
+	 * have changed without the harness being able to see it.
 	 */
 	private budgetReason(continuations: number): string {
+		const limit = this.options.progressObservation?.();
+		if (limit) {
+			return `the request continued for the same open work ${continuations} times; ${limit}; the budget of the retries is spent`;
+		}
 		const files = this.options.progress
 			? " without a change of the work and without a change of the files"
 			: " without progress";

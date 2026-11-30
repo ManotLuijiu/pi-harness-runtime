@@ -22,6 +22,8 @@
  * something, and the review of the diff decides whether it was right.
  */
 
+import type { Observation } from "./workspace-fingerprint.ts";
+
 /**
  * The tools that write into a file by themselves.
  */
@@ -220,13 +222,15 @@ export function pathOfCall(toolName: string, input?: unknown): string | undefine
 /**
  * Reads the fingerprint of the state that a call may change.
  *
- * The fingerprint is read before and after the call: the difference of the
- * two is the change of the call.
+ * The observation is read before and after the call: the difference of the
+ * two is the change of the call. The observation also says how much of the
+ * workspace it covered, because an observation that could not read a part
+ * of the workspace is not evidence that the workspace did not change.
  */
 export type FingerprintReader = (
 	toolName: string,
 	input: unknown,
-) => string;
+) => Observation;
 
 export interface RequestProgressOptions {
 	/** Reads the fingerprint of the state that a call may change. */
@@ -237,7 +241,7 @@ export interface RequestProgressOptions {
 interface RunningCall {
 	toolName: string;
 	input: unknown;
-	before: string;
+	before: Observation;
 }
 
 /**
@@ -251,6 +255,7 @@ export class RequestProgress {
 	private count = 0;
 	private readonly options: RequestProgressOptions;
 	private readonly running = new Map<string, RunningCall>();
+	private observation: Observation | undefined;
 
 	constructor(options: RequestProgressOptions) {
 		this.options = options;
@@ -279,15 +284,37 @@ export class RequestProgress {
 	 * A call that failed changed nothing that can be shown. A call that
 	 * succeeded but left the state as it was is not progress either: the
 	 * text of the call is not the proof, the state is.
+	 *
+	 * An observation that could not read the workspace says nothing about
+	 * the change: it is neither progress nor a verified no-progress, and
+	 * the reason of the observation says so.
 	 */
 	endCall(callId: string, isError: boolean): void {
 		const call = this.running.get(callId);
 		if (!call) return;
 		this.running.delete(callId);
-		if (isError) return;
 		const after = this.options.fingerprint(call.toolName, call.input);
-		if (after === call.before) return;
+		this.observation = after;
+		if (isError) return;
+		if (!comparable(call.before, after)) return;
+		if (after.digest === call.before.digest) return;
 		this.noteChange();
+	}
+
+	/**
+	 * The reason of an observation that could not see the whole workspace.
+	 *
+	 * The reason is empty when the workspace was observed completely. A
+	 * pause that follows a limited observation is not a verified
+	 * no-progress: the reason says that the observation was limited.
+	 */
+	observationReason(): string | undefined {
+		const observation = this.observation;
+		if (!observation || observation.coverage === "complete") return undefined;
+		return (
+			observation.reason ??
+			"the observation of the workspace was limited, so a change of the files could not be verified"
+		);
 	}
 
 	/**
@@ -322,5 +349,19 @@ export class RequestProgress {
 	reset(): void {
 		this.count = 0;
 		this.running.clear();
+		this.observation = undefined;
 	}
+}
+
+/**
+ * Can two observations be compared?
+ *
+ * Two observations describe the same state when they covered the same
+ * amount of the workspace. An observation that covered more or less says
+ * nothing about the change, and an unknown observation says nothing at
+ * all: neither of them is a verified no-progress.
+ */
+function comparable(before: Observation, after: Observation): boolean {
+	if (before.coverage === "unknown" || after.coverage === "unknown") return false;
+	return before.coverage === after.coverage;
 }

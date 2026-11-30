@@ -634,6 +634,52 @@ test("the pause of a request names the budget of the retries", async () => {
 	assert.match(controller.stalledReason ?? "", /budget of the retries/);
 });
 
+test("the pause of a request with a limited observation names the limit", async () => {
+	// The harness could not see the whole workspace, so a pause is not a
+	// verified no-progress: the reason names the limit of the observation
+	// instead of claiming that the files did not change.
+	const controller = new RequestLifecycleController({
+		readSnapshot: async () => ({
+			available: true,
+			items: [todo(1, "in_progress", "do the work")],
+			ownItems: [todo(1, "in_progress", "do the work")],
+		}),
+		dispatch: () => {},
+		progress: () => "c0",
+		progressObservation: () => "the content of 3 files was not read",
+		maxContinuations: 1,
+	});
+	await controller.settle();
+	controller.acknowledgeDelivery();
+	const paused = await controller.settle();
+	assert.equal(paused.action, "idle");
+	assert.match(paused.reason, /content of 3 files was not read/);
+	// The reason does not claim a change of the files that nobody saw.
+	assert.doesNotMatch(paused.reason, /without a change of the files/);
+	assert.match(controller.stalledReason ?? "", /content of 3 files was not read/);
+});
+
+test("the pause of a request that saw everything names the files", async () => {
+	// The opposite case: the harness saw the whole workspace, so the
+	// reason may claim that neither the work nor the files changed.
+	const controller = new RequestLifecycleController({
+		readSnapshot: async () => ({
+			available: true,
+			items: [todo(1, "in_progress", "do the work")],
+			ownItems: [todo(1, "in_progress", "do the work")],
+		}),
+		dispatch: () => {},
+		progress: () => "c0",
+		progressObservation: () => undefined,
+		maxContinuations: 1,
+	});
+	await controller.settle();
+	controller.acknowledgeDelivery();
+	const paused = await controller.settle();
+	assert.equal(paused.action, "idle");
+	assert.match(paused.reason, /without a change of the files/);
+});
+
 test("a new request forgets the progress of the old one", async () => {
 	// The evidence of the progress belongs to the request that collected
 	// it: the changes of the old request say nothing about the new one.
