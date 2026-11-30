@@ -67,6 +67,21 @@ function searchAnswer(points) {
 	return JSON.stringify({ result: points });
 }
 
+/**
+ * The host of a target.
+ *
+ * The stub of the fetch below has to know the host of the request exactly: a
+ * comparison of a prefix of the address would also match a host that only
+ * starts with the same characters.
+ */
+function hostOf(target) {
+	try {
+		return new URL(target).host;
+	} catch {
+		return "";
+	}
+}
+
 /** A point of the index, with the payload of the generation. */
 function point(overrides = {}) {
 	return {
@@ -301,7 +316,7 @@ test("the startup hands the search of the adapter to the registration", async ()
 			embed: async () => [0.5, 0.5],
 			fetchImpl: async (request) => {
 				const target = typeof request === "string" ? request : request.url;
-				if (target.startsWith("https://cluster.example")) {
+				if (hostOf(target) === "cluster.example") {
 					return new Response(
 						searchAnswer([
 							point({
