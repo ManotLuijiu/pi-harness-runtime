@@ -17,6 +17,7 @@ import {
 	isOpenLifecycleTodo,
 	readRequestWork,
 } from "../harness/request-lifecycle.ts";
+import { RequestProgress } from "../harness/request-progress.ts";
 
 const todo = (id, status, subject = `task ${id}`) => ({
 	id,
@@ -678,6 +679,44 @@ test("the pause of a request that saw everything names the files", async () => {
 	const paused = await controller.settle();
 	assert.equal(paused.action, "idle");
 	assert.match(paused.reason, /without a change of the files/);
+});
+
+test("the pause of a request with an unknown observation names the uncertainty", async () => {
+	// The real tracker and the real lifecycle: the read before the call of
+	// the agent failed and the read after it succeeded. The two
+	// observations cannot be compared, so the pause must not announce that
+	// the files did not change - nobody could see them.
+	let reads = 0;
+	const progress = new RequestProgress({
+		fingerprint: () => {
+			reads += 1;
+			return reads === 1
+				? { digest: "", coverage: "unknown", reason: "initial observation failed" }
+				: { digest: "now", coverage: "complete" };
+		},
+	});
+	const controller = new RequestLifecycleController({
+		readSnapshot: async () => ({
+			available: true,
+			items: [todo(1, "in_progress", "do the work")],
+			ownItems: [todo(1, "in_progress", "do the work")],
+		}),
+		dispatch: () => {},
+		progress: () => progress.token(),
+		progressObservation: () => progress.observationReason(),
+		maxContinuations: 1,
+	});
+	// The call of the agent is watched: the read before it fails.
+	progress.beginCall("call-1", "write", { path: "a.ts" });
+	progress.endCall("call-1", false);
+	await controller.settle();
+	controller.acknowledgeDelivery();
+	const paused = await controller.settle();
+	assert.equal(paused.action, "idle");
+	assert.match(paused.reason, /initial observation failed/);
+	// The reason does not claim a change of the files that nobody saw.
+	assert.doesNotMatch(paused.reason, /without a change of the files/);
+	assert.match(controller.stalledReason ?? "", /initial observation failed/);
 });
 
 test("a new request forgets the progress of the old one", async () => {

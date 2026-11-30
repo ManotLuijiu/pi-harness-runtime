@@ -294,10 +294,12 @@ export class RequestProgress {
 		if (!call) return;
 		this.running.delete(callId);
 		const after = this.options.fingerprint(call.toolName, call.input);
-		this.observation = after;
+		// The outcome of the comparison covers both observations: a pair
+		// that cannot be compared keeps the reason of the uncertainty.
+		const comparison = compare(call.before, after);
+		this.observation = comparison.observation;
 		if (isError) return;
-		if (!comparable(call.before, after)) return;
-		if (after.digest === call.before.digest) return;
+		if (!comparison.changed) return;
 		this.noteChange();
 	}
 
@@ -354,6 +356,44 @@ export class RequestProgress {
 }
 
 /**
+ * The outcome of the comparison of two observations.
+ *
+ * The outcome covers both observations, because a pair that cannot be
+ * compared is not evidence that nothing changed.
+ */
+interface Comparison {
+	/** Did the state change in a way that could be shown? */
+	changed: boolean;
+	/** The observation of the pair: its coverage and its reason. */
+	observation: Observation;
+}
+
+/**
+ * Compare the two observations of a call.
+ *
+ * Two observations describe the same state when they covered the same
+ * amount of the workspace and neither of them is unknown. Such a pair
+ * shows a change or shows that nothing changed.
+ *
+ * A pair that cannot be compared shows nothing: it is neither progress
+ * nor a verified no-progress. The reason of the uncertainty survives, so
+ * the pause of the request never announces that the files did not change
+ * when nobody could see them.
+ */
+function compare(before: Observation, after: Observation): Comparison {
+	if (!comparable(before, after)) {
+		return { changed: false, observation: unknownOutcome(before, after) };
+	}
+	if (after.digest === before.digest) {
+		// The state did not change, and the observation saw everything it
+		// covered. A limited observation keeps its reason: the content of
+		// the files that were not read was never seen.
+		return { changed: false, observation: after };
+	}
+	return { changed: true, observation: after };
+}
+
+/**
  * Can two observations be compared?
  *
  * Two observations describe the same state when they covered the same
@@ -364,4 +404,25 @@ export class RequestProgress {
 function comparable(before: Observation, after: Observation): boolean {
 	if (before.coverage === "unknown" || after.coverage === "unknown") return false;
 	return before.coverage === after.coverage;
+}
+
+/**
+ * The observation of a pair that cannot be compared.
+ *
+ * The reason of the uncertain side survives, so the caller can tell an
+ * unknown difference from a verified no-change.
+ */
+function unknownOutcome(before: Observation, after: Observation): Observation {
+	const reasons = [
+		...new Set(
+			[before.reason, after.reason].filter((reason): reason is string =>
+				Boolean(reason),
+			),
+		),
+	];
+	const reason =
+		reasons.length > 0
+			? reasons.join("; ")
+			: "the two observations did not cover the same amount of the workspace";
+	return { digest: "", coverage: "unknown", reason };
 }

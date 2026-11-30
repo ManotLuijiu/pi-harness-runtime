@@ -29,7 +29,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, statSync, existsSync } from "node:fs";
-import type { Stats } from "node:fs";
+import type { BigIntStats } from "node:fs";
 import { isAbsolute, join } from "node:path";
 
 /** The paths that belong to the harness and not to the work of the agent. */
@@ -161,12 +161,24 @@ function isOwned(path: string, ownedPaths: string[]): boolean {
 
 /**
  * The measure of one path of the workspace.
+ *
+ * The identity of the measure is the size, the modification time, the
+ * change time and the inode of the file. The size and the modification
+ * time alone are not a proof that the content did not change: a
+ * replacement that keeps both (a copy that preserves the times, an atomic
+ * replacement) leaves the content of the file different while the file
+ * looks the same. The change time and the inode are the stronger
+ * identity, and the change time cannot be set by a program.
  */
 interface Measure {
 	/** The size of the file. */
-	size: number;
-	/** The time of the file. */
-	mtimeMs: number;
+	size: bigint;
+	/** The time of the last change of the content of the file. */
+	mtimeNs: bigint;
+	/** The time of the last change of the inode of the file. */
+	ctimeNs: bigint;
+	/** The inode of the file. */
+	ino: bigint;
 	/** Whether the measure is the content of the file or only its state. */
 	kind: "content" | "metadata";
 	/** The content hash of the file, or the state that stands for it. */
@@ -341,9 +353,9 @@ export class WorkspaceObserver {
 		budget: { left: number },
 	): Measure | undefined {
 		const target = join(top, path);
-		let stat: Stats;
+		let stat: BigIntStats;
 		try {
-			stat = statSync(target);
+			stat = statSync(target, { bigint: true });
 		} catch (error) {
 			if (!isMissing(error)) return undefined;
 			// The path is not there any more: the absence is a state of the
@@ -351,17 +363,15 @@ export class WorkspaceObserver {
 			return this.measureAbsent(path);
 		}
 		const known = this.manifest.get(path);
-		if (
-			known &&
-			known.size === stat.size &&
-			known.mtimeMs === stat.mtimeMs
-		) {
+		if (known && this.sameFile(known, stat)) {
+			// The file was not touched since the last read, so the measure
+			// of the last read still holds.
 			return known;
 		}
 		if (known && known.kind === "metadata") {
-			return this.measureByState(path, stat.size, stat.mtimeMs);
+			return this.measureByState(path, stat);
 		}
-		if (stat.isFile() && stat.size <= this.maxFileBytes && budget.left >= stat.size) {
+		if (stat.isFile() && stat.size <= BigInt(this.maxFileBytes) && budget.left >= Number(stat.size)) {
 			const hash = hashOfFile(target);
 			if (!hash) {
 				// The file was not there any more: the absence is a state of
@@ -369,17 +379,35 @@ export class WorkspaceObserver {
 				if (!existsSync(target)) return this.measureAbsent(path);
 				return undefined;
 			}
-			budget.left -= stat.size;
+			budget.left -= Number(stat.size);
 			const measure: Measure = {
 				size: stat.size,
-				mtimeMs: stat.mtimeMs,
+				mtimeNs: stat.mtimeNs,
+				ctimeNs: stat.ctimeNs,
+				ino: stat.ino,
 				kind: "content",
 				value: `c:${hash}`,
 			};
 			this.manifest.set(path, measure);
 			return measure;
 		}
-		return this.measureByState(path, stat.size, stat.mtimeMs);
+		return this.measureByState(path, stat);
+	}
+
+	/**
+	 * Is the file the same file as the one of the measure?
+	 *
+	 * The size and the modification time are not enough: a replacement
+	 * that keeps both still changes the content. The change time and the
+	 * inode tell a replacement from a file that was not touched.
+	 */
+	private sameFile(known: Measure, stat: BigIntStats): boolean {
+		return (
+			known.size === stat.size &&
+			known.mtimeNs === stat.mtimeNs &&
+			known.ctimeNs === stat.ctimeNs &&
+			known.ino === stat.ino
+		);
 	}
 
 	/**
@@ -387,8 +415,10 @@ export class WorkspaceObserver {
 	 */
 	private measureAbsent(path: string): Measure {
 		const measure: Measure = {
-			size: 0,
-			mtimeMs: 0,
+			size: 0n,
+			mtimeNs: 0n,
+			ctimeNs: 0n,
+			ino: 0n,
 			kind: "metadata",
 			value: "x:absent",
 		};
@@ -398,13 +428,20 @@ export class WorkspaceObserver {
 
 	/**
 	 * The measure of a path whose content was not read.
+	 *
+	 * The measure carries the change time of the file, so a file that was
+	 * touched is never reported as a file that did not change. The
+	 * coverage of the observation says that the content was not read, so
+	 * nobody can read the change as a verified one.
 	 */
-	private measureByState(path: string, size: number, mtimeMs: number): Measure {
+	private measureByState(path: string, stat: BigIntStats): Measure {
 		const measure: Measure = {
-			size,
-			mtimeMs,
+			size: stat.size,
+			mtimeNs: stat.mtimeNs,
+			ctimeNs: stat.ctimeNs,
+			ino: stat.ino,
 			kind: "metadata",
-			value: `m:${size}:${mtimeMs}`,
+			value: `m:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`,
 		};
 		this.manifest.set(path, measure);
 		return measure;

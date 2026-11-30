@@ -14,7 +14,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -375,6 +375,64 @@ test("an addition and a deletion of an untracked file are progress", () => {
 	}
 });
 
+test("a replacement that keeps the size and the time is progress", () => {
+	// A copy that preserves the times, or a generator that restores them,
+	// replaces the content of a file without changing its size and its
+	// modification time. The bytes differ, so the work moved.
+	const root = workspaceWithUntracked(3);
+	try {
+		const target = join(root, "untracked-001.txt");
+		const stamp = new Date(1700000000000);
+		utimesSync(target, stamp, stamp);
+		const { progress } = workspaceTracker(root);
+		progress.beginCall("call-1", "bash", { command: "cp -p a b" });
+		// The same number of bytes, and the time is restored.
+		writeFileSync(target, "CONTENT 1\n");
+		utimesSync(target, stamp, stamp);
+		progress.endCall("call-1", false);
+		assert.equal(progress.changeCount, 1);
+		assert.equal(progress.token(), "c1");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("an atomic replacement is progress", () => {
+	// The file is replaced by another one that takes its place: the inode
+	// and the change time are different.
+	const root = workspaceWithUntracked(3);
+	try {
+		const target = join(root, "untracked-002.txt");
+		const { progress } = workspaceTracker(root);
+		progress.beginCall("call-1", "bash", { command: "mv a b" });
+		const replacement = join(root, "untracked-replacement.txt");
+		writeFileSync(replacement, "replaced\n");
+		renameSync(replacement, target);
+		progress.endCall("call-1", false);
+		assert.equal(progress.changeCount, 1);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("an atomic replacement with the same content is not progress", () => {
+	// The file is a new one, but its content is the same: the work did not
+	// change the state that the observation reads.
+	const root = workspaceWithUntracked(3);
+	try {
+		const target = join(root, "untracked-002.txt");
+		const { progress } = workspaceTracker(root);
+		progress.beginCall("call-1", "bash", { command: "mv a b" });
+		const replacement = join(root, "untracked-replacement.txt");
+		writeFileSync(replacement, "content 2\n");
+		renameSync(replacement, target);
+		progress.endCall("call-1", false);
+		assert.equal(progress.changeCount, 0);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test("a rewrite with the same content is not progress", () => {
 	const root = workspaceWithUntracked(5);
 	try {
@@ -434,6 +492,64 @@ test("a repository without a commit is observed", () => {
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
+});
+
+test("an unknown before observation keeps the uncertainty", () => {
+	// The read before the call failed and the read after it succeeded. The
+	// two observations cannot be compared, so the change is unknown - and
+	// the reason of the uncertainty survives, so the pause of the request
+	// never announces that the files did not change.
+	let reads = 0;
+	const progress = new RequestProgress({
+		fingerprint: () => {
+			reads += 1;
+			return reads === 1
+				? { digest: "", coverage: "unknown", reason: "initial observation failed" }
+				: { digest: "now", coverage: "complete" };
+		},
+	});
+	progress.beginCall("call-1", "write", { path: "a.ts" });
+	progress.endCall("call-1", false);
+	assert.equal(progress.changeCount, 0);
+	assert.match(progress.observationReason(), /initial observation failed/);
+});
+
+test("a limited before observation keeps the uncertainty", () => {
+	// The read before the call saw only a part of the workspace and the
+	// read after it saw all of it: the difference proves nothing.
+	let reads = 0;
+	const progress = new RequestProgress({
+		fingerprint: () => {
+			reads += 1;
+			return reads === 1
+				? {
+						digest: "before",
+						coverage: "limited",
+						reason: "the content of 3 files was not read",
+					}
+				: { digest: "after", coverage: "complete" };
+		},
+	});
+	progress.beginCall("call-1", "write", { path: "a.ts" });
+	progress.endCall("call-1", false);
+	assert.equal(progress.changeCount, 0);
+	assert.match(progress.observationReason(), /content of 3 files was not read/);
+});
+
+test("an unknown after observation keeps the uncertainty", () => {
+	let reads = 0;
+	const progress = new RequestProgress({
+		fingerprint: () => {
+			reads += 1;
+			return reads === 1
+				? { digest: "before", coverage: "complete" }
+				: { digest: "", coverage: "unknown", reason: "the read after the call failed" };
+		},
+	});
+	progress.beginCall("call-1", "write", { path: "a.ts" });
+	progress.endCall("call-1", false);
+	assert.equal(progress.changeCount, 0);
+	assert.match(progress.observationReason(), /read after the call failed/);
 });
 
 test("a workspace that cannot be read is an unknown observation", () => {
