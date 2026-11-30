@@ -122,22 +122,27 @@ test("the changelog of the repository is written the way the host reads it", () 
 	}
 });
 
-test("the native parser of the host reads the changelog of the repository", async (t) => {
-	const hostChangelog =
-		"/home/frappe/.pi/agent/install/releases/1.6.1/node_modules/@earendil-works/pi-coding-agent/dist/utils/changelog.js";
-	if (!existsSync(hostChangelog)) {
-		t.skip("the host of Pi is not installed on this machine");
-		return;
-	}
-	const host = await import(hostChangelog);
-	const entries = host.parseChangelog(changelogPath);
-	const ours = parseReleaseNotes(changelog);
-	assert.deepEqual(
-		entries.map((entry) => `${entry.major}.${entry.minor}.${entry.patch}`),
-		ours.map((entry) => entry.version),
-		"the host has to read the same releases as the runtime",
-	);
-});
+const HOST_CHANGELOG =
+	"/home/frappe/.pi/agent/install/releases/1.6.1/node_modules/@earendil-works/pi-coding-agent/dist/utils/changelog.js";
+
+test(
+	"the native parser of the host reads the changelog of the repository",
+	{
+		skip: existsSync(HOST_CHANGELOG)
+			? false
+			: "the host of Pi is not installed on this machine",
+	},
+	async () => {
+		const host = await import(HOST_CHANGELOG);
+		const entries = host.parseChangelog(changelogPath);
+		const ours = parseReleaseNotes(changelog);
+		assert.deepEqual(
+			entries.map((entry) => `${entry.major}.${entry.minor}.${entry.patch}`),
+			ours.map((entry) => entry.version),
+			"the host has to read the same releases as the runtime",
+		);
+	},
+);
 
 test("a first install shows no notes", () => {
 	assert.deepEqual(newerReleaseNotes(changelog, undefined), []);
