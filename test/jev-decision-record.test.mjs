@@ -102,11 +102,76 @@ test("the row does not claim a continuation before the dispatch", () => {
 	assert.match(jevDecisionStatus(approval, "applied"), /applied/);
 });
 
+test("every transition of a record is observed", () => {
+	const seen = [];
+	const store = createJevDecisionStore({
+		onTransition: (transition) => seen.push(transition),
+	});
+	const record = store.record({
+		requestId: "q-observer-1",
+		outcome: "approve",
+		reason: "the tests are green",
+	});
+	store.mark(record, "dispatched");
+	const applied = store.mark(record, "applied");
+	assert.deepEqual(
+		seen.map((transition) => `${transition.from} -> ${transition.to}`),
+		["decided -> decided", "decided -> dispatched", "dispatched -> applied"],
+	);
+	// The observer sees the record after the change: the state it reports
+	// is the state the record reached.
+	const last = seen[seen.length - 1];
+	assert.equal(last.record.application.state, "applied");
+	assert.equal(last.record.requestId, "q-observer-1");
+	assert.equal(last.record.outcome, "approve");
+	assert.equal(last.record.reason, "the tests are green");
+	assert.equal(applied?.application.state, "applied");
+});
+
+test("a transition that the record does not allow is not observed", () => {
+	const seen = [];
+	const store = createJevDecisionStore({
+		onTransition: (transition) => seen.push(transition),
+	});
+	const record = store.record({ requestId: "q-observer-2", outcome: "approve" });
+	// A decision that was never handed to the host cannot have run.
+	store.mark(record, "applied");
+	assert.deepEqual(seen.map((transition) => transition.to), ["decided"]);
+	assert.equal(store.get("q-observer-2")?.application.state, "decided");
+});
+
+test("a failing observer does not change the record", () => {
+	const store = createJevDecisionStore({
+		onTransition: () => {
+			throw new Error("the log is not writable");
+		},
+	});
+	const record = store.record({
+		requestId: "q-observer-3",
+		outcome: "approve",
+		reason: "the tests are green",
+	});
+	const dispatched = store.mark(record, "dispatched");
+	assert.equal(dispatched?.application.state, "dispatched");
+	assert.equal(store.get("q-observer-3")?.application.state, "dispatched");
+	assert.equal(store.get("q-observer-3")?.reason, "the tests are green");
+});
+
+test("the runtime logs every transition of the record", () => {
+	const source = readFileSync(new URL("../index.ts", import.meta.url), "utf8");
+	assert.match(
+		source,
+		/createJevDecisionStore\(\{[\s\S]{0,400}onTransition/,
+		"the store of the runtime observes the transitions",
+	);
+	assert.match(source, /\[jev-decision\]/);
+});
+
 test("the runtime records the decision, the dispatch and the settlement", () => {
 	const source = readFileSync(new URL("../index.ts", import.meta.url), "utf8");
 	const applyAt = source.indexOf("const decision = recordJevDecision(evaluation, \"decided\"");
 	assert.ok(applyAt > 0, "the decision is recorded before it is applied");
-	const dispatchAt = source.indexOf('pi.sendUserMessage(instruction, { deliverAs: "steer" })', applyAt);
+	const dispatchAt = source.indexOf('sendHarnessMessage(pi, instruction, { deliverAs: "steer" })', applyAt);
 	assert.ok(dispatchAt > applyAt, "the decision is recorded before the dispatch");
 	assert.match(
 		source.slice(dispatchAt, dispatchAt + 900),

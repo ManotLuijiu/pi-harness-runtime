@@ -72,6 +72,23 @@ function allowedApplications(current: JevApplicationState): JevApplicationState[
 /**
  * The store of the decisions of a session.
  */
+/**
+ * A transition of a record.
+ *
+ * The transition says what happened to the action of a decision: the state
+ * it was in and the state it reached. The observer is the seam that makes
+ * the record visible outside of the store - the log of the harness is one
+ * such observer.
+ */
+export interface JevDecisionTransition {
+	/** The record the transition belongs to. */
+	record: JevDecisionRecord;
+	/** The state the action was in. */
+	from: JevApplicationState;
+	/** The state the action reached. */
+	to: JevApplicationState;
+}
+
 export interface JevDecisionStore {
 	/**
 	 * Keep the decision of the judge.
@@ -146,6 +163,13 @@ interface JevDecisionState {
 	now: () => number;
 	limit: number;
 	sequence: number;
+	/**
+	 * The observer of the transitions.
+	 *
+	 * The observer is optional: a store without one keeps its records
+	 * silently.
+	 */
+	onTransition?: (transition: JevDecisionTransition) => void;
 }
 
 /**
@@ -235,7 +259,28 @@ function applyApplication(
 	const key = state.keys.get(record) ?? keyOfRecord(state, record);
 	state.records.set(key, updated);
 	state.keys.set(updated, key);
+	reportTransition(state, updated, current, application);
 	return updated;
+}
+
+/**
+ * Report a transition of a record.
+ *
+ * A failure of the observer never changes the record: the observation is
+ * extra, not a part of the state.
+ */
+function reportTransition(
+	state: JevDecisionState,
+	record: JevDecisionRecord,
+	from: JevApplicationState,
+	to: JevApplicationState,
+): void {
+	if (!state.onTransition) return;
+	try {
+		state.onTransition({ record, from, to });
+	} catch {
+		// The observer is not allowed to break the record.
+	}
 }
 
 /**
@@ -263,6 +308,7 @@ function recordDecision(
 	state.records.delete(key);
 	state.records.set(key, record);
 	state.keys.set(record, key);
+	reportTransition(state, record, "decided", record.application.state);
 	while (state.records.size > state.limit) {
 		const oldest = state.records.keys().next();
 		if (oldest.done) break;
@@ -275,7 +321,17 @@ function recordDecision(
  * Create the store of the decisions.
  */
 export function createJevDecisionStore(
-	options: { now?: () => number; limit?: number } = {},
+	options: {
+		now?: () => number;
+		limit?: number;
+		/**
+		 * The observer of the transitions.
+		 *
+		 * Every transition of every record is reported, after the record
+		 * changed, so the observer sees the state it reached.
+		 */
+		onTransition?: (transition: JevDecisionTransition) => void;
+	} = {},
 ): JevDecisionStore {
 	const state: JevDecisionState = {
 		records: new Map<string, JevDecisionRecord>(),
@@ -283,6 +339,7 @@ export function createJevDecisionStore(
 		now: options.now ?? (() => Date.now()),
 		limit: options.limit ?? 50,
 		sequence: 0,
+		onTransition: options.onTransition,
 	};
 	return {
 		record: (input) => recordDecision(state, input),

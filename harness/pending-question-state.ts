@@ -115,7 +115,16 @@ export function userReplyEffect(options: {
 	waiting: boolean;
 	/** Is the question still open? */
 	questionOpen: boolean;
+	/**
+	 * Is the message a message of the harness and not of the human?
+	 *
+	 * A message that the harness sends is not an answer of the human: it
+	 * must not close a question and it must not end a wait. The question
+	 * waits for the human, and a reminder of the harness is not the human.
+	 */
+	fromHarness?: boolean;
 }): UserReplyEffect {
+	if (options.fromHarness) return "none";
 	if (options.waiting) return "cancelled-wait-and-question";
 	if (options.questionOpen) return "cancelled-question";
 	return "none";

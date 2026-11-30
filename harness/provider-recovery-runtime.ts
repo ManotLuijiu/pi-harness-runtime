@@ -705,7 +705,19 @@ export class ProviderRecoveryRuntime {
 				if (this.now() < dueAt) { arm(); return; }
 				this.recoveryTimer = null;
 				this.options.actions.remove(this.options.recoveryActionId);
-				if (!mayDispatchResume({ scheduledSessionId: sessionId, current: this.options.context() }).allowed) return;
+				// The deadline is an event of the work: the row of the pending
+				// actions is gone and the work may run again. The log names it,
+				// because a countdown that ends without a word leaves the user
+				// with a pause they cannot explain.
+				this.log(`Provider quota reset reached: ${new Date(dueAt).toISOString()}`);
+				const decision = mayDispatchResume({
+					scheduledSessionId: sessionId,
+					current: this.options.context(),
+				});
+				if (decision.allowed === false) {
+					this.log(`Resume skipped (provider-recovery): ${decision.reason}`);
+					return;
+				}
 				// A newly observed exhausted window may have a later reset.
 				if (recheck()) return;
 				// The reset itself does not prove success. Give the request a

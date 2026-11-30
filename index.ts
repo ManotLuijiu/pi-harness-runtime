@@ -106,6 +106,10 @@ import {
 	userReplyEffect,
 } from "./harness/pending-question-state.ts";
 import {
+	createMessageProvenance,
+	harnessMessageText,
+} from "./harness/harness-message.ts";
+import {
 	clearObsoleteWait,
 	isObsoleteQuestion,
 	jevWaitEligibility,
@@ -753,7 +757,21 @@ let providerRecoveryRuntime: ProviderRecoveryRuntime | null = null;
  * decision, its reason and what happened to the action of the decision, so
  * the claim of a row is never the only fact about it.
  */
-const jevDecisions = createJevDecisionStore();
+const jevDecisions = createJevDecisionStore({
+	// Every transition of a record is logged. The record is the source of
+	// truth about what the judge decided and what happened to the action
+	// of the decision, so the transitions of that record belong in the log:
+	// without them a decision that was never handed to the host and a
+	// decision whose action ran look the same from the outside.
+	onTransition: (transition) => {
+		logToFile(
+			"[jev-decision]",
+			`${transition.record.outcome} ${transition.from} -> ${transition.to}`,
+			`request ${transition.record.requestId || "unknown"}`,
+			`reason: ${logReasoning(transition.record.reason, 160)}`,
+		);
+	},
+});
 /**
  * The consultation of the session.
  *
@@ -1781,27 +1799,66 @@ const sharedState = {
 let suppressedResumeReported = false;
 
 /**
- * The messages that the harness sent.
+ * The origin of the messages that reach Pi.
  *
  * A message of the harness reaches the handler of the user messages like
  * a request of the human would. The work of a request is read from its
  * text, so the text of a message of the harness must not be read as the
  * work of a request.
+ *
+ * The origin of a message is decided where the message is sent: the
+ * message that Pi delivers carries no marker of its own, and the input
+ * event of Pi cannot tell a message of the harness from a message that a
+ * channel relayed. The two seams below are the places where the origin
+ * is known.
  */
-const sentHarnessMessages = new Set<string>();
+const messageProvenance = createMessageProvenance();
 
 /**
- * Remember a message that the harness sends.
+ * The host that sends the messages of the session.
  *
- * The set is bounded: the old messages are dropped, because a message
- * that is long past cannot be the text of a message that arrives now.
+ * The seams only need the method that sends a message, so the type of
+ * the host is small and a seam works with any host of Pi.
  */
-function noteHarnessMessage(text: string): void {
-	sentHarnessMessages.add(text);
-	if (sentHarnessMessages.size > 50) {
-		const oldest = sentHarnessMessages.values().next();
-		if (!oldest.done) sentHarnessMessages.delete(oldest.value);
-	}
+interface MessageHost {
+	sendUserMessage(
+		content: unknown,
+		options?: { deliverAs?: "steer" | "followUp" },
+	): void | Promise<void>;
+}
+
+/**
+ * Send a message of the harness and remember that it is one.
+ *
+ * The message of the harness is not an answer of the human: it must not
+ * close a pending question, it must not end a wait and it must not count
+ * as the activity of the human.
+ */
+function sendHarnessMessage(
+	pi: MessageHost,
+	content: unknown,
+	options?: { deliverAs?: "steer" | "followUp" },
+): void | Promise<void> {
+	messageProvenance.noteHarness(harnessMessageText(content));
+	return pi.sendUserMessage(content, options);
+}
+
+/**
+ * Send the words of the human that a channel relays.
+ *
+ * A message of Telegram, of LINE or the answer of a button of a question
+ * reaches Pi through the harness, but it is the word of the human: it
+ * closes the question of the agent and it ends the wait. The seam
+ * remembers such a message as a message of the human, so the words of
+ * the human keep their precedence.
+ */
+function sendHumanMessage(
+	pi: MessageHost,
+	content: unknown,
+	options?: { deliverAs?: "steer" | "followUp" },
+): void | Promise<void> {
+	messageProvenance.noteHuman(harnessMessageText(content));
+	return pi.sendUserMessage(content, options);
 }
 
 /**
@@ -3223,8 +3280,7 @@ async function startBiomeImplementation(
 			context,
 			workspaceRoot,
 		);
-		noteHarnessMessage(tooling);
-		await pi.sendUserMessage(tooling, { deliverAs: "steer" });
+		await sendHarnessMessage(pi, tooling, { deliverAs: "steer" });
 		logToFile("[ToolingPreference]", `agent asked to implement Biome (${channel})`);
 	} catch (error) {
 		logToFile("[ToolingPreference]", `steer failed: ${oneLineError(error)}`);
@@ -3611,7 +3667,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			if (!message) return;
 			_lastDelegationPlanFingerprint = fingerprint;
 			try {
-				await pi.sendUserMessage(message, { deliverAs: "steer" });
+				await sendHarnessMessage(pi, message, { deliverAs: "steer" });
 				logToFile("[Delegation]", "The measured delegation plan was handed to the agent");
 			} catch (error) {
 				logToFile("[Delegation]", "The delegation steer failed:", oneLineError(error));
@@ -4298,7 +4354,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					planReceiver = startPlanReceiver({
 						registration: planHandoffAgent.registration,
 						deliver: async (message) => {
-							await pi.sendUserMessage(planDeliveryText(message), {
+							await sendHarnessMessage(pi, planDeliveryText(message), {
 								deliverAs: "steer",
 							});
 						},
@@ -4446,9 +4502,11 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			// countdown of the wait are over with it.
 			clearWait();
 			updateAutoContinueStatus("IDLE");
-			// Dispatch answer to Pi
+			// Dispatch answer to Pi. The answer is the word of the human:
+			// it reaches Pi through the harness, and the seam that sends it
+			// remembers that it carries the words of the human.
 			const message = answer === "yes" ? "yes" : "not yet";
-			pi.sendUserMessage(message, { deliverAs: "steer" });
+			sendHumanMessage(pi, message, { deliverAs: "steer" });
 		});
 
 		/**
@@ -4849,7 +4907,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					if (!codexSessionState.greetedSessions.has(greetKey)) {
 						logToFile("[codex-greeting]", "Delivering pending greeting for:", pg.sessionId);
 						try {
-							await pi.sendUserMessage(
+							await sendHarnessMessage(pi,
 								`Codex opened in this workspace (session ${pg.sessionId.slice(0, 8)}...). Say hello briefly, then wait for the user's next instruction.`,
 								{ deliverAs: "followUp" }
 							);
@@ -4884,12 +4942,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				// Skip harness-generated follow-ups (not real user prompts).
 				// A message of the harness is not a request of the human,
 				// and the work of a request is read from its text.
-				const fromHarness =
-					sentHarnessMessages.has(content) ||
-					content.includes(
-						"Please record the work of this request in the task list",
-					) ||
-					content.includes("Please add all tasks to task list todo");
+				const fromHarness = messageProvenance.originOf(content) === "harness";
 				if (!fromHarness) {
 					// The text of the request is what the reminder names,
 					// and the steps of the request are read from it. The
@@ -4952,10 +5005,17 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 							}, PROMPT_WINDOW_MS);
 						}
 					}
-				lastUserMessage = new Date();
+				// A message of the harness is not the activity of the human.
+				// The judge reads the activity of the human to know whether the
+				// human is there, and a reminder of the harness says nothing
+				// about that.
+				if (!fromHarness) {
+					lastUserMessage = new Date();
+				}
 				const replyEffect = userReplyEffect({
 					waiting: isWaitingForUser(),
 					questionOpen: hasOpenQuestion(),
+					fromHarness,
 				});
 				if (replyEffect !== "none") {
 					// The user answered in Pi: the wait and the countdown of
@@ -5573,7 +5633,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				deadlineMinutes: MIN_WAIT_MINUTES,
 			});
 			try {
-				pi.sendUserMessage(instruction, { deliverAs: "steer" });
+				sendHarnessMessage(pi, instruction, { deliverAs: "steer" });
 			} catch (error) {
 				// The action did not reach the host: the record says so, and
 				// the row must not claim that the work continues.
@@ -5809,10 +5869,9 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 						"Work on exactly these ids and stop when they are done:",
 						lines,
 					].join("\n");
-					noteHarnessMessage(message);
 					void (async () => {
 						try {
-							await pi.sendUserMessage(message, { deliverAs: "steer" });
+							await sendHarnessMessage(pi, message, { deliverAs: "steer" });
 						} catch (error) {
 							logToFile(
 								"[scope-expansion]",
@@ -5916,7 +5975,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					ctx as unknown as import("./packages/jev-judge/dist/todo-provider.js").TodoContext,
 					{
 					dispatch: async (content: string) => {
-						await pi.sendUserMessage(content, { deliverAs: "steer" });
+						await sendHarnessMessage(pi, content, { deliverAs: "steer" });
 					},
 					// An advisory is a hidden observation, not a steer: it
 					// continues the request that is running, so it carries
@@ -6215,7 +6274,6 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					dispatch: async (content: string) => {
 						// The message is the harness speaking, not a request
 						// of the human: it must not be read as one.
-						noteHarnessMessage(content);
 						// The work of a handoff is recorded with the tool of
 						// the handoff, so the todo of the work names the
 						// issue it belongs to. The plain todo tool knows
@@ -6230,7 +6288,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 							openHandoffsOfRunningRequest(bdHandoffContext, content),
 						);
 						// Queue for next turn so agent processes after current work completes
-						await pi.sendUserMessage(
+						await sendHarnessMessage(pi,
 							handoff ? `${content}\n${handoff}` : content,
 							{ deliverAs: "followUp" },
 						);
@@ -6916,16 +6974,14 @@ async function advanceCodexTask(
 		// event cannot begin the scope of the request.
 		beginHumanRequest();
 		const proceed = `Human approved. Proceed to implement: ${event.planPath}`;
-		noteHarnessMessage(proceed);
-		await pi.sendUserMessage(proceed, { deliverAs: "steer" });
+		await sendHarnessMessage(pi, proceed, { deliverAs: "steer" });
 		event.status = "triggered";
 		logToFile("[codex-trigger]", `Advanced to code: ${event.planPath}`);
 	} else if (action === "review") {
 		// The decision of the human starts new work: it begins a request.
 		beginHumanRequest();
 		const review = "Human requests a review of the implementation.";
-		noteHarnessMessage(review);
-		await pi.sendUserMessage(review, { deliverAs: "steer" });
+		await sendHarnessMessage(pi, review, { deliverAs: "steer" });
 		logToFile("[codex-trigger]", "Advanced to review");
 	} else if (action === "done") {
 		event.status = "done";
@@ -7275,11 +7331,12 @@ async function initTelegram(pi: ExtensionAPI): Promise<void> {
 			logToFile("[TelegramInbound]", `Forwarding message to Pi (${text.length} chars)`);
 			// A message of the human begins a new request: the work of the
 			// request that ran before it is history now. The message reaches
-			// Pi as a message of the harness, so the input event cannot
-			// tell that it is a request.
+			// Pi through the harness, so the input event cannot begin the
+			// scope of the request: the seam that sends it remembers that
+			// it carries the words of the human.
 			beginHumanRequest();
 			// Forward the message to Pi as a user message
-			await pi.sendUserMessage(text, { deliverAs: "steer" });
+			await sendHumanMessage(pi, text, { deliverAs: "steer" });
 		});
 
 		// Wire to singleton nc() helper so all event emitters can reach Telegram
@@ -9025,7 +9082,7 @@ function processCompletionFile(filePath: string, pi: ExtensionAPI): void {
 			`Run \`bd close ${completion.taskId} --reason "${completion.verdict}"\` if not already closed.`;
 
 		try {
-			pi.sendUserMessage(message, { deliverAs: "steer" });
+			sendHarnessMessage(pi, message, { deliverAs: "steer" });
 		} catch {
 			// ignore — best-effort
 		}
@@ -9468,13 +9525,13 @@ function initJobPipeWatcher(pi: ExtensionAPI): void {
 		switch (cmd.command) {
 			case "resume": {
 				// Inject "resume" into agent conversation (same as auto-resume)
-				pi.sendUserMessage("resume", { deliverAs: "steer" });
+				sendHarnessMessage(pi, "resume", { deliverAs: "steer" });
 				logToFile("[JobPipe]", "Injected resume via steer");
 				break;
 			}
 			case "cancel": {
 				// Cancel the current job
-				pi.sendUserMessage("/harness-cancel", { deliverAs: "steer" });
+				sendHarnessMessage(pi, "/harness-cancel", { deliverAs: "steer" });
 				logToFile("[JobPipe]", "Injected /harness-cancel via steer");
 				break;
 			}
@@ -9580,11 +9637,12 @@ function initLineVoiceQueue(pi: ExtensionAPI): void {
 
 					if (cmd.type === "voice-prompt" && cmd.text) {
 						logToFile("[LineVoice]", `Injecting voice prompt: "${cmd.text}"`);
-						// The voice of the human is a request: it reaches Pi as a
-						// message of the harness, so the input event cannot begin
-						// the scope of the request.
+						// The voice of the human is a request: it reaches Pi through
+						// the harness, so the input event cannot begin the scope of
+						// the request: the seam that sends it remembers that it
+						// carries the words of the human.
 						beginHumanRequest();
-						pi.sendUserMessage(cmd.text, { deliverAs: "steer" });
+						sendHumanMessage(pi, cmd.text, { deliverAs: "steer" });
 						logToFile("[LineVoice]", "Voice prompt injected via steer");
 					}
 				} catch {
@@ -10069,7 +10127,7 @@ export default async function (pi: ExtensionAPI) {
 					const triggerMsg = `Codex finished a plan for this workspace. Read and follow the plan at:\n${event.planPath}\n\nTreat that file as the task requirements. Start by summarizing the plan and then carry it out. Do not edit the plan unless the user asks.`;
 
 					try {
-						await pi.sendUserMessage(triggerMsg, { deliverAs: "steer" });
+						await sendHarnessMessage(pi, triggerMsg, { deliverAs: "steer" });
 						event.status = "triggered";
 						logToFile("[codex-trigger]", "Triggered Pi for plan:", event.planPath);
 					} catch (err) {
@@ -10193,7 +10251,7 @@ export default async function (pi: ExtensionAPI) {
 					if (!codexSessionState.greetedSessions.has(greetKey)) {
 						logToFile("[codex-greeting]", "Delivering pending greeting for:", pg.sessionId);
 						try {
-							await pi.sendUserMessage(
+							await sendHarnessMessage(pi,
 								`Codex opened in this workspace (session ${pg.sessionId.slice(0, 8)}...). Say hello briefly, then wait for the user's next instruction.`,
 								{ deliverAs: "followUp" }
 							);
@@ -10346,7 +10404,7 @@ export default async function (pi: ExtensionAPI) {
 					// Pi session active - send greeting now with await for safe delivery
 					logToFile("[codex-greeting]", "Sending greeting for:", codexSessionId);
 					try {
-						await pi.sendUserMessage(
+						await sendHarnessMessage(pi,
 							`Codex opened in this workspace (session ${codexSessionId.slice(0, 8)}...). Say hello briefly, then wait for the user's next instruction.`,
 							{ deliverAs: "followUp" }
 						);
@@ -10451,7 +10509,7 @@ export default async function (pi: ExtensionAPI) {
 				nc,
 				sendUserMessage: (content, opts) => {
 					try {
-						pi.sendUserMessage(content, opts as { deliverAs: "steer" });
+						sendHarnessMessage(pi, content, opts as { deliverAs: "steer" });
 					} catch {
 						// pi.dev may not be ready
 					}
@@ -10918,6 +10976,11 @@ issue is not authorized work of the current request).
 		// is not the completion of this one. The message of the harness
 		// itself carries the source `extension` and begins nothing.
 		beginHumanRequest();
+		// The words of the human are remembered here: Pi reports the input
+		// of the human before the message arrives, and this handler runs
+		// before the message arrives, so a message of the human that repeats
+		// the words of the harness keeps the human as its origin.
+		messageProvenance.noteHuman(event.text ?? "");
 	});
 
 	// --- The state of the task list of the session -------------------------
@@ -11153,7 +11216,7 @@ issue is not authorized work of the current request).
 				messages,
 				index,
 				isHarnessText: (text) =>
-					sentHarnessMessages.has(text) ||
+					messageProvenance.isHarnessText(text) ||
 					text.startsWith(NEUTRALIZED_RESUME_TEXT) ||
 					text.startsWith(NEUTRALIZED_STALE_RESUME_TEXT) ||
 					text.startsWith(NEUTRALIZED_UNKNOWN_WORK_TEXT),
@@ -11485,9 +11548,17 @@ issue is not authorized work of the current request).
 	const quotaScraper = process.env.QUOTA_COOKIE_FILE
 		? new MiniMaxQuotaScraper({
 				cookieFile: process.env.QUOTA_COOKIE_FILE,
+				...(process.env.MINIMAX_CONSOLE_API_BASE
+					? { apiBaseUrl: process.env.MINIMAX_CONSOLE_API_BASE }
+					: {}),
 				quiet: true,
 			})
-		: new MiniMaxQuotaScraper({ quiet: true });
+		: new MiniMaxQuotaScraper({
+				...(process.env.MINIMAX_CONSOLE_API_BASE
+					? { apiBaseUrl: process.env.MINIMAX_CONSOLE_API_BASE }
+					: {}),
+				quiet: true,
+			});
 
 	// --- Smart quota fetch for OpenAI status -------------------------
 	const OPENAI_REFRESH_MIN_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes

@@ -53,6 +53,14 @@ export interface MiniMaxScraperConfig {
 	cookieFile?: string;
 	/** MiniMax console URL */
 	url?: string;
+	/**
+	 * The base of the console API.
+	 *
+	 * The direct API lives under the console host. A deployment that serves
+	 * the console somewhere else (a self-hosted console, a test double)
+	 * names that host here; the public console is the default.
+	 */
+	apiBaseUrl?: string;
 	/** Headless mode (default: true) */
 	headless?: boolean;
 	/** Timeout in ms (default: 90000) */
@@ -64,6 +72,7 @@ export interface MiniMaxScraperConfig {
 }
 
 const DEFAULT_URL = "https://platform.minimax.io/console/usage?cycle_type=1";
+const DEFAULT_API_BASE_URL = "https://platform.minimax.io";
 const DEFAULT_COOKIE_FILE = join(homedir(), ".config", "minimax-cookies.txt");
 
 // API endpoints to capture
@@ -194,6 +203,7 @@ export class MiniMaxQuotaScraper {
 		this.config = {
 			cookieFile: config.cookieFile ?? DEFAULT_COOKIE_FILE,
 			url: config.url ?? DEFAULT_URL,
+			apiBaseUrl: config.apiBaseUrl ?? DEFAULT_API_BASE_URL,
 			headless: config.headless ?? true,
 			timeout: config.timeout ?? 90000,
 			chromePath: config.chromePath ?? "",
@@ -267,13 +277,13 @@ export class MiniMaxQuotaScraper {
 			.map((c) => `${c.name}=${String(c.value).trim()}`)
 			.join("; ");
 
+		const base = this.config.apiBaseUrl;
 		const headers: Record<string, string> = {
 			Cookie: cookieHeader,
 			Accept: "application/json, text/plain, */*",
 			"User-Agent": "Mozilla/5.0",
-			Referer: "https://platform.minimax.io/console/usage",
+			Referer: `${base}/console/usage`,
 		};
-		const base = "https://platform.minimax.io";
 
 		// Primary: remains_percent gives 5h + weekly used % and reset times
 		let general: Record<string, unknown> | null = null;

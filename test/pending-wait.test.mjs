@@ -265,7 +265,7 @@ test("the decision is applied only to the request it was evaluated for", () => {
 	for (const [what, marker] of [
 		["the question is resolved", "resolveByJev"],
 		["the work is paused", "explicitPause"],
-		["the agent continues", "sendUserMessage"],
+		["the agent continues", "sendHarnessMessage"],
 		["the wait is cleared", "clearWait()"],
 		["the status changes", "updateAutoContinueStatus"],
 	]) {
