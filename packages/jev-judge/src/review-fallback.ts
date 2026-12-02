@@ -1,0 +1,706 @@
+/**
+ * The fallback of a review that nobody answered.
+ *
+ * The harness asks a human a question and waits five minutes. When the
+ * wait is over the question is decided once - by the human, by Jev, or not
+ * at all. This module owns the part of that decision that must not depend
+ * on the mood of a model: the assessment of what the missing response
+ * means.
+ *
+ * The rules that matter:
+ *
+ * - Silence is no response, never approval. Nothing here turns an
+ *   unanswered question into an approval.
+ * - The recommendation is typed: `continue`, `close_candidate` or
+ *   `wait_required`. The reason belongs to the result, and a wait names
+ *   the blocker, so the reader of the log knows what is missing.
+ * - Code enforces the non-negotiable constraints: an explicit denial is
+ *   never overridden, a mandatory review is never downgraded to a
+ *   courtesy, unknown risk facts never become a low risk, and missing or
+ *   failed validation never becomes a success.
+ * - Unknown evidence stays unknown. A task list that cannot be read is
+ *   not an empty task list, and a ledger that cannot be read is not an
+ *   empty ledger.
+ * - A general label ("execute", "build", "fix") never establishes risk or
+ *   authority. Only the facts of the action do.
+ */
+
+/**
+ * What the recommendation of the fallback is.
+ *
+ * - `continue`: the missing response was optional and the work that
+ *   remains is already authorized. The work continues, scoped.
+ * - `close_candidate`: the work of the request is complete and its
+ *   validation passed. The closure of the issue is proposed, with the
+ *   evidence; it is never asserted here.
+ * - `wait_required`: a human is needed. The blocker says what exactly is
+ *   missing.
+ */
+export type ReviewFallbackRecommendation =
+	| "continue"
+	| "close_candidate"
+	| "wait_required";
+
+/**
+ * How mandatory the missing review is.
+ *
+ * - `optional`: a courtesy review. Nobody answered, and the work does not
+ *   wait for the answer.
+ * - `mandatory`: an explicit completion requirement. The work waits.
+ * - `ambiguous`: the requirement is not clear. It waits, because an
+ *   unclear requirement is never silently downgraded to an optional one.
+ */
+export type ReviewObligation = "optional" | "mandatory" | "ambiguous";
+
+/** The obligation of a review and the reason of the classification. */
+export interface ReviewObligationResult {
+	/** The obligation of the review. */
+	obligation: ReviewObligation;
+	/** Why the obligation is what it is. */
+	reason: string;
+}
+
+
+/** The risk facts of the action the question is about. */
+export interface ReviewRiskFacts {
+	/** Are the facts known? An unknown fact is never a benign fact. */
+	known: boolean;
+	/** Does the action need an explicit approval? */
+	requiresExplicitAuthorization: boolean;
+	/** Does the action destroy something? */
+	destructive: boolean;
+	/** Can the action be undone? */
+	reversible: boolean;
+	/** Does the action reach outside the repository? */
+	external: boolean;
+	/** Does the action touch sensitive data? */
+	sensitive: boolean;
+}
+
+/** The state of the work of the request. */
+export interface ReviewWorkFacts {
+	/** Is the task list readable? */
+	available: boolean;
+	/** The state of the work: complete, unfinished or unknown. */
+	state: "complete" | "unfinished" | "unknown";
+	/** How many Todos of the request are still open. */
+	openTodos: number;
+	/** How many Todos of the request are done. */
+	doneTodos: number;
+}
+
+/** The state of the validation of the work. */
+export interface ReviewValidationFacts {
+	/** Is the ledger readable? */
+	available: boolean;
+	/** The state of the final tier. */
+	state: "passed" | "pending" | "failed" | "unknown";
+	/** Is the missing validation itself authorized work? */
+	missingIsAuthorized: boolean;
+}
+
+/** How the request for the review was delivered. */
+export type ReviewDeliveryOutcome =
+	| "delivered"
+	| "failed"
+	| "unreachable"
+	| "unknown";
+
+/** Everything the assessment needs to know. */
+export interface ReviewFallbackFacts {
+	/** The request the review belongs to. */
+	requestId: string;
+	/** The bd issue of the request, when it is known. */
+	issueId?: string;
+	/** The text of the question that waits for the answer. */
+	questionText?: string;
+	/** The texts that ask for the review (the question and the Todos). */
+	reviewTexts: readonly string[];
+	/** The risk facts of the action. */
+	risk: ReviewRiskFacts;
+	/** The state of the work of the request. */
+	work: ReviewWorkFacts;
+	/** The state of the validation of the work. */
+	validation: ReviewValidationFacts;
+	/** Is the remaining work of the request authorized? */
+	authorized: boolean;
+	/** Did the human refuse the action? */
+	explicitDenial?: boolean;
+	/**
+	 * Is the work of the request paused?
+	 *
+	 * A paused work is not resumed by the fallback: the pause is a
+	 * decision of the human, and the fallback does not undo it.
+	 */
+	paused?: boolean;
+	/** How the request for the review was delivered. */
+	delivery?: ReviewDeliveryOutcome;
+	/** How many minutes the human had to answer. */
+	waitedMinutes?: number;
+}
+
+/** The evidence a closure carries. */
+export interface ReviewClosureEvidence {
+	/** The issue the closure belongs to. */
+	issueId?: string;
+	/** How many Todos of the request are done. */
+	doneTodos: number;
+	/** How many Todos of the request are still open. */
+	openTodos: number;
+	/** The state of the validation of the work. */
+	validationState: ReviewValidationFacts["state"];
+	/** The note that names the unanswered review. */
+	note: string;
+}
+
+/** The result of the assessment. */
+export interface ReviewFallbackAssessment {
+	/** What the fallback recommends. */
+	recommendation: ReviewFallbackRecommendation;
+	/** Why, in words. */
+	reason: string;
+	/** What is missing, when the recommendation waits. */
+	blocker?: string;
+	/** A stable name of the blocker, for the log and the status. */
+	blockerKey?: string;
+	/** The obligation of the missing review. */
+	obligation: ReviewObligation;
+	/** The evidence a closure would carry. */
+	evidence: ReviewClosureEvidence;
+}
+
+/**
+ * The words that make a review a requirement.
+ *
+ * The requirement has to be explicit: "must", "required", "before
+ * closing". A Todo that asks for a review without such a word is a
+ * courtesy, even when it says "keep the issue open until the review".
+ */
+const MANDATORY_REVIEW_PATTERNS: readonly RegExp[] = [
+	/\bmust\s+(?:not\s+)?(?:be\s+)?(?:close|closed|merge|merged|deploy|deployed|ship|shipped|finish|finished)\b/i,
+	/\bmust\b/i,
+	/\brequired\b/i,
+	/\bmandatory\b/i,
+	/\bdo\s+not\s+close\b/i,
+	/\bno\s+close\b/i,
+	/\bcannot\s+close\b/i,
+	/\bbefore\s+(?:we\s+)?clos(?:e|ing)\b/i,
+	/\bprior\s+to\s+clos(?:e|ing)\b/i,
+	/\bonly\s+after\b/i,
+	/\bblock(?:s|ed)?\s+(?:the\s+issue\s+)?(?:until|on)\b/i,
+	/\bwait\s+for\b[^.]{0,40}(?:approv|sign[-\s]?off)/i,
+	/\buntil\b[^.]{0,40}(?:approv|sign(?:s|ed)?[-\s]?off)/i,
+	// A work that is kept open until somebody reviews it is a requirement:
+	// the issue waits for the review, and the fallback does not continue.
+	/\bkeep\b[^.]{0,40}\bopen\s+until\b/i,
+	/\bhold\b[^.]{0,40}\b(?:open|back)\s+until\b/i,
+	/\buntil\b[^.]{0,40}\breview(?:s|ed|ing)?\b/i,
+];
+
+/**
+ * The words that name a review at all.
+ *
+ * Without such a word the texts do not ask for a review, and the
+ * fallback cannot claim that a missing response was a courtesy one.
+ */
+const REVIEW_MENTION_PATTERNS: readonly RegExp[] = [
+	/\breview\b/i,
+	/\bfeedback\b/i,
+	/\bopinion\b/i,
+	/\blook\s+over\b/i,
+];
+
+/**
+ * The words that make a review a courtesy.
+ *
+ * They are only read when no requirement was found: a requirement always
+ * wins over a courtesy. They name the courtesy in the reason.
+ */
+const COURTESY_REVIEW_PATTERNS: readonly RegExp[] = [
+	/\bcourtesy\b/i,
+	/\boptional\b/i,
+	/\bif\s+you\s+have\s+time\b/i,
+	/\bwhen\s+convenient\b/i,
+	/\bnice\s+to\s+have\b/i,
+	/\bfor\s+(?:information|fyi)\b/i,
+];
+
+/**
+ * Who has to answer.
+ *
+ * The rule of the plan: both parties are only required when an explicit
+ * rule requires both. A review of one party does not wait for the other.
+ */
+export type ReviewResponder = "owner" | "reviewer" | "both" | "unknown";
+
+/**
+ * Classify the obligation of a missing review.
+ *
+ * The texts are the question and the Todos of the request: a Todo that
+ * says "keep the issue open until the owner and Codex review" asks for a
+ * courtesy, while a Todo that says "do not close until the owner
+ * approves" states a requirement.
+ *
+ * An unclear text is ambiguous, and an ambiguous requirement waits.
+ */
+export function classifyReviewObligation(
+	texts: readonly string[],
+): ReviewObligationResult {
+	const joined = texts.filter((t) => typeof t === "string" && t.trim()).join("\n");
+	if (!joined.trim()) {
+		return {
+			obligation: "ambiguous",
+			reason: "nothing says what the review is",
+		};
+	}
+	for (const pattern of MANDATORY_REVIEW_PATTERNS) {
+		const match = joined.match(pattern);
+		if (match) {
+			return {
+				obligation: "mandatory",
+				reason: `the review is a requirement ("${match[0].trim()}")`,
+			};
+		}
+	}
+	if (REVIEW_MENTION_PATTERNS.some((pattern) => pattern.test(joined))) {
+		for (const pattern of COURTESY_REVIEW_PATTERNS) {
+			const match = joined.match(pattern);
+			if (match) {
+				return {
+					obligation: "optional",
+					reason: `the review is a courtesy ("${match[0].trim()}")`,
+				};
+			}
+		}
+		return {
+			obligation: "optional",
+			reason: "the review is a courtesy",
+		};
+	}
+	return {
+		obligation: "ambiguous",
+		reason: "nothing asks for a review",
+	};
+}
+
+/**
+ * Who has to answer the review.
+ *
+ * Both parties are only required when the text names both of them.
+ */
+export function classifyReviewResponder(
+	texts: readonly string[],
+): ReviewResponder {
+	const joined = texts.filter((t) => typeof t === "string" && t.trim()).join("\n");
+	const owner = /\bowner\b|\bhuman\b|\buser\b/i.test(joined);
+	const reviewer = /\bcodex\b|\breviewer\b|\breview\s+agent\b/i.test(joined);
+	if (owner && reviewer) return "both";
+	if (owner) return "owner";
+	if (reviewer) return "reviewer";
+	return "unknown";
+}
+
+/**
+ * The note that a closure carries.
+ *
+ * The closure says that the review was asked for and that nobody
+ * answered: the reader of the issue must see that the review is missing
+ * and that it was not a blocker.
+ */
+export function unansweredReviewNote(input: {
+	waitedMinutes?: number;
+	responder?: ReviewResponder;
+}): string {
+	const waited =
+		typeof input.waitedMinutes === "number" && input.waitedMinutes > 0
+			? ` after ${Math.round(input.waitedMinutes)} minute(s) of waiting`
+			: "";
+	const who =
+		input.responder && input.responder !== "unknown"
+			? ` (the review of the ${input.responder === "both" ? "owner and the reviewer" : input.responder})`
+			: "";
+	return `the optional review was requested${who} and no answer arrived${waited}; the work and its validation were verified instead`;
+}
+
+/**
+ * The assessment of a review that nobody answered.
+ *
+ * The rules are enforced here, not by the model: a denial wins, a
+ * requirement waits, an unknown fact waits, and a closure needs complete
+ * work, a passed validation and a known issue.
+ */
+/**
+ * A rule that ends the assessment with a wait.
+ *
+ * The rule names the reason, the blocker that a human has to resolve and
+ * the key of the rule, so the reader can tell the blockers apart.
+ */
+interface ReviewWaitRule {
+	/** Why the fallback waits. */
+	reason: string;
+	/** What a human has to resolve. */
+	blocker: string;
+	/** The key of the rule. */
+	key: string;
+}
+
+/**
+ * The rules of the risk.
+ *
+ * An action that was refused, whose risk is unknown or that is serious
+ * waits for the human. The fallback never turns such an action into an
+ * autonomous one.
+ */
+function riskBlocker(facts: ReviewFallbackFacts): ReviewWaitRule | undefined {
+	if (facts.explicitDenial) {
+		return {
+			reason: "the human refused the action",
+			blocker: "the human refused the action",
+			key: "denial",
+		};
+	}
+	if (!facts.risk.known) {
+		return {
+			reason: "the risk of the action is unknown",
+			blocker: "the risk of the action is unknown",
+			key: "unknown-risk",
+		};
+	}
+	if (facts.risk.requiresExplicitAuthorization) {
+		return {
+			reason: "the action needs an explicit approval",
+			blocker: "the action needs an explicit approval",
+			key: "explicit-approval",
+		};
+	}
+	if (facts.risk.destructive && !facts.risk.reversible) {
+		return {
+			reason: "the action cannot be undone",
+			blocker: "the action cannot be undone",
+			key: "irreversible",
+		};
+	}
+	if (facts.risk.external) {
+		return {
+			reason: "the action reaches outside the repository",
+			blocker: "the action reaches outside the repository",
+			key: "external",
+		};
+	}
+	if (facts.risk.sensitive) {
+		return {
+			reason: "the action touches sensitive data",
+			blocker: "the action touches sensitive data",
+			key: "sensitive",
+		};
+	}
+	return undefined;
+}
+
+/**
+ * The rules of the obligation.
+ *
+ * A review that is a required part of the completion waits. A review whose
+ * requirement is not clear does not stop the independent work: the issue
+ * stays open and the reason stays recorded, so the fallback never removes
+ * a mandatory review.
+ */
+function obligationBlocker(
+	obligation: ReviewObligationResult,
+): ReviewWaitRule | undefined {
+	if (obligation.obligation === "mandatory") {
+		return {
+			reason: obligation.reason,
+			blocker: "the review is a required part of the completion",
+			key: "mandatory-review",
+		};
+	}
+	return undefined;
+}
+
+/**
+ * The assessment of a work that waits.
+ */
+function waitAssessment(
+	rule: ReviewWaitRule,
+	obligation: ReviewObligationResult,
+	evidence: ReviewClosureEvidence,
+): ReviewFallbackAssessment {
+	return {
+		recommendation: "wait_required",
+		reason: rule.reason,
+		blocker: rule.blocker,
+		blockerKey: rule.key,
+		obligation: obligation.obligation,
+		evidence,
+	};
+}
+
+/**
+ * The rules of a work that is complete.
+ *
+ * A closure needs a passed validation and a known issue. A missing
+ * validation is never a success: when the missing validation is itself
+ * authorized work, the work continues instead.
+ */
+function decideFromCompleteWork(
+	facts: ReviewFallbackFacts,
+	obligation: ReviewObligationResult,
+	evidence: ReviewClosureEvidence,
+): ReviewFallbackAssessment {
+	if (facts.validation.state !== "passed") {
+		if (facts.authorized && facts.validation.missingIsAuthorized) {
+			return {
+				recommendation: "continue",
+				reason:
+					"the work is done but its validation has not run yet, and the missing validation is authorized work",
+				obligation: obligation.obligation,
+				evidence,
+			};
+		}
+		return waitAssessment(
+			{
+				reason: "the validation of the work has not passed",
+				blocker: "the validation of the work is missing",
+				key: "validation-missing",
+			},
+			obligation,
+			evidence,
+		);
+	}
+	if (!facts.issueId) {
+		return waitAssessment(
+			{
+				reason: "the issue of the request is not known",
+				blocker: "the issue of the request is not known",
+				key: "issue-unknown",
+			},
+			obligation,
+			evidence,
+		);
+	}
+	if (obligation.obligation !== "optional") {
+		// The requirement of the review is not clear. The work may be
+		// complete, but the issue is not closed: the fallback does not
+		// remove a review that might be a requirement.
+		return waitAssessment(
+			{
+				reason: obligation.reason,
+				blocker: "the requirement of the review is not clear",
+				key: "ambiguous-review",
+			},
+			obligation,
+			evidence,
+		);
+	}
+	return {
+		recommendation: "close_candidate",
+		reason:
+			"the work of the request is complete, its validation passed and the review was optional",
+		obligation: obligation.obligation,
+		evidence,
+	};
+}
+
+/**
+ * The rules of the work.
+ *
+ * An unreadable list, an unknown work and an unreadable ledger wait. A
+ * work that remains continues when it is authorized, and waits when it is
+ * not.
+ */
+function decideFromWork(
+	facts: ReviewFallbackFacts,
+	obligation: ReviewObligationResult,
+	evidence: ReviewClosureEvidence,
+): ReviewFallbackAssessment {
+	if (!facts.work.available) {
+		return waitAssessment(
+			{
+				reason: "the task list of the request could not be read",
+				blocker: "the state of the work is unknown",
+				key: "work-unavailable",
+			},
+			obligation,
+			evidence,
+		);
+	}
+	if (facts.work.state === "unknown") {
+		return waitAssessment(
+			{
+				reason: "the state of the work is unknown",
+				blocker: "the state of the work is unknown",
+				key: "work-unknown",
+			},
+			obligation,
+			evidence,
+		);
+	}
+	if (!facts.validation.available) {
+		return waitAssessment(
+			{
+				reason: "the validation ledger could not be read",
+				blocker: "the validation of the work is unknown",
+				key: "validation-unavailable",
+			},
+			obligation,
+			evidence,
+		);
+	}
+	if (facts.work.state === "complete") {
+		return decideFromCompleteWork(facts, obligation, evidence);
+	}
+	if (!facts.authorized) {
+		return waitAssessment(
+			{
+				reason: "the remaining work of the request is not authorized",
+				blocker: "the remaining work is not authorized",
+				key: "unauthorized",
+			},
+			obligation,
+			evidence,
+		);
+	}
+	return {
+		recommendation: "continue",
+		reason:
+			obligation.obligation === "ambiguous"
+				? "the requirement of the review is not clear, so the issue stays open and the authorized work continues"
+				: "the review was optional and the remaining work of the request is already authorized",
+		obligation: obligation.obligation,
+		evidence,
+	};
+}
+
+/**
+ * Assess an unanswered review.
+ *
+ * The rules are enforced here, not by the model: a denial wins, a
+ * requirement waits, an unknown fact waits, and a closure needs complete
+ * work, a passed validation and a known issue.
+ */
+export function assessReviewFallback(
+	facts: ReviewFallbackFacts,
+): ReviewFallbackAssessment {
+	const obligation = classifyReviewObligation(facts.reviewTexts);
+	const responder = classifyReviewResponder(facts.reviewTexts);
+	const evidence: ReviewClosureEvidence = {
+		issueId: facts.issueId,
+		doneTodos: facts.work.doneTodos,
+		openTodos: facts.work.openTodos,
+		validationState: facts.validation.state,
+		note: unansweredReviewNote({
+			waitedMinutes: facts.waitedMinutes,
+			responder,
+		}),
+	};
+	const risk = riskBlocker(facts);
+	if (risk) return waitAssessment(risk, obligation, evidence);
+	const required = obligationBlocker(obligation);
+	if (required) return waitAssessment(required, obligation, evidence);
+	if (facts.paused) {
+		// The work is paused: the pause is a decision of the human, and
+		// the fallback does not undo it.
+		return waitAssessment(
+			{
+				reason: "the work of the request is paused",
+				blocker: "the work is paused",
+				key: "paused",
+			},
+			obligation,
+			evidence,
+		);
+	}
+	return decideFromWork(facts, obligation, evidence);
+}
+
+/**
+ * The steer of a continuation.
+ *
+ * The steer continues the work of the request and names the action that
+ * stays blocked: the question was not answered, so its action is not
+ * authorized either.
+ */
+export function reviewContinuationSteer(input: {
+	assessment: ReviewFallbackAssessment;
+	questionText?: string;
+	openTodos: number;
+}): string {
+	const question = input.questionText?.trim();
+	const blocked = question
+		? `\nThe action of the question "${question}" stays blocked until a human answers it: nobody answered, and silence is not approval.`
+		: "\nThe action of the pending question stays blocked until a human answers it: nobody answered, and silence is not approval.";
+	return [
+		`The review that was asked for was optional and nobody answered it${blocked}`,
+		`Continue the remaining authorized work of this request (${input.openTodos} todo(s) are still open).`,
+		`Reason: ${input.assessment.reason}.`,
+		"Do not close anything and do not start work that was not authorized.",
+	].join("\n");
+}
+
+/**
+ * The steer of a proposed closure.
+ *
+ * The steer asks for the reconciliation first: the Todos, the validation
+ * ledger, the blockers of the issue and its acceptance criteria. The
+ * closure happens only when all of them hold, and only for the issue of
+ * this request.
+ */
+export function reviewClosureSteer(input: {
+	assessment: ReviewFallbackAssessment;
+	questionText?: string;
+}): string {
+	const evidence = input.assessment.evidence;
+	const issue = evidence.issueId;
+	const lines = [
+		`The review that was asked for was optional and nobody answered it: ${evidence.note}.`,
+		`Reason: ${input.assessment.reason}.`,
+		"Reconcile the completion of this request before anything is closed:",
+		"- reread the Todos of this request and the ones that are still open;",
+		"- reread the validation ledger of this request and check that the final tier passed;",
+		"- reread the blockers of the issue and the acceptance criteria of the issue itself.",
+	];
+	if (issue) {
+		lines.push(
+			`If every requirement holds, close only the issue ${issue} with its evidence (for example \`bd close ${issue} --reason "<the completion evidence>"\`) and add the note that ${evidence.note}.`,
+			"If a requirement is missing, do the missing authorized work instead and leave the issue open.",
+		);
+	} else {
+		lines.push(
+			"The issue of this request is not known: do not close anything and say which issue is missing.",
+		);
+	}
+	lines.push(
+		"Close nothing else: the other open issues belong to other work.",
+	);
+	return lines.join("\n");
+}
+
+/**
+ * The status of a recommendation, for the row of the session.
+ *
+ * The row names the recommendation and what happened to it: a failure is
+ * a failure, never a completion.
+ */
+export function reviewFallbackStatusLabel(input: {
+	recommendation: ReviewFallbackRecommendation;
+	application: "dispatched" | "applied" | "blocked" | "failed";
+	reason?: string;
+}): string {
+	const recommendation =
+		input.recommendation === "continue"
+			? "CONTINUE"
+			: input.recommendation === "close_candidate"
+				? "CLOSE"
+				: "WAIT";
+	const application =
+		input.application === "dispatched"
+			? "requested"
+			: input.application === "applied"
+				? "done"
+				: input.application === "blocked"
+					? "waiting"
+					: "failed";
+	const reason = input.reason ? ` | ${input.reason}` : "";
+	return `Jev: ${recommendation} | ${application}${reason}`;
+}

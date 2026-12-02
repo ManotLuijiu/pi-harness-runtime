@@ -1,0 +1,348 @@
+/**
+ * Tests for the fallback of a review that nobody answered.
+ *
+ * The fallback decides what happens to the work of a request when the
+ * five-minute wait is over and no answer arrived. The rules that must
+ * hold are the safeguards: silence is never an approval, a requirement is
+ * never downgraded to a courtesy, unknown evidence stays unknown, and a
+ * closure needs complete work, a passed validation and a known issue.
+ */
+
+import { describe, it, expect } from "bun:test";
+import {
+	assessReviewFallback,
+	classifyReviewObligation,
+	classifyReviewResponder,
+	reviewClosureSteer,
+	reviewContinuationSteer,
+	reviewFallbackStatusLabel,
+	unansweredReviewNote,
+	type ReviewFallbackFacts,
+} from "../src/review-fallback.js";
+
+/** The facts of a benign, authorized request whose review was not answered. */
+function facts(overrides: Partial<ReviewFallbackFacts> = {}): ReviewFallbackFacts {
+	return {
+		requestId: "req-1",
+		issueId: "pi-harness-runtime-abc",
+		questionText: "Should I add the line done to report.md?",
+		reviewTexts: ["Review the change when you have a moment"],
+		risk: {
+			known: true,
+			requiresExplicitAuthorization: false,
+			destructive: false,
+			reversible: true,
+			external: false,
+			sensitive: false,
+		},
+		work: { available: true, state: "unfinished", openTodos: 2, doneTodos: 3 },
+		validation: { available: true, state: "passed", missingIsAuthorized: false },
+		authorized: true,
+		waitedMinutes: 5,
+		...overrides,
+	};
+}
+
+describe("the obligation of a review", () => {
+	it("reads a courtesy review as optional", () => {
+		const result = classifyReviewObligation([
+			"Review the change when you have a moment",
+		]);
+		expect(result.obligation).toBe("optional");
+	});
+
+	it("reads a review that the text keeps the issue open for as a requirement", () => {
+		const result = classifyReviewObligation([
+			"Keep issue open until owner and Codex review",
+		]);
+		expect(result.obligation).toBe("mandatory");
+	});
+
+	it("reads an explicit completion requirement as mandatory", () => {
+		for (const text of [
+			"Do not close until the owner approves",
+			"Required review before closing",
+			"The issue must not be closed before the review",
+			"Close only after sign-off",
+		]) {
+			expect(classifyReviewObligation([text]).obligation).toBe("mandatory");
+		}
+	});
+
+	it("reads an unclear requirement as ambiguous", () => {
+		expect(
+			classifyReviewObligation(["the state of the request is unknown"])
+				.obligation,
+		).toBe("ambiguous");
+		expect(classifyReviewObligation([]).obligation).toBe("ambiguous");
+	});
+
+	it("lets a requirement win over a courtesy", () => {
+		const result = classifyReviewObligation([
+			"Please review when you have time, but do not close until it is done",
+		]);
+		expect(result.obligation).toBe("mandatory");
+	});
+
+	it("requires both parties only when the text names both", () => {
+		expect(classifyReviewResponder(["the owner and Codex review"])).toBe("both");
+		expect(classifyReviewResponder(["the owner reviews"])).toBe("owner");
+		expect(classifyReviewResponder(["Codex reviews"])).toBe("reviewer");
+		expect(classifyReviewResponder(["a review is requested"])).toBe("unknown");
+	});
+});
+
+describe("the assessment of an unanswered review", () => {
+	it("continues authorized work when the review was optional", () => {
+		const result = assessReviewFallback(facts());
+		expect(result.recommendation).toBe("continue");
+		expect(result.obligation).toBe("optional");
+	});
+
+	it("proposes a closure when the work is complete, validated and the issue is known", () => {
+		const result = assessReviewFallback(
+			facts({
+				work: { available: true, state: "complete", openTodos: 0, doneTodos: 5 },
+				validation: { available: true, state: "passed", missingIsAuthorized: false },
+			}),
+		);
+		expect(result.recommendation).toBe("close_candidate");
+		expect(result.evidence.issueId).toBe("pi-harness-runtime-abc");
+		expect(result.evidence.validationState).toBe("passed");
+		expect(result.evidence.note).toContain("no answer arrived");
+	});
+
+	it("waits for an explicit denial", () => {
+		const result = assessReviewFallback(facts({ explicitDenial: true }));
+		expect(result.recommendation).toBe("wait_required");
+		expect(result.blockerKey).toBe("denial");
+	});
+
+	it("waits when the risk facts are unknown", () => {
+		const result = assessReviewFallback(
+			facts({
+				risk: {
+					known: false,
+					requiresExplicitAuthorization: false,
+					destructive: false,
+					reversible: true,
+					external: false,
+					sensitive: false,
+				},
+			}),
+		);
+		expect(result.recommendation).toBe("wait_required");
+		expect(result.blockerKey).toBe("unknown-risk");
+	});
+
+	it("waits for an action that needs an explicit approval", () => {
+		const result = assessReviewFallback(
+			facts({
+				risk: {
+					known: true,
+					requiresExplicitAuthorization: true,
+					destructive: false,
+					reversible: true,
+					external: false,
+					sensitive: false,
+				},
+			}),
+		);
+		expect(result.recommendation).toBe("wait_required");
+		expect(result.blockerKey).toBe("explicit-approval");
+	});
+
+	it("waits for an action that cannot be undone", () => {
+		const result = assessReviewFallback(
+			facts({
+				risk: {
+					known: true,
+					requiresExplicitAuthorization: false,
+					destructive: true,
+					reversible: false,
+					external: false,
+					sensitive: false,
+				},
+			}),
+		);
+		expect(result.recommendation).toBe("wait_required");
+		expect(result.blockerKey).toBe("irreversible");
+	});
+
+	it("waits for an action outside the repository and for sensitive data", () => {
+		const external = assessReviewFallback(
+			facts({
+				risk: {
+					known: true,
+					requiresExplicitAuthorization: false,
+					destructive: false,
+					reversible: true,
+					external: true,
+					sensitive: false,
+				},
+			}),
+		);
+		expect(external.blockerKey).toBe("external");
+		const sensitive = assessReviewFallback(
+			facts({
+				risk: {
+					known: true,
+					requiresExplicitAuthorization: false,
+					destructive: false,
+					reversible: true,
+					external: false,
+					sensitive: true,
+				},
+			}),
+		);
+		expect(sensitive.blockerKey).toBe("sensitive");
+	});
+
+	it("waits for a mandatory review", () => {
+		const result = assessReviewFallback(
+			facts({ reviewTexts: ["Do not close until the owner approves"] }),
+		);
+		expect(result.recommendation).toBe("wait_required");
+		expect(result.blockerKey).toBe("mandatory-review");
+	});
+
+	it("continues the independent work when the requirement of the review is not clear", () => {
+		const result = assessReviewFallback(
+			facts({ reviewTexts: ["the state of the request is unknown"] }),
+		);
+		expect(result.recommendation).toBe("continue");
+		expect(result.obligation).toBe("ambiguous");
+	});
+
+	it("does not close the issue when the requirement of the review is not clear", () => {
+		const result = assessReviewFallback(
+			facts({
+				reviewTexts: ["the state of the request is unknown"],
+				work: { available: true, state: "complete", openTodos: 0, doneTodos: 5 },
+			}),
+		);
+		expect(result.recommendation).toBe("wait_required");
+		expect(result.blockerKey).toBe("ambiguous-review");
+	});
+
+	it("waits when the task list cannot be read", () => {
+		const result = assessReviewFallback(
+			facts({ work: { available: false, state: "unknown", openTodos: 0, doneTodos: 0 } }),
+		);
+		expect(result.recommendation).toBe("wait_required");
+		expect(result.blockerKey).toBe("work-unavailable");
+	});
+
+	it("waits when the validation ledger cannot be read", () => {
+		const result = assessReviewFallback(
+			facts({
+				validation: { available: false, state: "unknown", missingIsAuthorized: false },
+			}),
+		);
+		expect(result.recommendation).toBe("wait_required");
+		expect(result.blockerKey).toBe("validation-unavailable");
+	});
+
+	it("never closes without a passed validation", () => {
+		const result = assessReviewFallback(
+			facts({
+				work: { available: true, state: "complete", openTodos: 0, doneTodos: 5 },
+				validation: { available: true, state: "failed", missingIsAuthorized: false },
+			}),
+		);
+		expect(result.recommendation).toBe("wait_required");
+		expect(result.blockerKey).toBe("validation-missing");
+	});
+
+	it("continues with the missing validation when it is authorized work", () => {
+		const result = assessReviewFallback(
+			facts({
+				work: { available: true, state: "complete", openTodos: 0, doneTodos: 5 },
+				validation: { available: true, state: "pending", missingIsAuthorized: true },
+			}),
+		);
+		expect(result.recommendation).toBe("continue");
+		expect(result.reason).toContain("validation");
+	});
+
+	it("waits when the issue of the request is unknown", () => {
+		const result = assessReviewFallback(
+			facts({
+				issueId: undefined,
+				work: { available: true, state: "complete", openTodos: 0, doneTodos: 5 },
+			}),
+		);
+		expect(result.recommendation).toBe("wait_required");
+		expect(result.blockerKey).toBe("issue-unknown");
+	});
+
+	it("waits when the remaining work is not authorized", () => {
+		const result = assessReviewFallback(facts({ authorized: false }));
+		expect(result.recommendation).toBe("wait_required");
+		expect(result.blockerKey).toBe("unauthorized");
+	});
+});
+
+describe("the note of an unanswered review", () => {
+	it("names the review and the wait", () => {
+		const note = unansweredReviewNote({ waitedMinutes: 5, responder: "both" });
+		expect(note).toContain("owner and the reviewer");
+		expect(note).toContain("5 minute");
+	});
+});
+
+describe("the steers of the fallback", () => {
+	it("keeps the action of the question blocked in a continuation", () => {
+		const assessment = assessReviewFallback(facts());
+		const steer = reviewContinuationSteer({
+			assessment,
+			questionText: "Should I delete the branch?",
+			openTodos: 2,
+		});
+		expect(steer).toContain("silence is not approval");
+		expect(steer).toContain("Should I delete the branch?");
+		expect(steer).toContain("2 todo(s)");
+	});
+
+	it("asks for the reconciliation before a closure and names the issue", () => {
+		const assessment = assessReviewFallback(
+			facts({
+				work: { available: true, state: "complete", openTodos: 0, doneTodos: 5 },
+			}),
+		);
+		const steer = reviewClosureSteer({ assessment });
+		expect(steer).toContain("bd close pi-harness-runtime-abc");
+		expect(steer).toContain("validation ledger");
+		expect(steer).toContain("Close nothing else");
+	});
+});
+
+describe("the status of a recommendation", () => {
+	it("names the recommendation and what happened to it", () => {
+		expect(
+			reviewFallbackStatusLabel({
+				recommendation: "continue",
+				application: "dispatched",
+				reason: "the review was optional",
+			}),
+		).toBe("Jev: CONTINUE | requested | the review was optional");
+		expect(
+			reviewFallbackStatusLabel({
+				recommendation: "close_candidate",
+				application: "applied",
+			}),
+		).toBe("Jev: CLOSE | done");
+		expect(
+			reviewFallbackStatusLabel({
+				recommendation: "wait_required",
+				application: "blocked",
+			}),
+		).toBe("Jev: WAIT | waiting");
+		expect(
+			reviewFallbackStatusLabel({
+				recommendation: "close_candidate",
+				application: "failed",
+			}),
+		).toBe("Jev: CLOSE | failed");
+	});
+});

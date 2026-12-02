@@ -110,6 +110,20 @@ import {
 	harnessMessageText,
 } from "./harness/harness-message.ts";
 import {
+	assessReviewFallback,
+	reviewClosureSteer,
+	reviewContinuationSteer,
+	reviewFallbackStatusLabel,
+	type ReviewFallbackAssessment,
+	type ReviewFallbackFacts,
+	type ReviewFallbackRecommendation,
+	type ReviewRiskFacts,
+} from "./packages/jev-judge/dist/review-fallback.js";
+import {
+	gatherReviewFallbackFacts,
+	type TodoValidationState,
+} from "./harness/review-fallback-context.ts";
+import {
 	clearObsoleteWait,
 	isObsoleteQuestion,
 	jevWaitEligibility,
@@ -769,6 +783,12 @@ const jevDecisions = createJevDecisionStore({
 			`${transition.record.outcome} ${transition.from} -> ${transition.to}`,
 			`request ${transition.record.requestId || "unknown"}`,
 			`reason: ${logReasoning(transition.record.reason, 160)}`,
+			// The recommendation of the fallback of an unanswered review is
+			// kept beside the decision: a reader has to see what was decided
+			// and what was concluded about the silence.
+			...(transition.record.recommendation
+				? [`recommendation: ${transition.record.recommendation}`]
+				: []),
 		);
 	},
 });
@@ -4213,7 +4233,16 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 		function recordJevDecision(
 			evaluation: import("./packages/jev-judge/dist/wait-lifecycle.js").WaitEvaluation,
 			application: JevApplicationState,
-			options?: { requestId?: string; action?: string; detail?: string },
+			options?: {
+				requestId?: string;
+				action?: string;
+				detail?: string;
+				/**
+				 * The recommendation of the fallback of an unanswered
+				 * review. It is kept beside the decision of the judge.
+				 */
+				recommendation?: ReviewFallbackRecommendation;
+			},
 		): JevDecisionRecord {
 			const record = jevDecisions.record({
 				requestId: options?.requestId ?? evaluation.requestId,
@@ -4223,6 +4252,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					evaluation.reasoning ||
 					evaluation.policyApplied,
 				action: options?.action ?? evaluation.selectedOption,
+				recommendation: options?.recommendation,
 				application,
 				detail: options?.detail,
 			});
@@ -5396,6 +5426,180 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 		};
 
 		/**
+		 * The question of a request, as the fallback sees it.
+		 */
+		interface FallbackQuestion {
+			questionText?: string;
+			contextText?: string;
+			kind?: string;
+			askType?: string;
+			requiresExplicitAuthorization?: boolean;
+			destructive?: boolean;
+			reversible?: boolean;
+			external?: boolean;
+		}
+
+		/**
+		 * The risk facts of the action a question is about.
+		 *
+		 * The facts that the question carries are used as they are. A
+		 * question without them is classified again, so a missing fact
+		 * never becomes a benign one.
+		 */
+		function reviewFallbackRisk(
+			question: FallbackQuestion | undefined,
+		): ReviewRiskFacts {
+			if (!question) {
+				return {
+					known: false,
+					requiresExplicitAuthorization: false,
+					destructive: false,
+					reversible: true,
+					external: false,
+					sensitive: false,
+				};
+			}
+			if (question.requiresExplicitAuthorization !== undefined) {
+				return {
+					known: true,
+					requiresExplicitAuthorization: question.requiresExplicitAuthorization,
+					destructive: question.destructive ?? false,
+					reversible: question.reversible ?? true,
+					external: question.external ?? false,
+					sensitive: false,
+				};
+			}
+			const facts = classifyQuestionRisk({
+				kind: question.kind,
+				askType: question.askType,
+				text: question.questionText,
+				proposedAction: extractProposedAction(
+					question.contextText,
+					question.questionText,
+				),
+				questionAction: extractQuestionAction(question.questionText),
+			});
+			return {
+				known: true,
+				requiresExplicitAuthorization: facts.requiresExplicitAuthorization,
+				destructive: facts.destructive,
+				reversible: facts.reversible,
+				external: facts.external,
+				sensitive: false,
+			};
+		}
+
+		/**
+		 * The facts of a review that nobody answered.
+		 *
+		 * Every fact that cannot be read stays unknown: an unknown fact
+		 * never becomes a benign one, and the fallback waits when it does
+		 * not know.
+		 */
+		async function reviewFallbackFacts(
+			requestId: string | undefined,
+			question: FallbackQuestion | undefined,
+		): Promise<ReviewFallbackFacts> {
+			const snapshot = await readRequestWorkSnapshot();
+			const ledger = validationLedger;
+			const validationOf = (
+				todo: LifecycleTodo,
+			): TodoValidationState | undefined => {
+				const state = ledger?.stateFor(
+					todo as import("./packages/jev-judge/dist/todo-provider.js").TodoItem,
+				);
+				if (!state) return undefined;
+				const status = state.full?.status;
+				return {
+					hasPlan: Boolean(state.hasPlan),
+					finalTierPending: Boolean(state.finalTierPending),
+					finalTierFailed:
+						Boolean(state.finalTierRequired) &&
+						(status === "failed" ||
+							status === "timeout" ||
+							status === "error"),
+				};
+			};
+			return gatherReviewFallbackFacts({
+				requestId: requestId ?? "",
+				questionText: question?.questionText,
+				risk: reviewFallbackRisk(question),
+				snapshot,
+				validationAvailable: Boolean(ledger),
+				validationOf,
+				authorized: true,
+				paused: Boolean(
+					(
+						sharedState.todoContinuationController as
+							| { isExplicitlyPaused?: () => boolean }
+							| undefined
+					)?.isExplicitlyPaused?.(),
+				),
+				waitedMinutes: waitLifecycle.waitedMinutes(),
+			});
+		}
+
+		/**
+		 * The row of the footer for a recommendation.
+		 *
+		 * The row names the recommendation and what happened to it. It is
+		 * a view of the record, not the record.
+		 */
+		function showReviewFallbackStatus(
+			assessment: ReviewFallbackAssessment,
+			application: "dispatched" | "applied" | "blocked" | "failed",
+		): void {
+			_currentAutoContinueState = reviewFallbackStatusLabel({
+				recommendation: assessment.recommendation,
+				application,
+				reason: assessment.reason,
+			});
+			_setAutoContinueStatus?.(_currentAutoContinueState);
+		}
+
+		/**
+		 * Apply the recommendation of an unanswered review.
+		 *
+		 * The recommendation is applied once: the record keeps the
+		 * recommendation, its reason and what happened to it, and the steer
+		 * that carries the action reaches the host. A steer that does not
+		 * reach the host is a failure and never a continuation.
+		 *
+		 * The question stays open: nobody answered it, so the human can
+		 * still answer it, and the action it asks about stays blocked.
+		 */
+		async function applyReviewFallback(
+			assessment: ReviewFallbackAssessment,
+			evaluation: import("./packages/jev-judge/dist/wait-lifecycle.js").WaitEvaluation,
+			requestId: string | undefined,
+			questionText: string | undefined,
+			openTodos: number,
+		): Promise<void> {
+			logQuestionTransition(requestId, "decided", assessment.recommendation);
+			const decision = recordJevDecision(evaluation, "decided", {
+				requestId,
+				detail: assessment.reason,
+				recommendation: assessment.recommendation,
+			});
+			const steer =
+				assessment.recommendation === "close_candidate"
+					? reviewClosureSteer({ assessment, questionText })
+					: reviewContinuationSteer({ assessment, questionText, openTodos });
+			try {
+				sendHarnessMessage(pi, steer, { deliverAs: "steer" });
+			} catch (error) {
+				const detail = error instanceof Error ? error.message : String(error);
+				jevDecisions.mark(decision, "failed", detail);
+				showReviewFallbackStatus(assessment, "failed");
+				throw error;
+			}
+			jevDecisions.mark(decision, "dispatched");
+			showReviewFallbackStatus(assessment, "dispatched");
+			clearWait();
+			_continuation.begin();
+		}
+
+		/**
 		 * Apply the decision of the judge.
 		 *
 		 * The decision belongs to the request that was evaluated: the
@@ -5463,6 +5667,35 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			}
 
 			if (outcome === "wait") {
+				// The fallback of the review.
+				//
+				// The judge asked for a human. Before the work pauses
+				// forever, the missing answer is assessed: a courtesy
+				// review that nobody answered does not have to block the
+				// authorized work, and a request whose work is complete and
+				// validated can propose the closure of its issue. A
+				// required review, a serious action or missing evidence
+				// still waits, and the missing decision is named.
+				const fallback = assessReviewFallback(
+					await reviewFallbackFacts(requestId, pendingQuestion),
+				);
+				logToFile(
+					"[auto-continue]",
+					`The fallback of the review (${Math.round(waitMinutes)}m waited): ${fallback.recommendation}`,
+					fallback.reason,
+					...(fallback.blocker ? [`blocker: ${fallback.blocker}`] : []),
+				);
+				if (fallback.recommendation !== "wait_required") {
+					const openTodos = fallback.evidence.openTodos;
+					await applyReviewFallback(
+						fallback,
+						evaluation,
+						requestId,
+						questionText,
+						openTodos,
+					);
+					return;
+				}
 				// The decision asks for a human. The work pauses: the
 				// evaluation does not run again, and the question stays open
 				// so the human can still answer it.
@@ -5478,14 +5711,30 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				(sharedState.todoContinuationController as any)?.explicitPause?.();
 				// The wait is over: the work is paused until a human answers.
 				clearWait();
-				// The record keeps the decision and its reason: the action of
-				// the decision waits for the human, so it is blocked.
-				recordJevDecision(evaluation, "blocked", { requestId });
+				// The record keeps the decision, its reason and the blocker
+				// of the fallback: the action of the decision waits for the
+				// human, so it is blocked.
+				recordJevDecision(evaluation, "blocked", {
+					requestId,
+					detail: fallback.blocker,
+					recommendation: fallback.recommendation,
+				});
+				// The row names the decision that is missing, so a reader
+				// knows what a human has to answer.
+				showReviewFallbackStatus(fallback, "blocked");
 				if (requestId) {
 					void notifyJevHumanRequired({
 						question: { requestId, text: questionText ?? "Please answer the pending question.",
 							kind: pendingQuestion?.kind, alternatives: pendingQuestion?.alternatives },
-						evaluation,
+						// The notification names what is missing: the reason of
+						// the judge and the blocker of the fallback together,
+						// so the human knows what a decision has to change.
+						evaluation: {
+							...evaluation,
+							reasoning: [evaluation.reasoning, fallback.blocker]
+								.filter((part): part is string => Boolean(part))
+								.join("; "),
+						},
 						isCurrent: () => {
 							const current = sharedState.pqController?.getCurrentQuestion?.();
 							return ownsQuestion(current, requestId) && isQuestionOpen(current);

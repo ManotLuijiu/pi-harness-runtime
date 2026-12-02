@@ -23,6 +23,7 @@ import {
 	type JevApplicationState,
 	type JevDecisionOutcome,
 } from "./jev-decision-feedback.ts";
+import type { ReviewFallbackRecommendation } from "../packages/jev-judge/dist/review-fallback.js";
 
 /**
  * The record of one decision.
@@ -40,6 +41,16 @@ export interface JevDecisionRecord {
 	reason: string;
 	/** The action the decision proposed, when it names one. */
 	action?: string;
+	/**
+	 * The recommendation of the fallback of an unanswered review.
+	 *
+	 * The recommendation is not the decision of the judge: it says what
+	 * the harness concluded about the missing answer ("continue",
+	 * "close_candidate" or "wait_required"). It is kept beside the
+	 * decision, so the reader can tell what was decided from what was
+	 * concluded about the silence.
+	 */
+	recommendation?: ReviewFallbackRecommendation;
 	/** What happened to the action. */
 	application: {
 		/** The state of the action. */
@@ -101,6 +112,14 @@ export interface JevDecisionStore {
 		outcome: JevDecisionOutcome;
 		reason?: string;
 		action?: string;
+		/**
+		 * The recommendation of the fallback of an unanswered review.
+		 *
+		 * It is kept beside the decision: the decision says what the
+		 * judge concluded, the recommendation says what the harness
+		 * concluded about the missing answer.
+		 */
+		recommendation?: ReviewFallbackRecommendation;
 		producer?: "jev" | "policy" | "human";
 		application?: JevApplicationState;
 		detail?: string;
@@ -304,6 +323,7 @@ function recordDecision(
 		},
 	};
 	if (input.action) record.action = input.action;
+	if (input.recommendation) record.recommendation = input.recommendation;
 	if (input.detail) record.application.detail = jevReasonText(input.detail);
 	state.records.delete(key);
 	state.records.set(key, record);
