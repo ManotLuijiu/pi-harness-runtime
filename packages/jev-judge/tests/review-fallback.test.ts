@@ -397,3 +397,82 @@ describe("the obligation of a review that names a prerequisite", () => {
 		expect(result.blockerKey).toBe("ambiguous-review");
 	});
 });
+
+describe("the reconciliation of a declared and a textual obligation", () => {
+	it("never lets a declaration relax a requirement that a text states", () => {
+		const result = classifyReviewObligation(
+			["Owner review is required before closing"],
+			{ obligation: "optional", source: 'the Todo 7 declares it "optional"' },
+		);
+		expect(result.obligation).toBe("mandatory");
+		expect(result.reason).toContain("cannot relax");
+		expect(result.provenance).toBe("the text of the request");
+	});
+
+	it("reads the instruction of the request apart from the texts", () => {
+		const result = classifyReviewObligation(
+			["Implement the change"],
+			undefined,
+			"Owner review is required before closing",
+		);
+		expect(result.obligation).toBe("mandatory");
+		expect(result.provenance).toBe("the instruction of the request");
+	});
+
+	it("lets a declaration resolve an unclear requirement", () => {
+		const result = classifyReviewObligation(["Review the change"], {
+			obligation: "optional",
+			source: 'the Todo 7 declares it "optional"',
+		});
+		expect(result.obligation).toBe("optional");
+		expect(result.provenance).toContain("Todo 7");
+	});
+
+	it("lets a declaration make an unclear requirement stricter", () => {
+		const result = classifyReviewObligation(["Review the change"], {
+			obligation: "mandatory",
+			source: 'the Todo 7 declares it "mandatory"',
+		});
+		expect(result.obligation).toBe("mandatory");
+	});
+});
+
+describe("a validation whose plan is defective", () => {
+	it("names the defect of the plan instead of a missing run", () => {
+		const result = assessReviewFallback(
+			facts({
+				reviewTexts: ["Review the change when you have a moment"],
+				work: { available: true, state: "complete", openTodos: 0, doneTodos: 5 },
+				validation: {
+					available: true,
+					state: "unknown",
+					missingIsAuthorized: false,
+					planIncomplete: true,
+					planIncompleteReasons: [
+						"the plan requires a final tier but declares none",
+					],
+				},
+			}),
+		);
+		expect(result.recommendation).toBe("wait_required");
+		expect(result.blockerKey).toBe("validation-incomplete");
+		expect(result.reason).toContain("requires a final tier");
+	});
+
+	it("never closes an issue whose validation plan is defective", () => {
+		const result = assessReviewFallback(
+			facts({
+				reviewTexts: ["Review the change when you have a moment"],
+				work: { available: true, state: "complete", openTodos: 0, doneTodos: 5 },
+				validation: {
+					available: true,
+					state: "unknown",
+					missingIsAuthorized: false,
+					planIncomplete: true,
+				},
+			}),
+		);
+		expect(result.recommendation).toBe("wait_required");
+		expect(result.blockerKey).toBe("validation-incomplete");
+	});
+});

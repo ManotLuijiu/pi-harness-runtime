@@ -127,6 +127,16 @@ export interface ReviewValidationFacts {
 	 * from being a passed one.
 	 */
 	unreadable?: number;
+	/**
+	 * Is the plan of the validation itself defective?
+	 *
+	 * A plan that requires a final tier and declares none, and a plan
+	 * that declares a large job without a measured pilot, are defects of
+	 * the plan. They keep the aggregate from being a passed one.
+	 */
+	planIncomplete?: boolean;
+	/** Why the plan is defective, in plain words. */
+	planIncompleteReasons?: string[];
 }
 
 /** How the request for the review was delivered. */
@@ -146,6 +156,14 @@ export interface ReviewFallbackFacts {
 	questionText?: string;
 	/** The texts that ask for the review (the question and the Todos). */
 	reviewTexts: readonly string[];
+	/**
+	 * The instruction of the request, when the runtime knows it.
+	 *
+	 * The instruction is read apart from the texts of the Todos: the
+	 * words of the human outrank the wording of a task list, so the
+	 * provenance of a requirement names the source that stated it.
+	 */
+	requestInstruction?: string;
 	/**
 	 * The obligation that a Todo of the request declares.
 	 *
@@ -290,33 +308,51 @@ export type ReviewResponder = "owner" | "reviewer" | "both" | "unknown";
  *
  * An unclear text is ambiguous, and an ambiguous requirement waits.
  */
-export function classifyReviewObligation(
+/**
+ * The requirement that a text states.
+ *
+ * The four kinds stay apart, because they lead to different conclusions: a
+ * requirement waits, a courtesy may let the work close, a mentioned review
+ * with an unclear requirement waits, and a text that asks for nothing
+ * leaves the requirement to the other sources.
+ */
+type TextualObligationKind = "requirement" | "courtesy" | "unclear" | "none";
+
+/** The requirement that a text states, with its provenance. */
+interface TextualObligation {
+	kind: TextualObligationKind;
+	obligation: ReviewObligation;
+	reason: string;
+	provenance?: string;
+}
+
+/**
+ * Classify the requirement that a text states.
+ *
+ * The provenance names the source: the instruction of the request or the
+ * text of the Todos.
+ */
+function classifyTexts(
 	texts: readonly string[],
-	declared?: DeclaredReviewObligation,
-): ReviewObligationResult {
-	// A declaration is a fact about the requirement of the review: it
-	// wins over a reading of a text, and it carries its provenance.
-	if (declared) {
-		return {
-			obligation: declared.obligation,
-			reason: `the review obligation is declared (${declared.source})`,
-			provenance: declared.source,
-		};
-	}
+	provenance: string,
+): TextualObligation {
 	const joined = texts.filter((t) => typeof t === "string" && t.trim()).join("\n");
 	if (!joined.trim()) {
 		return {
+			kind: "none",
 			obligation: "ambiguous",
 			reason: "nothing says what the review is",
+			provenance,
 		};
 	}
 	for (const pattern of MANDATORY_REVIEW_PATTERNS) {
 		const match = joined.match(pattern);
 		if (match) {
 			return {
+				kind: "requirement",
 				obligation: "mandatory",
 				reason: `the review is a requirement ("${match[0].trim()}")`,
-				provenance: "the text of the request",
+				provenance,
 			};
 		}
 	}
@@ -325,9 +361,10 @@ export function classifyReviewObligation(
 			const match = joined.match(pattern);
 			if (match) {
 				return {
+					kind: "courtesy",
 					obligation: "optional",
 					reason: `the review is a courtesy ("${match[0].trim()}")`,
-					provenance: "the text of the request",
+					provenance,
 				};
 			}
 		}
@@ -337,15 +374,99 @@ export function classifyReviewObligation(
 		// to a courtesy: the work may continue, but the closure of the
 		// issue is never proposed on it.
 		return {
+			kind: "unclear",
 			obligation: "ambiguous",
 			reason: "the review is mentioned but its requirement is not clear",
-			provenance: "the text of the request",
+			provenance,
 		};
 	}
 	return {
+		kind: "none",
 		obligation: "ambiguous",
 		reason: "nothing asks for a review",
+		provenance,
 	};
+}
+
+/**
+ * The strongest requirement of the sources.
+ *
+ * A requirement wins over an unclear requirement, an unclear requirement
+ * wins over a courtesy, and a text that asks for nothing asks for
+ * nothing. The instruction of the request comes first, so a requirement
+ * that the human states keeps the provenance of the instruction.
+ */
+function strongestTextual(
+	sources: readonly TextualObligation[],
+): TextualObligation {
+	const order: readonly TextualObligationKind[] = [
+		"requirement",
+		"unclear",
+		"courtesy",
+		"none",
+	];
+	for (const kind of order) {
+		const found = sources.find((source) => source.kind === kind);
+		if (found) return found;
+	}
+	return {
+		kind: "none",
+		obligation: "ambiguous",
+		reason: "nothing says what the review is",
+	};
+}
+
+/**
+ * Reconcile a requirement that a text states with a declared obligation.
+ *
+ * A requirement that a text states is never relaxed by a declaration: a
+ * task list may not lower the condition that the request states, and
+ * nothing but an authorized change of the request may do that. Without a
+ * requirement in the text, the declaration is the source of the
+ * obligation, because it resolves an unclear requirement explicitly.
+ */
+function reconcileObligation(
+	textual: TextualObligation,
+	declared: DeclaredReviewObligation,
+): ReviewObligationResult {
+	if (textual.kind === "requirement") {
+		return {
+			obligation: "mandatory",
+			reason: `${textual.reason}; the declaration (${declared.source}) cannot relax it`,
+			provenance: textual.provenance,
+		};
+	}
+	return {
+		obligation: declared.obligation,
+		reason: `the review obligation is declared (${declared.source})`,
+		provenance: declared.source,
+	};
+}
+
+/**
+ * Classify the obligation of a missing review.
+ *
+ * The texts are the question and the Todos of the request: a Todo that
+ * says "keep the issue open until the owner and Codex review" states a
+ * requirement, while a Todo that says "review the change when you have a
+ * moment" asks for a courtesy. The instruction of the request is read
+ * apart from them and keeps its own provenance.
+ *
+ * An unclear text is ambiguous, and an ambiguous requirement waits.
+ */
+export function classifyReviewObligation(
+	texts: readonly string[],
+	declared?: DeclaredReviewObligation,
+	instruction?: string,
+): ReviewObligationResult {
+	const sources: TextualObligation[] = [];
+	if (instruction && instruction.trim()) {
+		sources.push(classifyTexts([instruction], "the instruction of the request"));
+	}
+	sources.push(classifyTexts(texts, "the text of the request"));
+	const textual = strongestTextual(sources);
+	if (!declared) return textual;
+	return reconcileObligation(textual, declared);
 }
 
 /**
@@ -502,6 +623,30 @@ function waitAssessment(
 }
 
 /**
+ * The rule of a validation that is not a passed one.
+ *
+ * A plan that is defective is told apart from a plan that has not run: a
+ * required final tier that the plan does not declare, and a large job
+ * without a measured pilot, are defects of the plan and they are named.
+ */
+function validationRule(facts: ReviewFallbackFacts): ReviewWaitRule {
+	const reasons = facts.validation.planIncompleteReasons ?? [];
+	if (facts.validation.planIncomplete) {
+		const detail = reasons.length > 0 ? `: ${reasons.join("; ")}` : "";
+		return {
+			reason: `the validation plan of the work is incomplete${detail}`,
+			blocker: "the validation plan of the work is incomplete",
+			key: "validation-incomplete",
+		};
+	}
+	return {
+		reason: "the validation of the work has not passed",
+		blocker: "the validation of the work is missing",
+		key: "validation-missing",
+	};
+}
+
+/**
  * The rules of a work that is complete.
  *
  * A closure needs a passed validation and a known issue. A missing
@@ -523,15 +668,7 @@ function decideFromCompleteWork(
 				evidence,
 			};
 		}
-		return waitAssessment(
-			{
-				reason: "the validation of the work has not passed",
-				blocker: "the validation of the work is missing",
-				key: "validation-missing",
-			},
-			obligation,
-			evidence,
-		);
+		return waitAssessment(validationRule(facts), obligation, evidence);
 	}
 	if (!facts.issueId) {
 		return waitAssessment(
@@ -650,6 +787,7 @@ export function assessReviewFallback(
 	const obligation = classifyReviewObligation(
 		facts.reviewTexts,
 		facts.reviewObligation,
+		facts.requestInstruction,
 	);
 	const responder = classifyReviewResponder(facts.reviewTexts);
 	const evidence: ReviewClosureEvidence = {

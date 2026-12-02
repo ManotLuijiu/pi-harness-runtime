@@ -122,6 +122,7 @@ import {
 import {
 	gatherReviewFallbackFacts,
 	type TodoValidationState,
+	validationStateOfTodo,
 } from "./harness/review-fallback-context.ts";
 import {
 	compareFallbackOwnership,
@@ -5555,17 +5556,11 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					// the state of this Todo is unknown, not absent.
 					return undefined;
 				}
-				if (!state) return undefined;
-				const status = state.full?.status;
-				return {
-					hasPlan: Boolean(state.hasPlan),
-					finalTierPending: Boolean(state.finalTierPending),
-					finalTierFailed:
-						Boolean(state.finalTierRequired) &&
-						(status === "failed" ||
-							status === "timeout" ||
-							status === "error"),
-				};
+				// The adapter keeps what decides: the status of the tier
+				// that counts and the defect of an incomplete plan. A plan
+				// that requires a final tier and declares none therefore
+				// never reads as a passed validation.
+				return validationStateOfTodo(state);
 			};
 			return gatherReviewFallbackFacts({
 				requestId: requestId ?? "",

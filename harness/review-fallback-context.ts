@@ -47,8 +47,102 @@ export interface TodoValidationState {
 	hasPlan: boolean;
 	/** Is the final tier still pending? */
 	finalTierPending: boolean;
-	/** Did the final tier fail? */
+	/**
+	 * Did the tier that counts fail?
+	 *
+	 * A failure of the tier that counts is a failure of the validation,
+	 * also when the plan does not require a final tier.
+	 */
 	finalTierFailed: boolean;
+	/** Does the plan require a final tier? */
+	finalTierRequired?: boolean;
+	/**
+	 * Is the plan itself defective?
+	 *
+	 * A plan that requires a final tier and declares none is a defect, and
+	 * so is a plan that declares a large job without a measured pilot.
+	 */
+	planIncomplete?: boolean;
+	/** Why the plan is defective, in plain words. */
+	planIncompleteReasons?: string[];
+	/** Does the plan declare a large job without a measured pilot? */
+	missingPilot?: boolean;
+	/**
+	 * The status of the tier that counts.
+	 *
+	 * "passed", "failed", "not-run", "timeout" or "error". A validation
+	 * counts as passed only when this status says so: two false flags
+	 * are not the evidence that a requirement was met.
+	 */
+	tierStatus?: string;
+}
+
+/**
+ * The state of the ledger that the adapter reads.
+ *
+ * It is the shape of the state of the validation plan (the tier states,
+ * the defect of the plan and the missing pilot), so that the adapter can
+ * be tested with the real summarizer of the ledger.
+ */
+export interface LedgerValidationState {
+	/** Does the item declare a validation plan? */
+	hasPlan?: boolean;
+	/** The state of the cheap tier. */
+	fast?: { status?: string };
+	/** The state of the expensive tier. */
+	full?: { status?: string };
+	/** Does the plan declare the full tier as the final acceptance check? */
+	finalTierRequired?: boolean;
+	/** Is the final tier required but not passed yet? */
+	finalTierPending?: boolean;
+	/** Is the plan defective (a required final tier that it does not declare)? */
+	planIncomplete?: boolean;
+	/** Why the plan is defective. */
+	planIncompleteReasons?: string[];
+	/** Does the plan declare a large job without a measured pilot? */
+	missingPilot?: boolean;
+}
+
+/** The statuses of a tier that are a failure. */
+const FAILED_TIER_STATUSES: readonly string[] = ["failed", "timeout", "error"];
+
+/**
+ * The status of the tier that counts.
+ *
+ * A plan that requires a final tier is accepted by that tier. A plan that
+ * requires none is accepted by the tier that ran.
+ */
+function countedTierStatus(state: LedgerValidationState): string {
+	if (state.finalTierRequired) return state.full?.status ?? "not-run";
+	if (state.full?.status && state.full.status !== "not-run") return state.full.status;
+	return state.fast?.status ?? "not-run";
+}
+
+/**
+ * The adapter of the ledger.
+ *
+ * The ledger knows the plan and the runs; the fallback needs the facts
+ * that decide. The projection keeps what decides: the status of the tier
+ * that counts, the defect of an incomplete plan and the missing pilot.
+ *
+ * The defect of the plan is kept, so that a plan that requires a final
+ * tier and declares none can never be read as a passed validation.
+ */
+export function validationStateOfTodo(
+	state: LedgerValidationState | undefined | null,
+): TodoValidationState | undefined {
+	if (!state) return undefined;
+	const tierStatus = countedTierStatus(state);
+	return {
+		hasPlan: Boolean(state.hasPlan),
+		finalTierPending: Boolean(state.finalTierPending),
+		finalTierFailed: FAILED_TIER_STATUSES.includes(tierStatus),
+		finalTierRequired: Boolean(state.finalTierRequired),
+		planIncomplete: Boolean(state.planIncomplete),
+		planIncompleteReasons: state.planIncompleteReasons,
+		missingPilot: Boolean(state.missingPilot),
+		tierStatus,
+	};
 }
 
 /** The inputs of the gathering. */
@@ -94,7 +188,156 @@ export interface ReviewFallbackInputs {
  * unknown validation: the absence of a requirement is not the evidence
  * that a requirement was met.
  */
-export function validationStateOf(
+/** The summary of the states of the Todos of the request. */
+interface ValidationSummary {
+	/** How many Todos declare a plan. */
+	planned: number;
+	/** How many plans have not passed yet. */
+	pending: number;
+	/** How many plans failed. */
+	failed: number;
+	/** How many plans are defective. */
+	incomplete: number;
+	/** How many states could not be read. */
+	unreadable: number;
+	/** Why the plans are defective. */
+	planIncompleteReasons: string[];
+}
+
+/**
+ * Count the states of the Todos of the request.
+ *
+ * A Todo whose state could not be read is not a Todo without a plan: its
+ * validation is unknown. A plan that is defective is not a plan that can
+ * be completed: the required final tier that the plan does not declare,
+ * and the large job without a measured pilot, are counted apart. A plan
+ * counts as passed only when a tier is positively reported as passed: a
+ * tier that has not run, a tier that timed out and a state without a
+ * status are work that remains.
+ */
+function summarizeValidationStates(
+	todos: readonly LifecycleTodo[],
+	validationOf: (todo: LifecycleTodo) => TodoValidationState | undefined,
+): ValidationSummary {
+	const summary: ValidationSummary = {
+		planned: 0,
+		pending: 0,
+		failed: 0,
+		incomplete: 0,
+		unreadable: 0,
+		planIncompleteReasons: [],
+	};
+	for (const todo of todos) {
+		const state = validationOf(todo);
+		if (!state) {
+			summary.unreadable += 1;
+			continue;
+		}
+		if (!state.hasPlan) continue;
+		summary.planned += 1;
+		if (state.planIncomplete || state.missingPilot) {
+			summary.incomplete += 1;
+			summary.planIncompleteReasons.push(...(state.planIncompleteReasons ?? []));
+			continue;
+		}
+		if (state.finalTierFailed) {
+			summary.failed += 1;
+			continue;
+		}
+		if (state.tierStatus !== "passed") summary.pending += 1;
+	}
+	return summary;
+}
+
+/**
+ * The defect of the plans of the request, when there is one.
+ *
+ * The reasons are the plain words of the ledger, so that a reader knows
+ * which part of the plan is missing.
+ */
+function planDefectOf(summary: ValidationSummary): Partial<ReviewValidationFacts> {
+	if (summary.incomplete === 0) return {};
+	const reasons =
+		summary.planIncompleteReasons.length > 0 ? summary.planIncompleteReasons : undefined;
+	return { planIncomplete: true, planIncompleteReasons: reasons };
+}
+
+/**
+ * The aggregate of the states of the Todos of the request.
+ *
+ * A failure wins over a defect of a plan, a defect over an unreadable
+ * state, and an unreadable state over a plan that has not passed yet. A
+ * request that declares no plan at all has an unknown validation: the
+ * absence of a requirement is not the evidence that a requirement was
+ * met.
+ */
+function aggregateValidation(
+	summary: ValidationSummary,
+	authorized: boolean,
+): ReviewValidationFacts {
+	const defect = planDefectOf(summary);
+	const unreadable = summary.unreadable;
+	if (summary.failed > 0) {
+		return {
+			available: true,
+			state: "failed",
+			missingIsAuthorized: false,
+			unreadable,
+			...defect,
+		};
+	}
+	if (summary.incomplete > 0) {
+		return {
+			available: true,
+			state: "unknown",
+			missingIsAuthorized: false,
+			unreadable,
+			...defect,
+		};
+	}
+	if (summary.unreadable > 0) {
+		return {
+			available: true,
+			state: "unknown",
+			missingIsAuthorized: false,
+			unreadable,
+		};
+	}
+	if (summary.pending > 0) {
+		return {
+			available: true,
+			state: "pending",
+			// A pending validation of authorized work is work that may
+			// continue: the fallback can ask for it instead of waiting.
+			missingIsAuthorized: authorized,
+			unreadable,
+		};
+	}
+	if (summary.planned === 0) {
+		return {
+			available: true,
+			state: "unknown",
+			missingIsAuthorized: false,
+			unreadable,
+		};
+	}
+	return {
+		available: true,
+		state: "passed",
+		missingIsAuthorized: false,
+		unreadable,
+	};
+}
+
+/**
+ * The state of the validation of the request.
+ *
+ * A Todo without a plan needs no validation, and a Todo whose tier passed
+ * is done. A request whose Todos declare no plan at all has an unknown
+ * validation, never a passed one, and a Todo whose state cannot be read
+ * keeps the aggregate from being a passed one.
+ */
+function validationStateOf(
 	todos: readonly LifecycleTodo[],
 	validationOf:
 		| ((todo: LifecycleTodo) => TodoValidationState | undefined)
@@ -110,65 +353,9 @@ export function validationStateOf(
 			unreadable: todos.length,
 		};
 	}
-	let planned = 0;
-	let pending = 0;
-	let failed = 0;
-	// A Todo whose state could not be read is not a Todo without a plan:
-	// its validation is unknown, and an unknown state keeps the aggregate
-	// from being a passed one.
-	let unreadable = 0;
-	for (const todo of todos) {
-		const state = validationOf(todo);
-		if (!state) {
-			unreadable += 1;
-			continue;
-		}
-		if (!state.hasPlan) continue;
-		planned += 1;
-		if (state.finalTierFailed) failed += 1;
-		else if (state.finalTierPending) pending += 1;
-	}
-	if (failed > 0) {
-		return {
-			available: true,
-			state: "failed",
-			missingIsAuthorized: false,
-			unreadable,
-		};
-	}
-	if (pending > 0) {
-		return {
-			available: true,
-			state: "pending",
-			// A pending validation of authorized work is work that may
-			// continue: the fallback can ask for it instead of waiting.
-			missingIsAuthorized: authorized,
-			unreadable,
-		};
-	}
-	if (unreadable > 0) {
-		return {
-			available: true,
-			state: "unknown",
-			missingIsAuthorized: false,
-			unreadable,
-		};
-	}
-	if (planned === 0) {
-		return {
-			available: true,
-			state: "unknown",
-			missingIsAuthorized: false,
-			unreadable,
-		};
-	}
-	return {
-		available: true,
-		state: "passed",
-		missingIsAuthorized: false,
-		unreadable,
-	};
+	return aggregateValidation(summarizeValidationStates(todos, validationOf), authorized);
 }
+
 
 /**
  * The obligation that a Todo of the request declares.
@@ -242,6 +429,7 @@ export function gatherReviewFallbackFacts(
 		issueId,
 		questionText: inputs.questionText,
 		reviewTexts,
+		requestInstruction: inputs.requestInstruction,
 		reviewObligation,
 		risk: inputs.risk,
 		work: {

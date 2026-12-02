@@ -116,6 +116,16 @@ export interface ReviewValidationFacts {
      * from being a passed one.
      */
     unreadable?: number;
+    /**
+     * Is the plan of the validation itself defective?
+     *
+     * A plan that requires a final tier and declares none, and a plan
+     * that declares a large job without a measured pilot, are defects of
+     * the plan. They keep the aggregate from being a passed one.
+     */
+    planIncomplete?: boolean;
+    /** Why the plan is defective, in plain words. */
+    planIncompleteReasons?: string[];
 }
 /** How the request for the review was delivered. */
 export type ReviewDeliveryOutcome = "delivered" | "failed" | "unreachable" | "unknown";
@@ -129,6 +139,14 @@ export interface ReviewFallbackFacts {
     questionText?: string;
     /** The texts that ask for the review (the question and the Todos). */
     reviewTexts: readonly string[];
+    /**
+     * The instruction of the request, when the runtime knows it.
+     *
+     * The instruction is read apart from the texts of the Todos: the
+     * words of the human outrank the wording of a task list, so the
+     * provenance of a requirement names the source that stated it.
+     */
+    requestInstruction?: string;
     /**
      * The obligation that a Todo of the request declares.
      *
@@ -197,13 +215,14 @@ export type ReviewResponder = "owner" | "reviewer" | "both" | "unknown";
  * Classify the obligation of a missing review.
  *
  * The texts are the question and the Todos of the request: a Todo that
- * says "keep the issue open until the owner and Codex review" asks for a
- * courtesy, while a Todo that says "do not close until the owner
- * approves" states a requirement.
+ * says "keep the issue open until the owner and Codex review" states a
+ * requirement, while a Todo that says "review the change when you have a
+ * moment" asks for a courtesy. The instruction of the request is read
+ * apart from them and keeps its own provenance.
  *
  * An unclear text is ambiguous, and an ambiguous requirement waits.
  */
-export declare function classifyReviewObligation(texts: readonly string[], declared?: DeclaredReviewObligation): ReviewObligationResult;
+export declare function classifyReviewObligation(texts: readonly string[], declared?: DeclaredReviewObligation, instruction?: string): ReviewObligationResult;
 /**
  * Who has to answer the review.
  *

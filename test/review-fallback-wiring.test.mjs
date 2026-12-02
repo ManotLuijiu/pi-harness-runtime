@@ -1,8 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { gatherReviewFallbackFacts } from "../harness/review-fallback-context.ts";
+import {
+	gatherReviewFallbackFacts,
+	validationStateOfTodo,
+} from "../harness/review-fallback-context.ts";
 import { assessReviewFallback } from "../packages/jev-judge/dist/review-fallback.js";
+import { summarizeValidationState } from "../packages/jev-judge/dist/validation-plan.js";
 
 const index = readFileSync(new URL("../index.ts", import.meta.url), "utf8");
 const record = readFileSync(
@@ -329,4 +333,202 @@ test("the application compares the ownership before it steers the session", () =
 		"the ownership is compared before the steer is sent",
 	);
 	assert.match(apply, /discarded before it was applied/);
+});
+
+/**
+ * The regressions of the round-two review (2026-12-03).
+ *
+ * The two findings were reproduced against the runtime before the repair:
+ * an optional declaration of a Todo lowered an explicit requirement of the
+ * instruction, and a plan that requires a final tier without declaring one
+ * was read as a passed validation.
+ */
+
+/** A validation that a tier reported as passed. */
+function passedState() {
+	return {
+		hasPlan: true,
+		finalTierPending: false,
+		finalTierFailed: false,
+		tierStatus: "passed",
+	};
+}
+
+test("an optional declaration never relaxes an explicit requirement of the instruction", () => {
+	const facts = gatherReviewFallbackFacts({
+		requestId: "req-14",
+		risk,
+		snapshot: snapshotOf([
+			{
+				id: 1,
+				subject: "Implement the change",
+				status: "completed",
+				metadata: {
+					bdIssueId: "pi-harness-runtime-e7a",
+					reviewObligation: "optional",
+				},
+			},
+		]),
+		requestInstruction: "Owner review is required before closing",
+		validationAvailable: true,
+		validationOf: () => passedState(),
+		authorized: true,
+	});
+	// The declaration is still read, and it still carries its provenance.
+	assert.equal(facts.reviewObligation.obligation, "optional");
+	const assessment = assessReviewFallback(facts);
+	assert.equal(assessment.obligation, "mandatory");
+	assert.equal(assessment.recommendation, "wait_required");
+	assert.equal(assessment.blockerKey, "mandatory-review");
+});
+
+test("a mandatory description beside an optional declaration keeps the requirement", () => {
+	const facts = gatherReviewFallbackFacts({
+		requestId: "req-15",
+		risk,
+		snapshot: snapshotOf([
+			{
+				id: 1,
+				subject: "Implement the change",
+				status: "completed",
+				metadata: { reviewObligation: "optional" },
+			},
+			{
+				id: 2,
+				subject: "Review the change",
+				description: "Do not close until the owner reviewed it",
+				status: "completed",
+			},
+		]),
+		validationAvailable: true,
+		validationOf: () => passedState(),
+		authorized: true,
+	});
+	const assessment = assessReviewFallback(facts);
+	assert.equal(assessment.obligation, "mandatory");
+	assert.equal(assessment.recommendation, "wait_required");
+});
+
+test("genuinely optional feedback still permits the closure", () => {
+	const facts = gatherReviewFallbackFacts({
+		requestId: "req-16",
+		risk,
+		snapshot: snapshotOf([
+			{
+				id: 1,
+				subject: "Implement the change",
+				status: "completed",
+				metadata: {
+					bdIssueId: "pi-harness-runtime-e7a",
+					reviewObligation: "optional",
+				},
+			},
+		]),
+		requestInstruction: "Review the change when you have a moment",
+		validationAvailable: true,
+		validationOf: () => passedState(),
+		authorized: true,
+	});
+	const assessment = assessReviewFallback(facts);
+	assert.equal(assessment.obligation, "optional");
+	assert.equal(assessment.recommendation, "close_candidate");
+});
+
+test("a plan that requires a final tier and declares none is never a passed validation", () => {
+	const state = summarizeValidationState({ finalTierRequired: true }, []);
+	assert.equal(state.planIncomplete, true);
+	const facts = gatherReviewFallbackFacts({
+		requestId: "req-17",
+		risk,
+		snapshot: snapshotOf([
+			{
+				id: 1,
+				subject: "Implement the change",
+				status: "completed",
+				metadata: { bdIssueId: "pi-harness-runtime-e7a" },
+			},
+		]),
+		validationAvailable: true,
+		validationOf: () => validationStateOfTodo(state),
+		authorized: true,
+	});
+	assert.equal(facts.validation.state, "unknown");
+	assert.equal(facts.validation.planIncomplete, true);
+	const assessment = assessReviewFallback(facts);
+	assert.equal(assessment.recommendation, "wait_required");
+	assert.equal(assessment.blockerKey, "validation-incomplete");
+});
+
+test("a large job without a measured pilot is never a passed validation", () => {
+	const state = summarizeValidationState(
+		{
+			full: { kind: "full", command: "bun test tests/full", datasetSize: 10_000 },
+			finalTierRequired: true,
+		},
+		[],
+	);
+	assert.equal(state.missingPilot, true);
+	const facts = gatherReviewFallbackFacts({
+		requestId: "req-18",
+		risk,
+		snapshot: snapshotOf([
+			{
+				id: 1,
+				subject: "Implement the change",
+				status: "completed",
+				metadata: { bdIssueId: "pi-harness-runtime-e7a" },
+			},
+		]),
+		validationAvailable: true,
+		validationOf: () => validationStateOfTodo(state),
+		authorized: true,
+	});
+	assert.equal(facts.validation.state, "unknown");
+	assert.equal(facts.validation.planIncomplete, true);
+	const assessment = assessReviewFallback(facts);
+	assert.equal(assessment.recommendation, "wait_required");
+	assert.equal(assessment.blockerKey, "validation-incomplete");
+});
+
+test("an unrun fast-only plan is work that remains and never a passed validation", () => {
+	const state = summarizeValidationState({ fast: { kind: "fast" } }, []);
+	const facts = gatherReviewFallbackFacts({
+		requestId: "req-19",
+		risk,
+		snapshot: snapshotOf([
+			{
+				id: 1,
+				subject: "Implement the change",
+				status: "completed",
+				metadata: { bdIssueId: "pi-harness-runtime-e7a" },
+			},
+		]),
+		validationAvailable: true,
+		validationOf: () => validationStateOfTodo(state),
+		authorized: true,
+	});
+	assert.equal(facts.validation.state, "pending");
+	assert.equal(facts.validation.missingIsAuthorized, true);
+});
+
+test("a failed fast-only plan is a failure", () => {
+	const state = summarizeValidationState({ fast: { kind: "fast" } }, [
+		{ ts: "2026-12-03T00:00:00.000Z", tier: "fast", status: "failed" },
+	]);
+	const facts = gatherReviewFallbackFacts({
+		requestId: "req-20",
+		risk,
+		snapshot: snapshotOf([
+			{
+				id: 1,
+				subject: "Implement the change",
+				status: "completed",
+				metadata: { bdIssueId: "pi-harness-runtime-e7a" },
+			},
+		]),
+		validationAvailable: true,
+		validationOf: () => validationStateOfTodo(state),
+		authorized: true,
+	});
+	assert.equal(facts.validation.state, "failed");
 });
