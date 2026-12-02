@@ -119,6 +119,55 @@ describe("the obligation of a review", () => {
 	});
 });
 
+describe("the relation of a plain requirement to its target", () => {
+	it("does not let a plain requirement of another thing make an optional review mandatory", () => {
+		for (const instruction of [
+			"You must preserve existing settings, and owner review is optional.",
+			"Owner review is optional but you must run the tests.",
+		]) {
+			const result = classifyReviewObligation(
+				["Optional owner review when convenient"],
+				{ obligation: "optional", source: "Todo 1" },
+				instruction,
+			);
+			expect(result.obligation).toBe("optional");
+		}
+	});
+
+	it("keeps a plain requirement that demands the review mandatory", () => {
+		const result = classifyReviewObligation(
+			[],
+			undefined,
+			"You must get owner review before closing.",
+		);
+		expect(result.obligation).toBe("mandatory");
+		expect(result.provenance).toBe("the instruction of the request");
+	});
+
+	it("keeps a plain requirement of a subject that stands before it mandatory", () => {
+		for (const text of [
+			"Owner review is required",
+			"Owner review must happen",
+		]) {
+			expect(classifyReviewObligation([text]).obligation).toBe("mandatory");
+		}
+	});
+
+	it("keeps a coordination of two reviewers one requirement", () => {
+		const result = classifyReviewObligation([
+			"Keep issue open until owner and Codex review",
+		]);
+		expect(result.obligation).toBe("mandatory");
+	});
+
+	it("leaves a contradictory instruction unclear", () => {
+		const result = classifyReviewObligation([
+			"Owner review is optional but you must get owner review",
+		]);
+		expect(result.obligation).toBe("ambiguous");
+	});
+});
+
 describe("the assessment of an unanswered review", () => {
 	it("continues authorized work when the review was optional", () => {
 		const result = assessReviewFallback(facts());

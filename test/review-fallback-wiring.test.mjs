@@ -460,6 +460,63 @@ test("an unrelated requirement does not turn an optional review into a required 
 	assert.equal(assessment.blockerKey, undefined);
 });
 
+test("a plain requirement of another thing does not make an optional review a required one", () => {
+	for (const requestInstruction of [
+		"You must preserve existing settings, and owner review is optional.",
+		"Owner review is optional but you must run the tests.",
+	]) {
+		const facts = gatherReviewFallbackFacts({
+			requestId: "req-22",
+			risk,
+			snapshot: snapshotOf([
+				{
+					id: 1,
+					subject: "Implement the change",
+					status: "completed",
+					metadata: {
+						bdIssueId: "pi-harness-runtime-e7a",
+						reviewObligation: "optional",
+					},
+				},
+			]),
+			requestInstruction,
+			validationAvailable: true,
+			validationOf: () => passedState(),
+			authorized: true,
+		});
+		const assessment = assessReviewFallback(facts);
+		assert.equal(assessment.obligation, "optional");
+		assert.equal(assessment.recommendation, "close_candidate");
+		assert.equal(assessment.blockerKey, undefined);
+	}
+});
+
+test("a plain requirement that demands the review keeps the fallback waiting", () => {
+	const facts = gatherReviewFallbackFacts({
+		requestId: "req-23",
+		risk,
+		snapshot: snapshotOf([
+			{
+				id: 1,
+				subject: "Implement the change",
+				status: "completed",
+				metadata: {
+					bdIssueId: "pi-harness-runtime-e7a",
+					reviewObligation: "optional",
+				},
+			},
+		]),
+		requestInstruction: "You must get owner review before closing.",
+		validationAvailable: true,
+		validationOf: () => passedState(),
+		authorized: true,
+	});
+	const assessment = assessReviewFallback(facts);
+	assert.equal(assessment.obligation, "mandatory");
+	assert.equal(assessment.recommendation, "wait_required");
+	assert.equal(assessment.blockerKey, "mandatory-review");
+});
+
 test("a plan that requires a final tier and declares none is never a passed validation", () => {
 	const state = summarizeValidationState({ finalTierRequired: true }, []);
 	assert.equal(state.planIncomplete, true);

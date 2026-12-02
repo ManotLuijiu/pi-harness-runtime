@@ -225,17 +225,16 @@ export interface ReviewFallbackAssessment {
 }
 
 /**
- * The words that make a review a requirement.
+ * The requirements that bind the completion or the continuation of the work
+ * to the response of a reviewer by their own wording.
  *
- * The requirement has to be explicit: "must", "required", "before
- * closing". A Todo that asks for a review without such a word is a
- * courtesy, even when it says "keep the issue open until the review".
+ * They name the closing, the continuation or the approval, so a response in
+ * the same clause makes them a requirement of the review. A Todo that asks
+ * for a review without such a word is a courtesy, even when it says "keep
+ * the issue open until the review".
  */
-const MANDATORY_REVIEW_PATTERNS: readonly RegExp[] = [
+const BINDING_REVIEW_PATTERNS: readonly RegExp[] = [
 	/\bmust\s+(?:not\s+)?(?:be\s+)?(?:close|closed|merge|merged|deploy|deployed|ship|shipped|finish|finished)\b/i,
-	/\bmust\b/i,
-	/\brequired\b/i,
-	/\bmandatory\b/i,
 	/\bdo\s+not\s+close\b/i,
 	/\bno\s+close\b/i,
 	/\bcannot\s+close\b/i,
@@ -256,6 +255,32 @@ const MANDATORY_REVIEW_PATTERNS: readonly RegExp[] = [
 	/\bprecondition\b/i,
 	/\bcondition\s+(?:for|of)\s+(?:the\s+)?(?:completion|closing|closure|merge|shipping)\b/i,
 	/\bdepend(?:s|ence)?\s+on\s+(?:the\s+)?(?:owner\s+|codex\s+|reviewer\s+)?review\b/i,
+];
+
+/**
+ * The plain requirement words.
+ *
+ * They only concern the review when they demand the response of a reviewer
+ * itself: "you must get owner review before closing" demands the review,
+ * while "you must run the tests, owner review is optional" demands the
+ * tests. The relation to the target of the requirement decides.
+ */
+const PLAIN_REQUIREMENT_PATTERNS: readonly RegExp[] = [
+	/\bmust\b/i,
+	/\brequired\b/i,
+	/\bmandatory\b/i,
+];
+
+/**
+ * The phrases that state that the response of a reviewer is optional.
+ *
+ * The phrase is a unit: "owner review is optional", "optional owner review",
+ * "no owner review needed". A requirement that demands another thing does
+ * not make such a response mandatory.
+ */
+const OPTIONAL_RESPONSE_PHRASES: readonly RegExp[] = [
+	/\b(?:review|feedback|opinion|sign[-\s]?off|approval|response|answer)\b[^.;!?\n]{0,16}?\b(?:is|are|remains|stays|will\s+be)?\s*(?:optional|not\s+required|not\s+needed|not\s+mandatory)\b/i,
+	/\b(?:optional|not\s+required|not\s+needed|not\s+mandatory)\b[^.;!?\n]{0,16}?\b(?:review|feedback|opinion|sign[-\s]?off|approval|response|answer)\b/i,
 ];
 
 /**
@@ -318,6 +343,103 @@ function clauseAround(text: string, start: number, end: number): string {
 		}
 	}
 	return text.slice(from, to);
+}
+
+/**
+ * The boundaries that separate two obligations inside a clause.
+ *
+ * A comma and a contrastive conjunction ("but", "however") separate two
+ * obligations: "owner review is optional but you must run the tests" states
+ * one obligation about the review and another one about the tests. A plain
+ * coordination is not a boundary, because "owner and Codex review" names
+ * one obligation of two reviewers.
+ */
+const OBLIGATION_SEPARATOR =
+	/[,;]|\b(?:but|however|though|although|whereas|nevertheless|nonetheless)\b/i;
+
+/** The group of a match: the text around it without another obligation. */
+interface ObligationGroup {
+	/** The text before the match, without the obligation before it. */
+	before: string;
+	/** The text after the match, without the obligation after it. */
+	after: string;
+}
+
+/**
+ * The ranges of the separators of a text.
+ */
+function separatorRanges(text: string): Array<[number, number]> {
+	const ranges: Array<[number, number]> = [];
+	const pattern = new RegExp(OBLIGATION_SEPARATOR.source, "gi");
+	let match: RegExpExecArray | null;
+	while ((match = pattern.exec(text)) !== null) {
+		ranges.push([match.index, match.index + match[0].length]);
+	}
+	return ranges;
+}
+
+/**
+ * The group of a match.
+ *
+ * The group is the obligation that the match belongs to: the text around
+ * the match without another obligation of the same clause.
+ */
+function groupAround(text: string, start: number, end: number): ObligationGroup {
+	let from = 0;
+	for (let i = start - 1; i >= 0; i -= 1) {
+		if (/[.;!?\n]/.test(text.charAt(i))) {
+			from = i + 1;
+			break;
+		}
+	}
+	let to = text.length;
+	for (let i = end; i < text.length; i += 1) {
+		if (/[.;!?\n]/.test(text.charAt(i))) {
+			to = i;
+			break;
+		}
+	}
+	const before = text.slice(from, start);
+	const after = text.slice(end, to);
+	const beforeRanges = separatorRanges(before);
+	const afterRanges = separatorRanges(after);
+	return {
+		before:
+			beforeRanges.length > 0
+				? before.slice(beforeRanges[beforeRanges.length - 1][1])
+				: before,
+		after: afterRanges.length > 0 ? after.slice(0, afterRanges[0][0]) : after,
+	};
+}
+
+/**
+ * Does the text state that a response of a reviewer is optional?
+ */
+function marksOptionalResponse(text: string): boolean {
+	return OPTIONAL_RESPONSE_PHRASES.some((pattern) => pattern.test(text));
+}
+
+/**
+ * The relation of a plain requirement to the response of a reviewer.
+ *
+ * A plain requirement word only concerns the review when it demands the
+ * response itself. The target of a requirement is the text that follows it
+ * up to the next obligation, or its subject when the subject stands before
+ * it ("owner review is required"). A response that is marked optional is
+ * never the target. A requirement that demands a response that the same
+ * clause marks optional is contradictory, and a contradiction stays
+ * unclear.
+ */
+function relationOfRequirement(
+	group: ObligationGroup,
+	clause: string,
+): "demands" | "ignores" | "contradictory" {
+	if (marksOptionalResponse(`${group.before} ${group.after}`)) return "ignores";
+	if (namesAResponse(group.after)) {
+		return marksOptionalResponse(clause) ? "contradictory" : "demands";
+	}
+	if (namesAResponse(group.before)) return "demands";
+	return "ignores";
 }
 
 /**
@@ -416,15 +538,44 @@ function classifyTexts(
 			provenance,
 		};
 	}
-	// The requirement of a review binds the response of a reviewer
-	// inside its own clause. A constraint of the implementation ("you must
-	// preserve the existing settings") binds no response, so it stays an
-	// obligation of the work and never makes the review mandatory.
-	for (const pattern of MANDATORY_REVIEW_PATTERNS) {
+	// A requirement that names the completion or the continuation binds the
+	// response of a reviewer inside its own clause. A constraint of the
+	// implementation ("you must preserve the existing settings") binds no
+	// response, so it stays an obligation of the work and never makes the
+	// review mandatory.
+	for (const pattern of BINDING_REVIEW_PATTERNS) {
 		for (const match of matchesOf(pattern, joined)) {
 			const index = match.index ?? 0;
 			const clause = clauseAround(joined, index, index + match[0].length);
 			if (!namesAResponse(clause)) continue;
+			return {
+				kind: "requirement",
+				obligation: "mandatory",
+				reason: `the review is a requirement ("${match[0].trim()}")`,
+				provenance,
+			};
+		}
+	}
+	// A plain requirement word only concerns the review when it demands the
+	// response itself: "you must get owner review before closing" demands the
+	// review, "owner review is optional but you must run the tests" demands
+	// the tests and leaves the review alone.
+	for (const pattern of PLAIN_REQUIREMENT_PATTERNS) {
+		for (const match of matchesOf(pattern, joined)) {
+			const index = match.index ?? 0;
+			const clause = clauseAround(joined, index, index + match[0].length);
+			const group = groupAround(joined, index, index + match[0].length);
+			const relation = relationOfRequirement(group, clause);
+			if (relation === "contradictory") {
+				return {
+					kind: "unclear",
+					obligation: "ambiguous",
+					reason:
+						"the review is stated as optional and as a requirement at the same time",
+					provenance,
+				};
+			}
+			if (relation === "ignores") continue;
 			return {
 				kind: "requirement",
 				obligation: "mandatory",
