@@ -70,6 +70,70 @@ const REVIEW_MENTION_PATTERNS = [
     /\blook\s+over\b/i,
 ];
 /**
+ * The words that name a response to a review.
+ *
+ * A requirement only concerns a review when it binds the response of a
+ * reviewer to the continuation or the completion of the work. An ordinary
+ * constraint ("you must preserve the existing settings") binds no
+ * response, so it is an obligation of the work and not of the review.
+ */
+const REVIEW_RESPONSE_PATTERNS = [
+    /\breview(?:s|ed|ing)?\b/i,
+    /\bfeedback\b/i,
+    /\bopinion\b/i,
+    /\blook\s+over\b/i,
+    /\bsign[-\s]?off\b/i,
+    /\bapprov(?:e|es|ed|al|als)\b/i,
+    /\bauthoriz(?:e|es|ed|ation)\b/i,
+    /\bresponse\b/i,
+    /\brepl(?:y|ies)\b/i,
+    /\banswer\b/i,
+    /\bconsent\b/i,
+];
+/**
+ * The clause of a text that holds a match.
+ *
+ * A clause is a sentence or a part of one. The requirement of a review
+ * binds the response of a reviewer inside its own clause, and a
+ * constraint of the implementation lives in another one. The clause of a
+ * match that spans a line break holds the whole match.
+ */
+function clauseAround(text, start, end) {
+    const boundary = /[.;!?\n]/;
+    let from = 0;
+    for (let i = start - 1; i >= 0; i -= 1) {
+        if (boundary.test(text.charAt(i))) {
+            from = i + 1;
+            break;
+        }
+    }
+    let to = text.length;
+    for (let i = end; i < text.length; i += 1) {
+        if (boundary.test(text.charAt(i))) {
+            to = i;
+            break;
+        }
+    }
+    return text.slice(from, to);
+}
+/**
+ * Does the clause name a response to a review?
+ */
+function namesAResponse(clause) {
+    return REVIEW_RESPONSE_PATTERNS.some((pattern) => pattern.test(clause));
+}
+/**
+ * Every match of a pattern in a text.
+ *
+ * The first match is not enough: the evidence may sit in a clause that
+ * binds no response, and a later match may be the requirement of the
+ * review.
+ */
+function matchesOf(pattern, text) {
+    const global = new RegExp(pattern.source, pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`);
+    return [...text.matchAll(global)];
+}
+/**
  * The words that make a review a courtesy.
  *
  * They are only read when no requirement was found: a requirement always
@@ -103,9 +167,16 @@ function classifyTexts(texts, provenance) {
             provenance,
         };
     }
+    // The requirement of a review binds the response of a reviewer
+    // inside its own clause. A constraint of the implementation ("you must
+    // preserve the existing settings") binds no response, so it stays an
+    // obligation of the work and never makes the review mandatory.
     for (const pattern of MANDATORY_REVIEW_PATTERNS) {
-        const match = joined.match(pattern);
-        if (match) {
+        for (const match of matchesOf(pattern, joined)) {
+            const index = match.index ?? 0;
+            const clause = clauseAround(joined, index, index + match[0].length);
+            if (!namesAResponse(clause))
+                continue;
             return {
                 kind: "requirement",
                 obligation: "mandatory",

@@ -434,6 +434,32 @@ test("genuinely optional feedback still permits the closure", () => {
 	assert.equal(assessment.recommendation, "close_candidate");
 });
 
+test("an unrelated requirement does not turn an optional review into a required one", () => {
+	const facts = gatherReviewFallbackFacts({
+		requestId: "req-21",
+		risk,
+		snapshot: snapshotOf([
+			{
+				id: 1,
+				subject: "Implement the change",
+				status: "completed",
+				metadata: {
+					bdIssueId: "pi-harness-runtime-e7a",
+					reviewObligation: "optional",
+				},
+			},
+		]),
+		requestInstruction: "Fix the sidebar. You must preserve existing settings.",
+		validationAvailable: true,
+		validationOf: () => passedState(),
+		authorized: true,
+	});
+	const assessment = assessReviewFallback(facts);
+	assert.equal(assessment.obligation, "optional");
+	assert.equal(assessment.recommendation, "close_candidate");
+	assert.equal(assessment.blockerKey, undefined);
+});
+
 test("a plan that requires a final tier and declares none is never a passed validation", () => {
 	const state = summarizeValidationState({ finalTierRequired: true }, []);
 	assert.equal(state.planIncomplete, true);

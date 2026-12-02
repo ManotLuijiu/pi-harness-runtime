@@ -84,6 +84,33 @@ describe("the obligation of a review", () => {
 		expect(result.obligation).toBe("mandatory");
 	});
 
+	it("does not let an unrelated constraint make an optional review mandatory", () => {
+		const result = classifyReviewObligation(
+			["Optional owner review when convenient"],
+			{ obligation: "optional", source: "Todo 1" },
+			"Fix the sidebar. You must preserve existing settings.",
+		);
+		expect(result.obligation).toBe("optional");
+	});
+
+	it("keeps a required unit test out of the obligation of the review", () => {
+		const result = classifyReviewObligation([
+			"Owner review when you have a moment",
+			"The required unit tests must pass",
+		]);
+		expect(result.obligation).toBe("optional");
+	});
+
+	it("still reads a requirement that binds a reviewer response as mandatory", () => {
+		const result = classifyReviewObligation(
+			[],
+			undefined,
+			"Fix the sidebar. The owner must review the change before closing.",
+		);
+		expect(result.obligation).toBe("mandatory");
+		expect(result.provenance).toBe("the instruction of the request");
+	});
+
 	it("requires both parties only when the text names both", () => {
 		expect(classifyReviewResponder(["the owner and Codex review"])).toBe("both");
 		expect(classifyReviewResponder(["the owner reviews"])).toBe("owner");
