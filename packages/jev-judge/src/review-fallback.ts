@@ -58,6 +58,29 @@ export interface ReviewObligationResult {
 	obligation: ReviewObligation;
 	/** Why the obligation is what it is. */
 	reason: string;
+	/**
+	 * Where the obligation comes from.
+	 *
+	 * The provenance names the source of the classification: a Todo that
+	 * declares its obligation, or the text of the request. A reader can
+	 * tell a declared requirement from a wording that was read.
+	 */
+	provenance?: string;
+}
+
+/**
+ * A review obligation that a Todo declares.
+ *
+ * The declaration is typed: the Todo says that its review is optional,
+ * mandatory or ambiguous, and the fallback trusts the declaration instead
+ * of reading a text. A Todo that declares nothing never gets an obligation
+ * invented for it.
+ */
+export interface DeclaredReviewObligation {
+	/** The declared obligation. */
+	obligation: ReviewObligation;
+	/** Where the declaration is (the Todo that declares it). */
+	source: string;
 }
 
 
@@ -97,6 +120,13 @@ export interface ReviewValidationFacts {
 	state: "passed" | "pending" | "failed" | "unknown";
 	/** Is the missing validation itself authorized work? */
 	missingIsAuthorized: boolean;
+	/**
+	 * How many Todos of the request could not be read.
+	 *
+	 * An unreadable state is not an empty state: it keeps the aggregate
+	 * from being a passed one.
+	 */
+	unreadable?: number;
 }
 
 /** How the request for the review was delivered. */
@@ -116,6 +146,13 @@ export interface ReviewFallbackFacts {
 	questionText?: string;
 	/** The texts that ask for the review (the question and the Todos). */
 	reviewTexts: readonly string[];
+	/**
+	 * The obligation that a Todo of the request declares.
+	 *
+	 * A declaration is trusted: it names the requirement of the review
+	 * with its provenance, and it wins over a reading of a text.
+	 */
+	reviewObligation?: DeclaredReviewObligation;
 	/** The risk facts of the action. */
 	risk: ReviewRiskFacts;
 	/** The state of the work of the request. */
@@ -195,6 +232,12 @@ const MANDATORY_REVIEW_PATTERNS: readonly RegExp[] = [
 	/\bkeep\b[^.]{0,40}\bopen\s+until\b/i,
 	/\bhold\b[^.]{0,40}\b(?:open|back)\s+until\b/i,
 	/\buntil\b[^.]{0,40}\breview(?:s|ed|ing)?\b/i,
+	// A prerequisite names a condition of the completion: the work waits
+	// for the review, whatever the wording around it.
+	/\bpre-?requisite\b/i,
+	/\bprecondition\b/i,
+	/\bcondition\s+(?:for|of)\s+(?:the\s+)?(?:completion|closing|closure|merge|shipping)\b/i,
+	/\bdepend(?:s|ence)?\s+on\s+(?:the\s+)?(?:owner\s+|codex\s+|reviewer\s+)?review\b/i,
 ];
 
 /**
@@ -220,7 +263,11 @@ const COURTESY_REVIEW_PATTERNS: readonly RegExp[] = [
 	/\bcourtesy\b/i,
 	/\boptional\b/i,
 	/\bif\s+you\s+have\s+time\b/i,
+	/\bwhen\s+you\s+have\s+a\s+moment\b/i,
+	/\bat\s+your\s+convenience\b/i,
 	/\bwhen\s+convenient\b/i,
+	/\bif\s+you\s+can\b/i,
+	/\bno\s+rush\b/i,
 	/\bnice\s+to\s+have\b/i,
 	/\bfor\s+(?:information|fyi)\b/i,
 ];
@@ -245,7 +292,17 @@ export type ReviewResponder = "owner" | "reviewer" | "both" | "unknown";
  */
 export function classifyReviewObligation(
 	texts: readonly string[],
+	declared?: DeclaredReviewObligation,
 ): ReviewObligationResult {
+	// A declaration is a fact about the requirement of the review: it
+	// wins over a reading of a text, and it carries its provenance.
+	if (declared) {
+		return {
+			obligation: declared.obligation,
+			reason: `the review obligation is declared (${declared.source})`,
+			provenance: declared.source,
+		};
+	}
 	const joined = texts.filter((t) => typeof t === "string" && t.trim()).join("\n");
 	if (!joined.trim()) {
 		return {
@@ -259,6 +316,7 @@ export function classifyReviewObligation(
 			return {
 				obligation: "mandatory",
 				reason: `the review is a requirement ("${match[0].trim()}")`,
+				provenance: "the text of the request",
 			};
 		}
 	}
@@ -269,12 +327,19 @@ export function classifyReviewObligation(
 				return {
 					obligation: "optional",
 					reason: `the review is a courtesy ("${match[0].trim()}")`,
+					provenance: "the text of the request",
 				};
 			}
 		}
+		// A review that is mentioned without a word that makes it a
+		// courtesy and without a word that makes it a requirement has an
+		// unclear requirement. An unclear requirement is never downgraded
+		// to a courtesy: the work may continue, but the closure of the
+		// issue is never proposed on it.
 		return {
-			obligation: "optional",
-			reason: "the review is a courtesy",
+			obligation: "ambiguous",
+			reason: "the review is mentioned but its requirement is not clear",
+			provenance: "the text of the request",
 		};
 	}
 	return {
@@ -582,7 +647,10 @@ function decideFromWork(
 export function assessReviewFallback(
 	facts: ReviewFallbackFacts,
 ): ReviewFallbackAssessment {
-	const obligation = classifyReviewObligation(facts.reviewTexts);
+	const obligation = classifyReviewObligation(
+		facts.reviewTexts,
+		facts.reviewObligation,
+	);
 	const responder = classifyReviewResponder(facts.reviewTexts);
 	const evidence: ReviewClosureEvidence = {
 		issueId: facts.issueId,

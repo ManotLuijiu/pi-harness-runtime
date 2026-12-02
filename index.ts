@@ -124,6 +124,10 @@ import {
 	type TodoValidationState,
 } from "./harness/review-fallback-context.ts";
 import {
+	compareFallbackOwnership,
+	type ReviewFallbackOwnership,
+} from "./harness/review-fallback-ownership.ts";
+import {
 	clearObsoleteWait,
 	isObsoleteQuestion,
 	jevWaitEligibility,
@@ -5429,6 +5433,10 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 		 * The question of a request, as the fallback sees it.
 		 */
 		interface FallbackQuestion {
+			/** The identity of the question: its own request id. */
+			requestId?: string;
+			/** The state of the question ("pending", "evaluating", ...). */
+			state?: string;
 			questionText?: string;
 			contextText?: string;
 			kind?: string;
@@ -5490,6 +5498,36 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 		}
 
 		/**
+		 * The ownership of the decision of the fallback.
+		 *
+		 * The decision belongs to a request, to a question and to a
+		 * session. The facts of the request are read asynchronously, so
+		 * the ownership is captured before that read and compared after
+		 * it: a decision that was made for a question that no longer
+		 * waits is a stale decision.
+		 */
+		function fallbackOwnership(
+			requestId: string | undefined,
+			question: FallbackQuestion | undefined,
+		): ReviewFallbackOwnership {
+			return {
+				sessionId: _piSessionId || activeSessionId,
+				requestId,
+				questionRequestId: question?.requestId,
+				questionOpen: Boolean(
+					question && isQuestionOpen({ state: question.state ?? "" }),
+				),
+				paused: Boolean(
+					(
+						sharedState.todoContinuationController as
+							| { isExplicitlyPaused?: () => boolean }
+							| undefined
+					)?.isExplicitlyPaused?.(),
+				),
+			};
+		}
+
+		/**
 		 * The facts of a review that nobody answered.
 		 *
 		 * Every fact that cannot be read stays unknown: an unknown fact
@@ -5505,9 +5543,18 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			const validationOf = (
 				todo: LifecycleTodo,
 			): TodoValidationState | undefined => {
-				const state = ledger?.stateFor(
-					todo as import("./packages/jev-judge/dist/todo-provider.js").TodoItem,
-				);
+				let state: ReturnType<
+					NonNullable<typeof ledger>["stateFor"]
+				> | undefined;
+				try {
+					state = ledger?.stateFor(
+						todo as import("./packages/jev-judge/dist/todo-provider.js").TodoItem,
+					);
+				} catch {
+					// A ledger that throws is a ledger that cannot be read:
+					// the state of this Todo is unknown, not absent.
+					return undefined;
+				}
 				if (!state) return undefined;
 				const status = state.full?.status;
 				return {
@@ -5523,6 +5570,9 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			return gatherReviewFallbackFacts({
 				requestId: requestId ?? "",
 				questionText: question?.questionText,
+				// The instruction of the human is the scope of the
+				// request: a requirement that lives in it belongs to it.
+				requestInstruction: messageProvenance.lastHumanText(),
 				risk: reviewFallbackRisk(question),
 				snapshot,
 				validationAvailable: Boolean(ledger),
@@ -5574,7 +5624,25 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			requestId: string | undefined,
 			questionText: string | undefined,
 			openTodos: number,
+			ownership: ReviewFallbackOwnership,
 		): Promise<void> {
+			// The ownership is checked once more, right before the
+			// application: the decision belongs to the question that is
+			// still waiting for an answer, and to nothing else.
+			const verdict = compareFallbackOwnership(
+				ownership,
+				fallbackOwnership(
+					requestId,
+					sharedState.pqController?.getCurrentQuestion?.(),
+				),
+			);
+			if (!verdict.current) {
+				logToFile(
+					"[auto-continue]",
+					`The fallback of the review was discarded before it was applied: ${verdict.reason}`,
+				);
+				return;
+			}
 			logQuestionTransition(requestId, "decided", assessment.recommendation);
 			const decision = recordJevDecision(evaluation, "decided", {
 				requestId,
@@ -5676,9 +5744,32 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				// validated can propose the closure of its issue. A
 				// required review, a serious action or missing evidence
 				// still waits, and the missing decision is named.
+				// The ownership of the decision is captured before the
+				// facts are read.
+				const ownership = fallbackOwnership(requestId, pendingQuestion);
 				const fallback = assessReviewFallback(
 					await reviewFallbackFacts(requestId, pendingQuestion),
 				);
+				// The ownership is compared again after the read of the
+				// facts: the human may have answered the question, the
+				// question may have been replaced, the work may have been
+				// paused or the session may have changed while the facts
+				// were read. A stale decision steers nothing, proposes no
+				// closure and clears no wait.
+				const verdict = compareFallbackOwnership(
+					ownership,
+					fallbackOwnership(
+						requestId,
+						sharedState.pqController?.getCurrentQuestion?.(),
+					),
+				);
+				if (!verdict.current) {
+					logToFile(
+						"[auto-continue]",
+						`The fallback of the review was discarded: ${verdict.reason}`,
+					);
+					return;
+				}
 				logToFile(
 					"[auto-continue]",
 					`The fallback of the review (${Math.round(waitMinutes)}m waited): ${fallback.recommendation}`,
@@ -5693,6 +5784,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 						requestId,
 						questionText,
 						openTodos,
+						ownership,
 					);
 					return;
 				}

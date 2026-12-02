@@ -346,3 +346,54 @@ describe("the status of a recommendation", () => {
 		).toBe("Jev: CLOSE | failed");
 	});
 });
+
+describe("the obligation of a review that names a prerequisite", () => {
+	it("reads a prerequisite of the completion as a requirement", () => {
+		const result = classifyReviewObligation([
+			"Owner review is a prerequisite to completion",
+		]);
+		expect(result.obligation).toBe("mandatory");
+		expect(result.provenance).toBe("the text of the request");
+	});
+
+	it("reads a mentioned review with an unknown requirement as ambiguous", () => {
+		const result = classifyReviewObligation(["Owner review is needed"]);
+		expect(result.obligation).toBe("ambiguous");
+		expect(result.reason).toContain("not clear");
+	});
+
+	it("trusts a declared obligation and names its provenance", () => {
+		const result = classifyReviewObligation(["Review the change"], {
+			obligation: "mandatory",
+			source: 'the Todo 7 declares the review obligation "mandatory"',
+		});
+		expect(result.obligation).toBe("mandatory");
+		expect(result.provenance).toContain("Todo 7");
+	});
+
+	it("waits for a declared requirement even when the work is complete", () => {
+		const result = assessReviewFallback(
+			facts({
+				reviewTexts: ["Review the change"],
+				reviewObligation: {
+					obligation: "mandatory",
+					source: "the Todo 7 declares it",
+				},
+				work: { available: true, state: "complete", openTodos: 0, doneTodos: 5 },
+			}),
+		);
+		expect(result.recommendation).toBe("wait_required");
+		expect(result.blockerKey).toBe("mandatory-review");
+	});
+
+	it("never closes an issue whose review was only mentioned", () => {
+		const result = assessReviewFallback(
+			facts({
+				reviewTexts: ["Owner review is needed"],
+				work: { available: true, state: "complete", openTodos: 0, doneTodos: 5 },
+			}),
+		);
+		expect(result.recommendation).toBe("wait_required");
+		expect(result.blockerKey).toBe("ambiguous-review");
+	});
+});

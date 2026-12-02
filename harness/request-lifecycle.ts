@@ -29,6 +29,8 @@ export type RequestWorkState = "unfinished" | "complete" | "unknown" | "pending"
 export interface LifecycleTodo {
 	id?: number | string;
 	subject?: string;
+	/** The description of the Todo: it carries the scope of the work. */
+	description?: string;
 	status?: string;
 	metadata?: Record<string, unknown> | null;
 }

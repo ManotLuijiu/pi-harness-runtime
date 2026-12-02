@@ -50,6 +50,12 @@ const MANDATORY_REVIEW_PATTERNS = [
     /\bkeep\b[^.]{0,40}\bopen\s+until\b/i,
     /\bhold\b[^.]{0,40}\b(?:open|back)\s+until\b/i,
     /\buntil\b[^.]{0,40}\breview(?:s|ed|ing)?\b/i,
+    // A prerequisite names a condition of the completion: the work waits
+    // for the review, whatever the wording around it.
+    /\bpre-?requisite\b/i,
+    /\bprecondition\b/i,
+    /\bcondition\s+(?:for|of)\s+(?:the\s+)?(?:completion|closing|closure|merge|shipping)\b/i,
+    /\bdepend(?:s|ence)?\s+on\s+(?:the\s+)?(?:owner\s+|codex\s+|reviewer\s+)?review\b/i,
 ];
 /**
  * The words that name a review at all.
@@ -73,7 +79,11 @@ const COURTESY_REVIEW_PATTERNS = [
     /\bcourtesy\b/i,
     /\boptional\b/i,
     /\bif\s+you\s+have\s+time\b/i,
+    /\bwhen\s+you\s+have\s+a\s+moment\b/i,
+    /\bat\s+your\s+convenience\b/i,
     /\bwhen\s+convenient\b/i,
+    /\bif\s+you\s+can\b/i,
+    /\bno\s+rush\b/i,
     /\bnice\s+to\s+have\b/i,
     /\bfor\s+(?:information|fyi)\b/i,
 ];
@@ -87,7 +97,16 @@ const COURTESY_REVIEW_PATTERNS = [
  *
  * An unclear text is ambiguous, and an ambiguous requirement waits.
  */
-export function classifyReviewObligation(texts) {
+export function classifyReviewObligation(texts, declared) {
+    // A declaration is a fact about the requirement of the review: it
+    // wins over a reading of a text, and it carries its provenance.
+    if (declared) {
+        return {
+            obligation: declared.obligation,
+            reason: `the review obligation is declared (${declared.source})`,
+            provenance: declared.source,
+        };
+    }
     const joined = texts.filter((t) => typeof t === "string" && t.trim()).join("\n");
     if (!joined.trim()) {
         return {
@@ -101,6 +120,7 @@ export function classifyReviewObligation(texts) {
             return {
                 obligation: "mandatory",
                 reason: `the review is a requirement ("${match[0].trim()}")`,
+                provenance: "the text of the request",
             };
         }
     }
@@ -111,12 +131,19 @@ export function classifyReviewObligation(texts) {
                 return {
                     obligation: "optional",
                     reason: `the review is a courtesy ("${match[0].trim()}")`,
+                    provenance: "the text of the request",
                 };
             }
         }
+        // A review that is mentioned without a word that makes it a
+        // courtesy and without a word that makes it a requirement has an
+        // unclear requirement. An unclear requirement is never downgraded
+        // to a courtesy: the work may continue, but the closure of the
+        // issue is never proposed on it.
         return {
-            obligation: "optional",
-            reason: "the review is a courtesy",
+            obligation: "ambiguous",
+            reason: "the review is mentioned but its requirement is not clear",
+            provenance: "the text of the request",
         };
     }
     return {
@@ -343,7 +370,7 @@ function decideFromWork(facts, obligation, evidence) {
  * work, a passed validation and a known issue.
  */
 export function assessReviewFallback(facts) {
-    const obligation = classifyReviewObligation(facts.reviewTexts);
+    const obligation = classifyReviewObligation(facts.reviewTexts, facts.reviewObligation);
     const responder = classifyReviewResponder(facts.reviewTexts);
     const evidence = {
         issueId: facts.issueId,

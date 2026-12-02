@@ -60,6 +60,14 @@ export interface MessageProvenance {
 	originOf(text: string): MessageOrigin;
 	/** Is this text the text of a message of the harness? */
 	isHarnessText(text: string): boolean;
+	/**
+	 * The newest message that the human wrote.
+	 *
+	 * It is the instruction of the human that is running: a message of the
+	 * human ends a wait, so while a question waits, the newest message of
+	 * the human is the instruction that started the work.
+	 */
+	lastHumanText(): string | undefined;
 }
 
 /**
@@ -112,6 +120,13 @@ export function createMessageProvenance(limit = 100): MessageProvenance {
 			if (humanTexts.includes(text)) return false;
 			if (harnessTexts.includes(text)) return true;
 			return isKnownHarnessText(text);
+		},
+		lastHumanText(): string | undefined {
+			for (let index = humanTexts.length - 1; index >= 0; index -= 1) {
+				const text = humanTexts[index];
+				if (text && text.trim()) return text;
+			}
+			return undefined;
 		},
 	};
 }

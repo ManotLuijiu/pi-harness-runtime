@@ -177,3 +177,156 @@ test("the record keeps the recommendation beside the decision of the judge", () 
 	assert.match(record, /recommendation\?: ReviewFallbackRecommendation;/);
 	assert.match(record, /if \(input\.recommendation\) record\.recommendation = input\.recommendation;/);
 });
+
+test("the review texts include the description of the todos and the instruction of the request", () => {
+	const facts = gatherReviewFallbackFacts({
+		requestId: "req-8",
+		risk,
+		snapshot: snapshotOf([
+			{
+				id: 1,
+				subject: "Implement the change",
+				description: "Owner review is a prerequisite to completion",
+				status: "completed",
+			},
+		]),
+		requestInstruction: "Keep the issue open until the owner reviews it",
+		validationAvailable: true,
+		validationOf: () => ({ hasPlan: false, finalTierPending: false, finalTierFailed: false }),
+		authorized: true,
+	});
+	assert.deepEqual(facts.reviewTexts, [
+		"Keep the issue open until the owner reviews it",
+		"Implement the change",
+		"Owner review is a prerequisite to completion",
+	]);
+	const assessment = assessReviewFallback(facts);
+	assert.equal(assessment.obligation, "mandatory");
+});
+
+test("a todo that declares its obligation is trusted", () => {
+	const facts = gatherReviewFallbackFacts({
+		requestId: "req-9",
+		risk,
+		snapshot: snapshotOf([
+			{
+				id: 7,
+				subject: "Review the change",
+				status: "in_progress",
+				metadata: { reviewObligation: "mandatory" },
+			},
+		]),
+		validationAvailable: true,
+		validationOf: () => ({ hasPlan: false, finalTierPending: false, finalTierFailed: false }),
+		authorized: true,
+	});
+	assert.equal(facts.reviewObligation.obligation, "mandatory");
+	assert.match(facts.reviewObligation.source, /Todo 7/);
+	const assessment = assessReviewFallback(facts);
+	assert.equal(assessment.obligation, "mandatory");
+	assert.equal(assessment.recommendation, "wait_required");
+	assert.equal(assessment.blockerKey, "mandatory-review");
+});
+
+test("an unreadable validation state keeps the aggregate from being passed", () => {
+	const facts = gatherReviewFallbackFacts({
+		requestId: "req-10",
+		risk,
+		snapshot: snapshotOf([
+			{ id: 1, subject: "Implement the change", status: "completed" },
+			{ id: 2, subject: "Review the change when you have a moment", status: "completed" },
+		]),
+		validationAvailable: true,
+		validationOf: (todo) =>
+			todo.id === 1
+				? { hasPlan: true, finalTierPending: false, finalTierFailed: false }
+				: undefined,
+		authorized: true,
+	});
+	assert.equal(facts.validation.state, "unknown");
+	assert.equal(facts.validation.unreadable, 1);
+	const assessment = assessReviewFallback(facts);
+	assert.equal(assessment.recommendation, "wait_required");
+	assert.equal(assessment.blockerKey, "validation-missing");
+});
+
+test("every unreadable state keeps the aggregate from being passed", () => {
+	const facts = gatherReviewFallbackFacts({
+		requestId: "req-11",
+		risk,
+		snapshot: snapshotOf([
+			{ id: 1, subject: "Implement the change", status: "completed" },
+			{ id: 2, subject: "Review the change when you have a moment", status: "completed" },
+		]),
+		validationAvailable: true,
+		validationOf: () => undefined,
+		authorized: true,
+	});
+	assert.equal(facts.validation.state, "unknown");
+	assert.equal(facts.validation.unreadable, 2);
+});
+
+test("a positively known no-plan state is not an unreadable state", () => {
+	const facts = gatherReviewFallbackFacts({
+		requestId: "req-12",
+		risk,
+		snapshot: snapshotOf([
+			{ id: 1, subject: "Implement the change", status: "completed" },
+		]),
+		validationAvailable: true,
+		validationOf: () => ({ hasPlan: false, finalTierPending: false, finalTierFailed: false }),
+		authorized: true,
+	});
+	assert.equal(facts.validation.state, "unknown");
+	assert.equal(facts.validation.unreadable, 0);
+});
+
+test("a pending authorized validation is resumable", () => {
+	const facts = gatherReviewFallbackFacts({
+		requestId: "req-13",
+		risk,
+		snapshot: snapshotOf([
+			{ id: 1, subject: "Implement the change", status: "completed" },
+		]),
+		validationAvailable: true,
+		validationOf: () => ({ hasPlan: true, finalTierPending: true, finalTierFailed: false }),
+		authorized: true,
+	});
+	assert.equal(facts.validation.state, "pending");
+	assert.equal(facts.validation.missingIsAuthorized, true);
+	const assessment = assessReviewFallback(facts);
+	assert.equal(assessment.recommendation, "continue");
+});
+
+test("the runtime compares the ownership after the facts were read", () => {
+	const branch = index.slice(
+		index.indexOf('if (outcome === "wait") {'),
+		index.indexOf("// Close the question with the Jev decision."),
+	);
+	// The ownership is captured before the facts are read.
+	assert.ok(
+		branch.indexOf("fallbackOwnership(requestId, pendingQuestion)") <
+			branch.indexOf("await reviewFallbackFacts("),
+		"the ownership is captured before the facts are read",
+	);
+	// The ownership is compared after the facts were read.
+	assert.ok(
+		branch.indexOf("await reviewFallbackFacts(") <
+			branch.indexOf("compareFallbackOwnership("),
+		"the ownership is compared after the facts were read",
+	);
+	assert.match(branch, /The fallback of the review was discarded/);
+});
+
+test("the application compares the ownership before it steers the session", () => {
+	const apply = index.slice(
+		index.indexOf("async function applyReviewFallback("),
+		index.indexOf("const applyWaitDecision = async ("),
+	);
+	assert.match(apply, /compareFallbackOwnership\(/);
+	assert.ok(
+		apply.indexOf("compareFallbackOwnership(") < apply.indexOf("sendHarnessMessage("),
+		"the ownership is compared before the steer is sent",
+	);
+	assert.match(apply, /discarded before it was applied/);
+});

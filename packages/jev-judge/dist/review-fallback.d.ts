@@ -52,6 +52,28 @@ export interface ReviewObligationResult {
     obligation: ReviewObligation;
     /** Why the obligation is what it is. */
     reason: string;
+    /**
+     * Where the obligation comes from.
+     *
+     * The provenance names the source of the classification: a Todo that
+     * declares its obligation, or the text of the request. A reader can
+     * tell a declared requirement from a wording that was read.
+     */
+    provenance?: string;
+}
+/**
+ * A review obligation that a Todo declares.
+ *
+ * The declaration is typed: the Todo says that its review is optional,
+ * mandatory or ambiguous, and the fallback trusts the declaration instead
+ * of reading a text. A Todo that declares nothing never gets an obligation
+ * invented for it.
+ */
+export interface DeclaredReviewObligation {
+    /** The declared obligation. */
+    obligation: ReviewObligation;
+    /** Where the declaration is (the Todo that declares it). */
+    source: string;
 }
 /** The risk facts of the action the question is about. */
 export interface ReviewRiskFacts {
@@ -87,6 +109,13 @@ export interface ReviewValidationFacts {
     state: "passed" | "pending" | "failed" | "unknown";
     /** Is the missing validation itself authorized work? */
     missingIsAuthorized: boolean;
+    /**
+     * How many Todos of the request could not be read.
+     *
+     * An unreadable state is not an empty state: it keeps the aggregate
+     * from being a passed one.
+     */
+    unreadable?: number;
 }
 /** How the request for the review was delivered. */
 export type ReviewDeliveryOutcome = "delivered" | "failed" | "unreachable" | "unknown";
@@ -100,6 +129,13 @@ export interface ReviewFallbackFacts {
     questionText?: string;
     /** The texts that ask for the review (the question and the Todos). */
     reviewTexts: readonly string[];
+    /**
+     * The obligation that a Todo of the request declares.
+     *
+     * A declaration is trusted: it names the requirement of the review
+     * with its provenance, and it wins over a reading of a text.
+     */
+    reviewObligation?: DeclaredReviewObligation;
     /** The risk facts of the action. */
     risk: ReviewRiskFacts;
     /** The state of the work of the request. */
@@ -167,7 +203,7 @@ export type ReviewResponder = "owner" | "reviewer" | "both" | "unknown";
  *
  * An unclear text is ambiguous, and an ambiguous requirement waits.
  */
-export declare function classifyReviewObligation(texts: readonly string[]): ReviewObligationResult;
+export declare function classifyReviewObligation(texts: readonly string[], declared?: DeclaredReviewObligation): ReviewObligationResult;
 /**
  * Who has to answer the review.
  *
