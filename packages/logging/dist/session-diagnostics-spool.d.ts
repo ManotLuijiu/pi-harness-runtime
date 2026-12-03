@@ -49,6 +49,25 @@ export declare function appendToSpool(dir: string, events: SessionDiagnosticEven
     dropped: number;
 };
 /**
+ * The ids of the slice that waits for its acknowledgement.
+ *
+ * The boundary is the identity of the in-flight slice: the events that
+ * arrive while it waits stay BEHIND it, so a new event never changes
+ * the identity of the retry.
+ */
+export declare function readInflightSlice(dir: string | undefined): string[];
+/**
+ * Remember the slice that waits for its acknowledgement.
+ *
+ * The write is best effort: a boundary that cannot be written still
+ * holds for the process that selected the slice.
+ */
+export declare function writeInflightSlice(dir: string | undefined, ids: string[]): void;
+/**
+ * Forget the slice that waits for its acknowledgement.
+ */
+export declare function clearInflightSlice(dir: string | undefined): void;
+/**
  * The events of the spool, oldest first.
  */
 export declare function readSpool(dir: string): SessionDiagnosticEvent[];

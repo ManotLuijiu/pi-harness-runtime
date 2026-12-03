@@ -26,7 +26,7 @@ import { readFileSync, } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { isLocalOnlyFieldKey } from "./sensitive-keys.js";
-import { acknowledgeSpool, appendToSpool, readSpool, spoolCounters, } from "./session-diagnostics-spool.js";
+import { acknowledgeSpool, appendToSpool, clearInflightSlice, readInflightSlice, readSpool, spoolCounters, writeInflightSlice, } from "./session-diagnostics-spool.js";
 /** The source of the trace records. */
 export const SESSION_DIAGNOSTICS_SOURCE = "harness.session-diagnostics";
 /**
@@ -101,6 +101,7 @@ export class SessionDiagnosticsTransport {
         verified: false,
         healthy: false,
         consecutiveFailures: 0,
+        retryAttempts: 0,
         spoolDepth: 0,
         spoolDropped: 0,
         spoolOldestAgeMs: 0,
@@ -118,10 +119,27 @@ export class SessionDiagnosticsTransport {
     draining = false;
     /** The promise of the running delivery. */
     drainPromise;
+    /** The handle of the armed automatic retry. */
+    retryTimer;
+    /** True when the transport was disposed. */
+    disposed = false;
+    /**
+     * The ids of the in-flight slice, for a transport without a spool.
+     *
+     * A transport with a spool keeps the boundary on the disk, so it
+     * survives a restart of the process.
+     */
+    memoryBoundary = [];
+    /** The delay of the first automatic retry. */
+    retryBaseMs;
+    /** The largest delay between two automatic retries. */
+    retryMaxMs;
     constructor(options) {
         this.options = options;
         this.spoolDir = options.spoolDir;
         this.maxSpoolEvents = options.maxSpoolEvents ?? 2000;
+        this.retryBaseMs = options.retryBaseMs ?? 5_000;
+        this.retryMaxMs = options.retryMaxMs ?? 300_000;
     }
     /** The state of the delivery. */
     getState() {
@@ -139,6 +157,12 @@ export class SessionDiagnosticsTransport {
      * chain.
      */
     async send(events) {
+        if (this.disposed) {
+            // A disposed transport keeps its queue on the disk: the next
+            // process continues it.
+            this.queue(events);
+            return false;
+        }
         this.queue(events);
         if (this.draining) {
             // A delivery is running: it reads the queue again, so it picks
@@ -175,6 +199,11 @@ export class SessionDiagnosticsTransport {
      * events behind it stay queued and the next attempt continues.
      */
     startDrain() {
+        if (this.disposed)
+            return Promise.resolve(false);
+        // The attempt that starts now replaces an armed retry: two
+        // attempts at once would send the same slice twice.
+        this.cancelRetry();
         this.draining = true;
         const promise = (async () => {
             let delivered = false;
@@ -184,13 +213,21 @@ export class SessionDiagnosticsTransport {
             finally {
                 this.draining = false;
             }
-            // An event that arrived while the delivery was closing must not
-            // wait for the next event of the session. A FAILED delivery is
-            // not retried in a loop: the queue waits for the next attempt,
-            // so a server that stays down does not spin.
-            if (delivered && this.pendingCount() > 0) {
-                void this.startDrain().catch(() => false);
+            if (delivered) {
+                // An event that arrived while the delivery was closing must
+                // not wait for the next event of the session.
+                if (this.pendingCount() > 0) {
+                    void this.startDrain().catch(() => false);
+                }
             }
+            else {
+                // The receiver did not answer. The queue waits for the next
+                // attempt, and the attempt does NOT need a new event of the
+                // agent: a quiet session still delivers its queue when the
+                // receiver comes back.
+                this.armRetry();
+            }
+            this.notifyStateChange();
             return delivered;
         })();
         this.drainPromise = promise;
@@ -205,19 +242,85 @@ export class SessionDiagnosticsTransport {
             const pending = this.pendingEvents();
             if (pending.length === 0)
                 break;
-            const batch = this.chunk(pending);
-            const ok = await this.post(batch);
-            if (!ok) {
+            const batch = this.selectSlice(pending);
+            const result = await this.post(batch);
+            if (!result.delivered) {
                 delivered = false;
                 break;
             }
             // Only the events that the server acknowledged leave the queue:
             // the removal is by identity, so an event leaves the queue once
-            // and only a confirmed event leaves it at all.
-            this.removeDelivered(batch);
+            // and only a confirmed event leaves it at all. A partial
+            // acceptance keeps the rest of the slice as the boundary.
+            const confirmed = result.accepted >= batch.length
+                ? batch
+                : batch.slice(0, Math.max(0, result.accepted));
+            this.removeDelivered(confirmed);
+            this.shrinkBoundary(confirmed);
             this.refreshSpoolCounters();
         }
         return delivered;
+    }
+    /**
+     * Choose the slice of the queue that goes out now.
+     *
+     * The slice is the persisted in-flight boundary as long as that
+     * boundary waits for its acknowledgement. The events that arrive in
+     * the meantime wait BEHIND the boundary: they would change the
+     * identity of the batch, and the receiver could not recognize the
+     * retry of a slice whose acknowledgement was lost.
+     */
+    selectSlice(pending) {
+        const boundary = this.readBoundary();
+        if (boundary.length > 0) {
+            const byId = new Map(pending.map((event) => [event.eventId, event]));
+            const slice = [];
+            for (const id of boundary) {
+                const event = byId.get(id);
+                if (event)
+                    slice.push(event);
+            }
+            if (slice.length > 0)
+                return slice;
+            // Every event of the boundary is gone: the bound of the queue
+            // dropped it. A fresh slice may be selected.
+            this.clearBoundary();
+        }
+        const slice = this.chunk(pending);
+        this.writeBoundary(slice.map((event) => event.eventId));
+        return slice;
+    }
+    /** The ids of the slice that waits for its acknowledgement. */
+    readBoundary() {
+        if (this.spoolDir)
+            return readInflightSlice(this.spoolDir);
+        return [...this.memoryBoundary];
+    }
+    /** Remember the slice that waits for its acknowledgement. */
+    writeBoundary(ids) {
+        if (this.spoolDir) {
+            writeInflightSlice(this.spoolDir, ids);
+            return;
+        }
+        this.memoryBoundary = [...ids];
+    }
+    /** Remove the acknowledged events from the boundary. */
+    shrinkBoundary(acknowledged) {
+        const done = new Set(acknowledged.map((event) => event.eventId));
+        const remaining = this.readBoundary().filter((id) => !done.has(id));
+        if (remaining.length === 0) {
+            this.clearBoundary();
+            return;
+        }
+        this.writeBoundary(remaining);
+    }
+    /** Forget the boundary. */
+    clearBoundary() {
+        if (this.spoolDir) {
+            clearInflightSlice(this.spoolDir);
+            return;
+        }
+        this.memoryBoundary = [];
     }
     /** The events that wait for the delivery, oldest first. */
     pendingEvents() {
@@ -285,6 +388,83 @@ export class SessionDiagnosticsTransport {
             return 512;
         }
     }
+    /**
+     * Arm the next automatic attempt.
+     *
+     * The retry does not need a new event of the agent and never resumes
+     * the work of the agent: it only sends the queue. The delay grows
+     * with the number of the failures and is bounded, so a receiver that
+     * stays down does not spin. Only one timer is armed at a time.
+     */
+    armRetry() {
+        if (this.disposed)
+            return;
+        if (this.retryTimer !== undefined)
+            return;
+        if (this.pendingCount() === 0)
+            return;
+        const delay = this.retryDelay();
+        this.state.nextRetryAt = new Date(this.now() + delay).toISOString();
+        this.retryTimer = this.setTimeout(() => {
+            this.retryTimer = undefined;
+            this.state.nextRetryAt = undefined;
+            this.state.retryAttempts++;
+            void this.startDrain().catch(() => false);
+        }, delay);
+    }
+    /** The delay of the next attempt: it grows and stays bounded. */
+    retryDelay() {
+        const failures = Math.max(1, this.state.consecutiveFailures);
+        return Math.min(this.retryBaseMs * 2 ** (failures - 1), this.retryMaxMs);
+    }
+    /** Cancel the armed retry. */
+    cancelRetry() {
+        if (this.retryTimer === undefined)
+            return;
+        this.clearTimeout(this.retryTimer);
+        this.retryTimer = undefined;
+        this.state.nextRetryAt = undefined;
+    }
+    /**
+     * Stop the transport.
+     *
+     * The disposal cancels the armed retry: a session that ends does not
+     * leave a timer behind. The queue itself stays on the disk, so the
+     * next process continues it.
+     */
+    dispose() {
+        this.disposed = true;
+        this.cancelRetry();
+    }
+    /** Tell the observer that the state of the delivery changed. */
+    notifyStateChange() {
+        try {
+            this.options.onStateChange?.();
+        }
+        catch {
+            // The observer is not the delivery: its failure is its own.
+        }
+    }
+    /** The timer of the automatic retry. */
+    setTimeout(callback, delayMs) {
+        const impl = this.options.setTimeoutFn ??
+            ((cb, ms) => setTimeout(cb, ms));
+        return impl(callback, delayMs);
+    }
+    /** The cancel of the automatic retry. */
+    clearTimeout(handle) {
+        const impl = this.options.clearTimeoutFn ??
+            ((value) => {
+                if (typeof value === "number")
+                    return;
+                clearTimeout(value);
+            });
+        impl(handle);
+    }
+    /** The clock of the transport. */
+    now() {
+        return this.options.nowMs?.() ?? Date.now();
+    }
     /** Read the counters of the spool. */
     refreshSpoolCounters() {
         if (!this.spoolDir)
@@ -305,7 +485,7 @@ export class SessionDiagnosticsTransport {
         const fetchImpl = this.options.fetchImpl ?? globalThis.fetch;
         if (typeof fetchImpl !== "function") {
             this.noteFailure("no fetch implementation");
-            return false;
+            return { delivered: false, accepted: 0 };
         }
         const batch = this.buildBatch(events);
         try {
@@ -320,7 +500,7 @@ export class SessionDiagnosticsTransport {
             });
             if (response.status !== 202) {
                 this.noteFailure(`HTTP ${response.status}`);
-                return false;
+                return { delivered: false, accepted: 0 };
             }
             // The status alone is not a proof: the durable acknowledgement
             // of the server names the batch that it queued. An endpoint that
@@ -328,22 +508,28 @@ export class SessionDiagnosticsTransport {
             const acknowledgement = await this.readAcknowledgement(response);
             if (!acknowledgement) {
                 this.noteFailure("the server did not acknowledge the batch");
-                return false;
+                return { delivered: false, accepted: 0 };
             }
             if (acknowledgement.batchId !== batch.batchId) {
                 this.noteFailure("the server acknowledged another batch");
-                return false;
+                return { delivered: false, accepted: 0 };
             }
             if (acknowledgement.queued !== true) {
                 this.noteFailure("the server did not queue the batch");
-                return false;
+                return { delivered: false, accepted: 0 };
             }
             this.noteSuccess();
-            return true;
+            return {
+                delivered: true,
+                accepted: typeof acknowledgement.accepted === "number" &&
+                    acknowledgement.accepted >= 0
+                    ? acknowledgement.accepted
+                    : events.length,
+            };
         }
         catch (error) {
             this.noteFailure(error instanceof Error ? error.message : String(error));
-            return false;
+            return { delivered: false, accepted: 0 };
         }
     }
     /**
@@ -361,6 +547,7 @@ export class SessionDiagnosticsTransport {
             return {
                 batchId: typeof record.batchId === "string" ? record.batchId : undefined,
                 queued: record.queued === true,
+                accepted: typeof record.accepted === "number" ? record.accepted : undefined,
             };
         }
         catch {

@@ -39,6 +39,16 @@ import type { SessionDiagnosticEvent } from "./session-diagnostics.js";
 const SPOOL_FILE = "spool.ndjson";
 
 /**
+ * The name of the file of the in-flight slice.
+ *
+ * The file holds the ids of the slice that was selected for the next
+ * request and that waits for its acknowledgement. It survives a restart
+ * of the process, so the retry of a slice whose acknowledgement was lost
+ * carries the SAME identity and the receiver can recognize it.
+ */
+const SPOOL_INFLIGHT_FILE = "inflight.json";
+
+/**
  * The name of the file of the counters of the spool.
  *
  * The counters live next to the spool and survive a restart of the
@@ -128,6 +138,64 @@ export function appendToSpool(
 		// A spool that cannot be written is a spool that keeps nothing.
 		// The delivery failure itself is reported by the transport.
 		return { depth: 0, dropped: events.length };
+	}
+}
+
+/**
+ * The ids of the slice that waits for its acknowledgement.
+ *
+ * The boundary is the identity of the in-flight slice: the events that
+ * arrive while it waits stay BEHIND it, so a new event never changes
+ * the identity of the retry.
+ */
+export function readInflightSlice(dir: string | undefined): string[] {
+	if (!dir || !existsSync(dir)) return [];
+	try {
+		const parsed = JSON.parse(
+			readFileSync(join(dir, SPOOL_INFLIGHT_FILE), "utf8"),
+		) as { ids?: unknown };
+		const ids = parsed.ids;
+		if (!Array.isArray(ids)) return [];
+		return ids.filter((id): id is string => typeof id === "string");
+	} catch {
+		return [];
+	}
+}
+
+/**
+ * Remember the slice that waits for its acknowledgement.
+ *
+ * The write is best effort: a boundary that cannot be written still
+ * holds for the process that selected the slice.
+ */
+export function writeInflightSlice(
+	dir: string | undefined,
+	ids: string[],
+): void {
+	if (!dir) return;
+	try {
+		if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+		writeFileSync(
+			join(dir, SPOOL_INFLIGHT_FILE),
+			`${JSON.stringify({ ids })}\n`,
+			"utf8",
+		);
+	} catch {
+		// The boundary cannot be written: the identity of the retry holds
+		// in the memory of this process only.
+	}
+}
+
+/**
+ * Forget the slice that waits for its acknowledgement.
+ */
+export function clearInflightSlice(dir: string | undefined): void {
+	if (!dir || !existsSync(dir)) return;
+	try {
+		rmSync(join(dir, SPOOL_INFLIGHT_FILE), { force: true });
+	} catch {
+		// A boundary that cannot be removed is resolved against the queue
+		// on the next read: the events that it names are gone by then.
 	}
 }
 

@@ -64,6 +64,13 @@ export interface SessionDiagnosticsRowFacts {
 	spoolDepth?: number;
 	/** The time of the last acknowledgement of the server. */
 	lastAcknowledgedAt?: string;
+	/**
+	 * The time of the next automatic retry, when one is armed.
+	 *
+	 * The queue does not wait for an event of the agent: the retry is
+	 * armed on its own, and the row says so.
+	 */
+	deliveryNextRetryAt?: string;
 	/** Why the remote delivery is not available, when it is not. */
 	remoteUnavailableReason?: string;
 }
@@ -135,6 +142,11 @@ export function sessionDiagnosticsRow(
 			if (facts.spoolDepth && facts.spoolDepth > 0) {
 				details.push(
 					`${facts.spoolDepth} event(s) wait in the queue for the acknowledgement of the server.`,
+				);
+			}
+			if (facts.deliveryNextRetryAt) {
+				details.push(
+					`The next attempt is at ${facts.deliveryNextRetryAt}: the queue does not wait for an event of the session.`,
 				);
 			}
 			if (facts.lastAcknowledgedAt) {

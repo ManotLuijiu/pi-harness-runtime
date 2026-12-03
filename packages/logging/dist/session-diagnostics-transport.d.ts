@@ -73,6 +73,13 @@ export declare function projectDiagnosticFields(event: SessionDiagnosticEvent): 
  * message is a sentence that could carry content.
  */
 export declare function diagnosticRecord(event: SessionDiagnosticEvent): LogRecord;
+/**
+ * The handle of a timer of the transport.
+ *
+ * The handle is the value that the runtime of Node returns for a timer,
+ * or a number for a fake clock of a test.
+ */
+export type SessionDiagnosticsTimerHandle = ReturnType<typeof setTimeout> | number;
 export interface SessionDiagnosticsTransportOptions {
     /** The full URL of the ingest endpoint. */
     url: string;
@@ -109,6 +116,34 @@ export interface SessionDiagnosticsTransportOptions {
      * reads, so a batch of the record limit still fits.
      */
     maxBatchBytes?: number;
+    /**
+     * The delay of the first automatic retry in milliseconds.
+     *
+     * The retry does not need a new event of the agent: a receiver that
+     * comes back during a quiet session still receives the queue.
+     */
+    retryBaseMs?: number;
+    /**
+     * The largest delay between two automatic retries.
+     *
+     * The delay grows with the number of the failures, but it stays
+     * bounded, so a receiver that stays down does not spin.
+     */
+    retryMaxMs?: number;
+    /** The timer of the automatic retry. A test may use a fake clock. */
+    setTimeoutFn?: (callback: () => void, delayMs: number) => SessionDiagnosticsTimerHandle;
+    /** The cancel of the automatic retry. */
+    clearTimeoutFn?: (handle: SessionDiagnosticsTimerHandle) => void;
+    /** The clock of the transport. A test may use a fake clock. */
+    nowMs?: () => number;
+    /**
+     * The listener of a change of the delivery state.
+     *
+     * The listener is called after every attempt, also after an
+     * automatic retry, so the startup row learns about a recovery
+     * without polling.
+     */
+    onStateChange?: () => void;
 }
 /** The state of the delivery. */
 export interface SessionDiagnosticsDeliveryState {
@@ -140,6 +175,15 @@ export interface SessionDiagnosticsDeliveryState {
     lastAttemptAt?: string;
     /** The number of the attempts that failed in a row. */
     consecutiveFailures: number;
+    /**
+     * The time of the next automatic retry, when one is armed.
+     *
+     * The fact is the truth of the queue: an armed retry means that the
+     * queue will be sent again even if the session stays quiet.
+     */
+    nextRetryAt?: string;
+    /** The number of the automatic retries that ran. */
+    retryAttempts: number;
     /**
      * The number of events that are waiting in the retry spool.
      */
@@ -176,6 +220,21 @@ export declare class SessionDiagnosticsTransport {
     private draining;
     /** The promise of the running delivery. */
     private drainPromise;
+    /** The handle of the armed automatic retry. */
+    private retryTimer;
+    /** True when the transport was disposed. */
+    private disposed;
+    /**
+     * The ids of the in-flight slice, for a transport without a spool.
+     *
+     * A transport with a spool keeps the boundary on the disk, so it
+     * survives a restart of the process.
+     */
+    private memoryBoundary;
+    /** The delay of the first automatic retry. */
+    private readonly retryBaseMs;
+    /** The largest delay between two automatic retries. */
+    private readonly retryMaxMs;
     constructor(options: SessionDiagnosticsTransportOptions);
     /** The state of the delivery. */
     getState(): SessionDiagnosticsDeliveryState;
@@ -211,6 +270,24 @@ export declare class SessionDiagnosticsTransport {
      * Deliver the queue, batch after batch.
      */
     private drainQueue;
+    /**
+     * Choose the slice of the queue that goes out now.
+     *
+     * The slice is the persisted in-flight boundary as long as that
+     * boundary waits for its acknowledgement. The events that arrive in
+     * the meantime wait BEHIND the boundary: they would change the
+     * identity of the batch, and the receiver could not recognize the
+     * retry of a slice whose acknowledgement was lost.
+     */
+    private selectSlice;
+    /** The ids of the slice that waits for its acknowledgement. */
+    private readBoundary;
+    /** Remember the slice that waits for its acknowledgement. */
+    private writeBoundary;
+    /** Remove the acknowledged events from the boundary. */
+    private shrinkBoundary;
+    /** Forget the boundary. */
+    private clearBoundary;
     /** The events that wait for the delivery, oldest first. */
     private pendingEvents;
     /** The number of the events that wait for the delivery. */
@@ -237,6 +314,35 @@ export declare class SessionDiagnosticsTransport {
      * to be exact to stay inside the limit.
      */
     private encodedSize;
+    /**
+     * Arm the next automatic attempt.
+     *
+     * The retry does not need a new event of the agent and never resumes
+     * the work of the agent: it only sends the queue. The delay grows
+     * with the number of the failures and is bounded, so a receiver that
+     * stays down does not spin. Only one timer is armed at a time.
+     */
+    private armRetry;
+    /** The delay of the next attempt: it grows and stays bounded. */
+    private retryDelay;
+    /** Cancel the armed retry. */
+    private cancelRetry;
+    /**
+     * Stop the transport.
+     *
+     * The disposal cancels the armed retry: a session that ends does not
+     * leave a timer behind. The queue itself stays on the disk, so the
+     * next process continues it.
+     */
+    dispose(): void;
+    /** Tell the observer that the state of the delivery changed. */
+    private notifyStateChange;
+    /** The timer of the automatic retry. */
+    private setTimeout;
+    /** The cancel of the automatic retry. */
+    private clearTimeout;
+    /** The clock of the transport. */
+    private now;
     /** Read the counters of the spool. */
     private refreshSpoolCounters;
     /**

@@ -407,6 +407,7 @@ import { centralInfo, initCentralLogging, redactText } from "./packages/logging/
 // detected question to the outcome of the dispatch. The runtime owns the
 // recorder and the policy; the harness only writes the facts.
 import {
+	disposeSessionDiagnostics,
 	exportSessionDiagnostics,
 	inspectSessionDiagnostics,
 	recordSessionDiagnostic,
@@ -4808,6 +4809,10 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			// The chain of the trace ends with the session.
 			recordSessionLifecycle(SESSION_DIAGNOSTIC_EVENTS.sessionEnd);
 			activeSessionId = "";
+			// The automatic retry of the diagnostics does not outlive the
+			// session: the queue stays on the disk and the next process
+			// continues it.
+			disposeSessionDiagnostics();
 
 			// Reset state
 			_inferenceInProgress = false;

@@ -85,6 +85,51 @@ function diagnosticEvent(id, seq = Number(String(id).replace(/\D/g, "")) || 1) {
 	};
 }
 
+/**
+ * A fake clock of the transport.
+ *
+ * The timers of the automatic retry are recorded, not waited for: the
+ * test decides when an attempt happens.
+ */
+function fakeClock() {
+	const timers = new Map();
+	let next = 1;
+	return {
+		timers,
+		setTimeoutFn: (callback, delayMs) => {
+			const handle = next++;
+			timers.set(handle, { callback, delayMs });
+			return handle;
+		},
+		clearTimeoutFn: (handle) => {
+			timers.delete(handle);
+		},
+		nowMs: () => 1_700_000_000_000,
+		/** Fire every armed timer. */
+		fire() {
+			const entries = [...timers.entries()];
+			for (const [handle, timer] of entries) {
+				timers.delete(handle);
+				timer.callback();
+			}
+			return entries.length;
+		},
+		/** The delays of the armed timers. */
+		delays() {
+			return [...timers.values()].map((timer) => timer.delayMs);
+		},
+	};
+}
+
+/** Wait for a condition, with a bounded number of tries. */
+async function waitFor(condition, tries = 200) {
+	for (let index = 0; index < tries; index++) {
+		if (condition()) return true;
+		await new Promise((resolve) => setTimeout(resolve, 5));
+	}
+	return condition();
+}
+
 /** The facts of a healthy local machine. */
 function localFacts(overrides = {}) {
 	return {
@@ -1033,6 +1078,281 @@ test("a local machine sees no guidance about a server", () => {
 		false,
 		"a local-only machine sees nothing about a server",
 	);
+});
+
+// --- the round-two repair: the retry and the identity of a slice --------------
+
+test("a failed delivery retries by itself when the receiver comes back", async () => {
+	const dir = tempDir("session-retry");
+	try {
+		const clock = fakeClock();
+		let refuse = true;
+		const sent = [];
+		const transport = new SessionDiagnosticsTransport({
+			url: "https://example.invalid/api/logs",
+			token: "test-token",
+			installationId: "install-1",
+			spoolDir: dir,
+			retryBaseMs: 1000,
+			retryMaxMs: 8000,
+			setTimeoutFn: clock.setTimeoutFn,
+			clearTimeoutFn: clock.clearTimeoutFn,
+			nowMs: clock.nowMs,
+			fetchImpl: async (_url, init) => {
+				if (refuse) return new Response(null, { status: 503 });
+				const batch = JSON.parse(String(init?.body));
+				for (const record of batch.records) sent.push(record.fields.eventId);
+				return acknowledgement(batch);
+			},
+		});
+		await transport.send([diagnosticEvent("evt-1")]);
+		assert.equal(sent.length, 0, "the receiver is down");
+		assert.equal(clock.timers.size, 1, "the retry is armed");
+		assert.ok(
+			transport.getState().nextRetryAt,
+			"the row can name the next attempt",
+		);
+
+		// The receiver is back. NO new event of the agent arrives: the
+		// retry has to deliver the queue by itself.
+		refuse = false;
+		clock.fire();
+		const delivered = await waitFor(() => sent.length > 0);
+		assert.equal(delivered, true, "the queue goes out on its own");
+		assert.deepEqual(sent, ["evt-1"]);
+		const drained = await waitFor(() => readSpool(dir).length === 0);
+		assert.equal(drained, true, "the queue drains");
+		assert.equal(transport.getState().verified, true);
+		assert.equal(transport.getState().retryAttempts, 1);
+		transport.dispose();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("the delay of the retry grows and stays bounded", async () => {
+	const dir = tempDir("session-retry");
+	try {
+		const clock = fakeClock();
+		const transport = new SessionDiagnosticsTransport({
+			url: "https://example.invalid/api/logs",
+			token: "test-token",
+			installationId: "install-1",
+			spoolDir: dir,
+			retryBaseMs: 1000,
+			retryMaxMs: 4000,
+			setTimeoutFn: clock.setTimeoutFn,
+			clearTimeoutFn: clock.clearTimeoutFn,
+			nowMs: clock.nowMs,
+			fetchImpl: async () => new Response(null, { status: 503 }),
+		});
+		await transport.send([diagnosticEvent("evt-1")]);
+		assert.deepEqual(clock.delays(), [1000], "the first retry waits one delay");
+		// The receiver stays down: the delay grows, but it stays bounded.
+		for (const expected of [2000, 4000, 4000]) {
+			clock.fire();
+			await waitFor(() => clock.delays().length > 0);
+			assert.deepEqual(
+				clock.delays(),
+				[expected],
+				"the delay grows and is bounded",
+			);
+		}
+		transport.dispose();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("only one retry is armed at a time", async () => {
+	const dir = tempDir("session-retry");
+	try {
+		const clock = fakeClock();
+		const transport = new SessionDiagnosticsTransport({
+			url: "https://example.invalid/api/logs",
+			token: "test-token",
+			installationId: "install-1",
+			spoolDir: dir,
+			setTimeoutFn: clock.setTimeoutFn,
+			clearTimeoutFn: clock.clearTimeoutFn,
+			nowMs: clock.nowMs,
+			fetchImpl: async () => new Response(null, { status: 503 }),
+		});
+		await transport.send([diagnosticEvent("evt-1")]);
+		await transport.send([diagnosticEvent("evt-2")]);
+		await transport.send([diagnosticEvent("evt-3")]);
+		assert.equal(clock.timers.size, 1, "one timer at a time");
+		// A second attempt does not arm a second timer: the queue is sent
+		// by one timer, never by two of them.
+		transport.armRetry();
+		transport.armRetry();
+		assert.equal(clock.timers.size, 1, "one timer at a time");
+		transport.dispose();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("the disposal of the transport cancels the armed retry", async () => {
+	const dir = tempDir("session-retry");
+	try {
+		const clock = fakeClock();
+		let attempts = 0;
+		const transport = new SessionDiagnosticsTransport({
+			url: "https://example.invalid/api/logs",
+			token: "test-token",
+			installationId: "install-1",
+			spoolDir: dir,
+			setTimeoutFn: clock.setTimeoutFn,
+			clearTimeoutFn: clock.clearTimeoutFn,
+			nowMs: clock.nowMs,
+			fetchImpl: async () => {
+				attempts++;
+				return new Response(null, { status: 503 });
+			},
+		});
+		await transport.send([diagnosticEvent("evt-1")]);
+		assert.equal(clock.timers.size, 1, "the retry is armed");
+		transport.dispose();
+		assert.equal(clock.timers.size, 0, "the disposal cancels the timer");
+		assert.equal(transport.getState().nextRetryAt, undefined);
+		// The queue stays on the disk: the next process continues it.
+		assert.equal(readSpool(dir).length, 1);
+		clock.fire();
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		assert.equal(attempts, 1, "the disposed transport sends nothing more");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a lost acknowledgement keeps the identity of the slice", async () => {
+	const dir = tempDir("session-slice");
+	try {
+		const clock = fakeClock();
+		const batches = [];
+		let lose = true;
+		const transport = new SessionDiagnosticsTransport({
+			url: "https://example.invalid/api/logs",
+			token: "test-token",
+			installationId: "install-1",
+			spoolDir: dir,
+			setTimeoutFn: clock.setTimeoutFn,
+			clearTimeoutFn: clock.clearTimeoutFn,
+			nowMs: clock.nowMs,
+			fetchImpl: async (_url, init) => {
+				const batch = JSON.parse(String(init?.body));
+				batches.push(batch);
+				if (lose) {
+					// The server stored the batch, but the answer never
+					// reaches the client.
+					lose = false;
+					throw new Error("the connection was lost");
+				}
+				return acknowledgement(batch);
+			},
+		});
+		await transport.send([diagnosticEvent("evt-1")]);
+		assert.equal(batches.length, 1);
+		const firstId = batches[0].batchId;
+
+		// A new event arrives while the first slice is not acknowledged.
+		await transport.send([diagnosticEvent("evt-2")]);
+		assert.equal(batches.length >= 2, true, "the queue was sent again");
+		assert.equal(
+			batches[1].batchId,
+			firstId,
+			"the retry of the slice carries the same identity",
+		);
+		assert.deepEqual(
+			batches[1].records.map((record) => record.fields.eventId),
+			["evt-1"],
+			"the new event waits behind the in-flight slice",
+		);
+		// The slice is acknowledged, so the new event leaves in a slice of
+		// its own, with an identity of its own.
+		const last = batches[batches.length - 1];
+		assert.deepEqual(
+			last.records.map((record) => record.fields.eventId),
+			["evt-2"],
+			"the new event leaves after the slice was acknowledged",
+		);
+		assert.notEqual(last.batchId, firstId, "the new slice has its own identity");
+		transport.dispose();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("the identity of the slice survives a restart of the process", async () => {
+	const dir = tempDir("session-slice");
+	try {
+		const clock = fakeClock();
+		const batches = [];
+		let lose = true;
+		const fetchImpl = async (_url, init) => {
+			const batch = JSON.parse(String(init?.body));
+			batches.push(batch);
+			if (lose) {
+				lose = false;
+				throw new Error("the connection was lost");
+			}
+			return acknowledgement(batch);
+		};
+		const first = new SessionDiagnosticsTransport({
+			url: "https://example.invalid/api/logs",
+			token: "test-token",
+			installationId: "install-1",
+			spoolDir: dir,
+			setTimeoutFn: clock.setTimeoutFn,
+			clearTimeoutFn: clock.clearTimeoutFn,
+			nowMs: clock.nowMs,
+			fetchImpl,
+		});
+		await first.send([diagnosticEvent("evt-1")]);
+		first.dispose();
+		const firstId = batches[0].batchId;
+
+		// A new process reads the queue AND the boundary from the disk.
+		const second = new SessionDiagnosticsTransport({
+			url: "https://example.invalid/api/logs",
+			token: "test-token",
+			installationId: "install-1",
+			spoolDir: dir,
+			setTimeoutFn: clock.setTimeoutFn,
+			clearTimeoutFn: clock.clearTimeoutFn,
+			nowMs: clock.nowMs,
+			fetchImpl,
+		});
+		await second.send([diagnosticEvent("evt-2")]);
+		assert.equal(
+			batches[1].batchId,
+			firstId,
+			"the new process keeps the identity of the slice",
+		);
+		assert.deepEqual(
+			batches[1].records.map((record) => record.fields.eventId),
+			["evt-1"],
+			"the new event waits behind the in-flight slice",
+		);
+		second.dispose();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("the row names the automatic retry of the queue", () => {
+	const row = sessionDiagnosticsRow(
+		localFacts({
+			storage: "server",
+			deliveryHealthy: false,
+			deliveryFailed: 1,
+			deliveryNextRetryAt: "2026-12-04T07:00:00.000Z",
+		}),
+	);
+	const text = row.details.join(" ");
+	assert.match(text, /next attempt is at 2026-12-04T07:00:00.000Z/);
+	assert.match(text, /does not wait for an event/i);
 });
 
 // --- the startup row ---------------------------------------------------------

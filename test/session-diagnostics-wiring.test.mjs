@@ -30,6 +30,10 @@ import {
 
 const here = dirname(fileURLToPath(import.meta.url));
 const indexSource = readFileSync(join(here, "..", "index.ts"), "utf8");
+const transportSource = readFileSync(
+	join(here, "..", "packages", "logging", "src", "session-diagnostics-transport.ts"),
+	"utf8",
+);
 const harnessSource = readFileSync(
 	join(here, "..", "harness", "session-diagnostics.ts"),
 	"utf8",
@@ -273,6 +277,32 @@ test("the reason of the local line is not the reason of the event", () => {
 	// trace carries codes. The local line passes only the state.
 	const region = around(indexSource, "function logQuestionTransition(", 0, 1200);
 	assert.equal(/recordDecisionChain\(state, \{ requestId, reason/.test(region), false);
+});
+
+// --- the automatic retry ------------------------------------------------------
+
+test("the retry of the queue never resumes the work of the agent", () => {
+	// The armed retry may only send the queue. It must not touch the
+	// continuation of the agent, because a retry is not a turn.
+	const region = around(transportSource, "private armRetry(", 0, 1200);
+	assert.ok(region, "the retry is armed");
+	assert.match(region, /startDrain\(\)/);
+	assert.equal(/continuation|mayContinue|resume|dispatch/i.test(region), false);
+});
+
+test("the retry of the queue is cancelled when the session ends", () => {
+	// The transport is disposed at the shutdown of the session, so a
+	// session that ends does not leave a timer behind.
+	assert.match(
+		indexSource,
+		/disposeSessionDiagnostics\(\);/,
+		"the session disposes the transport",
+	);
+	assert.match(
+		transportSource,
+		/dispose\(\): void \{[\s\S]{0,200}cancelRetry\(\)/,
+		"the disposal cancels the armed retry",
+	);
 });
 
 // --- the startup row ---------------------------------------------------------

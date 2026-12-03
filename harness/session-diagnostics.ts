@@ -111,6 +111,10 @@ function ensureRecorder(): SessionDiagnosticsRecorder {
 				// disclosed in the status.
 				spoolDir: config.spoolDir,
 				maxSpoolEvents: config.maxSpoolEvents,
+				// The row of the startup has to learn about a recovery
+				// that happens without an event of the agent, so the
+				// transport tells the listener after EVERY attempt.
+				onStateChange: notifyDeliveryListener,
 			});
 			// The events that waited for a receiver that was down go
 			// out as soon as the process starts again: a chain that is
@@ -138,6 +142,22 @@ function ensureRecorder(): SessionDiagnosticsRecorder {
 		ship,
 	});
 	return recorder;
+}
+
+/**
+ * Stop the transport of the trace.
+ *
+ * The disposal cancels the armed automatic retry: a session that ends
+ * does not leave a timer behind that would send the queue of a session
+ * that is over. The queue itself stays on the disk, so the next process
+ * continues it.
+ */
+export function disposeSessionDiagnostics(): void {
+	try {
+		transport?.dispose();
+	} catch {
+		// The disposal of the diagnostics never breaks the shutdown.
+	}
 }
 
 /**
@@ -218,6 +238,13 @@ export interface SessionDiagnosticsStatus {
 	deliveryFailed?: number;
 	/** The time of the last delivery attempt. */
 	deliveryLastAttemptAt?: string;
+	/**
+	 * The time of the next automatic retry, when one is armed.
+	 *
+	 * The fact is the truth of the queue: an armed retry means that the
+	 * queue goes out again even if the session stays quiet.
+	 */
+	deliveryNextRetryAt?: string;
 	/** The time of the last acknowledgement. */
 	lastAcknowledgedAt?: string;
 	/** The reason of the last failure. */
@@ -269,6 +296,7 @@ export function sessionDiagnosticsStatus(): SessionDiagnosticsStatus {
 		}
 		if (delivery?.lastAcknowledgedAt) status.lastAcknowledgedAt = delivery.lastAcknowledgedAt;
 		if (delivery?.lastAttemptAt) status.deliveryLastAttemptAt = delivery.lastAttemptAt;
+		if (delivery?.nextRetryAt) status.deliveryNextRetryAt = delivery.nextRetryAt;
 		if (delivery?.lastError) status.lastError = delivery.lastError;
 		if (remoteReason) status.remoteUnavailableReason = remoteReason;
 		if (delivery) {
