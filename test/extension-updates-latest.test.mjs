@@ -20,6 +20,7 @@ import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
+import { execFileSync } from "node:child_process";
 
 import {
 	LATEST_RELEASE_NOTES_FILE,
@@ -314,12 +315,46 @@ test("the preset without a range behaves like the default one", async () => {
 	assert.equal(options.writerOpts.finalizeContext, undefined);
 });
 
+/**
+ * The tag of the release before the version that is being prepared.
+ *
+ * The tag of the release that is being prepared does not exist yet: it is
+ * created on main after the merge. The range of the entry of that release
+ * starts at the tag of the release BEFORE it.
+ *
+ * @param {string} current the version of the manifest
+ * @returns {string | null} the tag of the release before it
+ */
+function previousReleaseTag(current) {
+	const tags = execFileSync("git", ["tag", "--list", "v*.*.*"], {
+		cwd: repoRoot,
+		encoding: "utf8",
+	})
+		.split("\n")
+		.map((tag) => tag.trim())
+		.filter((tag) => /^v\d+\.\d+\.\d+$/.test(tag));
+	const compare = (left, right) => {
+		const a = left.replace(/^v/, "").split(".").map(Number);
+		const b = right.replace(/^v/, "").split(".").map(Number);
+		for (let index = 0; index < 3; index += 1) {
+			if (a[index] !== b[index]) return a[index] - b[index];
+		}
+		return 0;
+	};
+	const older = tags
+		.filter((tag) => compare(tag, `v${current}`) < 0)
+		.sort(compare);
+	return older.length > 0 ? older[older.length - 1] : null;
+}
+
 test("the range of the entry starts at the release before it", async () => {
 	const { releaseRangeStart } = await import("../scripts/release-all.ts");
 	const manifest = JSON.parse(
 		readFileSync(join(repoRoot, "package.json"), "utf-8"),
 	);
-	const start = releaseRangeStart(manifest.version);
+	const previous = previousReleaseTag(manifest.version);
+	assert.ok(previous, "the release before has to be found");
+	const start = releaseRangeStart(previous.replace(/^v/, ""));
 	assert.ok(start, "the release before has to be found");
 	assert.match(start, /^[0-9a-f]{40}$/, "the start of the range is a commit");
 });
