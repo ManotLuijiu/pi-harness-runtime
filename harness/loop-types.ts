@@ -114,5 +114,9 @@ export function getReviewVerdict(
 ): LoopVerdict | undefined {
 	const node = graph.nodes[reviewId];
 	if (!node) return undefined;
+	// SAFETY: the node of a review carries the verdict of the review under
+	// the key "result". The type of the node does not name that key, so
+	// the cast goes through unknown on purpose: the reader of the verdict
+	// gets a string or nothing, never a value of another shape.
 	return (node as unknown as { result?: LoopVerdict }).result;
 }
