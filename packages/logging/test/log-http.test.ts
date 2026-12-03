@@ -234,6 +234,110 @@ describe("query over http", () => {
 	});
 });
 
+describe("the inspection filters of the query", () => {
+	const RECORDS = [
+		{
+			ts: "2026-10-24T08:00:00.000Z",
+			level: "info",
+			source: "jev-judge",
+			event: "session.question_detected",
+			sessionId: "session-a",
+		},
+		{
+			ts: "2026-10-24T09:00:00.000Z",
+			level: "info",
+			source: "jev-judge",
+			event: "session.question_detected",
+			sessionId: "session-a",
+		},
+		{
+			ts: "2026-10-24T10:00:00.000Z",
+			level: "warn",
+			source: "harness",
+			event: "session.decision_applied",
+			sessionId: "session-b",
+		},
+	];
+
+	async function seed(url: string): Promise<void> {
+		const response = await fetch(`${url}/api/logs`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", Authorization: `Bearer ${TOKEN}` },
+			body: JSON.stringify(batch({ batchId: "batch-filters", records: RECORDS })),
+		});
+		expect(response.status).toBe(202);
+	}
+
+	async function queryEntries(
+		url: string,
+		params: Record<string, unknown>,
+	): Promise<{ ts: string; sessionId?: string; event: string }[]> {
+		const response = await fetch(`${url}/api/logs/query`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", Authorization: `Bearer ${TOKEN}` },
+			body: JSON.stringify(params),
+		});
+		expect(response.status).toBe(200);
+		const body = (await response.json()) as {
+			entries: { ts: string; sessionId?: string; event: string }[];
+		};
+		return body.entries;
+	}
+
+	test("selects the records of one session", async () => {
+		const { url } = await startServer();
+		await seed(url);
+
+		const entries = await queryEntries(url, { sessionId: "session-a" });
+		expect(entries.map((entry) => entry.ts)).toEqual([
+			"2026-10-24T08:00:00.000Z",
+			"2026-10-24T09:00:00.000Z",
+		]);
+		expect(entries.every((entry) => entry.sessionId === "session-a")).toBe(true);
+	});
+
+	test("selects the records of one event", async () => {
+		const { url } = await startServer();
+		await seed(url);
+
+		const entries = await queryEntries(url, { event: "session.decision_applied" });
+		expect(entries.map((entry) => entry.ts)).toEqual(["2026-10-24T10:00:00.000Z"]);
+	});
+
+	test("selects the records of the time range, inclusive below and exclusive above", async () => {
+		const { url } = await startServer();
+		await seed(url);
+
+		const entries = await queryEntries(url, {
+			since: "2026-10-24T08:00:00.000Z",
+			until: "2026-10-24T10:00:00.000Z",
+		});
+		expect(entries.map((entry) => entry.ts)).toEqual([
+			"2026-10-24T08:00:00.000Z",
+			"2026-10-24T09:00:00.000Z",
+		]);
+	});
+
+	test("combines the session, the event and the time range", async () => {
+		const { url } = await startServer();
+		await seed(url);
+
+		const entries = await queryEntries(url, {
+			sessionId: "session-a",
+			event: "session.question_detected",
+			since: "2026-10-24T08:30:00.000Z",
+		});
+		expect(entries.map((entry) => entry.ts)).toEqual(["2026-10-24T09:00:00.000Z"]);
+	});
+
+	test("returns nothing for a session without records", async () => {
+		const { url } = await startServer();
+		await seed(url);
+
+		expect(await queryEntries(url, { sessionId: "session-unknown" })).toEqual([]);
+	});
+});
+
 describe("diagnostics over http", () => {
 	test("reports the queue depth", async () => {
 		const { url, outbox } = await startServer();
