@@ -147,6 +147,54 @@ const CONTINUATION_WORDS = new Set([
 ]);
 
 /**
+ * The status line of the session, appended to the prompt of the human.
+ *
+ * The host writes it after the prompt of the human ("Worked for 1m 52s -
+ * 10:56 AM"), so it travels with the text of the request. It is a status
+ * of the session and not a step of the request: no item of the task list
+ * can cover it, and a reminder about it asks for work that does not
+ * exist.
+ *
+ * The line is recognised and not merely guessed: the duration and the
+ * clock time are part of the shape, and a sentence of the human that
+ * happens to mention a duration stays a step.
+ */
+const SESSION_FOOTER =
+	/\s*Worked for\s+(?:\d+h\s+)?(?:\d+m\s+)?(?:\d+(?:\.\d+)?s)?\s*[\u2022\-\u2013\u2014]\s*\d{1,2}:\d{2}\s*(?:[AP]M)?\b/gi;
+
+/**
+ * The mark of a removed status line.
+ *
+ * The status line stands between two parts of a request, and the part
+ * that follows it is a new beginning: a word that continues the
+ * sentence before it ("then fix the list") is a step of its own there.
+ */
+const FOOTER_BOUNDARY = "\u0001";
+
+/**
+ * Drop the status line of the session from the text of a request.
+ *
+ * The line is dropped wherever it stands: it is a trailing line today,
+ * and a footer that runs into the text that follows it must not turn
+ * that text into a part of the status line either.
+ */
+function withoutSessionFooter(text: string): string {
+	return text.replace(SESSION_FOOTER, ` ${FOOTER_BOUNDARY} `);
+}
+
+/**
+ * A clause of a request, and whether it starts a new beginning.
+ *
+ * A clause that follows a removed status line starts a new beginning:
+ * the word that opens it continues the line before the status line, and
+ * the request of the human is on its own there.
+ */
+function clauseOfRequest(clause: string): { text: string; fresh: boolean } {
+	const fresh = clause.includes(FOOTER_BOUNDARY);
+	return { text: clause.split(FOOTER_BOUNDARY).join(" ").trim(), fresh };
+}
+
+/**
  * The words that end a clause of the request.
  *
  * The list is small on purpose. A request is a sentence with a few
@@ -182,7 +230,7 @@ export function contentWords(text: string | undefined): string[] {
  * without meaning is not a step either.
  */
 export function stepsOfRequest(text: string | undefined): string[] {
-	const value = (text ?? "").trim();
+	const value = withoutSessionFooter(text ?? "").trim();
 	if (value.length === 0) return [];
 	const clauses = value
 		.split(CLAUSE_SEPARATORS)
@@ -194,13 +242,16 @@ export function stepsOfRequest(text: string | undefined): string[] {
 		)
 		.filter((clause) => clause.length > 0);
 	const steps: string[] = [];
-	for (const clause of clauses) {
-		const first = clause.split(/\s+/)[0]?.toLowerCase() ?? "";
-		// A clause that continues the previous one is not a step.
-		if (CONTINUATION_WORDS.has(first)) continue;
+	for (const raw of clauses) {
+		const clause = clauseOfRequest(raw);
+		const first = clause.text.split(/\s+/)[0]?.toLowerCase() ?? "";
+		// A clause that continues the previous one is not a step. The
+		// text after a removed status line starts a new beginning, so
+		// there the first word does not continue anything.
+		if (!clause.fresh && CONTINUATION_WORDS.has(first)) continue;
 		// A clause without meaning is not a step.
-		if (contentWords(clause).length === 0) continue;
-		if (!steps.includes(clause)) steps.push(clause);
+		if (contentWords(clause.text).length === 0) continue;
+		if (!steps.includes(clause.text)) steps.push(clause.text);
 	}
 	return steps;
 }

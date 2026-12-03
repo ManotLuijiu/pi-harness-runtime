@@ -1,5 +1,5 @@
 import { createTodoProvider } from "./todo-provider.js";
-import { buildTodoReconciliationBlock, todoReconciliationItems, } from "./todo-reconciliation.js";
+import { buildReconciliationRequest, buildTodoReconciliationBlock, reconciliationCounts, reconciliationFingerprint, todoReconciliationItems, } from "./todo-reconciliation.js";
 import { buildValidationSteerSuffix, formatDuration, parseValidationPlan, validationBudgetStatus, } from "./validation-plan.js";
 /**
  * Simple debug logger that writes to file, not stdout
@@ -57,10 +57,13 @@ export const ADVISORY_SOURCE_EXPLORATION_GUARD = "exploration-guard";
  */
 export const ADVISORY_SOURCE_BD_HANDOFF = "bd-handoff";
 /**
- * Todo-Driven Continuation Controller
+ * The source of an advisory that comes from the reconciliation checkpoint.
  *
- * Evaluates todo state on agent_settled and determines next action.
+ * The name is the identity of the traffic: the transport gives it a custom
+ * type of its own, so a checkpoint is never mistaken for an exploration, a
+ * handoff or a request of the human.
  */
+export const ADVISORY_SOURCE_TODO_RECONCILIATION = "todo-reconciliation";
 export class TodoContinuationController {
     ctx;
     config;
@@ -124,6 +127,14 @@ export class TodoContinuationController {
     _reconciliationSentFor = null;
     /** True when a reconciliation was requested for the current generation */
     _reconciliationRequested = false;
+    /**
+     * The fingerprint of the open work the agent was asked to reconcile.
+     *
+     * The checkpoint asks again when the work or its evidence moved, and
+     * it does not ask again for the very same state: a repeated request is
+     * a request nobody reads.
+     */
+    _reconciliationFingerprint = null;
     /** True while a dispatch is on the wire */
     get inFlight() {
         return this._inFlightSeq !== null;
@@ -204,11 +215,7 @@ export class TodoContinuationController {
      * reported complete while it is still open) asks again.
      */
     reconciliationBlockFor(items) {
-        const open = todoReconciliationItems(items).map((entry) => {
-            const task = items.find((i) => i.id === entry.id);
-            const validation = this.validationStateFor(task);
-            return validation ? { ...entry, validation } : entry;
-        });
+        const open = this.reconciliationStateFor(items);
         if (open.length === 0)
             return "";
         if (!this._reconciliationRequested && this._reconciliationSentFor === this.reconciliationKey()) {
@@ -1070,6 +1077,198 @@ export class TodoContinuationController {
             debugLog("TodoContinuation", "Advisory not dispatched:", result.reason);
         }
         return result;
+    }
+    /**
+     * The reconciliation checkpoint of the request.
+     *
+     * The agent closes its own todos with the real todo tool, so the
+     * harness never closes one. The checkpoint asks the agent to compare
+     * the open items with the work and the validation that already
+     * happened, and to close the verified ones itself.
+     *
+     * The checkpoint is bookkeeping and nothing else:
+     *
+     *   - it never closes a todo,
+     *   - it never dispatches the work of a blocked item,
+     *   - it never consumes the attempt budget of a task,
+     *   - it never clears a question or a wait timer.
+     *
+     * The list is read FRESH, and a list that could not be read is
+     * UNKNOWN: the provider answers with an empty list when it fails, and
+     * an unknown list must never be reported as an empty one.
+     *
+     * The checkpoint asks again when the open work or its evidence moved.
+     * The fingerprint is the bound: a rewritten subject is not a new state,
+     * and a repeated request is a request nobody reads.
+     *
+     * The identity of the request is captured before the read and checked
+     * again after it: the read is async, and a question that was answered
+     * or a request that was replaced in the meantime must not be answered
+     * by a checkpoint of the old state.
+     */
+    /**
+     * The fresh state of the reconciliation of this request.
+     *
+     * The list is read every time: the work of the agent moved while the
+     * request ran, and a stale list would ask about work that is already
+     * done.
+     *
+     * A list that could not be read is UNKNOWN: the provider answers with
+     * an empty list when it fails, and an unknown list is never an empty
+     * one.
+     */
+    async readReconciliation() {
+        let items;
+        try {
+            const snapshot = await this.todoProvider.getSnapshot();
+            // The provider answers with an empty list when it could not
+            // read the list. The error is the only evidence that the state
+            // is unknown rather than empty.
+            if (this.todoProvider.lastError) {
+                return { state: "unknown", reason: "the todo list could not be read" };
+            }
+            items = snapshot.items;
+        }
+        catch (error) {
+            debugLog("TodoContinuation", "The todo list could not be read:", String(error));
+            return { state: "unknown", reason: "the todo list could not be read" };
+        }
+        const open = this.reconciliationStateFor(items);
+        if (open.length === 0)
+            return { state: "empty" };
+        const counts = reconciliationCounts(open);
+        const fingerprint = reconciliationFingerprint(open);
+        const message = buildReconciliationRequest(open, counts);
+        if (!message)
+            return { state: "empty" };
+        return { state: "ready", open, counts, fingerprint, message };
+    }
+    /**
+     * The message of the reconciliation checkpoint, when the work moved.
+     *
+     * The boundary of the host needs the message itself: it appends the
+     * message to the session and runs one more request, so the agent sees
+     * the checkpoint as the input of that request and updates its own todos
+     * with the real tool.
+     *
+     * The message is built from a FRESH snapshot, and a list that could
+     * not be read never produces a message: an unknown list is not an
+     * empty one.
+     *
+     * The identity of the request is captured before the read and checked
+     * again after it: the read is async, and a question that was answered
+     * or a request that was replaced in the meantime must not be answered
+     * by a checkpoint of the old state.
+     */
+    async buildReconciliationCheckpoint() {
+        if (this._disposed)
+            return null;
+        const sessionId = this.state.sessionId;
+        const generation = this.state.generation;
+        const state = await this.readReconciliation();
+        if (state.state !== "ready")
+            return null;
+        // The state the agent was asked about already: a repeated request
+        // is a repeated completion message that nobody reads.
+        if (state.fingerprint === this._reconciliationFingerprint)
+            return null;
+        if (this.state.sessionId !== sessionId || this.state.generation !== generation) {
+            return null;
+        }
+        return { message: state.message, counts: state.counts, fingerprint: state.fingerprint };
+    }
+    /**
+     * Record that the agent was asked about this state of the work.
+     *
+     * The same state is never asked twice. The fingerprint covers the open
+     * items and their evidence, and it does not cover the wording of an
+     * item: a rewritten sentence is not a new state.
+     */
+    markReconciliationAsked(fingerprint) {
+        this._reconciliationFingerprint = fingerprint;
+    }
+    /**
+     * The reconciliation checkpoint of the request.
+     *
+     * The agent closes its own todos with the real todo tool, so the
+     * harness never closes one. The checkpoint asks the agent to compare
+     * the open items with the work and the validation that already
+     * happened, and to close the verified ones itself.
+     *
+     * The checkpoint is bookkeeping and nothing else:
+     *
+     *   - it never closes a todo,
+     *   - it never dispatches the work of a blocked item,
+     *   - it never consumes the attempt budget of a task,
+     *   - it never clears a question or a wait timer.
+     *
+     * The list is read FRESH, and a list that could not be read is
+     * UNKNOWN: the provider answers with an empty list when it fails, and
+     * an unknown list must never be reported as an empty one.
+     *
+     * The checkpoint asks again when the open work or its evidence moved.
+     * The fingerprint is the bound: a rewritten subject is not a new state,
+     * and a repeated request is a request nobody reads.
+     */
+    async requestReconciliation() {
+        if (this._disposed) {
+            return { dispatched: false, reason: "controller disposed" };
+        }
+        // The identity of the request is captured BEFORE the read.
+        const sessionId = this.state.sessionId;
+        const generation = this.state.generation;
+        const state = await this.readReconciliation();
+        if (state.state === "unknown") {
+            return { dispatched: false, unknown: true, reason: state.reason };
+        }
+        if (state.state === "empty") {
+            return { dispatched: false, reason: "no open item" };
+        }
+        if (state.fingerprint === this._reconciliationFingerprint) {
+            // The work and its evidence did not move: the agent was asked
+            // already, and asking again would be noise.
+            return {
+                dispatched: false,
+                reason: "the open work did not move",
+                counts: state.counts,
+                open: state.open,
+            };
+        }
+        // The identity is checked immediately before the application: the
+        // request that owns this work must still be the current one.
+        if (this.state.sessionId !== sessionId || this.state.generation !== generation) {
+            return { dispatched: false, reason: "the request moved before the checkpoint" };
+        }
+        const result = await this.dispatchAdvisory(state.message, {
+            itemId: this.state.currentItemId ?? undefined,
+            meta: {
+                source: ADVISORY_SOURCE_TODO_RECONCILIATION,
+                reason: "the reconciliation checkpoint",
+            },
+        });
+        if (!result.dispatched) {
+            return { dispatched: false, reason: result.reason, counts: state.counts, open: state.open };
+        }
+        // The checkpoint was delivered: the same state is not asked again,
+        // and the generation is marked as reconciled, so the continuation
+        // does not repeat the reminder for the same work.
+        this.markReconciliationAsked(state.fingerprint);
+        this._reconciliationSentFor = this.reconciliationKey();
+        this._reconciliationRequested = false;
+        return { dispatched: true, counts: state.counts, open: state.open };
+    }
+    /**
+     * The open items of a list, with their validation state.
+     *
+     * The validation comes from the ledger of the runs, so the agent sees
+     * which tier already ran and which one is still pending.
+     */
+    reconciliationStateFor(items) {
+        return todoReconciliationItems(items).map((entry) => {
+            const task = items.find((i) => i.id === entry.id);
+            const validation = this.validationStateFor(task);
+            return validation ? { ...entry, validation } : entry;
+        });
     }
     /**
      * Mark a todo item as complete.

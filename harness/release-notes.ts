@@ -16,6 +16,10 @@
  * - the notes are never shown twice: the host keeps the last version it saw
  *   in its own settings, this repository keeps no second version store and
  *   sends no second notification.
+ * - the host reads one file for the notes: the package names it with
+ *   `pi.changelogPath`, and that file carries the section of the installed
+ *   release only. The full history stays in `CHANGELOG.md`, which the
+ *   package still ships.
  */
 
 /** The prefix of a heading that the native parser reads as a version entry. */
@@ -152,6 +156,63 @@ export function newerReleaseNotes(markdown: string, lastVersion?: string): Relea
 		if (entry.minor !== last.minor) return entry.minor > last.minor;
 		return entry.patch > last.patch;
 	});
+}
+
+/**
+ * The name of the file that carries the notes of the installed release.
+ *
+ * The package names this file in its own manifest with `pi.changelogPath`,
+ * so the host reads it instead of the full history of `CHANGELOG.md`.
+ */
+export const LATEST_RELEASE_NOTES_FILE = "CHANGELOG.latest.md";
+
+/**
+ * The section of a changelog that belongs to one version.
+ *
+ * The section is the heading of the release and the lines that belong to it,
+ * up to the heading of the next release. A version that the changelog does
+ * not name has no section: the caller omits the notes then and never falls
+ * back to the whole history.
+ *
+ * @param markdown The content of a changelog.
+ * @param version The version of the release, for example "1.1.532".
+ */
+export function latestReleaseSection(
+	markdown: string,
+	version: string,
+): string | undefined {
+	const wanted = version.trim().replace(/^v/, "");
+	const entry = parseReleaseNotes(markdown).find(
+		(candidate) => candidate.version === wanted,
+	);
+	return entry?.content;
+}
+
+/**
+ * The manifest of a package, with the file of the notes named.
+ *
+ * The host reads the changelog of a package from the file its manifest
+ * names with `pi.changelogPath`. The field is only useful together with the
+ * file: a manifest that names a file that does not exist leaves the host
+ * without any notes. The file is added to the shipped files for the same
+ * reason.
+ *
+ * @param manifest The manifest of the package.
+ */
+export function withLatestReleaseNotes<T extends { pi?: unknown; files?: unknown }>(
+	manifest: T,
+): T & { pi: Record<string, unknown>; files: string[] } {
+	const pi =
+		manifest.pi && typeof manifest.pi === "object"
+			? { ...(manifest.pi as Record<string, unknown>) }
+			: {};
+	pi.changelogPath = LATEST_RELEASE_NOTES_FILE;
+	const files = Array.isArray(manifest.files)
+		? [...(manifest.files as string[])]
+		: [];
+	const shipped = `/${LATEST_RELEASE_NOTES_FILE}`;
+	if (!files.includes(shipped)) files.push(shipped);
+	return { ...manifest, pi, files };
 }
 
 /**

@@ -9,6 +9,7 @@
  */
 import { JevJudge } from "./index.js";
 import type { JevJudgeConfig } from "./types.js";
+import { type OptionRecommendation } from "./recommendation.js";
 /**
  * Task tracking state
  */
@@ -197,7 +198,54 @@ export type OutcomeApplication = "continue" | "pause" | "discard" | "wait";
  */
 export declare function decideOutcomeApplication(outcome: DecisionOutcome, requestClosed: boolean): OutcomeApplication;
 /**
- * Auto-continue decision
+ * The options of a choice, with their recommendation provenance.
+ *
+ * The preference is a ranking among the options that the source
+ * recommends. It says nothing about the eligibility of an option: the
+ * policy decides that, and it decides it after the preference.
+ */
+export interface PreferenceOption {
+    /** The alternative the agent offered. */
+    alternative: string;
+    /** The provenance of the option, when the source has one. */
+    recommendation?: OptionRecommendation;
+}
+/**
+ * The result of the preference.
+ */
+export interface PreferenceResult {
+    /** The option the preference selected, when it selected one. */
+    option?: string;
+    /**
+     * The position of the selected option in the ranked array.
+     *
+     * The position is carried, so the caller never has to find the option
+     * again by its text: two alternatives may carry the same text.
+     */
+    index?: number;
+    /** The provenance of the selected option. */
+    recommendation?: OptionRecommendation;
+    /** The rule that changed the selection. */
+    rule?: string;
+}
+/**
+ * The preference of the source, among the options it recommends.
+ *
+ * The rules are:
+ *
+ * - An explicit recommendation outweighs a conditional one.
+ * - A conditional recommendation counts only when its condition matches
+ *   the goal of the request: a suggestion for a goal the request does not
+ *   have is not a preference for this request.
+ * - An option the source says nothing about is not preferred, but it is
+ *   never excluded either: the preference only ranks what the source
+ *   recommends.
+ * - Two options with the same weight are not resolved by the preference.
+ *   The goal of the request decides, and the preference never guesses.
+ */
+export declare function applyRecommendationPreference(options: PreferenceOption[], goal: string | undefined): PreferenceResult;
+/**
+ * Auto-Continue decision
  */
 export interface AutoContinueDecision {
     action: "proceed" | "wait" | "proceed_with_caution" | "reject";
@@ -214,6 +262,29 @@ export interface AutoContinueDecision {
     policyApplied?: string;
     /** The option the evaluation selected for a choice question. */
     selectedOption?: string;
+    /**
+     * The position of the selected option in the evaluated alternatives.
+     *
+     * The position is carried, so the letter of the option is derived from
+     * the place of the option and never from the text of its alternative.
+     * It is empty when the evaluation selected no option.
+     */
+    selectedOptionIndex?: number;
+    /**
+     * The recommendation provenance of the selected option.
+     *
+     * It is evidence of the preference of the source, not a permission:
+     * it never overrode a requirement of the policy.
+     */
+    optionRecommendation?: OptionRecommendation;
+    /**
+     * The rule that changed the selection of the decision.
+     *
+     * It names the rule that made the decision pick another option than
+     * the evaluation did. It is empty when the evaluation chose the
+     * option itself.
+     */
+    preferenceApplied?: string;
     /** The scope the evaluation selected. */
     scope?: DecisionScope;
     /**
@@ -264,6 +335,15 @@ export declare class AutoContinueJudge {
      * proposed.
      */
     private applySelectedOptionRisk;
+    /**
+     * Apply the preference of the source to the selection.
+     *
+     * The preference never decides: it names the option the source
+     * recommends, and the policy judges that option afterwards. A selection
+     * the evaluation made itself is kept: the preference only fills a
+     * selection that is missing.
+     */
+    private applyPreference;
     /**
      * Apply the deterministic policy to a proposed decision.
      *

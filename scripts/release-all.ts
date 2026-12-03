@@ -24,7 +24,12 @@ import {
 	writeFileSync,
 } from "node:fs";
 
-import { normalizeReleaseNoteHeadings } from "../harness/release-notes.ts";
+import {
+	latestReleaseSection,
+	LATEST_RELEASE_NOTES_FILE,
+	normalizeReleaseNoteHeadings,
+	withLatestReleaseNotes,
+} from "../harness/release-notes.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
 
@@ -303,11 +308,18 @@ async function tagReleaseBranch(): Promise<void> {
 }
 
 function gitAmendCommit(): void {
-	try {
-		execSync("git add packages/*/package.json", { cwd: ROOT });
-	} catch (err) {
-		console.warn("   Could not stage workspace changes:", String(err));
-		return;
+	// The notes of the release and the manifest that names them belong to
+	// the release commit, so the published package carries both.
+	for (const paths of [
+		"packages/*/package.json",
+		"package.json",
+		LATEST_RELEASE_NOTES_FILE,
+	]) {
+		try {
+			execSync(`git add -- ${paths}`, { cwd: ROOT });
+		} catch (err) {
+			console.warn(`   Could not stage ${paths}:`, String(err));
+		}
 	}
 	let status: string;
 	try {
@@ -354,6 +366,164 @@ function normalizeChangelogHeadings(): void {
 	);
 }
 
+/**
+ * The commit the changelog entry of the next release starts at.
+ *
+ * The tags of this repository live on `main`, and `main` is not an ancestor
+ * of `develop`. The commit that was published last is therefore the common
+ * ancestor of the branch of the work and the tag of the published version.
+ *
+ * @param version The version that was published last.
+ * @returns {string | null} the commit, or null when it cannot be found.
+ */
+export function releaseRangeStart(version: string): string | null {
+	const tag = `v${version}`;
+	if (!tagExists(tag)) {
+		try {
+			execSync(`git fetch --quiet origin tag ${tag}`, { cwd: ROOT });
+		} catch {
+			// The tag may not be reachable. The lookup below decides.
+		}
+	}
+	try {
+		return execSync(`git merge-base HEAD ${tag}`, {
+			cwd: ROOT,
+			encoding: "utf-8",
+		}).trim();
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Does the repository know the tag?
+ *
+ * @param tag The name of the tag.
+ * @returns {boolean} true when the tag is here.
+ */
+function tagExists(tag: string): boolean {
+	try {
+		execSync(`git rev-parse --verify --quiet ${tag}`, {
+			cwd: ROOT,
+			stdio: ["ignore", "ignore", "ignore"],
+		});
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * The command that writes the changelog entry and bumps the version.
+ *
+ * The preset of the changelog pins the range of the entry, so that the entry
+ * of a release holds the changes of that release. The loader of the preset
+ * only accepts an absolute path.
+ *
+ * @param parts The options of the release, for example "--release-as patch".
+ * @returns {string} the command of standard-version.
+ */
+export function standardVersionCommand(parts: string[]): string {
+	return [
+		"npx standard-version",
+		...parts,
+		"--skip.tag",
+		`--preset ${join(ROOT, "scripts/changelog-preset.cjs")}`,
+	].join(" ");
+}
+
+/**
+ * Pin the range of the changelog entry of the next release.
+ *
+ * Without the pin the entry takes the range from the last tag that is
+ * reachable from the branch, and that tag is an old one: the entry of a
+ * release then holds the changes of every release since it.
+ *
+ * @param previousVersion The version that was published last.
+ */
+export function pinChangelogRange(previousVersion: string): void {
+	const from = releaseRangeStart(previousVersion);
+	if (!from) {
+		console.warn(
+			`   The range of the entry is not pinned: the tag of ${previousVersion} could not be found.`,
+		);
+		return;
+	}
+	process.env.PI_CHANGELOG_FROM = from;
+	process.env.PI_CHANGELOG_PREVIOUS_TAG = `v${previousVersion}`;
+}
+
+/**
+ * Write the changelog entry of the release and bump the version.
+ *
+ * The range of the entry is pinned before standard-version runs, so that the
+ * entry of a release holds the changes of that release.
+ *
+ * @param command The command of standard-version.
+ */
+async function runStandardVersion(command: string): Promise<void> {
+	// The version that is published last is the start of the range of the
+	// entry, and the manifest still carries it before the bump.
+	const previousVersion = await getRootVersion();
+	pinChangelogRange(previousVersion);
+	try {
+		execSync(command, { cwd: ROOT, stdio: "inherit" });
+	} catch {
+		console.error("standard-version failed.");
+		process.exit(1);
+	}
+	normalizeChangelogHeadings();
+}
+
+/**
+ * Write the file the host reads for the notes of the runtime.
+ *
+ * The host of Pi reads the changelog of a package from the file its manifest
+ * names with `pi.changelogPath`. That file carries the section of the
+ * installed release only, so the startup shows one release and the full
+ * history stays in `CHANGELOG.md`, which the package still ships.
+ *
+ * A version that the changelog does not name has no section. The file is
+ * then empty and the log carries the reason: the notes stay omitted and the
+ * history is never used as a fallback.
+ *
+ * The manifest and the file change together. A manifest that names a file
+ * that does not exist leaves the host without any notes.
+ *
+ * @param version The version of the release that is prepared.
+ * @param root The directory of the package, the root of the repository.
+ */
+export function writeLatestReleaseNotes(
+	version: string,
+	root: string = ROOT,
+): void {
+	const changelogPath = join(root, "CHANGELOG.md");
+	if (!existsSync(changelogPath)) {
+		console.warn(
+			`   No changelog to read: the notes of ${version} stay omitted.`,
+		);
+	} else {
+		const markdown = readFileSync(changelogPath, "utf-8");
+		const section = latestReleaseSection(markdown, version);
+		if (!section) {
+			console.warn(
+				`   The changelog has no section for ${version}: the notes of the runtime stay omitted.`,
+			);
+		}
+		writeFileSync(
+			join(root, LATEST_RELEASE_NOTES_FILE),
+			section ? `${section}\n` : "",
+		);
+	}
+
+	const manifestPath = join(root, "package.json");
+	const manifest = JSON.parse(readFileSync(manifestPath, "utf-8"));
+	writeFileSync(
+		manifestPath,
+		`${JSON.stringify(withLatestReleaseNotes(manifest), null, 2)}\n`,
+	);
+}
+
 async function main(): Promise<void> {
 	const args = process.argv.slice(2);
 	const isDryRun = args.includes("--dry-run");
@@ -370,10 +540,7 @@ async function main(): Promise<void> {
 	// The tag is not created here. A tag names a release, and a release
 	// is a version of `main` - the branch npm publishes. The tag is
 	// created on main by tag-release.yml after the gated merge.
-	const stdCmd =
-		cmdParts.length > 0
-			? `npx standard-version ${cmdParts.join(" ")} --skip.tag`
-			: "npx standard-version --skip.tag";
+	const stdCmd = standardVersionCommand(cmdParts);
 	const cmd = isDryRun ? `${stdCmd} --dry-run` : stdCmd;
 
 	console.log("\n🚀 Synced monorepo release\n");
@@ -393,18 +560,21 @@ async function main(): Promise<void> {
 	console.log("📦 Step 1: Running standard-version...");
 	console.log(`   $ ${cmd}`);
 	if (!isDryRun) {
-		try {
-			execSync(cmd, { cwd: ROOT, stdio: "inherit" });
-		} catch {
-			console.error("standard-version failed.");
-			process.exit(1);
-		}
-		normalizeChangelogHeadings();
+		await runStandardVersion(cmd);
 	}
 
 	// Step 2: Get new version
 	const newVersion = await getRootVersion();
 	console.log(`\n📋 Step 2: Root version is ${newVersion}`);
+
+	// Step 2b: Write the file the host reads for the notes.
+	//
+	// The host shows the section of the installed release only. The full
+	// history stays in the changelog, which the package still ships.
+	if (!isDryRun) {
+		console.log("\n📦 Step 2b: Writing the notes of the release...");
+		writeLatestReleaseNotes(newVersion);
+	}
 
 	// Step 3: Sync workspaces
 	const workspaces = getWorkspaceDirs();
@@ -496,7 +666,9 @@ async function main(): Promise<void> {
 	console.log("      npm through OIDC and creates the GitHub release.\n");
 }
 
-main().catch((err) => {
-	console.error("Error:", err);
-	process.exit(1);
-});
+if (import.meta.main) {
+	main().catch((err) => {
+		console.error("Error:", err);
+		process.exit(1);
+	});
+}

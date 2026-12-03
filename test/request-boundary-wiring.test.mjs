@@ -65,7 +65,7 @@ test("a message of Telegram begins a request", () => {
 	assert.ok(region, "the inbound of Telegram is registered");
 	assert.match(region, /beginHumanRequest\(\)/, "the message begins a request");
 	assert.ok(
-		region.indexOf("beginHumanRequest()") < region.indexOf("sendUserMessage(text"),
+		region.indexOf("beginHumanRequest()") < region.indexOf("sendHumanMessage(pi, text"),
 		"the scope begins before the message reaches Pi",
 	);
 });
@@ -75,7 +75,7 @@ test("a voice prompt of LINE begins a request", () => {
 	assert.ok(region, "the voice queue of LINE is registered");
 	assert.match(region, /beginHumanRequest\(\)/, "the voice prompt begins a request");
 	assert.ok(
-		region.indexOf("beginHumanRequest()") < region.indexOf("sendUserMessage(cmd.text"),
+		region.indexOf("beginHumanRequest()") < region.indexOf("sendHumanMessage(pi, cmd.text"),
 		"the scope begins before the prompt reaches Pi",
 	);
 });
@@ -134,8 +134,8 @@ test("the messages of the harness begin no request", () => {
 	// The harness continues the work of the request that is running: its
 	// own messages do not open a new scope.
 	for (const needle of [
-		"pi.sendUserMessage(message, { deliverAs: \"steer\" })",
-		"pi.sendUserMessage(instruction, { deliverAs: \"steer\" })",
+		"sendHarnessMessage(pi, message, { deliverAs: \"steer\" })",
+		"sendHarnessMessage(pi, instruction, { deliverAs: \"steer\" })",
 	]) {
 		const region = around(needle, 0, 120);
 		assert.ok(

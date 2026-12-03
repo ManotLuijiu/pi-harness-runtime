@@ -19,8 +19,29 @@
  * varying wording would let a continuation slip past it.
  */
 export const TODO_RECONCILIATION_REMINDER = "Before continuing or reporting completion, reconcile this request's open todos with the work already performed. Update completed items using the todo tool. Preserve unfinished checks and blockers. Do not repeat completed work or start unrelated backlog items.";
+/**
+ * The metadata key that carries the reason an item waits.
+ *
+ * The provider knows no status for a blocked item, so the reason is
+ * metadata of the item. The checkpoint reads this key, and the agent is
+ * told to write it: a blocked item without a reason cannot be reported.
+ */
+export const TODO_BLOCKED_REASON_METADATA_KEY = "blockedReason";
 /** The statuses of an item that is still open. */
 const OPEN_STATUSES = new Set(["pending", "in_progress"]);
+/**
+ * The reason an item waits, when the item declares one.
+ *
+ * The metadata of the provider is untyped, so the value is read defensively:
+ * a reason that is not a string is no reason at all.
+ */
+export function blockedReasonOf(item) {
+    const raw = item.metadata?.[TODO_BLOCKED_REASON_METADATA_KEY];
+    if (typeof raw !== "string")
+        return undefined;
+    const trimmed = raw.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+}
 /**
  * A credential in free text: the name of the secret and its value.
  */
@@ -53,6 +74,7 @@ export function todoReconciliationItems(tasks) {
         id: task.id,
         subject: task.subject,
         status: task.status,
+        blockedReason: blockedReasonOf(task),
     }));
 }
 /**
@@ -91,6 +113,98 @@ export function buildTodoReconciliationBlock(open) {
     for (const item of open) {
         lines.push(`- #${item.id} (${item.status}) ${sanitizeText(item.subject)} - ${describeValidation(item.validation)}`);
     }
+    return lines.join("\n");
+}
+/**
+ * The evidence of an item, in the words that decide whether it may close.
+ *
+ * The evidence is what the agent compares the work with: the state of the
+ * validation and the fact that the item waits for something. Two items
+ * with the same subject but a different evidence are not the same state.
+ */
+export function reconciliationEvidenceOf(item) {
+    const validation = item.validation;
+    const state = validation
+        ? `${validation.fast.status}/${validation.full.status}/${validation.finalTierPending ? "final-pending" : "final-settled"}/${validation.planIncomplete ? "plan-incomplete" : "plan-complete"}`
+        : "no-validation";
+    const blocked = item.blockedReason ? "blocked" : "not-blocked";
+    return `${state}/${blocked}`;
+}
+/**
+ * The fingerprint of the open work and its evidence.
+ *
+ * The checkpoint asks the agent to reconcile the list. It must ask again
+ * when the work or the evidence changed materially, and it must not ask
+ * again for the very same state: a repeated request is a repeated
+ * completion message that nobody reads.
+ *
+ * The fingerprint covers the open items themselves and the evidence of
+ * each: an item that was closed, opened again or whose validation moved is
+ * a different state.
+ *
+ * The wording of an item is NOT part of the fingerprint. The agent rewrites
+ * a subject while it reconciles the list, and a rewritten sentence is not a
+ * new state: a fingerprint that counted it would ask again after every
+ * rewrite and the request would never come to rest.
+ */
+export function reconciliationFingerprint(open) {
+    return open
+        .map((item) => `${item.id}:${item.status}:${reconciliationEvidenceOf(item)}`)
+        .sort(compareText)
+        .join("|");
+}
+/** The order of two texts, so a fingerprint does not depend on the order. */
+function compareText(left, right) {
+    if (left < right)
+        return -1;
+    if (left > right)
+        return 1;
+    return 0;
+}
+/**
+ * The counts of the open items.
+ *
+ * An item that waits for a blocker is not closable: closing it would
+ * claim a proof that never happened.
+ */
+export function reconciliationCounts(open) {
+    const blocked = open.filter((item) => item.blockedReason !== undefined).length;
+    return { open: open.length, blocked, closable: open.length - blocked };
+}
+/**
+ * The wording of a partial completion.
+ *
+ * A request whose implementation is done but whose live proof is blocked
+ * is not complete and not broken: it is partially complete, and the
+ * blocked checks are named with the reason they wait. The wording is
+ * fixed, so two runs of the harness report the same state the same way.
+ */
+export const TODO_PARTIAL_COMPLETION_REMINDER = "Partially complete—live verification blocked. Report this request as partially complete: name the work that is finished, name every check that is still blocked with the reason it waits, and give the number of items that remain open. Do not report a blocked check as done, and do not close an item whose validation has not passed.";
+/**
+ * The request that asks the agent to reconcile the list before the wait.
+ *
+ * It names the open items with their evidence, the accurate counts of a
+ * fresh snapshot, and the reason every blocked item waits. The agent
+ * closes what it verified with the real todo tool; the harness never
+ * closes an item by itself.
+ */
+export function buildReconciliationRequest(open, counts) {
+    if (open.length === 0)
+        return "";
+    const lines = [
+        TODO_RECONCILIATION_REMINDER,
+        "",
+        `This request has ${counts.open} open item(s): ${counts.blocked} blocked, ${counts.closable} ready to close.`,
+        "",
+        "Open todos of this request:",
+    ];
+    for (const item of open) {
+        const blocked = item.blockedReason
+            ? ` - blocked: ${sanitizeText(item.blockedReason)}`
+            : "";
+        lines.push(`- #${item.id} (${item.status}) ${sanitizeText(item.subject)} - ${describeValidation(item.validation)}${blocked}`);
+    }
+    lines.push("", TODO_PARTIAL_COMPLETION_REMINDER);
     return lines.join("\n");
 }
 //# sourceMappingURL=todo-reconciliation.js.map

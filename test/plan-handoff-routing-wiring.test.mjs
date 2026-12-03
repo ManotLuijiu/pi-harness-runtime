@@ -76,14 +76,17 @@ test("the watcher never executes the plan of another instance", () => {
 	const trigger = bodyOf(indexSource, "async function triggerPiForPlan");
 	// The local session sends the plan itself only in the path without a
 	// routing, where there is no recipient to choose.
-	const fallback = trigger.indexOf("pi.sendUserMessage(triggerMsg");
+	const fallback = trigger.indexOf("sendHarnessMessage(pi, triggerMsg");
 	const guard = trigger.indexOf("isLocalPlanRecipient(routedRecipient)");
 	assert.ok(fallback >= 0, "the path without a routing sends the plan");
 	assert.ok(fallback < guard, "the fallback is the path without a recipient");
 	// After the decision the plan only rides on the receiver of this
 	// instance.
 	const after = trigger.slice(guard);
-	assert.ok(!after.includes("pi.sendUserMessage("));
+	assert.ok(
+		!after.includes("sendHarnessMessage("),
+		"the plan of another instance is never sent",
+	);
 	assert.ok(after.includes("await planReceiver?.poll()"));
 });
 

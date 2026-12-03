@@ -10,12 +10,18 @@ const question = { requestId: "q-feedback", text: "Continue with the deployment?
 
 test("the status distinguishes yes, caution, no, human approval and provider errors", () => {
 	for (const [outcome, label] of [
-		["approve", "[RUN] Jev: YES - continuing"],
-		["proceed_with_caution", "[RUN] Jev: YES - continuing with caution"],
+		["approve", "[RUN] Jev: YES - decided"],
+		["proceed_with_caution", "[RUN] Jev: YES - decided with caution"],
 		["reject", "[STOP] Jev: NO - paused"],
 		["wait", "[WAIT] Jev: waiting for your approval"],
 	]) assert.equal(jevDecisionStatus({ outcome, reasoning: "reason" }), `${label} | reason`);
 	assert.equal(jevDecisionStatus({ ...waiting, error: { kind: "provider", message: "unavailable" } }), "[WARN] Jev: evaluation failed | unavailable");
+});
+
+test("the status claims a continuation only after the dispatch", () => {
+	const approval = { outcome: "approve", reasoning: "reason" };
+	assert.equal(jevDecisionStatus(approval, "dispatched"), "[RUN] Jev: YES - continuing | reason");
+	assert.equal(jevDecisionStatus(approval, "applied"), "[DONE] Jev: YES - applied | reason");
 });
 
 test("the status keeps the reason on one bounded terminal line", () => {
@@ -129,9 +135,9 @@ test("runtime preserves decisions after countdown cleanup and wires the follow-u
 	const source = readFileSync(new URL("../index.ts", import.meta.url), "utf8");
 	const waitAt = source.indexOf('if (outcome === "wait") {', source.indexOf("const applyWaitDecision"));
 	const branch = source.slice(waitAt, source.indexOf("// Close the question", waitAt));
-	assert.match(branch, /clearWait\(\);\s*showJevDecision\(evaluation\);/);
+	assert.match(branch, /clearWait\(\);[\s\S]{0,300}recordJevDecision\(evaluation, "blocked"/);
 	assert.match(branch, /notifyJevHumanRequired/);
 	assert.match(branch, /questionId: question\.requestId/);
 	assert.doesNotMatch(branch, /updateAutoContinueStatus\("IDLE"\)/);
-	assert.match(source, /showJevDecision\(result\.evaluation\)/);
+	assert.match(source, /recordJevDecision\(result\.evaluation, "failed"/);
 });

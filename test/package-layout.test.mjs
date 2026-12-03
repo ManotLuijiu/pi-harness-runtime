@@ -84,6 +84,7 @@ const FORBIDDEN_PACKAGES = ["packages/e2e-tester"];
 const ALLOWED_PUBLISHED_MARKDOWN = new Set([
 	"README.md",
 	"CHANGELOG.md",
+	"CHANGELOG.latest.md",
 	"AGENTS.md",
 	"RULES.md",
 	"SECURITY.md",

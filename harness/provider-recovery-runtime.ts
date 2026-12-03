@@ -163,6 +163,14 @@ export interface ProviderRecoveryRuntimeOptions {
 	resetEvidence?: (failure: ProviderFailure) => RecoveryResetEvidence | undefined;
 	/** Fresh evidence that quota is fully consumed, including for generic 2067 errors. */
 	quotaResetEvidence?: (failure: ProviderFailure, provider: string) => RecoveryResetEvidence | undefined;
+	/**
+	 * The evidence of an empty allowance that a capture observed.
+	 *
+	 * A capture needs no failure: a refresh that shows an empty window is
+	 * the same fact as a rejected request. The evidence has the same shape,
+	 * so the countdown that waits for it is the same countdown.
+	 */
+	captureResetEvidence?: (provider: string) => RecoveryResetEvidence | undefined;
 	/** Count down automatically when fresh weekly exhaustion has a usable reset. */
 	automaticWeeklyReset?: boolean;
 	/** Additional reset delay; omit to retain the legacy ten-minute buffer. */
@@ -556,24 +564,128 @@ export class ProviderRecoveryRuntime {
 		return true;
 	}
 
-	private scheduleQuotaReset(candidate: ProviderFailureCandidate, sessionId: string): boolean {
-		const { failure, provider } = candidate;
-		if (failure.kind !== "usage-exhausted" && failure.kind !== "rate-limit") return false;
-		const evidence = this.options.quotaResetEvidence?.(failure, provider);
+	/**
+	 * Count down to the reset that a capture of the quota observed.
+	 *
+	 * The countdown is the countdown of the recovery: the same row of the
+	 * pending actions, the same timer, the same dispatch. Only the evidence
+	 * differs - it comes from a capture of the quota instead of from a
+	 * failed request.
+	 *
+	 * The work waits for the reset of the empty allowance instead of
+	 * spending the budget of the short retries on a provider whose account
+	 * is blocked, and it does so without waiting for the next rejected
+	 * request to prove what the capture already showed.
+	 */
+	scheduleQuotaResetFromCapture(provider: string): boolean {
+		const normalized = normalizeProviderIdentity(provider);
+		const pending = this.options.actions.get(this.options.recoveryActionId);
+		const pendingProvider = pending?.provider;
+		if (
+			pendingProvider &&
+			normalizeProviderIdentity(pendingProvider) !== normalized
+		) {
+			// The recovery of another provider owns the timer. Its countdown
+			// must not be replaced by the countdown of this one.
+			this.log(
+				`Provider quota reset not scheduled: the recovery of ${pendingProvider} is pending`,
+			);
+			return false;
+		}
+		const evidence = this.options.captureResetEvidence?.(normalized);
 		const now = this.now();
-		if (!evidence || normalizeProviderIdentity(evidence.provider) !== normalizeProviderIdentity(provider) ||
-			!Number.isFinite(evidence.resetAt) || evidence.resetAt <= now ||
-			!Number.isFinite(evidence.observedAt) || evidence.observedAt > now ||
-			now - evidence.observedAt > MAX_RESET_EVIDENCE_AGE_MS) return false;
-		const configuredBuffer = this.options.quotaResetBufferMs;
-		const buffer = typeof configuredBuffer === "number" && Number.isFinite(configuredBuffer)
-			? Math.max(0, configuredBuffer) : QUOTA_RESET_BUFFER_MS;
-		const dueAt = Math.max(evidence.resetAt + buffer, now + (failure.retryAfterMs ?? 0));
+		if (!evidence || !this.validResetEvidence(evidence, normalized, now)) {
+			return false;
+		}
+		const buffer = this.resetBufferMs();
+		return this.armQuotaReset({
+			provider: normalized,
+			evidence,
+			dueAt: evidence.resetAt + buffer,
+			sessionId: this.options.context().sessionId,
+			invalidate: { sessionId: this.options.context().sessionId, provider: normalized },
+			reason: this.resetReason(evidence, buffer),
+			recheck: () => this.scheduleQuotaResetFromCapture(normalized),
+		});
+	}
+
+	/**
+	 * The buffer between the reset and the probe that follows it.
+	 */
+	private resetBufferMs(): number {
+		const configured = this.options.quotaResetBufferMs;
+		return typeof configured === "number" && Number.isFinite(configured)
+			? Math.max(0, configured)
+			: QUOTA_RESET_BUFFER_MS;
+	}
+
+	/**
+	 * Is the evidence of this provider, fresh, and ahead of the clock?
+	 *
+	 * The evidence carries its own identity and its own observation time,
+	 * so a stale or foreign reset cannot become the deadline of a probe.
+	 */
+	private validResetEvidence(
+		evidence: RecoveryResetEvidence,
+		provider: string,
+		now: number,
+	): boolean {
+		if (
+			normalizeProviderIdentity(evidence.provider) !==
+			normalizeProviderIdentity(provider)
+		) {
+			return false;
+		}
+		if (!Number.isFinite(evidence.resetAt) || evidence.resetAt <= now) return false;
+		if (!Number.isFinite(evidence.observedAt) || evidence.observedAt > now) return false;
+		return now - evidence.observedAt <= MAX_RESET_EVIDENCE_AGE_MS;
+	}
+
+	/**
+	 * The text of the row of the countdown.
+	 */
+	private resetReason(evidence: RecoveryResetEvidence, buffer: number): string {
+		return buffer === 0
+			? `${evidence.window} quota exhausted; waiting for reset`
+			: `${evidence.window} quota exhausted; waiting for reset + ${Math.round(buffer / 60_000)}m`;
+	}
+
+	/**
+	 * Arm the countdown of a quota reset.
+	 *
+	 * There is one countdown: the row of the pending actions, the timer and
+	 * the dispatch are the ones of the recovery, whether the evidence came
+	 * from a failed request or from a capture of the quota.
+	 *
+	 * At the deadline the evidence is read again. A window that is still
+	 * empty and that names a later reset waits for that later reset, and a
+	 * window that is not empty any more leaves the work one bounded probe.
+	 */
+	private armQuotaReset(params: {
+		provider: string;
+		evidence: RecoveryResetEvidence;
+		dueAt: number;
+		sessionId: string;
+		invalidate: { sessionId: string; provider?: string };
+		code?: string;
+		reason: string;
+		recheck: () => boolean;
+	}): boolean {
+		const {
+			provider,
+			evidence,
+			dueAt,
+			sessionId,
+			invalidate,
+			code,
+			reason,
+			recheck,
+		} = params;
 		const existing = this.options.actions.get(this.options.recoveryActionId);
 		if (this.recoveryTimer !== null && existing?.dueAt === dueAt && existing.provider === provider) return true;
 		this.cancelRecoveryAttempt();
 		this.cancelOverloadResume();
-		this.options.controller.invalidatePending({ sessionId });
+		this.options.controller.invalidatePending(invalidate);
 		this.options.actions.remove(this.options.blockedActionId);
 		this.options.actions.register({
 			id: this.options.recoveryActionId,
@@ -583,10 +695,8 @@ export class ProviderRecoveryRuntime {
 			state: "scheduled",
 			dueAt,
 			provider,
-			...(failure.code ? { code: failure.code } : {}),
-			reason: buffer === 0
-				? `${evidence.window} quota exhausted; waiting for reset`
-				: `${evidence.window} quota exhausted; waiting for reset + ${Math.round(buffer / 60_000)}m`,
+			...(code ? { code } : {}),
+			reason,
 		});
 		this.log(`Provider quota reset wait until ${new Date(dueAt).toISOString()} (${evidence.window})`);
 		const arm = () => {
@@ -595,9 +705,21 @@ export class ProviderRecoveryRuntime {
 				if (this.now() < dueAt) { arm(); return; }
 				this.recoveryTimer = null;
 				this.options.actions.remove(this.options.recoveryActionId);
-				if (!mayDispatchResume({ scheduledSessionId: sessionId, current: this.options.context() }).allowed) return;
+				// The deadline is an event of the work: the row of the pending
+				// actions is gone and the work may run again. The log names it,
+				// because a countdown that ends without a word leaves the user
+				// with a pause they cannot explain.
+				this.log(`Provider quota reset reached: ${new Date(dueAt).toISOString()}`);
+				const decision = mayDispatchResume({
+					scheduledSessionId: sessionId,
+					current: this.options.context(),
+				});
+				if (decision.allowed === false) {
+					this.log(`Resume skipped (provider-recovery): ${decision.reason}`);
+					return;
+				}
 				// A newly observed exhausted window may have a later reset.
-				if (this.scheduleQuotaReset(candidate, sessionId)) return;
+				if (recheck()) return;
 				// The reset itself does not prove success. Give the request a
 				// fresh bounded budget if it still fails after this one probe.
 				this.options.controller.cancel({ sessionId, provider });
@@ -607,6 +729,30 @@ export class ProviderRecoveryRuntime {
 		arm();
 		this.options.onQuotaResetScheduled?.(evidence, dueAt);
 		return true;
+	}
+
+	/**
+	 * Count down to the reset that a failed request and a fresh capture
+	 * identified together.
+	 */
+	private scheduleQuotaReset(candidate: ProviderFailureCandidate, sessionId: string): boolean {
+		const { failure, provider } = candidate;
+		if (failure.kind !== "usage-exhausted" && failure.kind !== "rate-limit") return false;
+		const evidence = this.options.quotaResetEvidence?.(failure, provider);
+		const now = this.now();
+		if (!evidence || !this.validResetEvidence(evidence, provider, now)) return false;
+		const buffer = this.resetBufferMs();
+		const dueAt = Math.max(evidence.resetAt + buffer, now + (failure.retryAfterMs ?? 0));
+		return this.armQuotaReset({
+			provider,
+			evidence,
+			dueAt,
+			sessionId,
+			invalidate: { sessionId },
+			...(failure.code ? { code: failure.code } : {}),
+			reason: this.resetReason(evidence, buffer),
+			recheck: () => this.scheduleQuotaReset(candidate, sessionId),
+		});
 	}
 
 	/**

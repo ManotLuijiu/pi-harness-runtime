@@ -1,0 +1,170 @@
+/**
+ * The storage policy of the session diagnostics.
+ *
+ * The user chooses where the trace of a session goes. There are four
+ * choices and they are not the same thing as the sink of the log pipeline:
+ *
+ *   off     - nothing is recorded. The default for a user who does not
+ *             want a trace of the session.
+ *   local   - the trace is written to a durable archive on this machine.
+ *             The archive is readable without any tooling and survives a
+ *             restart. This is the default: a local trace costs disk and
+ *             nothing else.
+ *   server  - the trace is delivered to the owner's own server. The
+ *             machine keeps a bounded retry spool while the server is
+ *             unreachable, and the spool is NOT an archive: it is
+ *             temporary storage that the user has to be told about.
+ *   both    - the trace is written to the local archive AND delivered to
+ *             the server. The archive is kept after a successful delivery.
+ *
+ * Two rules that the policy must not break:
+ *
+ *   1. A retry spool is not an archive. Local mode needs its own durable
+ *      file, independent of whether an upload succeeds.
+ *   2. A configured endpoint is not verified delivery. Only an
+ *      authenticated acknowledgement of the server proves it, so the
+ *      status reports the two facts apart.
+ *
+ * The names are the user's, so they are not the names of the environment
+ * of the log pipeline: `PI_LOG_SINK` keeps its meaning, and the session
+ * diagnostics read their own variable.
+ */
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync, } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+/** The default directory of the local archive. */
+export function defaultSessionArchiveDir() {
+    return join(homedir(), ".pi-harness-runtime", "logs", "sessions");
+}
+function readNumber(env, key, fallback) {
+    const raw = env[key];
+    if (!raw)
+        return fallback;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+/**
+ * Read the storage mode from the environment.
+ *
+ * An unknown value is NOT guessed: it falls back to the safe default and
+ * the note says so, because a typo in the configuration must not silently
+ * turn a remote trace off or on.
+ */
+function readStorage(env) {
+    const raw = env.PI_SESSION_DIAGNOSTICS?.trim().toLowerCase();
+    if (!raw)
+        return { storage: "local" };
+    if (raw === "off" || raw === "local" || raw === "server" || raw === "both") {
+        return { storage: raw };
+    }
+    return { storage: "local", unknownValue: raw };
+}
+/**
+ * Build the configuration of the session diagnostics.
+ *
+ * The default is `local`: a trace of the session on the machine of the
+ * user, readable without any server. Nothing leaves the machine unless
+ * the user asks for it explicitly.
+ */
+export function resolveSessionDiagnosticsConfig(options = {}) {
+    const env = options.env ?? process.env;
+    const notes = [];
+    const { storage, unknownValue } = readStorage(env);
+    if (unknownValue) {
+        notes.push(`PI_SESSION_DIAGNOSTICS="${unknownValue}" is not a known storage mode - local recording is used`);
+    }
+    const maxFileBytes = readNumber(env, "PI_SESSION_DIAGNOSTICS_MAX_FILE_BYTES", 5 * 1024 * 1024);
+    const maxFiles = readNumber(env, "PI_SESSION_DIAGNOSTICS_MAX_FILES", 20);
+    const retentionDays = readNumber(env, "PI_SESSION_DIAGNOSTICS_RETENTION_DAYS", 14);
+    const keepsArchive = storage === "local" || storage === "both";
+    const archiveDir = keepsArchive
+        ? (env.PI_SESSION_DIAGNOSTICS_DIR ?? defaultSessionArchiveDir())
+        : undefined;
+    // The server mode keeps no archive, so the events that the server has
+    // not acknowledged need a temporary home. The spool is bounded and it
+    // is disclosed: it is not an archive and it does not survive a long
+    // outage.
+    const spoolDir = storage === "server"
+        ? (env.PI_SESSION_DIAGNOSTICS_SPOOL_DIR ??
+            join(homedir(), ".pi-harness-runtime", "logs", "sessions-spool"))
+        : undefined;
+    const maxSpoolEvents = readNumber(env, "PI_SESSION_DIAGNOSTICS_MAX_SPOOL_EVENTS", 2000);
+    if (storage === "off") {
+        notes.push("session diagnostics are disabled");
+    }
+    else if (storage === "local") {
+        notes.push("session diagnostics are recorded locally; nothing leaves the machine");
+    }
+    else if (storage === "server") {
+        notes.push("session diagnostics are delivered to the configured server; a bounded retry spool is kept locally while the server is unreachable");
+    }
+    else {
+        notes.push("session diagnostics are recorded locally and delivered to the configured server");
+    }
+    return {
+        storage,
+        archiveDir,
+        spoolDir,
+        maxSpoolEvents,
+        maxFileBytes,
+        maxFiles,
+        retentionDays,
+        remoteEnabled: storage === "server" || storage === "both",
+        notes,
+    };
+}
+/**
+ * Whether the directory of the archive can be written.
+ *
+ * The check is a real write: a directory that exists but cannot be
+ * written is not a writable archive, and the status must say so.
+ */
+export function archiveIsWritable(dir) {
+    if (!dir)
+        return false;
+    const probe = join(dir, `.probe-${process.pid}`);
+    try {
+        if (!existsSync(dir)) {
+            mkdirSync(dir, { recursive: true });
+        }
+        mkdirSync(probe);
+        return true;
+    }
+    catch {
+        return false;
+    }
+    finally {
+        try {
+            rmSync(probe, { recursive: true, force: true });
+        }
+        catch {
+            // The probe stays behind: it is a directory, not a secret.
+        }
+    }
+}
+/** The size in bytes of the archive directory, 0 when it does not exist. */
+export function archiveSizeBytes(dir) {
+    if (!dir || !existsSync(dir))
+        return 0;
+    try {
+        return statSync(dir).isDirectory() ? directorySize(dir) : 0;
+    }
+    catch {
+        return 0;
+    }
+}
+function directorySize(dir) {
+    let total = 0;
+    for (const entry of readdirSync(dir)) {
+        const path = join(dir, entry);
+        try {
+            const stats = statSync(path);
+            total += stats.isDirectory() ? directorySize(path) : stats.size;
+        }
+        catch {
+            // A file that vanished while it was measured does not count.
+        }
+    }
+    return total;
+}
+//# sourceMappingURL=session-diagnostics-config.js.map

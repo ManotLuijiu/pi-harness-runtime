@@ -168,6 +168,21 @@ export interface ProviderRecoveryControllerOptions {
 }
 
 /**
+ * Does the cycle belong to the call that forgets its deadline?
+ *
+ * The provider scopes the call when it is named: a countdown that waits for
+ * the reset of one provider does not touch the cycle of another one.
+ */
+function cycleMatches(
+	key: { sessionId: string; provider?: string },
+	cycle: RecoveryCycleState,
+): boolean {
+	if (cycle.sessionId !== key.sessionId) return false;
+	if (key.provider && cycle.provider !== key.provider) return false;
+	return true;
+}
+
+/**
  * The controller of the recovery cycles.
  */
 export interface ProviderRecoveryController {
@@ -196,7 +211,14 @@ export interface ProviderRecoveryController {
 	 * budget: the counter of the attempts goes back, and the cycle keeps
 	 * its identity and its failures.
 	 */
-	invalidatePending(key: { sessionId: string }): void;
+	/**
+	 * Forget the deadline of a pending attempt.
+	 *
+	 * The provider scopes the call when it is named: a countdown that waits
+	 * for the reset of one provider does not touch the cycle of another
+	 * one.
+	 */
+	invalidatePending(key: { sessionId: string; provider?: string }): void;
 	/** The state of a cycle, for the status row and the tests. */
 	cycle(key: {
 		sessionId: string;
@@ -372,7 +394,7 @@ export function createProviderRecoveryController(
 		invalidatePending(key): void {
 			const observedAt = now();
 			for (const [id, cycle] of [...cycles.entries()]) {
-				if (cycle.sessionId !== key.sessionId) continue;
+				if (!cycleMatches(key, cycle)) continue;
 				// Only a deadline that is still ahead is a pending attempt.
 				// A deadline in the past belongs to an attempt that ran.
 				if (cycle.dueAt === null || cycle.dueAt <= observedAt) continue;

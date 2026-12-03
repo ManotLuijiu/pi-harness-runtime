@@ -11,6 +11,7 @@ import { JevJudge } from "./index.js";
 import { logError } from "./file-logger.js";
 import { buildChoiceDecisionContext, describeChoiceOption, renderChoiceExcerpt, MAX_CHOICE_OPTIONS, } from "./decision-context.js";
 import { classifyQuestionRisk, isPermissionRequest } from "./question-risk.js";
+import { conditionMatchesGoal, recommendationWeight, } from "./recommendation.js";
 /** How many task titles reach the evaluation. */
 export const MAX_LISTED_TASKS = 10;
 /** How much of the question text reaches the evaluation. */
@@ -193,6 +194,67 @@ export function decideOutcomeApplication(outcome, requestClosed) {
     return outcome === "reject" ? "pause" : "continue";
 }
 /**
+ * The rule of a preference that selected an option.
+ */
+const PREFERENCE_RULE_EXPLICIT = "explicit-recommendation";
+const PREFERENCE_RULE_CONDITIONAL = "conditional-recommendation";
+/**
+ * The preference of the source, among the options it recommends.
+ *
+ * The rules are:
+ *
+ * - An explicit recommendation outweighs a conditional one.
+ * - A conditional recommendation counts only when its condition matches
+ *   the goal of the request: a suggestion for a goal the request does not
+ *   have is not a preference for this request.
+ * - An option the source says nothing about is not preferred, but it is
+ *   never excluded either: the preference only ranks what the source
+ *   recommends.
+ * - Two options with the same weight are not resolved by the preference.
+ *   The goal of the request decides, and the preference never guesses.
+ */
+export function applyRecommendationPreference(options, goal) {
+    const ranked = options
+        .map((option, index) => ({ option, weight: weightOf(option, goal), index }))
+        .filter((entry) => entry.weight > 0);
+    if (ranked.length === 0)
+        return {};
+    const best = Math.max(...ranked.map((entry) => entry.weight));
+    const winners = ranked.filter((entry) => entry.weight === best);
+    // Two options of the same weight are a genuine ambiguity: the
+    // preference does not pick one of them.
+    if (winners.length !== 1)
+        return {};
+    const winner = winners[0];
+    const recommendation = winner.option.recommendation;
+    return {
+        option: winner.option.alternative,
+        index: winner.index,
+        recommendation,
+        rule: recommendation?.kind === "explicit"
+            ? PREFERENCE_RULE_EXPLICIT
+            : PREFERENCE_RULE_CONDITIONAL,
+    };
+}
+/**
+ * The weight of an option in the preference.
+ *
+ * A conditional recommendation without a readable condition has no
+ * weight: an unknown condition is not a preference.
+ */
+function weightOf(option, goal) {
+    const recommendation = option.recommendation;
+    if (!recommendation)
+        return 0;
+    if (recommendation.kind === "explicit")
+        return recommendationWeight(recommendation);
+    if (recommendation.kind !== "conditional")
+        return 0;
+    if (!conditionMatchesGoal(recommendation.condition, goal))
+        return 0;
+    return recommendationWeight(recommendation);
+}
+/**
  * Default configuration
  */
 const DEFAULT_CONFIG = {
@@ -342,6 +404,11 @@ export class AutoContinueJudge {
             // question: an alternative can ask for something the question did not
             // mention.
             this.applySelectedOptionRisk(decision, taskState, choiceContext);
+            // The preference of the source. It runs BEFORE the policy, because
+            // the policy judges the option that is actually selected: a
+            // preference that ran afterwards could name an option that the
+            // policy never saw.
+            this.applyPreference(decision, taskState, choiceContext);
             return this.applyPolicy(decision, taskState);
         }
         catch (error) {
@@ -368,11 +435,14 @@ export class AutoContinueJudge {
     applySelectedOptionRisk(decision, taskState, choiceContext) {
         if (!decision.selectedOption || !choiceContext)
             return;
-        // The decision names the alternative the evaluation picked. The option
-        // of the context is found by its position: the alternatives and the
-        // options have the same order.
+        // The position of the selected option is the authority: it names the
+        // exact option, even when two alternatives carry the same text, and it
+        // stays inside the options of the choice context even when the
+        // alternatives were truncated for the evaluation. The text is only a
+        // fallback for a decision that carries no position.
         const alternatives = taskState.context?.question?.alternatives ?? [];
-        const index = alternatives.indexOf(decision.selectedOption);
+        const index = decision.selectedOptionIndex ??
+            alternatives.indexOf(decision.selectedOption);
         const option = index >= 0 ? choiceContext.options[index] : undefined;
         if (!option)
             return;
@@ -395,6 +465,41 @@ export class AutoContinueJudge {
         decision.action = "wait";
         decision.policyApplied = "selected-option-requires-authorization";
         decision.reasoning = `${decision.reasoning} - the selected option needs an explicit human authorization`;
+    }
+    /**
+     * Apply the preference of the source to the selection.
+     *
+     * The preference never decides: it names the option the source
+     * recommends, and the policy judges that option afterwards. A selection
+     * the evaluation made itself is kept: the preference only fills a
+     * selection that is missing.
+     */
+    applyPreference(decision, taskState, choiceContext) {
+        if (!choiceContext)
+            return;
+        if (decision.selectedOption)
+            return;
+        const alternatives = taskState.context?.question?.alternatives ?? [];
+        if (alternatives.length < 2)
+            return;
+        const options = alternatives.map((alternative, index) => {
+            const option = choiceContext.options[index];
+            return {
+                alternative,
+                recommendation: option?.recommendation,
+            };
+        });
+        const preference = applyRecommendationPreference(options, taskState.context?.currentTask);
+        if (!preference.option)
+            return;
+        decision.selectedOption = preference.option;
+        decision.selectedOptionIndex = preference.index;
+        decision.optionRecommendation = preference.recommendation;
+        decision.preferenceApplied = preference.rule;
+        decision.reasoning = `${decision.reasoning} - the source recommends ${preference.option}`;
+        // The option that the preference selected carries its own risk, and
+        // the policy has to see it.
+        this.applySelectedOptionRisk(decision, taskState, choiceContext);
     }
     /**
      * Apply the deterministic policy to a proposed decision.
@@ -471,9 +576,12 @@ export class AutoContinueJudge {
         // the criterion is mapped back to the alternative the agent offered.
         const alternatives = taskState.context?.question?.alternatives ?? [];
         const selectedName = result.decisions.selectedOption?.response?.choice;
-        const selectedOption = selectedName
-            ? alternatives[optionIndex(selectedName)]
-            : undefined;
+        // The name of the criterion is the position of the option: the
+        // criteria are built from the alternatives that reached the
+        // evaluation, in their order.
+        const selectedIndex = selectedName ? optionIndex(selectedName) : -1;
+        const selectedOption = selectedIndex >= 0 ? alternatives[selectedIndex] : undefined;
+        const selectedOptionIndex = selectedOption === undefined ? undefined : selectedIndex;
         const scopeChoice = result.decisions.scope?.response?.choice;
         const scope = isDecisionScope(scopeChoice) ? scopeChoice : undefined;
         // Determine action based on thresholds
@@ -541,6 +649,7 @@ export class AutoContinueJudge {
             confidence,
             waitRecommendation,
             selectedOption,
+            selectedOptionIndex,
             scope,
         };
     }

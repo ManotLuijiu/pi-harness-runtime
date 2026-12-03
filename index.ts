@@ -48,7 +48,18 @@ import {
 	resolveRecipientSelection,
 } from "./harness/plan-handoff-recipient-selection.ts";
 import { ExplorationGuardRuntime } from "./harness/exploration-guard-runtime.ts";
-import { jevDecisionStatus, notifyJevHumanRequired } from "./harness/jev-decision-feedback.ts";
+import {
+	jevDecisionOutcome,
+	jevDecisionStatus,
+	notifyJevHumanRequired,
+	type JevApplicationState,
+} from "./harness/jev-decision-feedback.ts";
+import {
+	createJevDecisionStore,
+	jevDecisionRecordLabel,
+	type JevChoiceProvenance,
+	type JevDecisionRecord,
+} from "./harness/jev-decision-record.ts";
 import {
 	buildJevApprovalContinuation,
 	decideApprovalResume,
@@ -95,6 +106,29 @@ import {
 	mayContinue,
 	userReplyEffect,
 } from "./harness/pending-question-state.ts";
+import {
+	createMessageProvenance,
+	harnessMessageText,
+} from "./harness/harness-message.ts";
+import {
+	assessReviewFallback,
+	reviewClosureSteer,
+	reviewContinuationSteer,
+	reviewFallbackStatusLabel,
+	type ReviewFallbackAssessment,
+	type ReviewFallbackFacts,
+	type ReviewFallbackRecommendation,
+	type ReviewRiskFacts,
+} from "./packages/jev-judge/dist/review-fallback.js";
+import {
+	gatherReviewFallbackFacts,
+	type TodoValidationState,
+	validationStateOfTodo,
+} from "./harness/review-fallback-context.ts";
+import {
+	compareFallbackOwnership,
+	type ReviewFallbackOwnership,
+} from "./harness/review-fallback-ownership.ts";
 import {
 	clearObsoleteWait,
 	isObsoleteQuestion,
@@ -151,6 +185,10 @@ import {
 } from "./harness/pi-retry-policy.ts";
 import { ProviderRecoveryRuntime } from "./harness/provider-recovery-runtime.ts";
 import { confirmedQuotaReset } from "./harness/provider-quota-reset.ts";
+import {
+	capturedQuotaReset,
+	isCaptureSource,
+} from "./harness/quota-capture-exhaustion.ts";
 import { mergeMirrorRecord } from "./harness/mirror-record-merge.ts";
 import { onOptionalEvent } from "./harness/optional-event.ts";
 import { registerExplorationContext } from "./harness/exploration-context.ts";
@@ -365,6 +403,29 @@ import {
 // with a local spool as the fallback. Optional - without credentials the
 // logs simply stay local.
 import { centralInfo, initCentralLogging, redactText } from "./packages/logging/dist/index.js";
+// The trace of the session: the chain of the decision of Jev, from the
+// detected question to the outcome of the dispatch. The runtime owns the
+// recorder and the policy; the harness only writes the facts.
+import {
+	exportSessionDiagnostics,
+	inspectSessionDiagnostics,
+	recordSessionDiagnostic,
+	sessionDiagnosticsStatus,
+	setSessionDiagnosticsDeliveryListener,
+} from "./harness/session-diagnostics.js";
+import {
+	sessionDiagnosticsChainLines,
+	sessionDiagnosticsStatusLines,
+} from "./harness/session-diagnostics-report.js";
+import {
+	SESSION_DIAGNOSTICS_LABEL,
+	sessionDiagnosticsRow,
+} from "./harness/session-diagnostics-startup.js";
+import {
+	SESSION_DIAGNOSTIC_EVENTS,
+	type SessionDiagnosticEventName,
+	type SessionDiagnosticFields,
+} from "./packages/logging/dist/index.js";
 
 // --- Jev Auto-Continue: Agent autonomous decision-making --------------------
 // Lazy import - only loads when packages/jev-judge exists and API key available
@@ -691,6 +752,15 @@ const pendingActions = createPendingActionRegistry();
 let activeSessionId = "";
 
 /**
+ * Has the trace of the session already seen its start?
+ *
+ * The first session of the process is a start, and every session after it
+ * is a resume: the process continues in another session, and the trace
+ * continues with it.
+ */
+let sessionLifecycleStarted = false;
+
+/**
  * Publishes the rows of the pending actions in the footer.
  *
  * The rows go into their own status key, so the harness footer renders them
@@ -731,6 +801,35 @@ const PROVIDER_BLOCKED_ACTION_ID = "provider-blocked";
  * resumes when the user pauses the work.
  */
 let providerRecoveryRuntime: ProviderRecoveryRuntime | null = null;
+/**
+ * The decisions of the judge.
+ *
+ * The row of the footer is transient: it says what runs now and it is
+ * cleared when the run settles. The record is what stays: it keeps the
+ * decision, its reason and what happened to the action of the decision, so
+ * the claim of a row is never the only fact about it.
+ */
+const jevDecisions = createJevDecisionStore({
+	// Every transition of a record is logged. The record is the source of
+	// truth about what the judge decided and what happened to the action
+	// of the decision, so the transitions of that record belong in the log:
+	// without them a decision that was never handed to the host and a
+	// decision whose action ran look the same from the outside.
+	onTransition: (transition) => {
+		logToFile(
+			"[jev-decision]",
+			`${transition.record.outcome} ${transition.from} -> ${transition.to}`,
+			`request ${transition.record.requestId || "unknown"}`,
+			`reason: ${logReasoning(transition.record.reason, 160)}`,
+			// The recommendation of the fallback of an unanswered review is
+			// kept beside the decision: a reader has to see what was decided
+			// and what was concluded about the silence.
+			...(transition.record.recommendation
+				? [`recommendation: ${transition.record.recommendation}`]
+				: []),
+		);
+	},
+});
 /**
  * The consultation of the session.
  *
@@ -1758,27 +1857,66 @@ const sharedState = {
 let suppressedResumeReported = false;
 
 /**
- * The messages that the harness sent.
+ * The origin of the messages that reach Pi.
  *
  * A message of the harness reaches the handler of the user messages like
  * a request of the human would. The work of a request is read from its
  * text, so the text of a message of the harness must not be read as the
  * work of a request.
+ *
+ * The origin of a message is decided where the message is sent: the
+ * message that Pi delivers carries no marker of its own, and the input
+ * event of Pi cannot tell a message of the harness from a message that a
+ * channel relayed. The two seams below are the places where the origin
+ * is known.
  */
-const sentHarnessMessages = new Set<string>();
+const messageProvenance = createMessageProvenance();
 
 /**
- * Remember a message that the harness sends.
+ * The host that sends the messages of the session.
  *
- * The set is bounded: the old messages are dropped, because a message
- * that is long past cannot be the text of a message that arrives now.
+ * The seams only need the method that sends a message, so the type of
+ * the host is small and a seam works with any host of Pi.
  */
-function noteHarnessMessage(text: string): void {
-	sentHarnessMessages.add(text);
-	if (sentHarnessMessages.size > 50) {
-		const oldest = sentHarnessMessages.values().next();
-		if (!oldest.done) sentHarnessMessages.delete(oldest.value);
-	}
+interface MessageHost {
+	sendUserMessage(
+		content: unknown,
+		options?: { deliverAs?: "steer" | "followUp" },
+	): void | Promise<void>;
+}
+
+/**
+ * Send a message of the harness and remember that it is one.
+ *
+ * The message of the harness is not an answer of the human: it must not
+ * close a pending question, it must not end a wait and it must not count
+ * as the activity of the human.
+ */
+function sendHarnessMessage(
+	pi: MessageHost,
+	content: unknown,
+	options?: { deliverAs?: "steer" | "followUp" },
+): void | Promise<void> {
+	messageProvenance.noteHarness(harnessMessageText(content));
+	return pi.sendUserMessage(content, options);
+}
+
+/**
+ * Send the words of the human that a channel relays.
+ *
+ * A message of Telegram, of LINE or the answer of a button of a question
+ * reaches Pi through the harness, but it is the word of the human: it
+ * closes the question of the agent and it ends the wait. The seam
+ * remembers such a message as a message of the human, so the words of
+ * the human keep their precedence.
+ */
+function sendHumanMessage(
+	pi: MessageHost,
+	content: unknown,
+	options?: { deliverAs?: "steer" | "followUp" },
+): void | Promise<void> {
+	messageProvenance.noteHuman(harnessMessageText(content));
+	return pi.sendUserMessage(content, options);
 }
 
 /**
@@ -2718,11 +2856,171 @@ function waitBelongsToRequest(requestId: string | undefined): boolean {
 }
 
 /**
+ * The chain of the decision, as the trace of the session names it.
+ *
+ * The names describe what was OBSERVED, not what was decided: the state
+ * string of the transition is the state of the machine. A state that the
+ * chain does not know is not recorded at all: an unknown link would look
+ * like a link and would make the chain unreconstructable.
+ */
+const DIAGNOSTIC_TRANSITIONS: Record<string, SessionDiagnosticEventName> = {
+	detected: SESSION_DIAGNOSTIC_EVENTS.questionDetected,
+	options: SESSION_DIAGNOSTIC_EVENTS.questionOptions,
+	answered: SESSION_DIAGNOSTIC_EVENTS.questionAnswered,
+	refused: SESSION_DIAGNOSTIC_EVENTS.questionRefused,
+	"wait-scheduled": SESSION_DIAGNOSTIC_EVENTS.countdownScheduled,
+	"deadline-reached": SESSION_DIAGNOSTIC_EVENTS.countdownExpired,
+	"wait-cancelled": SESSION_DIAGNOSTIC_EVENTS.countdownCancelled,
+	"evaluation-started": SESSION_DIAGNOSTIC_EVENTS.evaluationStarted,
+	"evaluation-result": SESSION_DIAGNOSTIC_EVENTS.evaluationResult,
+	"evaluation-error": SESSION_DIAGNOSTIC_EVENTS.evaluationError,
+	"policy-override": SESSION_DIAGNOSTIC_EVENTS.policyOverride,
+	"dispatch-queued": SESSION_DIAGNOSTIC_EVENTS.dispatchQueued,
+	"dispatch-sent": SESSION_DIAGNOSTIC_EVENTS.dispatchSent,
+	"dispatch-failed": SESSION_DIAGNOSTIC_EVENTS.dispatchFailed,
+	applied: SESSION_DIAGNOSTIC_EVENTS.workResumed,
+	settled: SESSION_DIAGNOSTIC_EVENTS.workSettled,
+	"approval-wait": SESSION_DIAGNOSTIC_EVENTS.approvalWait,
+	cancelled: SESSION_DIAGNOSTIC_EVENTS.cancelled,
+};
+
+/**
+ * Record one link of the lifecycle of the session.
+ *
+ * The chain of a session starts with the session itself: a session without
+ * a decision still has a start and an end, and a reader of the trace can
+ * tell a quiet session from a session that never ran.
+ *
+ * Nothing here ever throws: a failure of the diagnostics must never break
+ * the work of the agent.
+ */
+function recordSessionLifecycle(
+	event: SessionDiagnosticEventName,
+): void {
+	try {
+		recordSessionDiagnostic(event, {
+			// The chain belongs to the session of the runtime.
+			sessionId: activeSessionId || `pi-${process.pid}`,
+		});
+	} catch {
+		// The trace is best effort: the work of the agent goes first.
+	}
+}
+
+/**
+ * Record one link of the chain of the decision.
+ *
+ * The facts travel with the event; the reason of the local log line is
+ * not the reason of the event: a local reason may be a sentence, and the
+ * trace carries codes. Nothing here ever throws: a failure of the
+ * diagnostics must never break the work of the agent.
+ */
+function recordDecisionChain(
+	state: string,
+	options: {
+		requestId?: string;
+		questionId?: string;
+		actionId?: string;
+		fields?: SessionDiagnosticFields;
+	} = {},
+): void {
+	try {
+		const event = DIAGNOSTIC_TRANSITIONS[state];
+		if (!event) return;
+		recordSessionDiagnostic(event, {
+			// The chain belongs to the session of the runtime: the session
+			// that asked the question is the session that answers it.
+			sessionId: activeSessionId || `pi-${process.pid}`,
+			requestId: options.requestId,
+			questionId: options.questionId,
+			actionId: options.actionId,
+			fields: options.fields,
+		});
+	} catch {
+		// The trace is best effort: the work of the agent goes first.
+	}
+}
+
+/**
+ * The facts of the options of a question.
+ *
+ * The helper keeps the fields of the link flat and bounded: the trace is
+ * a set of facts, not a copy of the question.
+ */
+function optionFacts(options: {
+	askType?: string;
+	askKind?: string;
+	alternatives?: string[];
+}): SessionDiagnosticFields {
+	return {
+		askType: options.askType,
+		askKind: options.askKind,
+		optionCount: options.alternatives?.length ?? 0,
+		optionIds: options.alternatives?.map((_, index) => `option_${index}`),
+		optionDescriptions: options.alternatives?.map((alternative) =>
+			alternative.slice(0, 120),
+		),
+	};
+}
+
+/**
+ * The facts of the result of an evaluation.
+ *
+ * The recommendation of the source, the rule of the code and the outcome
+ * of the decision stay apart: they are three different judgments, and a
+ * reader has to be able to tell them.
+ */
+function evaluationFacts(decision: {
+	outcome?: string;
+	action?: string;
+	selectedOption?: string;
+	scope?: string;
+	optionRecommendation?: { kind?: string; condition?: string };
+	confidence?: string;
+	probability?: number;
+	preferenceApplied?: string;
+}): SessionDiagnosticFields {
+	return {
+		outcome: decision.outcome ?? decision.action,
+		selectedOption: decision.selectedOption,
+		scope: decision.scope,
+		recommendationKind: decision.optionRecommendation?.kind,
+		recommendationCondition: decision.optionRecommendation?.condition,
+		confidence: decision.confidence,
+		probability: decision.probability,
+		reason: decision.preferenceApplied,
+	};
+}
+
+/**
+ * The facts of a dispatch.
+ *
+ * The three links of a dispatch - queued, sent, failed - share the shape
+ * so that a reader can compare them.
+ */
+function dispatchFacts(
+	applicationOutcome: "dispatched" | "failed",
+	reason?: string,
+	blocker?: string,
+): SessionDiagnosticFields {
+	return {
+		applicationOutcome,
+		reason,
+		blocker: blocker ? blocker.slice(0, 200) : undefined,
+	};
+}
+
+/**
  * Log a state transition of a pending question.
  *
  * The transitions make the decision observable: "no action yet" has to be
  * distinguishable from a stuck timer. Only the request ID and a safe
  * reason code are logged - never the question itself.
+ *
+ * The transition is also a link of the chain of the decision, so it is
+ * recorded in the trace of the session. The reason of the local line is
+ * NOT the reason of the event: the local reason may be a sentence (the
+ * word of a human, for instance), and the trace carries codes.
  */
 function logQuestionTransition(
 	requestId: string | undefined,
@@ -2734,6 +3032,7 @@ function logQuestionTransition(
 		"[PendingQuestion]",
 		`${requestId} ${state}${reason ? ` (${reason})` : ""}`,
 	);
+	recordDecisionChain(state, { requestId });
 }
 
 // --- tooling-preference: the Biome proposal ---------------------------------
@@ -3200,8 +3499,7 @@ async function startBiomeImplementation(
 			context,
 			workspaceRoot,
 		);
-		noteHarnessMessage(tooling);
-		await pi.sendUserMessage(tooling, { deliverAs: "steer" });
+		await sendHarnessMessage(pi, tooling, { deliverAs: "steer" });
 		logToFile("[ToolingPreference]", `agent asked to implement Biome (${channel})`);
 	} catch (error) {
 		logToFile("[ToolingPreference]", `steer failed: ${oneLineError(error)}`);
@@ -3392,6 +3690,45 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				waitLifecycle.currentState === "waiting" ||
 				waitLifecycle.currentState === "evaluating"
 			);
+		}
+
+		/**
+		 * Ask the agent to reconcile its open items with the work.
+		 *
+		 * The harness never closes a todo: the agent does that with the real
+		 * todo tool, after it compared every item with the work and the
+		 * validation that already happened. The checkpoint is bookkeeping and
+		 * nothing else:
+		 *
+		 *   - it never closes an item,
+		 *   - it never dispatches the work of a blocked item,
+		 *   - it never consumes the attempt budget of a task,
+		 *   - it never clears a question or a wait timer.
+		 *
+		 * It is skipped while the judge wait of the fallback is running: a
+		 * followUp turn behind that wait is a turn nobody asked for. A
+		 * request that waits for a DECISION of the human still gets its
+		 * bookkeeping: that handback is exactly the case the checkpoint
+		 * serves.
+		 */
+		async function runReconciliationCheckpoint(): Promise<void> {
+			if (!todoContinuationController) return;
+			if (isWaitingForUser()) return;
+			try {
+				const checkpoint = await todoContinuationController.requestReconciliation();
+				if (checkpoint.dispatched) {
+					logToFile(
+						"[auto-continue]",
+						`Reconciliation checkpoint dispatched: ${checkpoint.counts?.open ?? 0} open, ${checkpoint.counts?.blocked ?? 0} blocked`,
+					);
+				} else if (checkpoint.unknown) {
+					logToFile("[auto-continue]", `Reconciliation checkpoint skipped: ${checkpoint.reason}`);
+				}
+			} catch (error) {
+				// The checkpoint is bookkeeping: a failure of it never breaks
+				// the request.
+				logToFile("[auto-continue]", "Reconciliation checkpoint failed:", String(error));
+			}
 		}
 
 		/**
@@ -3588,7 +3925,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			if (!message) return;
 			_lastDelegationPlanFingerprint = fingerprint;
 			try {
-				await pi.sendUserMessage(message, { deliverAs: "steer" });
+				await sendHarnessMessage(pi, message, { deliverAs: "steer" });
 				logToFile("[Delegation]", "The measured delegation plan was handed to the agent");
 			} catch (error) {
 				logToFile("[Delegation]", "The delegation steer failed:", oneLineError(error));
@@ -3715,6 +4052,13 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 		// The request the row of the footer belongs to. A countdown that
 		// stops must not clear the row of a newer question.
 		let _countdownRowRequestId: string | null = null;
+		// True while the countdown owns the dedicated row of the footer.
+		//
+		// The countdown clears its row when it stops, and nothing else
+		// does. A decision of the judge that replaced the row owns it from
+		// then on, so the cleanup of the countdown must not erase that
+		// feedback - not even when the feedback waits for a human.
+		let _countdownStatusOwned = false;
 		let _lastNotifiedQuestion = ""; // Track last question to prevent repeat notifications
 		let _completedNotifiedFor: string | null = null; // Track completion notification deduplication
 
@@ -3766,11 +4110,10 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					dueAt: Date.now() + view.remainingMs,
 					reason: "the decision of the judge",
 				});
-				updateAutoContinueStatus(
-					"WAITING",
-					view.requestId.slice(0, 8),
-					`Jev decision in ${view.remaining}`,
-				);
+				// The shared row of the pending actions owns the countdown
+				// text: the dedicated row keeps the waiting visible, without
+				// a second copy of the same remaining time.
+				showCountdownWaiting(view.requestId.slice(0, 8));
 			},
 			onDeadline: (requestId: string) => {
 				logToFile("[auto-continue]", "The decision deadline was reached:", requestId);
@@ -3861,7 +4204,12 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					return;
 				}
 				_countdownRowRequestId = null;
-				if (_currentAutoContinueState.startsWith("[WAIT]")) {
+				// The countdown clears the dedicated row only while it owns
+				// it. A decision of the judge that replaced the row owns it
+				// from then on, so the feedback of the judge survives the
+				// cleanup - including a feedback that waits for a human.
+				if (_countdownStatusOwned) {
+					_countdownStatusOwned = false;
 					_currentAutoContinueState = "";
 					_setAutoContinueStatus?.(undefined);
 				}
@@ -4116,9 +4464,78 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 		sharedState.updateAutoContinueStatus = updateAutoContinueStatus;
 
 		// Update auto-continue status in TUI footer
-		function showJevDecision(evaluation: import("./packages/jev-judge/dist/wait-lifecycle.js").WaitEvaluation): void {
-			_currentAutoContinueState = jevDecisionStatus(evaluation);
+		function showJevDecision(
+			evaluation: import("./packages/jev-judge/dist/wait-lifecycle.js").WaitEvaluation,
+			application?: JevApplicationState,
+		): void {
+			// The feedback of the judge owns the row from now on: the
+			// countdown must not clear it when it stops.
+			_countdownStatusOwned = false;
+			_currentAutoContinueState = jevDecisionStatus(evaluation, application);
 			_setAutoContinueStatus?.(_currentAutoContinueState);
+		}
+
+		/**
+		 * Record the decision of the judge and show it.
+		 *
+		 * The record keeps three things apart: what the judge decided, why,
+		 * and what happened to the action of the decision. The row of the
+		 * footer shows the record; it is not the record.
+		 */
+		function recordJevDecision(
+			evaluation: import("./packages/jev-judge/dist/wait-lifecycle.js").WaitEvaluation,
+			application: JevApplicationState,
+			options?: {
+				requestId?: string;
+				action?: string;
+				detail?: string;
+				/**
+				 * The recommendation of the fallback of an unanswered
+				 * review. It is kept beside the decision of the judge.
+				 */
+				recommendation?: ReviewFallbackRecommendation;
+			},
+		): JevDecisionRecord {
+			const record = jevDecisions.record({
+				requestId: options?.requestId ?? evaluation.requestId,
+				outcome: jevDecisionOutcome(evaluation),
+				reason:
+					evaluation.error?.message ||
+					evaluation.reasoning ||
+					evaluation.policyApplied,
+				action: options?.action ?? evaluation.selectedOption,
+				recommendation: options?.recommendation,
+				// The provenance of the option is a judgment of its own:
+				// it says what the source recommended about the option
+				// that was selected, which is not the recommendation of
+				// the fallback about a missing answer.
+				choice: jevChoiceProvenance(evaluation),
+				application,
+				detail: options?.detail,
+			});
+			showJevDecision(evaluation, application);
+			return record;
+		}
+
+		/**
+		 * The provenance of the option that a decision selected.
+		 *
+		 * It is empty when the decision selected no option, so the
+		 * record of such a decision stays what it was.
+		 */
+		function jevChoiceProvenance(
+			evaluation: import("./packages/jev-judge/dist/wait-lifecycle.js").WaitEvaluation,
+		): JevChoiceProvenance | undefined {
+			const option = evaluation.selectedOption;
+			const kind = evaluation.optionRecommendation?.kind;
+			if (!option && !kind) return undefined;
+			return {
+				option,
+				index: evaluation.selectedOptionIndex,
+				kind,
+				condition: evaluation.optionRecommendation?.condition,
+				preferenceApplied: evaluation.preferenceApplied,
+			};
 		}
 
 		function updateAutoContinueStatus(
@@ -4139,6 +4556,11 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				return;
 			}
 
+			// Every row that this function sets belongs to its own state:
+			// the countdown loses the ownership of the row, so its cleanup
+			// does not clear a row that belongs to something else.
+			_countdownStatusOwned = false;
+
 			const parts = [`[${AC_STATE[state]}] ${message}`];
 			if (requestId) parts.push(requestId);
 			if (detail) parts.push(detail);
@@ -4151,6 +4573,21 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				_currentAutoContinueState = statusText;
 				_setAutoContinueStatus?.(statusText);
 			}
+		}
+
+		/**
+		 * Show the waiting state of the countdown in the dedicated row.
+		 *
+		 * The countdown owns the row while it waits: its cleanup clears
+		 * the row, and a decision of the judge that replaces the row keeps
+		 * it.
+		 *
+		 * The row names the request, not the remaining time: the shared
+		 * row of the pending actions owns the countdown text.
+		 */
+		function showCountdownWaiting(requestId: string): void {
+			updateAutoContinueStatus("WAITING", requestId);
+			_countdownStatusOwned = true;
 		}
 
 		/**
@@ -4245,7 +4682,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					planReceiver = startPlanReceiver({
 						registration: planHandoffAgent.registration,
 						deliver: async (message) => {
-							await pi.sendUserMessage(planDeliveryText(message), {
+							await sendHarnessMessage(pi, planDeliveryText(message), {
 								deliverAs: "steer",
 							});
 						},
@@ -4311,6 +4748,14 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				requestStallHost.sync();
 			}
 
+			// The chain of the trace starts with the session: a session
+			// without a decision still has a start.
+			recordSessionLifecycle(
+				sessionLifecycleStarted
+					? SESSION_DIAGNOSTIC_EVENTS.sessionResume
+					: SESSION_DIAGNOSTIC_EVENTS.sessionStart,
+			);
+			sessionLifecycleStarted = true;
 		});
 
 			// Clear status and cancel background work on session shutdown
@@ -4351,12 +4796,17 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			pendingActionTicker.stop();
 			pendingActions.clear();
 			providerRecovery.clear();
+			// The decisions die with the session: a restart does not inherit
+			// a decision of another session.
+			jevDecisions.clear();
 			// The pending resumes die with the session: a restart does not
 			// inherit a countdown, a blocked provider, or a resume that would
 			// inject itself into the new session.
 			providerRecoveryRuntime?.reset();
 			setPendingActionsStatus?.(undefined);
 			setPendingActionsStatus = null;
+			// The chain of the trace ends with the session.
+			recordSessionLifecycle(SESSION_DIAGNOSTIC_EVENTS.sessionEnd);
 			activeSessionId = "";
 
 			// Reset state
@@ -4390,9 +4840,11 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			// countdown of the wait are over with it.
 			clearWait();
 			updateAutoContinueStatus("IDLE");
-			// Dispatch answer to Pi
+			// Dispatch answer to Pi. The answer is the word of the human:
+			// it reaches Pi through the harness, and the seam that sends it
+			// remembers that it carries the words of the human.
 			const message = answer === "yes" ? "yes" : "not yet";
-			pi.sendUserMessage(message, { deliverAs: "steer" });
+			sendHumanMessage(pi, message, { deliverAs: "steer" });
 		});
 
 		/**
@@ -4599,6 +5051,18 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				
 				logToFile("[PendingQuestion]", `Question created: ${question.requestId} - ${result.questionText?.slice(0, 50)}`);
 				logQuestionTransition(question.requestId, "detected", result.askType ?? questionKind);
+				// The alternatives are a separate link of the chain: the
+				// question and the options it offers are two facts, and a
+				// reader has to see both to know what was on the table.
+				recordDecisionChain("options", {
+					requestId: question.requestId,
+					questionId: question.requestId,
+					fields: optionFacts({
+						askType: result.askType,
+						askKind: questionKind,
+						alternatives: result.alternatives,
+					}),
+				});
 
 					_lastNotifiedQuestion = result.questionText;
 
@@ -4628,6 +5092,20 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 						contextText: result.contextText,
 						alternatives: result.alternatives,
 						relevance,
+					});
+					// The wait is scheduled: the deadline of the wait is
+					// the deadline of the decision, and the trace names
+					// the one canonical moment.
+					recordDecisionChain("wait-scheduled", {
+						requestId: questionJobId,
+						questionId: questionJobId,
+						fields: {
+							deadlineAt: new Date(
+								Date.now() + MIN_WAIT_MINUTES * 60_000,
+							).toISOString(),
+							elapsedMs: 0,
+							reason: eligibility.eligible ? "eligible" : undefined,
+						},
 					});
 				} else {
 					logToFile(
@@ -4793,7 +5271,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					if (!codexSessionState.greetedSessions.has(greetKey)) {
 						logToFile("[codex-greeting]", "Delivering pending greeting for:", pg.sessionId);
 						try {
-							await pi.sendUserMessage(
+							await sendHarnessMessage(pi,
 								`Codex opened in this workspace (session ${pg.sessionId.slice(0, 8)}...). Say hello briefly, then wait for the user's next instruction.`,
 								{ deliverAs: "followUp" }
 							);
@@ -4828,12 +5306,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				// Skip harness-generated follow-ups (not real user prompts).
 				// A message of the harness is not a request of the human,
 				// and the work of a request is read from its text.
-				const fromHarness =
-					sentHarnessMessages.has(content) ||
-					content.includes(
-						"Please record the work of this request in the task list",
-					) ||
-					content.includes("Please add all tasks to task list todo");
+				const fromHarness = messageProvenance.originOf(content) === "harness";
 				if (!fromHarness) {
 					// The text of the request is what the reminder names,
 					// and the steps of the request are read from it. The
@@ -4896,10 +5369,17 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 							}, PROMPT_WINDOW_MS);
 						}
 					}
-				lastUserMessage = new Date();
+				// A message of the harness is not the activity of the human.
+				// The judge reads the activity of the human to know whether the
+				// human is there, and a reminder of the harness says nothing
+				// about that.
+				if (!fromHarness) {
+					lastUserMessage = new Date();
+				}
 				const replyEffect = userReplyEffect({
 					waiting: isWaitingForUser(),
 					questionOpen: hasOpenQuestion(),
+					fromHarness,
 				});
 				if (replyEffect !== "none") {
 					// The user answered in Pi: the wait and the countdown of
@@ -5130,9 +5610,50 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				);
 
 					logQuestionTransition(request.requestId, "eligible", `waited ${Math.round(waitMinutes)}m`);
+				// The deadline was reached: the wait is over and the
+				// evaluation starts. The elapsed time is the one the
+				// controller measured from the moment the question was
+				// asked.
+				recordDecisionChain("deadline-reached", {
+					requestId: request.requestId,
+					questionId: request.requestId,
+					fields: {
+						elapsedMs: waitedMs,
+						deadlineAt: new Date(
+							Date.now() + MIN_WAIT_MINUTES * 60_000,
+						).toISOString(),
+					},
+				});
+				recordDecisionChain("evaluation-started", {
+					requestId: request.requestId,
+					questionId: request.requestId,
+					fields: { elapsedMs: waitedMs },
+				});
 
 				const decision = await judge.decide(taskState);
 				logQuestionTransition(request.requestId, "jev-outcome", decision.outcome ?? decision.action);
+				// The result of the evaluation: what the judge picked, how
+				// sure it was, and which rule decided. The recommendation
+				// of the source, the rule of the code and the outcome stay
+				// apart.
+				recordDecisionChain("evaluation-result", {
+					requestId: request.requestId,
+					questionId: request.requestId,
+					fields: evaluationFacts(decision),
+				});
+				// The policy of the code changed the outcome of the model:
+				// that is a link of its own, because it is the rule that
+				// decided and not the model.
+				if (decision.policyApplied) {
+					recordDecisionChain("policy-override", {
+						requestId: request.requestId,
+						questionId: request.requestId,
+						fields: {
+							policyRule: decision.policyApplied,
+							outcomeAfter: decision.outcome ?? decision.action,
+						},
+					});
+				}
 
 				// The typed outcome of the decision. The action is the
 				// fallback for a judge that does not know the outcome yet.
@@ -5150,6 +5671,15 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				return {
 					outcome,
 					selectedOption: decision.selectedOption,
+					// The position of the option travels with the decision:
+					// the letter of the option is derived from the place
+					// of the option, never from the text of it.
+					selectedOptionIndex: decision.selectedOptionIndex,
+					// The provenance of the recommendation travels with the
+					// decision: the status has to be able to say WHY the
+					// option was selected, and the rule that selected it.
+					optionRecommendation: decision.optionRecommendation,
+					preferenceApplied: decision.preferenceApplied,
 					scope: decision.scope,
 					reasoning: decision.reasoning,
 					policyApplied: decision.policyApplied,
@@ -5162,6 +5692,13 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				// is not continued.
 				_inferenceInProgress = false;
 				logToFile("[auto-continue]", "The evaluation of the question failed:", oneLineError(error));
+				// A failed evaluation is an error, not a decision: the
+				// question stays open and the work is not continued.
+				recordDecisionChain("evaluation-error", {
+					requestId: request.requestId,
+					questionId: request.requestId,
+					fields: dispatchFacts("failed", "provider", oneLineError(error)),
+				});
 				return {
 					outcome: "wait",
 					reasoning: "",
@@ -5280,6 +5817,256 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 		};
 
 		/**
+		 * The question of a request, as the fallback sees it.
+		 */
+		interface FallbackQuestion {
+			/** The identity of the question: its own request id. */
+			requestId?: string;
+			/** The state of the question ("pending", "evaluating", ...). */
+			state?: string;
+			questionText?: string;
+			contextText?: string;
+			kind?: string;
+			askType?: string;
+			requiresExplicitAuthorization?: boolean;
+			destructive?: boolean;
+			reversible?: boolean;
+			external?: boolean;
+		}
+
+		/**
+		 * The risk facts of the action a question is about.
+		 *
+		 * The facts that the question carries are used as they are. A
+		 * question without them is classified again, so a missing fact
+		 * never becomes a benign one.
+		 */
+		function reviewFallbackRisk(
+			question: FallbackQuestion | undefined,
+		): ReviewRiskFacts {
+			if (!question) {
+				return {
+					known: false,
+					requiresExplicitAuthorization: false,
+					destructive: false,
+					reversible: true,
+					external: false,
+					sensitive: false,
+				};
+			}
+			if (question.requiresExplicitAuthorization !== undefined) {
+				return {
+					known: true,
+					requiresExplicitAuthorization: question.requiresExplicitAuthorization,
+					destructive: question.destructive ?? false,
+					reversible: question.reversible ?? true,
+					external: question.external ?? false,
+					sensitive: false,
+				};
+			}
+			const facts = classifyQuestionRisk({
+				kind: question.kind,
+				askType: question.askType,
+				text: question.questionText,
+				proposedAction: extractProposedAction(
+					question.contextText,
+					question.questionText,
+				),
+				questionAction: extractQuestionAction(question.questionText),
+			});
+			return {
+				known: true,
+				requiresExplicitAuthorization: facts.requiresExplicitAuthorization,
+				destructive: facts.destructive,
+				reversible: facts.reversible,
+				external: facts.external,
+				sensitive: false,
+			};
+		}
+
+		/**
+		 * The ownership of the decision of the fallback.
+		 *
+		 * The decision belongs to a request, to a question and to a
+		 * session. The facts of the request are read asynchronously, so
+		 * the ownership is captured before that read and compared after
+		 * it: a decision that was made for a question that no longer
+		 * waits is a stale decision.
+		 */
+		function fallbackOwnership(
+			requestId: string | undefined,
+			question: FallbackQuestion | undefined,
+		): ReviewFallbackOwnership {
+			return {
+				sessionId: _piSessionId || activeSessionId,
+				requestId,
+				questionRequestId: question?.requestId,
+				questionOpen: Boolean(
+					question && isQuestionOpen({ state: question.state ?? "" }),
+				),
+				paused: Boolean(
+					(
+						sharedState.todoContinuationController as
+							| { isExplicitlyPaused?: () => boolean }
+							| undefined
+					)?.isExplicitlyPaused?.(),
+				),
+			};
+		}
+
+		/**
+		 * The facts of a review that nobody answered.
+		 *
+		 * Every fact that cannot be read stays unknown: an unknown fact
+		 * never becomes a benign one, and the fallback waits when it does
+		 * not know.
+		 */
+		async function reviewFallbackFacts(
+			requestId: string | undefined,
+			question: FallbackQuestion | undefined,
+		): Promise<ReviewFallbackFacts> {
+			const snapshot = await readRequestWorkSnapshot();
+			const ledger = validationLedger;
+			const validationOf = (
+				todo: LifecycleTodo,
+			): TodoValidationState | undefined => {
+				let state: ReturnType<
+					NonNullable<typeof ledger>["stateFor"]
+				> | undefined;
+				try {
+					state = ledger?.stateFor(
+						todo as import("./packages/jev-judge/dist/todo-provider.js").TodoItem,
+					);
+				} catch {
+					// A ledger that throws is a ledger that cannot be read:
+					// the state of this Todo is unknown, not absent.
+					return undefined;
+				}
+				// The adapter keeps what decides: the status of the tier
+				// that counts and the defect of an incomplete plan. A plan
+				// that requires a final tier and declares none therefore
+				// never reads as a passed validation.
+				return validationStateOfTodo(state);
+			};
+			return gatherReviewFallbackFacts({
+				requestId: requestId ?? "",
+				questionText: question?.questionText,
+				// The instruction of the human is the scope of the
+				// request: a requirement that lives in it belongs to it.
+				requestInstruction: messageProvenance.lastHumanText(),
+				risk: reviewFallbackRisk(question),
+				snapshot,
+				validationAvailable: Boolean(ledger),
+				validationOf,
+				authorized: true,
+				paused: Boolean(
+					(
+						sharedState.todoContinuationController as
+							| { isExplicitlyPaused?: () => boolean }
+							| undefined
+					)?.isExplicitlyPaused?.(),
+				),
+				waitedMinutes: waitLifecycle.waitedMinutes(),
+			});
+		}
+
+		/**
+		 * The row of the footer for a recommendation.
+		 *
+		 * The row names the recommendation and what happened to it. It is
+		 * a view of the record, not the record.
+		 */
+		function showReviewFallbackStatus(
+			assessment: ReviewFallbackAssessment,
+			application: "dispatched" | "applied" | "blocked" | "failed",
+		): void {
+			_currentAutoContinueState = reviewFallbackStatusLabel({
+				recommendation: assessment.recommendation,
+				application,
+				reason: assessment.reason,
+			});
+			_setAutoContinueStatus?.(_currentAutoContinueState);
+		}
+
+		/**
+		 * Apply the recommendation of an unanswered review.
+		 *
+		 * The recommendation is applied once: the record keeps the
+		 * recommendation, its reason and what happened to it, and the steer
+		 * that carries the action reaches the host. A steer that does not
+		 * reach the host is a failure and never a continuation.
+		 *
+		 * The question stays open: nobody answered it, so the human can
+		 * still answer it, and the action it asks about stays blocked.
+		 */
+		async function applyReviewFallback(
+			assessment: ReviewFallbackAssessment,
+			evaluation: import("./packages/jev-judge/dist/wait-lifecycle.js").WaitEvaluation,
+			requestId: string | undefined,
+			questionText: string | undefined,
+			openTodos: number,
+			ownership: ReviewFallbackOwnership,
+		): Promise<void> {
+			// The ownership is checked once more, right before the
+			// application: the decision belongs to the question that is
+			// still waiting for an answer, and to nothing else.
+			const verdict = compareFallbackOwnership(
+				ownership,
+				fallbackOwnership(
+					requestId,
+					sharedState.pqController?.getCurrentQuestion?.(),
+				),
+			);
+			if (!verdict.current) {
+				logToFile(
+					"[auto-continue]",
+					`The fallback of the review was discarded before it was applied: ${verdict.reason}`,
+				);
+				return;
+			}
+			logQuestionTransition(requestId, "decided", assessment.recommendation);
+			const decision = recordJevDecision(evaluation, "decided", {
+				requestId,
+				detail: assessment.reason,
+				recommendation: assessment.recommendation,
+			});
+			const steer =
+				assessment.recommendation === "close_candidate"
+					? reviewClosureSteer({ assessment, questionText })
+					: reviewContinuationSteer({ assessment, questionText, openTodos });
+			// The dispatch is three links of the chain: it was queued, it
+			// reached the host, or it failed. A reader must never have to
+			// guess which of the three happened.
+			recordDecisionChain("dispatch-queued", {
+				requestId,
+				questionId: requestId,
+				fields: dispatchFacts("dispatched", assessment.recommendation),
+			});
+			try {
+				sendHarnessMessage(pi, steer, { deliverAs: "steer" });
+			} catch (error) {
+				const detail = error instanceof Error ? error.message : String(error);
+				jevDecisions.mark(decision, "failed", detail);
+				showReviewFallbackStatus(assessment, "failed");
+				recordDecisionChain("dispatch-failed", {
+					requestId,
+					questionId: requestId,
+					fields: dispatchFacts("failed", undefined, detail),
+				});
+				throw error;
+			}
+			jevDecisions.mark(decision, "dispatched");
+			showReviewFallbackStatus(assessment, "dispatched");
+			recordDecisionChain("dispatch-sent", {
+				requestId,
+				questionId: requestId,
+				fields: dispatchFacts("dispatched"),
+			});
+			clearWait();
+			_continuation.begin();
+		}
+
+		/**
 		 * Apply the decision of the judge.
 		 *
 		 * The decision belongs to the request that was evaluated: the
@@ -5347,6 +6134,59 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			}
 
 			if (outcome === "wait") {
+				// The fallback of the review.
+				//
+				// The judge asked for a human. Before the work pauses
+				// forever, the missing answer is assessed: a courtesy
+				// review that nobody answered does not have to block the
+				// authorized work, and a request whose work is complete and
+				// validated can propose the closure of its issue. A
+				// required review, a serious action or missing evidence
+				// still waits, and the missing decision is named.
+				// The ownership of the decision is captured before the
+				// facts are read.
+				const ownership = fallbackOwnership(requestId, pendingQuestion);
+				const fallback = assessReviewFallback(
+					await reviewFallbackFacts(requestId, pendingQuestion),
+				);
+				// The ownership is compared again after the read of the
+				// facts: the human may have answered the question, the
+				// question may have been replaced, the work may have been
+				// paused or the session may have changed while the facts
+				// were read. A stale decision steers nothing, proposes no
+				// closure and clears no wait.
+				const verdict = compareFallbackOwnership(
+					ownership,
+					fallbackOwnership(
+						requestId,
+						sharedState.pqController?.getCurrentQuestion?.(),
+					),
+				);
+				if (!verdict.current) {
+					logToFile(
+						"[auto-continue]",
+						`The fallback of the review was discarded: ${verdict.reason}`,
+					);
+					return;
+				}
+				logToFile(
+					"[auto-continue]",
+					`The fallback of the review (${Math.round(waitMinutes)}m waited): ${fallback.recommendation}`,
+					fallback.reason,
+					...(fallback.blocker ? [`blocker: ${fallback.blocker}`] : []),
+				);
+				if (fallback.recommendation !== "wait_required") {
+					const openTodos = fallback.evidence.openTodos;
+					await applyReviewFallback(
+						fallback,
+						evaluation,
+						requestId,
+						questionText,
+						openTodos,
+						ownership,
+					);
+					return;
+				}
 				// The decision asks for a human. The work pauses: the
 				// evaluation does not run again, and the question stays open
 				// so the human can still answer it.
@@ -5362,12 +6202,30 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				(sharedState.todoContinuationController as any)?.explicitPause?.();
 				// The wait is over: the work is paused until a human answers.
 				clearWait();
-				showJevDecision(evaluation);
+				// The record keeps the decision, its reason and the blocker
+				// of the fallback: the action of the decision waits for the
+				// human, so it is blocked.
+				recordJevDecision(evaluation, "blocked", {
+					requestId,
+					detail: fallback.blocker,
+					recommendation: fallback.recommendation,
+				});
+				// The row names the decision that is missing, so a reader
+				// knows what a human has to answer.
+				showReviewFallbackStatus(fallback, "blocked");
 				if (requestId) {
 					void notifyJevHumanRequired({
 						question: { requestId, text: questionText ?? "Please answer the pending question.",
 							kind: pendingQuestion?.kind, alternatives: pendingQuestion?.alternatives },
-						evaluation,
+						// The notification names what is missing: the reason of
+						// the judge and the blocker of the fallback together,
+						// so the human knows what a decision has to change.
+						evaluation: {
+							...evaluation,
+							reasoning: [evaluation.reasoning, fallback.blocker]
+								.filter((part): part is string => Boolean(part))
+								.join("; "),
+						},
 						isCurrent: () => {
 							const current = sharedState.pqController?.getCurrentQuestion?.();
 							return ownsQuestion(current, requestId) && isQuestionOpen(current);
@@ -5378,6 +6236,10 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 						}, { approveLabel: "Continue", rejectLabel: "Not yet" })) ?? []) as NotificationResult[],
 						onFailure: (message) => {
 							logToFile("[auto-continue]", message);
+							// The record keeps the reason of the blocked
+							// action: the notification did not reach the
+							// channel the question waits for.
+							jevDecisions.markApplication(requestId, "blocked", message);
 							showJevDecision({ ...evaluation, reasoning: `${message}; answer in this session` });
 						},
 					});
@@ -5400,6 +6262,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 						reasoning,
 						{
 							selectedOption: evaluation.selectedOption,
+							selectedOptionIndex: evaluation.selectedOptionIndex,
 							scope: evaluation.scope,
 							reasoning,
 						},
@@ -5440,12 +6303,15 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				// approval of the human releases the action, but it does not
 				// clear a pause the user set with a "stop". The pause of the
 				// work is one state: a temporary pause of the user counts too.
+				const controller = sharedState.todoContinuationController as {
+					pauseState?: () => { paused: boolean; pauseEpoch: number };
+					isExplicitlyPaused?: () => boolean;
+					explicitPause?: () => void;
+				} | null;
 				const pausedBefore =
-					(sharedState.todoContinuationController as any)?.pauseState?.()
-						?.paused ??
-					(sharedState.todoContinuationController as any)?.isExplicitlyPaused?.() ===
-						true;
-				(sharedState.todoContinuationController as any)?.explicitPause?.();
+					controller?.pauseState?.()?.paused ??
+					controller?.isExplicitlyPaused?.() === true;
+				controller?.explicitPause?.();
 				// The epoch of the pause that the refusal set. A pause that
 				// comes after it belongs to somebody else - the user may
 				// stop the work while the question is open - and the
@@ -5458,9 +6324,23 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					clearWait();
 					updateAutoContinueStatus("IDLE");
 				}
-				showJevDecision(evaluation);
 				// The refusal of the judge is asked of the human. The
-				// question of the judge is closed, so a linked question
+				// record keeps the decision: the action of the decision is
+				// blocked until a human answers.
+				recordJevDecision(evaluation, "blocked", { requestId });
+				// The decision could not be applied: the work stays
+				// blocked until a human answers. The trace says so, and it
+				// says why.
+				recordDecisionChain("settled", {
+					requestId,
+					questionId: requestId,
+					fields: {
+						...dispatchFacts("failed", outcome ?? "reject"),
+						applicationOutcome: "blocked",
+						blocker: "the judge refused the action",
+					},
+				});
+				// The question of the judge is closed, so a linked question
 				// with a fresh id carries the buttons: live buttons on a
 				// resolved request would be a lie. The work stays blocked
 				// until the human answers.
@@ -5489,8 +6369,9 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			);
 			logQuestionTransition(requestId, "applied", outcome);
 
-			// Update status to continuing
-			showJevDecision(evaluation);
+			// The decision is recorded before it is applied: the record
+			// says that the judge decided, not that the work continues.
+			const decision = recordJevDecision(evaluation, "decided", { requestId });
 
 			// The steer names the selected option, the scope and the
 			// reasoning of the decision. A bare "continue with the
@@ -5507,7 +6388,38 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				waitedMinutes: Math.round(waitMinutes),
 				deadlineMinutes: MIN_WAIT_MINUTES,
 			});
-			pi.sendUserMessage(instruction, { deliverAs: "steer" });
+			// The dispatch is three links of the chain: it was queued, it
+			// reached the host, or it failed. A reader must never have to
+			// guess which of the three happened.
+			recordDecisionChain("dispatch-queued", {
+				requestId,
+				questionId: requestId,
+				fields: dispatchFacts("dispatched", outcome),
+			});
+			try {
+				sendHarnessMessage(pi, instruction, { deliverAs: "steer" });
+			} catch (error) {
+				// The action did not reach the host: the record says so, and
+				// the row must not claim that the work continues.
+				const detail = error instanceof Error ? error.message : String(error);
+				jevDecisions.mark(decision, "failed", detail);
+				showJevDecision(evaluation, "failed");
+				recordDecisionChain("dispatch-failed", {
+					requestId,
+					questionId: requestId,
+					fields: dispatchFacts("failed", undefined, detail),
+				});
+				throw error;
+			}
+			// The action reached the host. Only now may the row claim that
+			// the work continues.
+			jevDecisions.mark(decision, "dispatched");
+			showJevDecision(evaluation, "dispatched");
+			recordDecisionChain("dispatch-sent", {
+				requestId,
+				questionId: requestId,
+				fields: dispatchFacts("dispatched"),
+			});
 			// The question is closed: the wait and the countdown of
 			// the wait are over with it.
 			clearWait();
@@ -5571,7 +6483,12 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				const message = result.evaluation.error?.message ?? "the evaluation failed";
 				logToFile("[auto-continue]", "The evaluation of the question failed:", message);
 				_inferenceInProgress = false;
-				showJevDecision(result.evaluation);
+				// Nothing was decided: the record says that the evaluation
+				// failed, and the action of the decision never started.
+				recordJevDecision(result.evaluation, "failed", {
+					requestId: result.evaluation.requestId,
+					detail: message,
+				});
 				// The question is still open: the work must not continue
 				// behind it. The pause ends when the question is answered
 				// (a channel answer resumes it) or cancelled (a reply of
@@ -5726,10 +6643,9 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 						"Work on exactly these ids and stop when they are done:",
 						lines,
 					].join("\n");
-					noteHarnessMessage(message);
 					void (async () => {
 						try {
-							await pi.sendUserMessage(message, { deliverAs: "steer" });
+							await sendHarnessMessage(pi, message, { deliverAs: "steer" });
 						} catch (error) {
 							logToFile(
 								"[scope-expansion]",
@@ -5802,6 +6718,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				const {
 					ADVISORY_SOURCE_EXPLORATION_GUARD,
 					ADVISORY_SOURCE_BD_HANDOFF,
+					ADVISORY_SOURCE_TODO_RECONCILIATION,
 				} = await import("./packages/jev-judge/dist/continuation-controller.js");
 				const { ValidationLedger } = await import("./packages/jev-judge/dist/validation-ledger.js");
 				// The ledger records which validation tier ran. The controller
@@ -5833,7 +6750,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					ctx as unknown as import("./packages/jev-judge/dist/todo-provider.js").TodoContext,
 					{
 					dispatch: async (content: string) => {
-						await pi.sendUserMessage(content, { deliverAs: "steer" });
+						await sendHarnessMessage(pi, content, { deliverAs: "steer" });
 					},
 					// An advisory is a hidden observation, not a steer: it
 					// continues the request that is running, so it carries
@@ -5846,9 +6763,11 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 						const customType =
 							source === ADVISORY_SOURCE_BD_HANDOFF
 								? "harness:bd-handoff"
-								: source === ADVISORY_SOURCE_REQUEST_WORK
-									? "harness:request-work"
-									: "harness:exploration-guard";
+								: source === ADVISORY_SOURCE_TODO_RECONCILIATION
+									? "harness:todo-reconciliation"
+									: source === ADVISORY_SOURCE_REQUEST_WORK
+										? "harness:request-work"
+										: "harness:exploration-guard";
 						pi.sendMessage(
 							{
 								customType,
@@ -6132,7 +7051,6 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					dispatch: async (content: string) => {
 						// The message is the harness speaking, not a request
 						// of the human: it must not be read as one.
-						noteHarnessMessage(content);
 						// The work of a handoff is recorded with the tool of
 						// the handoff, so the todo of the work names the
 						// issue it belongs to. The plain todo tool knows
@@ -6147,7 +7065,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 							openHandoffsOfRunningRequest(bdHandoffContext, content),
 						);
 						// Queue for next turn so agent processes after current work completes
-						await pi.sendUserMessage(
+						await sendHarnessMessage(pi,
 							handoff ? `${content}\n${handoff}` : content,
 							{ deliverAs: "followUp" },
 						);
@@ -6328,6 +7246,56 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			return false;
 		}
 
+		// --- agent_before_settle: the checkpoint of the reconciliation ---
+		// The boundary before the settle is the seam the handoff prefers:
+		// the host appends the request to the session and runs one more
+		// request, so the agent sees the checkpoint as the input of that
+		// request and updates its own todos with the real tool.
+		//
+		// The repository SDK does not type the event, so the registration
+		// goes through a narrow local interface. A host that does not know
+		// the event never calls the handler, and the settle fallback below
+		// covers it.
+		const settleBoundary = pi as unknown as {
+			on?: (event: string, handler: (event: unknown) => unknown) => void;
+		};
+		settleBoundary.on?.("agent_before_settle", async () => {
+			try {
+				if (!todoContinuationController) return undefined;
+				// The judge wait of the fallback owns the moment: a request
+				// behind that wait is not a request the agent reads.
+				if (isWaitingForUser()) return undefined;
+				const draft = await todoContinuationController.buildReconciliationCheckpoint();
+				if (!draft) return undefined;
+				// The state is recorded before the draft is returned: the host
+				// commits the message into the session even when it cannot
+				// continue, so the agent has seen it either way.
+				todoContinuationController.markReconciliationAsked(draft.fingerprint);
+				return {
+					entries: [
+						{
+							type: "custom_message",
+							customType: "harness:todo-reconciliation",
+							content: draft.message,
+							display: false,
+							details: {
+								reason: "the reconciliation checkpoint",
+								source: "todo-reconciliation",
+								open: draft.counts.open,
+								blocked: draft.counts.blocked,
+							},
+						},
+					],
+					continue: true,
+				};
+			} catch (error) {
+				// The checkpoint is bookkeeping: a failure of it never breaks
+				// the settle of the host.
+				logToFile("[auto-continue]", "Reconciliation boundary failed:", String(error));
+				return undefined;
+			}
+		});
+
 		// --- agent_settled: Check todos and continue work ---------------
 		pi.on("agent_settled", async (_event, ctx) => {
 			// The turn that a previous continuation triggered has now settled:
@@ -6340,7 +7308,19 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			// returns to idle, unless the handler below dispatches the next
 			// continuation.
 			if (_continuation.settle()) {
-				updateAutoContinueStatus("IDLE");
+				// The turn that the decision started has settled: the work
+				// really continued. The record keeps that fact, and the row
+				// shows the decision instead of claiming that nothing runs.
+				// The row of a question that waits for an answer belongs to
+				// that question, so it is left alone.
+				const applied = jevDecisions.markLatest("applied");
+				if (applied?.application.state === "applied" && !pendingCountdown.active) {
+					const label = jevDecisionRecordLabel(applied);
+					_currentAutoContinueState = label;
+					_setAutoContinueStatus?.(label);
+				} else {
+					updateAutoContinueStatus("IDLE");
+				}
 			}
 
 			// A question whose work is done is obsolete. It must not block
@@ -6353,6 +7333,13 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			// again with it: the approval of that group does not authorize
 			// the next one.
 			await sharedState.scopeRuntime?.checkGroupFinished();
+
+			// The agent is about to hand control back, so its own open items
+			// have to match the work that is done. The checkpoint asks the
+			// agent to reconcile them with the real todo tool. It runs before
+			// the early return below, because a request that waits for a
+			// decision is exactly the request whose bookkeeping matters.
+			await runReconciliationCheckpoint();
 
 			// Don't continue if user is waiting for response, and do not
 			// continue behind a question that is still open: the work waits
@@ -6821,16 +7808,14 @@ async function advanceCodexTask(
 		// event cannot begin the scope of the request.
 		beginHumanRequest();
 		const proceed = `Human approved. Proceed to implement: ${event.planPath}`;
-		noteHarnessMessage(proceed);
-		await pi.sendUserMessage(proceed, { deliverAs: "steer" });
+		await sendHarnessMessage(pi, proceed, { deliverAs: "steer" });
 		event.status = "triggered";
 		logToFile("[codex-trigger]", `Advanced to code: ${event.planPath}`);
 	} else if (action === "review") {
 		// The decision of the human starts new work: it begins a request.
 		beginHumanRequest();
 		const review = "Human requests a review of the implementation.";
-		noteHarnessMessage(review);
-		await pi.sendUserMessage(review, { deliverAs: "steer" });
+		await sendHarnessMessage(pi, review, { deliverAs: "steer" });
 		logToFile("[codex-trigger]", "Advanced to review");
 	} else if (action === "done") {
 		event.status = "done";
@@ -7180,11 +8165,12 @@ async function initTelegram(pi: ExtensionAPI): Promise<void> {
 			logToFile("[TelegramInbound]", `Forwarding message to Pi (${text.length} chars)`);
 			// A message of the human begins a new request: the work of the
 			// request that ran before it is history now. The message reaches
-			// Pi as a message of the harness, so the input event cannot
-			// tell that it is a request.
+			// Pi through the harness, so the input event cannot begin the
+			// scope of the request: the seam that sends it remembers that
+			// it carries the words of the human.
 			beginHumanRequest();
 			// Forward the message to Pi as a user message
-			await pi.sendUserMessage(text, { deliverAs: "steer" });
+			await sendHumanMessage(pi, text, { deliverAs: "steer" });
 		});
 
 		// Wire to singleton nc() helper so all event emitters can reach Telegram
@@ -7413,6 +8399,45 @@ function reportRelayConfiguration(): void {
 		fixes: relayEndpointFixes(endpoint),
 	});
 	addHarnessMessage(report.label, report.text, report.status, report.details);
+}
+
+/**
+ * The startup row of the trace of the session.
+ *
+ * The row sits next to the rows of the services (Qdrant, Honcho, the
+ * graph), because it answers the same kind of question: where does the
+ * data of this session go.
+ *
+ * The row is never a promise: it names the mode that is configured, and
+ * it only claims the delivery to the server when the server acknowledged
+ * a batch. A local-only machine gets a healthy row - it never asked for
+ * a server.
+ */
+function reportSessionDiagnostics(): void {
+	try {
+		const status = sessionDiagnosticsStatus();
+		const row = sessionDiagnosticsRow({
+			storage: status.storage,
+			archiveWritable: status.archiveWritable,
+			recorded: status.recorded,
+			archived: status.archived,
+			shipped: status.shipped,
+			failed: status.failed,
+			dropped: status.dropped,
+			deliveryVerified: status.deliveryVerified,
+			remoteUnavailableReason: status.remoteUnavailableReason,
+		});
+		startupStatus.updateAfter(
+			"Qdrant",
+			SESSION_DIAGNOSTICS_LABEL,
+			row.text,
+			row.status,
+			row.details,
+		);
+	} catch {
+		// The row is a convenience: a failure of the diagnostics must not
+		// stop the session from starting.
+	}
 }
 
 /**
@@ -8930,7 +9955,7 @@ function processCompletionFile(filePath: string, pi: ExtensionAPI): void {
 			`Run \`bd close ${completion.taskId} --reason "${completion.verdict}"\` if not already closed.`;
 
 		try {
-			pi.sendUserMessage(message, { deliverAs: "steer" });
+			sendHarnessMessage(pi, message, { deliverAs: "steer" });
 		} catch {
 			// ignore — best-effort
 		}
@@ -8942,7 +9967,7 @@ function processCompletionFile(filePath: string, pi: ExtensionAPI): void {
 // --- Debug logging (file only, no console override) ---------------
 // Logs written to file only. Real console output preserved for pi's TUI.
 import { homedir } from "node:os";
-import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, appendFileSync, realpathSync, statSync, chmodSync, openSync, closeSync, renameSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, appendFileSync, realpathSync, statSync, chmodSync, openSync, closeSync, renameSync, writeFileSync } from "node:fs";
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import { join, dirname } from "node:path";
 import { createRequire } from "node:module";
@@ -9373,13 +10398,13 @@ function initJobPipeWatcher(pi: ExtensionAPI): void {
 		switch (cmd.command) {
 			case "resume": {
 				// Inject "resume" into agent conversation (same as auto-resume)
-				pi.sendUserMessage("resume", { deliverAs: "steer" });
+				sendHarnessMessage(pi, "resume", { deliverAs: "steer" });
 				logToFile("[JobPipe]", "Injected resume via steer");
 				break;
 			}
 			case "cancel": {
 				// Cancel the current job
-				pi.sendUserMessage("/harness-cancel", { deliverAs: "steer" });
+				sendHarnessMessage(pi, "/harness-cancel", { deliverAs: "steer" });
 				logToFile("[JobPipe]", "Injected /harness-cancel via steer");
 				break;
 			}
@@ -9485,11 +10510,12 @@ function initLineVoiceQueue(pi: ExtensionAPI): void {
 
 					if (cmd.type === "voice-prompt" && cmd.text) {
 						logToFile("[LineVoice]", `Injecting voice prompt: "${cmd.text}"`);
-						// The voice of the human is a request: it reaches Pi as a
-						// message of the harness, so the input event cannot begin
-						// the scope of the request.
+						// The voice of the human is a request: it reaches Pi through
+						// the harness, so the input event cannot begin the scope of
+						// the request: the seam that sends it remembers that it
+						// carries the words of the human.
 						beginHumanRequest();
-						pi.sendUserMessage(cmd.text, { deliverAs: "steer" });
+						sendHumanMessage(pi, cmd.text, { deliverAs: "steer" });
 						logToFile("[LineVoice]", "Voice prompt injected via steer");
 					}
 				} catch {
@@ -9611,12 +10637,18 @@ export default async function (pi: ExtensionAPI) {
 	// discovery of the skills of the graph must not depend on Qdrant.
 	const omnigraphStartup = initOmnigraph(pi);
 	// The row of the graph sits next to the row of Qdrant, so it is
-	// placed once that row exists.
+	// placed once that row exists. The row of the trace of the session
+	// sits there too: it answers the same kind of question.
 	asyncInitPromises.push(
 		initQdrant().then(async () => {
 			(await omnigraphStartup)?.placeRow("Qdrant");
+			reportSessionDiagnostics();
 		}),
 	);
+	// The delivery of the trace is acknowledged long after the row was
+	// written, so the row is refreshed when the state of the delivery
+	// changes.
+	setSessionDiagnosticsDeliveryListener(() => reportSessionDiagnostics());
 
 	// --- tooling-preference: offer Biome.js instead of ESLint/Prettier ------
 	// The proposal is a decision of its own: it never pauses the work.
@@ -9974,7 +11006,7 @@ export default async function (pi: ExtensionAPI) {
 					const triggerMsg = `Codex finished a plan for this workspace. Read and follow the plan at:\n${event.planPath}\n\nTreat that file as the task requirements. Start by summarizing the plan and then carry it out. Do not edit the plan unless the user asks.`;
 
 					try {
-						await pi.sendUserMessage(triggerMsg, { deliverAs: "steer" });
+						await sendHarnessMessage(pi, triggerMsg, { deliverAs: "steer" });
 						event.status = "triggered";
 						logToFile("[codex-trigger]", "Triggered Pi for plan:", event.planPath);
 					} catch (err) {
@@ -10098,7 +11130,7 @@ export default async function (pi: ExtensionAPI) {
 					if (!codexSessionState.greetedSessions.has(greetKey)) {
 						logToFile("[codex-greeting]", "Delivering pending greeting for:", pg.sessionId);
 						try {
-							await pi.sendUserMessage(
+							await sendHarnessMessage(pi,
 								`Codex opened in this workspace (session ${pg.sessionId.slice(0, 8)}...). Say hello briefly, then wait for the user's next instruction.`,
 								{ deliverAs: "followUp" }
 							);
@@ -10251,7 +11283,7 @@ export default async function (pi: ExtensionAPI) {
 					// Pi session active - send greeting now with await for safe delivery
 					logToFile("[codex-greeting]", "Sending greeting for:", codexSessionId);
 					try {
-						await pi.sendUserMessage(
+						await sendHarnessMessage(pi,
 							`Codex opened in this workspace (session ${codexSessionId.slice(0, 8)}...). Say hello briefly, then wait for the user's next instruction.`,
 							{ deliverAs: "followUp" }
 						);
@@ -10356,7 +11388,7 @@ export default async function (pi: ExtensionAPI) {
 				nc,
 				sendUserMessage: (content, opts) => {
 					try {
-						pi.sendUserMessage(content, opts as { deliverAs: "steer" });
+						sendHarnessMessage(pi, content, opts as { deliverAs: "steer" });
 					} catch {
 						// pi.dev may not be ready
 					}
@@ -10749,6 +11781,18 @@ issue is not authorized work of the current request).
 				Date.now(),
 			);
 		},
+		captureResetEvidence: (provider) => {
+			// A capture that worked observed the quota of the provider. It
+			// needs no failed request: an empty window that a capture saw is
+			// the same fact as a rejected request.
+			//
+			// A failed refresh does not certify its own write, and the
+			// selector validates the age, the provider and the reset on the
+			// row itself.
+			const mirror = mirrorStore.readProvider(provider.toLowerCase());
+			if (!quotaCaptureController.allowsEvidence(provider, mirror?.synced_at)) return undefined;
+			return capturedQuotaReset(provider, mirror, Date.now());
+		},
 		weeklyExhaustionEvidence: (failure, provider) => {
 			// Reuse valid recent evidence even if this refresh failed; stale
 			// or incomplete rows are rejected by the selector, never guessed.
@@ -10811,6 +11855,11 @@ issue is not authorized work of the current request).
 		// is not the completion of this one. The message of the harness
 		// itself carries the source `extension` and begins nothing.
 		beginHumanRequest();
+		// The words of the human are remembered here: Pi reports the input
+		// of the human before the message arrives, and this handler runs
+		// before the message arrives, so a message of the human that repeats
+		// the words of the harness keeps the human as its origin.
+		messageProvenance.noteHuman(event.text ?? "");
 	});
 
 	// --- The state of the task list of the session -------------------------
@@ -11046,7 +12095,7 @@ issue is not authorized work of the current request).
 				messages,
 				index,
 				isHarnessText: (text) =>
-					sentHarnessMessages.has(text) ||
+					messageProvenance.isHarnessText(text) ||
 					text.startsWith(NEUTRALIZED_RESUME_TEXT) ||
 					text.startsWith(NEUTRALIZED_STALE_RESUME_TEXT) ||
 					text.startsWith(NEUTRALIZED_UNKNOWN_WORK_TEXT),
@@ -11378,9 +12427,17 @@ issue is not authorized work of the current request).
 	const quotaScraper = process.env.QUOTA_COOKIE_FILE
 		? new MiniMaxQuotaScraper({
 				cookieFile: process.env.QUOTA_COOKIE_FILE,
+				...(process.env.MINIMAX_CONSOLE_API_BASE
+					? { apiBaseUrl: process.env.MINIMAX_CONSOLE_API_BASE }
+					: {}),
 				quiet: true,
 			})
-		: new MiniMaxQuotaScraper({ quiet: true });
+		: new MiniMaxQuotaScraper({
+				...(process.env.MINIMAX_CONSOLE_API_BASE
+					? { apiBaseUrl: process.env.MINIMAX_CONSOLE_API_BASE }
+					: {}),
+				quiet: true,
+			});
 
 	// --- Smart quota fetch for OpenAI status -------------------------
 	const OPENAI_REFRESH_MIN_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
@@ -11609,6 +12666,7 @@ issue is not authorized work of the current request).
 		});
 		mirrorStore.writeProvider(provider, merged);
 		notifyQuotaLowRemaining(provider, merged);
+		reconcileQuotaResetFromCapture(provider, record);
 		if (footerSetStatus) {
 			refreshFooterStatus(
 				footerSetStatus,
@@ -11618,6 +12676,35 @@ issue is not authorized work of the current request).
 				() => lastActiveProvider,
 			);
 		}
+	}
+
+	/**
+	 * Arm the countdown of a reset that a capture observed.
+	 *
+	 * A capture that shows an empty allowance is the same fact as a
+	 * rejected request, and the harness knows it before the next request
+	 * fails. The countdown is the countdown of the recovery: the runtime
+	 * owns the timer, the row of the pending actions and the dispatch, so
+	 * the work waits for the reset instead of spending the budget of the
+	 * short retries on a provider whose account is blocked.
+	 *
+	 * A signal of the TUI is not a capture: it names no window and it
+	 * proves no quota. A manual row is what a human wrote down.
+	 */
+	function reconcileQuotaResetFromCapture(
+		provider: ProviderId,
+		record: Omit<import("./mirror.js").ProviderMirrorRecord, "provider">,
+	): void {
+		if (!isCaptureSource(record.source)) return;
+		// The capture worked: its row is the newest observation of the
+		// provider, so an older failed refresh does not refuse it.
+		quotaCaptureController.noteSuccess(provider);
+		const armed = providerRecoveryRuntime?.scheduleQuotaResetFromCapture(provider) ?? false;
+		if (!armed) return;
+		logToFile(
+			"[pi-harness]",
+			`The quota capture shows an empty allowance: the reset countdown of ${provider} is armed`,
+		);
 	}
 
 	/**
@@ -12415,6 +13502,96 @@ issue is not authorized work of the current request).
 				`${"-".repeat(40)}`,
 				`Run /harness tasks for task list`,
 			];
+			ctx.ui.notify(lines.join("\n"), "info");
+		},
+	});
+
+	// --- /harness-diagnostics — the trace of the session -------------------
+	//
+	// The owner and the diagnostic review agents read the chain of a
+	// session here. The command shows the status of the trace and the
+	// chain of a session, and it writes a sanitized export on request.
+	// It never shows a credential, an endpoint address or a private path.
+	pi.registerCommand("harness-diagnostics", {
+		description: "Show the diagnostics of the session (the chain of the decisions)",
+		handler: async (args: string, ctx: ExtensionCommandContext) => {
+			const status = sessionDiagnosticsStatus();
+			const parts = args.trim().split(/\s+/).filter(Boolean);
+			const mode = parts[0] ?? "";
+
+			// /harness-diagnostics export [path]
+			if (mode === "export") {
+				const document = exportSessionDiagnostics({});
+				if (!document) {
+					ctx.ui.notify(
+						"The trace of the session is not available (no local archive).",
+						"info",
+					);
+					return;
+				}
+				const target = parts[1];
+				try {
+					const path = target
+						? target
+						: join(
+								homedir(),
+								".pi-harness-runtime",
+								"logs",
+								"sessions",
+								`export-${Date.now()}.json`,
+							);
+					mkdirSync(dirname(path), { recursive: true });
+					writeFileSync(path, `${JSON.stringify(document, null, 2)}\n`, "utf8");
+					ctx.ui.notify(
+						`Exported ${document.eventCount} event(s) of the trace to ${path}.`,
+						"info",
+					);
+				} catch (error) {
+					const detail = error instanceof Error ? error.message : String(error);
+					ctx.ui.notify(`The export failed: ${detail}`, "error");
+				}
+				return;
+			}
+
+			// /harness-diagnostics session <id> | request <id> | limit <n>
+			const filters: {
+				sessionId?: string;
+				requestId?: string;
+				limit?: number;
+			} = {};
+			for (let index = 0; index < parts.length; index++) {
+				const part = parts[index];
+				const value = parts[index + 1];
+				if (part === "session" && value) {
+					filters.sessionId = value;
+					index++;
+				} else if (part === "request" && value) {
+					filters.requestId = value;
+					index++;
+				} else if (part === "limit" && value) {
+					const parsed = Number.parseInt(value, 10);
+					if (Number.isFinite(parsed) && parsed > 0) filters.limit = parsed;
+					index++;
+				}
+			}
+			if (!filters.sessionId && !filters.requestId) {
+				filters.sessionId = activeSessionId || undefined;
+			}
+
+			const lines = sessionDiagnosticsStatusLines(status);
+			const read = inspectSessionDiagnostics(filters);
+			if (read.events.length === 0) {
+				lines.push("");
+				lines.push("No event of the trace matches the filters.");
+			} else {
+				lines.push("");
+				lines.push(
+					`Chain (${read.events.length} event(s), the order of the chain):`,
+				);
+				for (const line of sessionDiagnosticsChainLines(read.events, read.gaps)) {
+					lines.push(line);
+				}
+			}
 			ctx.ui.notify(lines.join("\n"), "info");
 		},
 	});

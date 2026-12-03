@@ -18,9 +18,20 @@
 import { describe, it, expect } from "bun:test";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { TodoContinuationController } from "../src/continuation-controller.js";
-import { MockTodoProvider, createTodoProvider, type TodoContext, type TodoItem } from "../src/todo-provider.js";
 import {
+	ADVISORY_SOURCE_TODO_RECONCILIATION,
+	TodoContinuationController,
+	type AdvisoryMeta,
+} from "../src/continuation-controller.js";
+import {
+	MockTodoProvider,
+	createTodoProvider,
+	type TodoContext,
+	type TodoItem,
+	type TodoProvider,
+} from "../src/todo-provider.js";
+import {
+	TODO_PARTIAL_COMPLETION_REMINDER,
 	TODO_RECONCILIATION_REMINDER,
 	buildTodoReconciliationBlock,
 	todoReconciliationItems,
@@ -354,5 +365,223 @@ describe("the reader of the state of the list", () => {
 
 		const snapshot = await provider.getSnapshot();
 		expect(snapshot.items[0].status).toBe("pending");
+	});
+});
+describe("the checkpoint of the reconciliation", () => {
+	/**
+	 * A controller that records the advisories it sends.
+	 *
+	 * The checkpoint is bookkeeping: it is delivered through the advisory
+	 * path of the controller, so the test watches that path.
+	 */
+	function makeCheckpointController(opts: {
+		provider: TodoProvider;
+		advisories: { content: string; meta?: AdvisoryMeta }[];
+	}) {
+		return new TodoContinuationController(makeCtx(), {
+			dispatch: async () => {},
+			advisoryDispatch: async (content, meta) => {
+				opts.advisories.push({ content, meta });
+			},
+			todoProvider: opts.provider,
+			maxSteerAttempts: 9,
+		});
+	}
+
+	/** A provider whose list cannot be read. */
+	class UnreadableTodoProvider extends MockTodoProvider {
+		readonly lastError: string | null = "the todo extension is not available";
+	}
+
+	it("asks the agent through the advisory path with its own source", async () => {
+		const provider = new MockTodoProvider();
+		provider.addItem({ subject: "Implement the reconciliation", status: "in_progress" } as never);
+		const advisories: { content: string; meta?: AdvisoryMeta }[] = [];
+		const controller = makeCheckpointController({ provider, advisories });
+
+		const result = await controller.requestReconciliation();
+
+		expect(result.dispatched).toBe(true);
+		expect(advisories).toHaveLength(1);
+		expect(advisories[0].meta?.source).toBe(ADVISORY_SOURCE_TODO_RECONCILIATION);
+		expect(advisories[0].content).toContain("Implement the reconciliation");
+	});
+
+	it("carries the exact phrase of the partial completion", async () => {
+		const provider = new MockTodoProvider();
+		provider.addItem({ subject: "Implement the reconciliation", status: "in_progress" } as never);
+		const advisories: { content: string; meta?: AdvisoryMeta }[] = [];
+		const controller = makeCheckpointController({ provider, advisories });
+
+		await controller.requestReconciliation();
+
+		expect(advisories[0].content).toContain("Partially complete\u2014live verification blocked");
+		expect(advisories[0].content).toContain(TODO_PARTIAL_COMPLETION_REMINDER);
+	});
+
+	it("never closes a todo by itself", async () => {
+		const provider = new MockTodoProvider();
+		provider.addItem({ subject: "Implement the reconciliation", status: "in_progress" } as never);
+		const advisories: { content: string; meta?: AdvisoryMeta }[] = [];
+		const controller = makeCheckpointController({ provider, advisories });
+
+		await controller.requestReconciliation();
+
+		const items = (await provider.getSnapshot()).items;
+		expect(items).toHaveLength(1);
+		expect(items[0].status).toBe("in_progress");
+		expect(await provider.getCompleted()).toHaveLength(0);
+	});
+
+	it("does not ask again for the very same state", async () => {
+		const provider = new MockTodoProvider();
+		provider.addItem({ subject: "Implement the reconciliation", status: "in_progress" } as never);
+		const advisories: { content: string; meta?: AdvisoryMeta }[] = [];
+		const controller = makeCheckpointController({ provider, advisories });
+
+		expect((await controller.requestReconciliation()).dispatched).toBe(true);
+		controller.releaseContinuationGuard("settled");
+
+		const second = await controller.requestReconciliation();
+		expect(second.dispatched).toBe(false);
+		expect(second.reason).toBe("the open work did not move");
+		expect(advisories).toHaveLength(1);
+	});
+
+	it("asks again when the work moved", async () => {
+		const provider = new MockTodoProvider();
+		provider.addItem({ subject: "Implement the reconciliation", status: "in_progress" } as never);
+		provider.addItem({ subject: "Write the report", status: "pending" } as never);
+		const advisories: { content: string; meta?: AdvisoryMeta }[] = [];
+		const controller = makeCheckpointController({ provider, advisories });
+
+		expect((await controller.requestReconciliation()).dispatched).toBe(true);
+		controller.releaseContinuationGuard("settled");
+
+		// The agent closed an item: the work moved, so the checkpoint asks
+		// about the state that is left.
+		provider.setStatus(1, "completed");
+		const second = await controller.requestReconciliation();
+
+		expect(second.dispatched).toBe(true);
+		expect(advisories).toHaveLength(2);
+		expect(advisories[1].content).toContain("Write the report");
+		expect(advisories[1].content).not.toContain("Implement the reconciliation");
+	});
+
+	it("does not ask again when only the wording of an item changed", async () => {
+		const provider = new MockTodoProvider();
+		provider.addItem({ subject: "Implement the reconciliation", status: "in_progress" } as never);
+		const advisories: { content: string; meta?: AdvisoryMeta }[] = [];
+		const controller = makeCheckpointController({ provider, advisories });
+
+		expect((await controller.requestReconciliation()).dispatched).toBe(true);
+		controller.releaseContinuationGuard("settled");
+
+		// A rewritten sentence is not a new state.
+		const items = (await provider.getSnapshot()).items;
+		items[0].subject = "Implement the reconciliation of the todos";
+		const second = await controller.requestReconciliation();
+
+		expect(second.dispatched).toBe(false);
+		expect(advisories).toHaveLength(1);
+	});
+
+	it("treats a list that could not be read as unknown", async () => {
+		const provider = new UnreadableTodoProvider();
+		provider.addItem({ subject: "Implement the reconciliation", status: "in_progress" } as never);
+		const advisories: { content: string; meta?: AdvisoryMeta }[] = [];
+		const controller = makeCheckpointController({ provider, advisories });
+
+		const result = await controller.requestReconciliation();
+
+		// An unknown list is never an empty list: nothing is asked and
+		// nothing is closed.
+		expect(result.unknown).toBe(true);
+		expect(result.dispatched).toBe(false);
+		expect(advisories).toHaveLength(0);
+	});
+
+	it("counts the open, the blocked and the closable items", async () => {
+		const provider = new MockTodoProvider();
+		provider.addItem({ subject: "Implement the reconciliation", status: "in_progress" } as never);
+		provider.addItem({
+			subject: "Prove the reconciliation live",
+			status: "pending",
+			metadata: { blockedReason: "the live host is not reachable" },
+		} as never);
+		const advisories: { content: string; meta?: AdvisoryMeta }[] = [];
+		const controller = makeCheckpointController({ provider, advisories });
+
+		const result = await controller.requestReconciliation();
+
+		expect(result.counts).toEqual({ open: 2, blocked: 1, closable: 1 });
+		expect(advisories[0].content).toContain("2 open item(s): 1 blocked, 1 ready to close");
+		expect(advisories[0].content).toContain("blocked: the live host is not reachable");
+	});
+
+	it("builds the message of the boundary without delivering it", async () => {
+		const provider = new MockTodoProvider();
+		provider.addItem({ subject: "Implement the reconciliation", status: "in_progress" } as never);
+		const advisories: { content: string; meta?: AdvisoryMeta }[] = [];
+		const controller = makeCheckpointController({ provider, advisories });
+
+		const draft = await controller.buildReconciliationCheckpoint();
+
+		expect(draft).not.toBeNull();
+		expect(draft?.message).toContain("Implement the reconciliation");
+		expect(advisories).toHaveLength(0);
+
+		// The state the agent was asked about is recorded, so the same state
+		// is not asked again.
+		controller.markReconciliationAsked(draft!.fingerprint);
+		expect(await controller.buildReconciliationCheckpoint()).toBeNull();
+	});
+
+	it("discards the draft when the request moved while the list was read", async () => {
+		const provider = new MockTodoProvider();
+		provider.addItem({ subject: "Implement the reconciliation", status: "in_progress" } as never);
+		provider.addItem({ subject: "Write the report", status: "completed" } as never);
+		const advisories: { content: string; meta?: AdvisoryMeta }[] = [];
+		const controller = makeCheckpointController({ provider, advisories });
+
+		// The request moves while the list is read: the draft of the old
+		// state must not reach the agent.
+		const original = provider.getSnapshot.bind(provider);
+		let moved = false;
+		provider.getSnapshot = async () => {
+			if (!moved) {
+				moved = true;
+				await controller.markComplete(2);
+			}
+			return original();
+		};
+
+		expect(await controller.buildReconciliationCheckpoint()).toBeNull();
+	});
+
+	it("discards the result when the request moved while the list was read", async () => {
+		const provider = new MockTodoProvider();
+		provider.addItem({ subject: "Implement the reconciliation", status: "in_progress" } as never);
+		provider.addItem({ subject: "Write the report", status: "completed" } as never);
+		const advisories: { content: string; meta?: AdvisoryMeta }[] = [];
+		const controller = makeCheckpointController({ provider, advisories });
+
+		// The request moves while the list is read: the checkpoint of the
+		// old state must not be delivered.
+		const original = provider.getSnapshot.bind(provider);
+		let moved = false;
+		provider.getSnapshot = async () => {
+			if (!moved) {
+				moved = true;
+				await controller.markComplete(2);
+			}
+			return original();
+		};
+
+		const result = await controller.requestReconciliation();
+
+		expect(result.dispatched).toBe(false);
+		expect(advisories).toHaveLength(0);
 	});
 });
