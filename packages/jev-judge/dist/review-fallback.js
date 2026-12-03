@@ -290,6 +290,28 @@ const COURTESY_REVIEW_PATTERNS = [
  */
 function classifyTexts(texts, provenance) {
     const joined = texts.filter((t) => typeof t === "string" && t.trim()).join("\n");
+    // Classify independently stated reviewer obligations before combining them.
+    // Optional Codex feedback cannot negate required owner review (or vice
+    // versa). Split coordination only when a new reviewer/response starts;
+    // "owner and Codex review" remains one shared obligation.
+    const separator = /[.;!?]+|(?:,\s*(?:(?:and|but)\s+)?|\b(?:and|but|however|whereas)\s+)(?=(?:the\s+)?(?:owner|codex|reviewer|human|user)(?:'s)?\s+(?:review|feedback|approval|sign[-\s]?off|response|answer)\b)/gi;
+    const obligations = [];
+    let from = 0;
+    for (const match of joined.matchAll(separator)) {
+        const index = match.index ?? 0;
+        const preceding = joined.slice(from, index);
+        const sentenceBoundary = /^[.;!?]/.test(match[0]);
+        if (!sentenceBoundary && !REVIEW_RESPONSE_PATTERNS.some((pattern) => pattern.test(preceding)))
+            continue;
+        if (preceding.trim())
+            obligations.push(preceding);
+        from = index + match[0].length;
+    }
+    if (joined.slice(from).trim())
+        obligations.push(joined.slice(from));
+    if (obligations.length > 1) {
+        return strongestTextual(obligations.map((text) => classifyTexts([text], provenance)));
+    }
     if (!joined.trim()) {
         return {
             kind: "none",

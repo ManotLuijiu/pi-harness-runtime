@@ -634,3 +634,26 @@ describe("a validation whose plan is defective", () => {
 		expect(result.blockerKey).toBe("validation-incomplete");
 	});
 });
+
+ describe("independent reviewer obligations", () => {
+  for (const text of [
+    "Owner review is required and Codex review is optional.",
+    "Codex review is optional but owner review is required.",
+    "Owner review is optional and Codex review is required.",
+    "Codex review is required, and owner review is optional.",
+    "Owner review is required. Codex review is optional.",
+    "Owner and Codex review is required.",
+  ]) {
+    it(text, () => {
+      expect(classifyReviewObligation([text]).obligation).toBe("mandatory");
+      const result = assessReviewFallback(facts({
+        requestInstruction: text,
+        reviewTexts: [text],
+        reviewObligation: { obligation: "optional", source: "Todo 1" },
+        work: { available: true, state: "complete", openTodos: 0, doneTodos: 5 },
+      }));
+      expect(result.recommendation).toBe("wait_required");
+      expect(result.blockerKey).toBe("mandatory-review");
+    });
+  }
+});

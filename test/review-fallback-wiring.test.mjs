@@ -673,3 +673,28 @@ test("a failed fast-only plan is a failure", () => {
 	});
 	assert.equal(facts.validation.state, "failed");
 });
+
+test("a required reviewer blocks closure despite another optional reviewer", () => {
+  for (const requestInstruction of [
+    "Owner review is required and Codex review is optional.",
+    "Codex review is optional but owner review is required.",
+    "Owner review is optional and Codex review is required.",
+    "Owner review is required. Codex review is optional.",
+  ]) {
+    const facts = gatherReviewFallbackFacts({
+      requestId: "mixed-review-request",
+      risk,
+      requestInstruction,
+      snapshot: snapshotOf([{
+        id: 1, subject: "Implement change", status: "completed",
+        metadata: { bdIssueId: "example-123", reviewObligation: "optional" },
+      }]),
+      validationAvailable: true,
+      validationOf: () => passedState(),
+      authorized: true,
+    });
+    const result = assessReviewFallback(facts);
+    assert.equal(result.recommendation, "wait_required", requestInstruction);
+    assert.equal(result.blockerKey, "mandatory-review", requestInstruction);
+  }
+});
