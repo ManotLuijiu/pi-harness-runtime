@@ -104,6 +104,16 @@ export class PiRpcHost {
 	readonly events: string[] = [];
 	/** The rows of the footer of the session, in the order they arrived. */
 	readonly statusRows: string[] = [];
+	/**
+	 * The notifications of the extensions, in the order they arrived.
+	 *
+	 * The RPC context of the host answers a notification of an extension
+	 * command with an event of its own, so the answer of a command of the
+	 * harness (the trace of the session, for example) is readable here.
+	 */
+	readonly notifications: string[] = [];
+	/** The responses of the protocol of the host. */
+	readonly responses: any[] = [];
 
 	constructor(options: PiRpcHostOptions) {
 		const repoRoot = join(import.meta.dir, "..", "..");
@@ -171,12 +181,8 @@ export class PiRpcHost {
 	 * session finished.
 	 */
 	private recordEvent(event: any): void {
-		if (event?.type === "agent_end") this.turns += 1;
-		if (event?.type === "agent_settled") this.settled += 1;
-		if (event?.type === "turn_start") this.turnStarts.push(Date.now());
-		if (event?.method === "setStatus") {
-			this.statusRows.push(String(event?.statusText ?? ""));
-		}
+		this.recordCounters(event);
+		this.recordRows(event);
 		this.events.push(
 			`${event?.type ?? "unknown"}: ${JSON.stringify(
 				event?.message?.content ?? event?.content ?? event?.reason ?? "",
@@ -186,6 +192,39 @@ export class PiRpcHost {
 		if (text.length > 0 && isAssistant(event)) {
 			this.answers.push(Date.now());
 			this.lastAnswer = text.slice(0, 400);
+		}
+	}
+
+	/**
+	 * Record the counters of the host.
+	 *
+	 * The counters are the evidence of the acceptances: the start of a turn
+	 * says that the session ran again, the answer of the model says that the
+	 * work really happened, and the end of a turn says that the session
+	 * finished.
+	 */
+	private recordCounters(event: any): void {
+		if (event?.type === "agent_end") this.turns += 1;
+		if (event?.type === "agent_settled") this.settled += 1;
+		if (event?.type === "turn_start") this.turnStarts.push(Date.now());
+		if (event?.type === "response") {
+			this.responses.push(event);
+		}
+	}
+
+	/**
+	 * Record the rows of the footer and the notifications of the extensions.
+	 *
+	 * The RPC context of the host answers a notification of an extension
+	 * command with an event of its own, so the answer of a command of the
+	 * harness is readable here.
+	 */
+	private recordRows(event: any): void {
+		if (event?.method === "setStatus") {
+			this.statusRows.push(String(event?.statusText ?? ""));
+		}
+		if (event?.method === "notify") {
+			this.notifications.push(String(event?.message ?? ""));
 		}
 	}
 

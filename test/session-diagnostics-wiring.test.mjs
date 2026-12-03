@@ -183,6 +183,77 @@ test("the runtime of the harness owns the singleton", () => {
 	assert.match(harnessSource, /from "\.\.\/packages\/logging\/dist\/index\.js";/);
 });
 
+// --- the lifecycle of the session ---------------------------------------------
+
+test("the lifecycle links are the ones of the contract", () => {
+	assert.equal(
+		SESSION_DIAGNOSTIC_EVENTS.sessionStart,
+		"session.diagnostics.session.start",
+	);
+	assert.equal(
+		SESSION_DIAGNOSTIC_EVENTS.sessionResume,
+		"session.diagnostics.session.resume",
+	);
+	assert.equal(
+		SESSION_DIAGNOSTIC_EVENTS.sessionEnd,
+		"session.diagnostics.session.end",
+	);
+});
+
+test("the chain of the session starts with the session", () => {
+	const region = around(indexSource, "// The chain of the trace starts with the session", 0, 700);
+	assert.ok(region, "the start of the session is recorded");
+	// The first session of the process is a start, and every session after
+	// it is a resume: the process continues in another session, and the
+	// trace continues with it.
+	assert.match(
+		region,
+		/sessionLifecycleStarted\s*\?\s*SESSION_DIAGNOSTIC_EVENTS\.sessionResume\s*:\s*SESSION_DIAGNOSTIC_EVENTS\.sessionStart,/,
+	);
+	assert.match(region, /sessionLifecycleStarted = true;/);
+});
+
+test("the chain of the session ends with the session", () => {
+	const region = around(
+		indexSource,
+		"recordSessionLifecycle(SESSION_DIAGNOSTIC_EVENTS.sessionEnd)",
+		0,
+		300,
+	);
+	assert.ok(region, "the end of the session is recorded");
+});
+
+test("the lifecycle of the session is written at the session seams", () => {
+	const startAt = indexSource.indexOf(
+		"// The chain of the trace starts with the session",
+	);
+	assert.ok(startAt > 0, "the start of the session is recorded");
+	const beforeStart = indexSource.slice(Math.max(0, startAt - 20000), startAt);
+	assert.match(
+		beforeStart,
+		/pi\.on\("session_start"/,
+		"the start is written at the seam of the session",
+	);
+
+	const endAt = indexSource.indexOf(
+		"recordSessionLifecycle(SESSION_DIAGNOSTIC_EVENTS.sessionEnd)",
+	);
+	assert.ok(endAt > 0, "the end of the session is recorded");
+	const beforeEnd = indexSource.slice(Math.max(0, endAt - 20000), endAt);
+	assert.match(
+		beforeEnd,
+		/pi\.on\("session_shutdown"/,
+		"the end is written at the seam of the shutdown",
+	);
+});
+
+test("a failure of the lifecycle never breaks the work", () => {
+	const region = around(indexSource, "function recordSessionLifecycle(", 0, 900);
+	assert.ok(region, "the lifecycle of the session is recorded");
+	assert.match(region, /try \{/, "the record is guarded");
+	assert.match(region, /catch \{/, "the failure of the trace is swallowed");
+});
+
 // --- the local line ----------------------------------------------------------
 
 test("the local log line of a transition stays as it was", () => {

@@ -752,6 +752,15 @@ const pendingActions = createPendingActionRegistry();
 let activeSessionId = "";
 
 /**
+ * Has the trace of the session already seen its start?
+ *
+ * The first session of the process is a start, and every session after it
+ * is a resume: the process continues in another session, and the trace
+ * continues with it.
+ */
+let sessionLifecycleStarted = false;
+
+/**
  * Publishes the rows of the pending actions in the footer.
  *
  * The rows go into their own status key, so the harness footer renders them
@@ -2876,6 +2885,29 @@ const DIAGNOSTIC_TRANSITIONS: Record<string, SessionDiagnosticEventName> = {
 };
 
 /**
+ * Record one link of the lifecycle of the session.
+ *
+ * The chain of a session starts with the session itself: a session without
+ * a decision still has a start and an end, and a reader of the trace can
+ * tell a quiet session from a session that never ran.
+ *
+ * Nothing here ever throws: a failure of the diagnostics must never break
+ * the work of the agent.
+ */
+function recordSessionLifecycle(
+	event: SessionDiagnosticEventName,
+): void {
+	try {
+		recordSessionDiagnostic(event, {
+			// The chain belongs to the session of the runtime.
+			sessionId: activeSessionId || `pi-${process.pid}`,
+		});
+	} catch {
+		// The trace is best effort: the work of the agent goes first.
+	}
+}
+
+/**
  * Record one link of the chain of the decision.
  *
  * The facts travel with the event; the reason of the local log line is
@@ -4716,6 +4748,14 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				requestStallHost.sync();
 			}
 
+			// The chain of the trace starts with the session: a session
+			// without a decision still has a start.
+			recordSessionLifecycle(
+				sessionLifecycleStarted
+					? SESSION_DIAGNOSTIC_EVENTS.sessionResume
+					: SESSION_DIAGNOSTIC_EVENTS.sessionStart,
+			);
+			sessionLifecycleStarted = true;
 		});
 
 			// Clear status and cancel background work on session shutdown
@@ -4765,6 +4805,8 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			providerRecoveryRuntime?.reset();
 			setPendingActionsStatus?.(undefined);
 			setPendingActionsStatus = null;
+			// The chain of the trace ends with the session.
+			recordSessionLifecycle(SESSION_DIAGNOSTIC_EVENTS.sessionEnd);
 			activeSessionId = "";
 
 			// Reset state
