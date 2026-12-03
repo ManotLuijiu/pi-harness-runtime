@@ -1,6 +1,6 @@
 {
   "name": "pi-harness-runtime",
-  "version": "1.1.532",
+  "version": "1.1.533",
   "description": "[BETA] Codex-style /usage status + autonomous coding harness for pi. Not production ready — expect breaking changes.",
   "type": "module",
   "scripts": {
@@ -169,7 +169,8 @@
     "/AGENTS.md",
     "/RULES.md",
     "/SECURITY.md",
-    "/config.toml.example"
+    "/config.toml.example",
+    "/CHANGELOG.latest.md"
   ],
   "keywords": [
     "pi-package",
@@ -200,7 +201,8 @@
     ],
     "skills": [
       "./skills"
-    ]
+    ],
+    "changelogPath": "CHANGELOG.latest.md"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "^1.3.0",
