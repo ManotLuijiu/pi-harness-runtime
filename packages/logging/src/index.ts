@@ -92,6 +92,8 @@ export {
 	diagnosticRecord,
 	projectDiagnosticFields,
 	resolveSessionDiagnosticsEndpoint,
+	SESSION_DIAGNOSTICS_MAX_BATCH_BYTES,
+	SESSION_DIAGNOSTICS_MAX_RECORDS,
 	SESSION_DIAGNOSTICS_SOURCE,
 	SessionDiagnosticsTransport,
 } from "./session-diagnostics-transport.js";

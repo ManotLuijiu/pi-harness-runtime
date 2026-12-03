@@ -285,7 +285,8 @@ test("the row of the trace is placed next to the rows of the services", () => {
 });
 
 test("the label of the row is the name of the trace", () => {
-	assert.equal(SESSION_DIAGNOSTICS_LABEL, "Diagnostics");
+	// The owner asked for the row of Logging, so the label says so.
+	assert.equal(SESSION_DIAGNOSTICS_LABEL, "Logging");
 });
 
 test("the row is refreshed when the delivery state changes", () => {

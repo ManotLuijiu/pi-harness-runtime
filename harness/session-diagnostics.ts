@@ -200,6 +200,24 @@ export interface SessionDiagnosticsStatus {
 	dropped: number;
 	/** True when the server confirmed a delivery. */
 	deliveryVerified: boolean;
+	/**
+	 * True when the last delivery attempt succeeded.
+	 *
+	 * The historical acknowledgement (`deliveryVerified`) and the current
+	 * health of the leg are two facts: a leg that was delivered once and
+	 * that fails now has to report the failure, not the old success.
+	 */
+	deliveryHealthy?: boolean;
+	/**
+	 * The number of the deliveries that failed.
+	 *
+	 * The counter of the transport, not the counter of the recorder: the
+	 * recorder counts the events whose WRITE failed, the transport counts
+	 * the attempts that the server refused.
+	 */
+	deliveryFailed?: number;
+	/** The time of the last delivery attempt. */
+	deliveryLastAttemptAt?: string;
 	/** The time of the last acknowledgement. */
 	lastAcknowledgedAt?: string;
 	/** The reason of the last failure. */
@@ -241,6 +259,8 @@ export function sessionDiagnosticsStatus(): SessionDiagnosticsStatus {
 			failed: counters.failed,
 			dropped: counters.dropped,
 			deliveryVerified: delivery?.verified ?? false,
+			deliveryHealthy: delivery?.healthy ?? false,
+			deliveryFailed: delivery?.failed ?? 0,
 			notes: resolved.notes,
 		};
 		if (resolved.archiveDir) {
@@ -248,6 +268,7 @@ export function sessionDiagnosticsStatus(): SessionDiagnosticsStatus {
 			status.archiveWritable = archiveIsWritableSafe(resolved.archiveDir);
 		}
 		if (delivery?.lastAcknowledgedAt) status.lastAcknowledgedAt = delivery.lastAcknowledgedAt;
+		if (delivery?.lastAttemptAt) status.deliveryLastAttemptAt = delivery.lastAttemptAt;
 		if (delivery?.lastError) status.lastError = delivery.lastError;
 		if (remoteReason) status.remoteUnavailableReason = remoteReason;
 		if (delivery) {

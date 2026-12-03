@@ -25,7 +25,7 @@ export { archiveIsWritable, archiveSizeBytes, defaultSessionArchiveDir, resolveS
 export type { ResolveSessionDiagnosticsOptions, SessionDiagnosticsConfig, SessionDiagnosticsStorage, } from "./session-diagnostics-config.js";
 export { archiveGaps, readSessionArchive, SESSION_REDACTION_OPTIONS, SessionDiagnosticsRecorder, } from "./session-diagnostics-recorder.js";
 export type { SessionDiagnosticsCounters, SessionDiagnosticsRecorderOptions, } from "./session-diagnostics-recorder.js";
-export { diagnosticRecord, projectDiagnosticFields, resolveSessionDiagnosticsEndpoint, SESSION_DIAGNOSTICS_SOURCE, SessionDiagnosticsTransport, } from "./session-diagnostics-transport.js";
+export { diagnosticRecord, projectDiagnosticFields, resolveSessionDiagnosticsEndpoint, SESSION_DIAGNOSTICS_MAX_BATCH_BYTES, SESSION_DIAGNOSTICS_MAX_RECORDS, SESSION_DIAGNOSTICS_SOURCE, SessionDiagnosticsTransport, } from "./session-diagnostics-transport.js";
 export type { SessionDiagnosticsDeliveryState, SessionDiagnosticsTransportOptions, SessionDiagnosticWireFields, } from "./session-diagnostics-transport.js";
 export { acknowledgeSpool, appendToSpool, pruneSpool, readSpool, readSpoolDropped, spoolCounters, spoolFiles, spoolSizeBytes, } from "./session-diagnostics-spool.js";
 export type { SessionSpoolCounters } from "./session-diagnostics-spool.js";

@@ -56,16 +56,30 @@ function startReceiver() {
 				res.writeHead(503).end();
 				return;
 			}
+			let accepted = 0;
+			let batchId = "";
 			try {
 				const batch = JSON.parse(Buffer.concat(chunks).toString("utf8"));
 				state.received.push(batch);
 				state.authenticated++;
+				accepted = batch.records.length;
+				batchId = batch.batchId;
 			} catch {
 				res.writeHead(400).end();
 				return;
 			}
-			// The acknowledgement comes AFTER the durable write.
-			res.writeHead(202).end();
+			// The acknowledgement comes AFTER the durable write, and it
+			// names the batch that the server queued: the status alone is
+			// not the proof of a durable delivery.
+			res.writeHead(202, { "Content-Type": "application/json" });
+			res.end(
+				JSON.stringify({
+					accepted,
+					batchId,
+					duplicate: false,
+					queued: true,
+				}),
+			);
 		});
 	});
 	return new Promise((resolve) => {

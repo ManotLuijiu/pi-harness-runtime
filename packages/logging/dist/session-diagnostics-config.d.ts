@@ -46,10 +46,12 @@ export interface SessionDiagnosticsConfig {
     /**
      * The directory of the bounded retry spool.
      *
-     * The spool is NOT an archive: it is the temporary storage of the
-     * events that the server has not acknowledged yet. It exists in the
-     * `server` mode, where no archive is kept, so that a delivery that
-     * fails is not a lost event.
+     * The spool is NOT an archive: it is the durable queue of the events
+     * that the server has not acknowledged yet. Every mode that delivers
+     * to the server keeps it - `server` and `both` - so that a delivery
+     * that fails is not a lost event. The events are written to it BEFORE
+     * the delivery, so a process that exits in the middle of a delivery
+     * keeps them.
      */
     spoolDir?: string;
     /**

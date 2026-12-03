@@ -84,7 +84,11 @@ export function resolveSessionDiagnosticsConfig(options = {}) {
     // not acknowledged need a temporary home. The spool is bounded and it
     // is disclosed: it is not an archive and it does not survive a long
     // outage.
-    const spoolDir = storage === "server"
+    // Every mode that delivers to the server keeps the durable queue of
+    // the events that the server has not acknowledged. The `both` mode
+    // had no queue at all, so an outage left the events in the archive
+    // and never in the own-server copy: an archive is not a queue.
+    const spoolDir = storage === "server" || storage === "both"
         ? (env.PI_SESSION_DIAGNOSTICS_SPOOL_DIR ??
             join(homedir(), ".pi-harness-runtime", "logs", "sessions-spool"))
         : undefined;
@@ -99,7 +103,7 @@ export function resolveSessionDiagnosticsConfig(options = {}) {
         notes.push("session diagnostics are delivered to the configured server; a bounded retry spool is kept locally while the server is unreachable");
     }
     else {
-        notes.push("session diagnostics are recorded locally and delivered to the configured server");
+        notes.push("session diagnostics are recorded locally and delivered to the configured server; a bounded retry queue keeps the events that the server has not acknowledged");
     }
     return {
         storage,

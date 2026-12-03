@@ -58,10 +58,12 @@ export interface SessionDiagnosticsConfig {
 	/**
 	 * The directory of the bounded retry spool.
 	 *
-	 * The spool is NOT an archive: it is the temporary storage of the
-	 * events that the server has not acknowledged yet. It exists in the
-	 * `server` mode, where no archive is kept, so that a delivery that
-	 * fails is not a lost event.
+	 * The spool is NOT an archive: it is the durable queue of the events
+	 * that the server has not acknowledged yet. Every mode that delivers
+	 * to the server keeps it - `server` and `both` - so that a delivery
+	 * that fails is not a lost event. The events are written to it BEFORE
+	 * the delivery, so a process that exits in the middle of a delivery
+	 * keeps them.
 	 */
 	spoolDir?: string;
 	/**
@@ -163,8 +165,12 @@ export function resolveSessionDiagnosticsConfig(
 	// not acknowledged need a temporary home. The spool is bounded and it
 	// is disclosed: it is not an archive and it does not survive a long
 	// outage.
+	// Every mode that delivers to the server keeps the durable queue of
+	// the events that the server has not acknowledged. The `both` mode
+	// had no queue at all, so an outage left the events in the archive
+	// and never in the own-server copy: an archive is not a queue.
 	const spoolDir =
-		storage === "server"
+		storage === "server" || storage === "both"
 			? (env.PI_SESSION_DIAGNOSTICS_SPOOL_DIR ??
 				join(homedir(), ".pi-harness-runtime", "logs", "sessions-spool"))
 			: undefined;
@@ -184,7 +190,7 @@ export function resolveSessionDiagnosticsConfig(
 		);
 	} else {
 		notes.push(
-			"session diagnostics are recorded locally and delivered to the configured server",
+			"session diagnostics are recorded locally and delivered to the configured server; a bounded retry queue keeps the events that the server has not acknowledged",
 		);
 	}
 

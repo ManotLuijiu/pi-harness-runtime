@@ -8425,6 +8425,11 @@ function reportSessionDiagnostics(): void {
 			failed: status.failed,
 			dropped: status.dropped,
 			deliveryVerified: status.deliveryVerified,
+			deliveryHealthy: status.deliveryHealthy,
+			deliveryLastError: status.lastError,
+			deliveryFailed: status.deliveryFailed,
+			spoolDepth: status.spoolDepth,
+			lastAcknowledgedAt: status.lastAcknowledgedAt,
 			remoteUnavailableReason: status.remoteUnavailableReason,
 		});
 		startupStatus.updateAfter(
