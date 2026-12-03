@@ -199,12 +199,16 @@ Use the account that runs Pi; installation already creates the key directory.
   install -m 600 /dev/stdin \
     ~/.pi-harness-runtime/keys/omnigraph-skills-token.txt
 
-export OMNIGRAPH_URL="https://omnigraph.bunchee.online"
-export OMNIGRAPH_SOURCE_MODE="omnigraph"
+printf '%s\n' 'https://omnigraph.bunchee.online' |
+  install -m 600 /dev/stdin ~/.pi-harness-runtime/keys/omnigraph-url.txt
+printf '%s\n' 'omnigraph' |
+  install -m 600 /dev/stdin ~/.pi-harness-runtime/keys/omnigraph-source-mode.txt
 ```
 
 The URL above is this deployment's example; use your own endpoint for
-another deployment. Launch or reload Pi from that environment. If the
+another deployment. These files survive terminal changes; reload Pi after editing
+them. `OMNIGRAPH_URL` and `OMNIGRAPH_SOURCE_MODE` environment settings override
+the corresponding files. No server reboot is needed. If the
 graph server and Pi run on different machines, securely provision the
 reader key file on the machine running Pi. The export uses an existing
 authorized credential; it does not create one or grant access. You may
