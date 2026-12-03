@@ -216,6 +216,13 @@ export interface PreferenceOption {
 export interface PreferenceResult {
     /** The option the preference selected, when it selected one. */
     option?: string;
+    /**
+     * The position of the selected option in the ranked array.
+     *
+     * The position is carried, so the caller never has to find the option
+     * again by its text: two alternatives may carry the same text.
+     */
+    index?: number;
     /** The provenance of the selected option. */
     recommendation?: OptionRecommendation;
     /** The rule that changed the selection. */
@@ -255,6 +262,14 @@ export interface AutoContinueDecision {
     policyApplied?: string;
     /** The option the evaluation selected for a choice question. */
     selectedOption?: string;
+    /**
+     * The position of the selected option in the evaluated alternatives.
+     *
+     * The position is carried, so the letter of the option is derived from
+     * the place of the option and never from the text of its alternative.
+     * It is empty when the evaluation selected no option.
+     */
+    selectedOptionIndex?: number;
     /**
      * The recommendation provenance of the selected option.
      *

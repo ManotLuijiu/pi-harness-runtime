@@ -97,11 +97,84 @@ export function jevOutcomeLabel(
 		: "[RUN] Jev: YES - decided";
 }
 
+/**
+ * The marker of the footer for a state of the application.
+ *
+ * The marker says how far the action of the decision got, so the reader
+ * does not have to read the state to know whether the work continued.
+ */
+function jevApplicationMarker(application: JevApplicationState): string {
+	if (application === "applied") return "[DONE]";
+	if (application === "blocked") return "[STOP]";
+	if (application === "failed") return "[WARN]";
+	return "[RUN]";
+}
+
+/**
+ * The letter of an option, from its position.
+ *
+ * The letter is positional: it is the place of the option in the
+ * alternatives that reached the evaluation, never a guess from the text
+ * of the alternative. Two options with the same text therefore keep
+ * different letters, and an option whose text happens to be "A" does not
+ * become the first option.
+ *
+ * It is empty when the position is unknown or out of range.
+ */
+export function jevOptionLetter(index: number | undefined): string {
+	if (index === undefined || !Number.isInteger(index)) return "";
+	if (index < 0 || index > 25) return "";
+	return String.fromCharCode(65 + index);
+}
+
+/**
+ * The status of a decision that selected an option.
+ *
+ * The line names the option, the provenance of the option and the state
+ * of the action, in the shape "Jev: SELECT A | explicitly recommended |
+ * dispatched".
+ *
+ * It is rendered only when the facts are there: the position of the
+ * selected option, the recommendation provenance of that option and the
+ * state of the action. Without one of them the ordinary label of the
+ * decision is used, so the output of a decision that says nothing about a
+ * choice stays exactly what it was.
+ *
+ * Two facts keep it from being rendered. A decision that the judge took
+ * with caution keeps its cautious label, because the caution is the more
+ * important fact of the outcome. And an option that the source did not
+ * recommend keeps the ordinary label, because the line would claim a
+ * recommendation that does not exist.
+ *
+ * The state is the fact of the application, so the line never claims a
+ * dispatch before the action was handed to the host.
+ */
+export function jevChoiceStatus(
+	evaluation: WaitEvaluation,
+	application?: JevApplicationState,
+): string {
+	const letter = jevOptionLetter(evaluation.selectedOptionIndex);
+	const kind = evaluation.optionRecommendation?.kind;
+	if (!letter || !application) return "";
+	if (kind !== "explicit" && kind !== "conditional") return "";
+	if (jevDecisionOutcome(evaluation) !== "approve") return "";
+	const condition = evaluation.optionRecommendation?.condition;
+	const provenance =
+		kind === "conditional"
+			? condition
+				? `conditionally recommended (${statusDetail(condition)})`
+				: "conditionally recommended"
+			: "explicitly recommended";
+	return `${jevApplicationMarker(application)} Jev: SELECT ${letter} | ${provenance} | ${application}`;
+}
+
 /** A failed evaluation is never presented as a decision to wait or reject. */
 export function jevDecisionStatus(
 	evaluation: WaitEvaluation,
 	application?: JevApplicationState,
 ): string {
+	const choice = jevChoiceStatus(evaluation, application);
+	if (choice) return choice;
 	const label = jevOutcomeLabel(jevDecisionOutcome(evaluation), application);
 	const detail = statusDetail(evaluation.error?.message || evaluation.reasoning || evaluation.policyApplied || "");
 	return detail ? `${label} | ${detail}` : label;

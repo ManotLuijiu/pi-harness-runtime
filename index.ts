@@ -57,6 +57,7 @@ import {
 import {
 	createJevDecisionStore,
 	jevDecisionRecordLabel,
+	type JevChoiceProvenance,
 	type JevDecisionRecord,
 } from "./harness/jev-decision-record.ts";
 import {
@@ -3660,6 +3661,45 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 		}
 
 		/**
+		 * Ask the agent to reconcile its open items with the work.
+		 *
+		 * The harness never closes a todo: the agent does that with the real
+		 * todo tool, after it compared every item with the work and the
+		 * validation that already happened. The checkpoint is bookkeeping and
+		 * nothing else:
+		 *
+		 *   - it never closes an item,
+		 *   - it never dispatches the work of a blocked item,
+		 *   - it never consumes the attempt budget of a task,
+		 *   - it never clears a question or a wait timer.
+		 *
+		 * It is skipped while the judge wait of the fallback is running: a
+		 * followUp turn behind that wait is a turn nobody asked for. A
+		 * request that waits for a DECISION of the human still gets its
+		 * bookkeeping: that handback is exactly the case the checkpoint
+		 * serves.
+		 */
+		async function runReconciliationCheckpoint(): Promise<void> {
+			if (!todoContinuationController) return;
+			if (isWaitingForUser()) return;
+			try {
+				const checkpoint = await todoContinuationController.requestReconciliation();
+				if (checkpoint.dispatched) {
+					logToFile(
+						"[auto-continue]",
+						`Reconciliation checkpoint dispatched: ${checkpoint.counts?.open ?? 0} open, ${checkpoint.counts?.blocked ?? 0} blocked`,
+					);
+				} else if (checkpoint.unknown) {
+					logToFile("[auto-continue]", `Reconciliation checkpoint skipped: ${checkpoint.reason}`);
+				}
+			} catch (error) {
+				// The checkpoint is bookkeeping: a failure of it never breaks
+				// the request.
+				logToFile("[auto-continue]", "Reconciliation checkpoint failed:", String(error));
+			}
+		}
+
+		/**
 		 * Is the question of this session still open?
 		 *
 		 * The wait can be over while the question is not: after the decision
@@ -3980,6 +4020,13 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 		// The request the row of the footer belongs to. A countdown that
 		// stops must not clear the row of a newer question.
 		let _countdownRowRequestId: string | null = null;
+		// True while the countdown owns the dedicated row of the footer.
+		//
+		// The countdown clears its row when it stops, and nothing else
+		// does. A decision of the judge that replaced the row owns it from
+		// then on, so the cleanup of the countdown must not erase that
+		// feedback - not even when the feedback waits for a human.
+		let _countdownStatusOwned = false;
 		let _lastNotifiedQuestion = ""; // Track last question to prevent repeat notifications
 		let _completedNotifiedFor: string | null = null; // Track completion notification deduplication
 
@@ -4031,11 +4078,10 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					dueAt: Date.now() + view.remainingMs,
 					reason: "the decision of the judge",
 				});
-				updateAutoContinueStatus(
-					"WAITING",
-					view.requestId.slice(0, 8),
-					`Jev decision in ${view.remaining}`,
-				);
+				// The shared row of the pending actions owns the countdown
+				// text: the dedicated row keeps the waiting visible, without
+				// a second copy of the same remaining time.
+				showCountdownWaiting(view.requestId.slice(0, 8));
 			},
 			onDeadline: (requestId: string) => {
 				logToFile("[auto-continue]", "The decision deadline was reached:", requestId);
@@ -4126,7 +4172,12 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					return;
 				}
 				_countdownRowRequestId = null;
-				if (_currentAutoContinueState.startsWith("[WAIT]")) {
+				// The countdown clears the dedicated row only while it owns
+				// it. A decision of the judge that replaced the row owns it
+				// from then on, so the feedback of the judge survives the
+				// cleanup - including a feedback that waits for a human.
+				if (_countdownStatusOwned) {
+					_countdownStatusOwned = false;
 					_currentAutoContinueState = "";
 					_setAutoContinueStatus?.(undefined);
 				}
@@ -4385,6 +4436,9 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			evaluation: import("./packages/jev-judge/dist/wait-lifecycle.js").WaitEvaluation,
 			application?: JevApplicationState,
 		): void {
+			// The feedback of the judge owns the row from now on: the
+			// countdown must not clear it when it stops.
+			_countdownStatusOwned = false;
 			_currentAutoContinueState = jevDecisionStatus(evaluation, application);
 			_setAutoContinueStatus?.(_currentAutoContinueState);
 		}
@@ -4419,11 +4473,37 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					evaluation.policyApplied,
 				action: options?.action ?? evaluation.selectedOption,
 				recommendation: options?.recommendation,
+				// The provenance of the option is a judgment of its own:
+				// it says what the source recommended about the option
+				// that was selected, which is not the recommendation of
+				// the fallback about a missing answer.
+				choice: jevChoiceProvenance(evaluation),
 				application,
 				detail: options?.detail,
 			});
 			showJevDecision(evaluation, application);
 			return record;
+		}
+
+		/**
+		 * The provenance of the option that a decision selected.
+		 *
+		 * It is empty when the decision selected no option, so the
+		 * record of such a decision stays what it was.
+		 */
+		function jevChoiceProvenance(
+			evaluation: import("./packages/jev-judge/dist/wait-lifecycle.js").WaitEvaluation,
+		): JevChoiceProvenance | undefined {
+			const option = evaluation.selectedOption;
+			const kind = evaluation.optionRecommendation?.kind;
+			if (!option && !kind) return undefined;
+			return {
+				option,
+				index: evaluation.selectedOptionIndex,
+				kind,
+				condition: evaluation.optionRecommendation?.condition,
+				preferenceApplied: evaluation.preferenceApplied,
+			};
 		}
 
 		function updateAutoContinueStatus(
@@ -4444,6 +4524,11 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				return;
 			}
 
+			// Every row that this function sets belongs to its own state:
+			// the countdown loses the ownership of the row, so its cleanup
+			// does not clear a row that belongs to something else.
+			_countdownStatusOwned = false;
+
 			const parts = [`[${AC_STATE[state]}] ${message}`];
 			if (requestId) parts.push(requestId);
 			if (detail) parts.push(detail);
@@ -4456,6 +4541,21 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				_currentAutoContinueState = statusText;
 				_setAutoContinueStatus?.(statusText);
 			}
+		}
+
+		/**
+		 * Show the waiting state of the countdown in the dedicated row.
+		 *
+		 * The countdown owns the row while it waits: its cleanup clears
+		 * the row, and a decision of the judge that replaces the row keeps
+		 * it.
+		 *
+		 * The row names the request, not the remaining time: the shared
+		 * row of the pending actions owns the countdown text.
+		 */
+		function showCountdownWaiting(requestId: string): void {
+			updateAutoContinueStatus("WAITING", requestId);
+			_countdownStatusOwned = true;
 		}
 
 		/**
@@ -5529,6 +5629,10 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				return {
 					outcome,
 					selectedOption: decision.selectedOption,
+					// The position of the option travels with the decision:
+					// the letter of the option is derived from the place
+					// of the option, never from the text of it.
+					selectedOptionIndex: decision.selectedOptionIndex,
 					// The provenance of the recommendation travels with the
 					// decision: the status has to be able to say WHY the
 					// option was selected, and the rule that selected it.
@@ -6116,6 +6220,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 						reasoning,
 						{
 							selectedOption: evaluation.selectedOption,
+							selectedOptionIndex: evaluation.selectedOptionIndex,
 							scope: evaluation.scope,
 							reasoning,
 						},
@@ -6156,12 +6261,15 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				// approval of the human releases the action, but it does not
 				// clear a pause the user set with a "stop". The pause of the
 				// work is one state: a temporary pause of the user counts too.
+				const controller = sharedState.todoContinuationController as {
+					pauseState?: () => { paused: boolean; pauseEpoch: number };
+					isExplicitlyPaused?: () => boolean;
+					explicitPause?: () => void;
+				} | null;
 				const pausedBefore =
-					(sharedState.todoContinuationController as any)?.pauseState?.()
-						?.paused ??
-					(sharedState.todoContinuationController as any)?.isExplicitlyPaused?.() ===
-						true;
-				(sharedState.todoContinuationController as any)?.explicitPause?.();
+					controller?.pauseState?.()?.paused ??
+					controller?.isExplicitlyPaused?.() === true;
+				controller?.explicitPause?.();
 				// The epoch of the pause that the refusal set. A pause that
 				// comes after it belongs to somebody else - the user may
 				// stop the work while the question is open - and the
@@ -6568,6 +6676,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				const {
 					ADVISORY_SOURCE_EXPLORATION_GUARD,
 					ADVISORY_SOURCE_BD_HANDOFF,
+					ADVISORY_SOURCE_TODO_RECONCILIATION,
 				} = await import("./packages/jev-judge/dist/continuation-controller.js");
 				const { ValidationLedger } = await import("./packages/jev-judge/dist/validation-ledger.js");
 				// The ledger records which validation tier ran. The controller
@@ -6612,9 +6721,11 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 						const customType =
 							source === ADVISORY_SOURCE_BD_HANDOFF
 								? "harness:bd-handoff"
-								: source === ADVISORY_SOURCE_REQUEST_WORK
-									? "harness:request-work"
-									: "harness:exploration-guard";
+								: source === ADVISORY_SOURCE_TODO_RECONCILIATION
+									? "harness:todo-reconciliation"
+									: source === ADVISORY_SOURCE_REQUEST_WORK
+										? "harness:request-work"
+										: "harness:exploration-guard";
 						pi.sendMessage(
 							{
 								customType,
@@ -7093,6 +7204,56 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			return false;
 		}
 
+		// --- agent_before_settle: the checkpoint of the reconciliation ---
+		// The boundary before the settle is the seam the handoff prefers:
+		// the host appends the request to the session and runs one more
+		// request, so the agent sees the checkpoint as the input of that
+		// request and updates its own todos with the real tool.
+		//
+		// The repository SDK does not type the event, so the registration
+		// goes through a narrow local interface. A host that does not know
+		// the event never calls the handler, and the settle fallback below
+		// covers it.
+		const settleBoundary = pi as unknown as {
+			on?: (event: string, handler: (event: unknown) => unknown) => void;
+		};
+		settleBoundary.on?.("agent_before_settle", async () => {
+			try {
+				if (!todoContinuationController) return undefined;
+				// The judge wait of the fallback owns the moment: a request
+				// behind that wait is not a request the agent reads.
+				if (isWaitingForUser()) return undefined;
+				const draft = await todoContinuationController.buildReconciliationCheckpoint();
+				if (!draft) return undefined;
+				// The state is recorded before the draft is returned: the host
+				// commits the message into the session even when it cannot
+				// continue, so the agent has seen it either way.
+				todoContinuationController.markReconciliationAsked(draft.fingerprint);
+				return {
+					entries: [
+						{
+							type: "custom_message",
+							customType: "harness:todo-reconciliation",
+							content: draft.message,
+							display: false,
+							details: {
+								reason: "the reconciliation checkpoint",
+								source: "todo-reconciliation",
+								open: draft.counts.open,
+								blocked: draft.counts.blocked,
+							},
+						},
+					],
+					continue: true,
+				};
+			} catch (error) {
+				// The checkpoint is bookkeeping: a failure of it never breaks
+				// the settle of the host.
+				logToFile("[auto-continue]", "Reconciliation boundary failed:", String(error));
+				return undefined;
+			}
+		});
+
 		// --- agent_settled: Check todos and continue work ---------------
 		pi.on("agent_settled", async (_event, ctx) => {
 			// The turn that a previous continuation triggered has now settled:
@@ -7130,6 +7291,13 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			// again with it: the approval of that group does not authorize
 			// the next one.
 			await sharedState.scopeRuntime?.checkGroupFinished();
+
+			// The agent is about to hand control back, so its own open items
+			// have to match the work that is done. The checkpoint asks the
+			// agent to reconcile them with the real todo tool. It runs before
+			// the early return below, because a request that waits for a
+			// decision is exactly the request whose bookkeeping matters.
+			await runReconciliationCheckpoint();
 
 			// Don't continue if user is waiting for response, and do not
 			// continue behind a question that is still open: the work waits

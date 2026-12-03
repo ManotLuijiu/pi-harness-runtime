@@ -668,10 +668,18 @@ test("the row of the countdown is cleared with it", () => {
 		indexSource.indexOf("onError:", indexSource.indexOf("onStop: (requestId: string | null) => {")),
 	);
 	assert.notEqual(onStop.length, 0, "the stop of the countdown is wired");
+	// The countdown clears its row only while it OWNS it. A prefix is not
+	// an ownership: the feedback of the judge can wait for a human, and
+	// that feedback has to survive the cleanup of the countdown.
 	assert.match(
 		onStop,
-		/_currentAutoContinueState\.startsWith\("\[WAIT\]"\)/,
+		/if \(_countdownStatusOwned\) \{/,
 		"the countdown clears the row of the footer when it stops",
+	);
+	assert.doesNotMatch(
+		onStop,
+		/startsWith\("\[WAIT\]"\)/,
+		"the cleanup of the countdown does not erase the feedback of the judge",
 	);
 	assert.match(
 		onStop,
@@ -703,11 +711,29 @@ test("the row of a newer state survives the countdown", () => {
 	);
 });
 
-test("the row names the deadline of the decision", () => {
+test("the countdown is shown once", () => {
+	// The shared row of the pending actions owns the countdown text: the
+	// dedicated row keeps the waiting visible, without a second copy of
+	// the same remaining time.
+	assert.doesNotMatch(
+		indexSource,
+		/Jev decision in \$\{view\.remaining\}/,
+		"the remaining time is not rendered twice",
+	);
 	assert.match(
 		indexSource,
-		/`Jev decision in \$\{view\.remaining\}`/,
-		"the row names the deadline of the decision",
+		/pendingActions\.register\(\{\s*id: jevDecisionActionId\(view\.requestId\),/,
+		"the shared row of the pending actions owns the countdown",
+	);
+	assert.match(
+		indexSource,
+		/dueAt: Date\.now\(\) \+ view\.remainingMs,/,
+		"the shared row names the canonical deadline of the decision",
+	);
+	assert.match(
+		indexSource,
+		/showCountdownWaiting\(view\.requestId\.slice\(0, 8\)\);/,
+		"the dedicated row keeps the waiting visible",
 	);
 	assert.doesNotMatch(
 		indexSource,

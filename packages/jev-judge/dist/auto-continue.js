@@ -215,7 +215,7 @@ const PREFERENCE_RULE_CONDITIONAL = "conditional-recommendation";
  */
 export function applyRecommendationPreference(options, goal) {
     const ranked = options
-        .map((option) => ({ option, weight: weightOf(option, goal) }))
+        .map((option, index) => ({ option, weight: weightOf(option, goal), index }))
         .filter((entry) => entry.weight > 0);
     if (ranked.length === 0)
         return {};
@@ -229,6 +229,7 @@ export function applyRecommendationPreference(options, goal) {
     const recommendation = winner.option.recommendation;
     return {
         option: winner.option.alternative,
+        index: winner.index,
         recommendation,
         rule: recommendation?.kind === "explicit"
             ? PREFERENCE_RULE_EXPLICIT
@@ -434,11 +435,14 @@ export class AutoContinueJudge {
     applySelectedOptionRisk(decision, taskState, choiceContext) {
         if (!decision.selectedOption || !choiceContext)
             return;
-        // The decision names the alternative the evaluation picked. The option
-        // of the context is found by its position: the alternatives and the
-        // options have the same order.
+        // The position of the selected option is the authority: it names the
+        // exact option, even when two alternatives carry the same text, and it
+        // stays inside the options of the choice context even when the
+        // alternatives were truncated for the evaluation. The text is only a
+        // fallback for a decision that carries no position.
         const alternatives = taskState.context?.question?.alternatives ?? [];
-        const index = alternatives.indexOf(decision.selectedOption);
+        const index = decision.selectedOptionIndex ??
+            alternatives.indexOf(decision.selectedOption);
         const option = index >= 0 ? choiceContext.options[index] : undefined;
         if (!option)
             return;
@@ -489,6 +493,7 @@ export class AutoContinueJudge {
         if (!preference.option)
             return;
         decision.selectedOption = preference.option;
+        decision.selectedOptionIndex = preference.index;
         decision.optionRecommendation = preference.recommendation;
         decision.preferenceApplied = preference.rule;
         decision.reasoning = `${decision.reasoning} - the source recommends ${preference.option}`;
@@ -571,9 +576,12 @@ export class AutoContinueJudge {
         // the criterion is mapped back to the alternative the agent offered.
         const alternatives = taskState.context?.question?.alternatives ?? [];
         const selectedName = result.decisions.selectedOption?.response?.choice;
-        const selectedOption = selectedName
-            ? alternatives[optionIndex(selectedName)]
-            : undefined;
+        // The name of the criterion is the position of the option: the
+        // criteria are built from the alternatives that reached the
+        // evaluation, in their order.
+        const selectedIndex = selectedName ? optionIndex(selectedName) : -1;
+        const selectedOption = selectedIndex >= 0 ? alternatives[selectedIndex] : undefined;
+        const selectedOptionIndex = selectedOption === undefined ? undefined : selectedIndex;
         const scopeChoice = result.decisions.scope?.response?.choice;
         const scope = isDecisionScope(scopeChoice) ? scopeChoice : undefined;
         // Determine action based on thresholds
@@ -641,6 +649,7 @@ export class AutoContinueJudge {
             confidence,
             waitRecommendation,
             selectedOption,
+            selectedOptionIndex,
             scope,
         };
     }

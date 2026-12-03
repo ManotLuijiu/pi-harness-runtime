@@ -398,6 +398,13 @@ export interface PreferenceOption {
 export interface PreferenceResult {
 	/** The option the preference selected, when it selected one. */
 	option?: string;
+	/**
+	 * The position of the selected option in the ranked array.
+	 *
+	 * The position is carried, so the caller never has to find the option
+	 * again by its text: two alternatives may carry the same text.
+	 */
+	index?: number;
 	/** The provenance of the selected option. */
 	recommendation?: OptionRecommendation;
 	/** The rule that changed the selection. */
@@ -430,7 +437,7 @@ export function applyRecommendationPreference(
 	goal: string | undefined,
 ): PreferenceResult {
 	const ranked = options
-		.map((option) => ({ option, weight: weightOf(option, goal) }))
+		.map((option, index) => ({ option, weight: weightOf(option, goal), index }))
 		.filter((entry) => entry.weight > 0);
 	if (ranked.length === 0) return {};
 	const best = Math.max(...ranked.map((entry) => entry.weight));
@@ -442,6 +449,7 @@ export function applyRecommendationPreference(
 	const recommendation = winner.option.recommendation;
 	return {
 		option: winner.option.alternative,
+		index: winner.index,
 		recommendation,
 		rule:
 			recommendation?.kind === "explicit"
@@ -483,6 +491,14 @@ export interface AutoContinueDecision {
   policyApplied?: string;
   /** The option the evaluation selected for a choice question. */
   selectedOption?: string;
+  /**
+   * The position of the selected option in the evaluated alternatives.
+   *
+   * The position is carried, so the letter of the option is derived from
+   * the place of the option and never from the text of its alternative.
+   * It is empty when the evaluation selected no option.
+   */
+  selectedOptionIndex?: number;
   /**
    * The recommendation provenance of the selected option.
    *
@@ -733,11 +749,15 @@ export class AutoContinueJudge {
     choiceContext: ChoiceDecisionContext | null,
   ): void {
     if (!decision.selectedOption || !choiceContext) return;
-    // The decision names the alternative the evaluation picked. The option
-    // of the context is found by its position: the alternatives and the
-    // options have the same order.
+    // The position of the selected option is the authority: it names the
+    // exact option, even when two alternatives carry the same text, and it
+    // stays inside the options of the choice context even when the
+    // alternatives were truncated for the evaluation. The text is only a
+    // fallback for a decision that carries no position.
     const alternatives = taskState.context?.question?.alternatives ?? [];
-    const index = alternatives.indexOf(decision.selectedOption);
+    const index =
+      decision.selectedOptionIndex ??
+      alternatives.indexOf(decision.selectedOption);
     const option = index >= 0 ? choiceContext.options[index] : undefined;
     if (!option) return;
     // The action of the option: its label (what the agent offered), its
@@ -789,6 +809,7 @@ export class AutoContinueJudge {
     );
     if (!preference.option) return;
     decision.selectedOption = preference.option;
+    decision.selectedOptionIndex = preference.index;
     decision.optionRecommendation = preference.recommendation;
     decision.preferenceApplied = preference.rule;
     decision.reasoning = `${decision.reasoning} - the source recommends ${preference.option}`;
@@ -905,9 +926,14 @@ export class AutoContinueJudge {
     const selectedName = (
       result.decisions.selectedOption?.response as { choice?: string } | undefined
     )?.choice;
-    const selectedOption = selectedName
-      ? alternatives[optionIndex(selectedName)]
-      : undefined;
+    // The name of the criterion is the position of the option: the
+    // criteria are built from the alternatives that reached the
+    // evaluation, in their order.
+    const selectedIndex = selectedName ? optionIndex(selectedName) : -1;
+    const selectedOption =
+      selectedIndex >= 0 ? alternatives[selectedIndex] : undefined;
+    const selectedOptionIndex =
+      selectedOption === undefined ? undefined : selectedIndex;
     const scopeChoice = (
       result.decisions.scope?.response as { choice?: string } | undefined
     )?.choice;
@@ -981,6 +1007,7 @@ export class AutoContinueJudge {
       confidence,
       waitRecommendation,
       selectedOption,
+      selectedOptionIndex,
       scope,
     };
   }

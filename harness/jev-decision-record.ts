@@ -26,6 +26,25 @@ import {
 import type { ReviewFallbackRecommendation } from "../packages/jev-judge/dist/review-fallback.js";
 
 /**
+ * The provenance of the option that was selected.
+ *
+ * The position of the option is carried, so the letter of the option is
+ * derived from its place and never from the text of its alternative.
+ */
+export interface JevChoiceProvenance {
+	/** The option that was selected. */
+	option?: string;
+	/** The position of the option in the evaluated alternatives. */
+	index?: number;
+	/** How strongly the source recommends the option. */
+	kind?: string;
+	/** The condition of a conditional recommendation. */
+	condition?: string;
+	/** The rule that selected the option. */
+	preferenceApplied?: string;
+}
+
+/**
  * The record of one decision.
  */
 export interface JevDecisionRecord {
@@ -51,6 +70,15 @@ export interface JevDecisionRecord {
 	 * concluded about the silence.
 	 */
 	recommendation?: ReviewFallbackRecommendation;
+	/**
+	 * The provenance of the option that was selected.
+	 *
+	 * It is a different judgment from the recommendation above: the
+	 * recommendation says what the harness concluded about a missing
+	 * answer, this says what the source recommended about the option
+	 * that was chosen. A reader has to be able to tell them apart.
+	 */
+	choice?: JevChoiceProvenance;
 	/** What happened to the action. */
 	application: {
 		/** The state of the action. */
@@ -120,6 +148,14 @@ export interface JevDecisionStore {
 		 * concluded about the missing answer.
 		 */
 		recommendation?: ReviewFallbackRecommendation;
+		/**
+		 * The provenance of the option that was selected.
+		 *
+		 * It is kept beside the recommendation of the fallback: the two
+		 * are different judgments and a reader has to be able to tell
+		 * them apart.
+		 */
+		choice?: JevChoiceProvenance;
 		producer?: "jev" | "policy" | "human";
 		application?: JevApplicationState;
 		detail?: string;
@@ -324,6 +360,7 @@ function recordDecision(
 	};
 	if (input.action) record.action = input.action;
 	if (input.recommendation) record.recommendation = input.recommendation;
+	if (input.choice) record.choice = input.choice;
 	if (input.detail) record.application.detail = jevReasonText(input.detail);
 	state.records.delete(key);
 	state.records.set(key, record);
@@ -385,9 +422,44 @@ export function createJevDecisionStore(
 export function jevDecisionRecordLabel(record: JevDecisionRecord): string {
 	const parts = [jevOutcomeLabel(record.outcome, record.application.state)];
 	if (record.requestId) parts.push(`request ${record.requestId}`);
+	// The option that was selected and the provenance of that option.
+	// The line says nothing about them when they are unknown, so the
+	// output of a decision without a choice stays what it was.
+	const choice = jevChoiceText(record.choice);
+	if (choice) parts.push(choice);
 	const reason = jevReasonText(record.reason).slice(0, 120);
 	if (reason) parts.push(reason);
 	const detail = jevReasonText(record.application.detail).slice(0, 80);
 	if (detail) parts.push(detail);
+	return parts.join(" | ");
+}
+
+/**
+ * The option that was selected and the provenance of that option.
+ *
+ * The position of the option is the place of the option in the
+ * alternatives that reached the evaluation, so the label never has to
+ * guess it from the text of the alternative.
+ */
+function jevChoiceText(choice: JevChoiceProvenance | undefined): string {
+	if (!choice) return "";
+	const parts: string[] = [];
+	if (choice.option) {
+		parts.push(
+			choice.index === undefined
+				? `selected ${choice.option}`
+				: `selected ${choice.option} (option ${choice.index + 1})`,
+		);
+	}
+	if (choice.kind && choice.kind !== "none") {
+		parts.push(
+			choice.kind === "conditional"
+				? `conditionally recommended${
+						choice.condition ? `: ${choice.condition}` : ""
+					}`
+				: "explicitly recommended",
+		);
+	}
+	if (choice.preferenceApplied) parts.push(choice.preferenceApplied);
 	return parts.join(" | ");
 }

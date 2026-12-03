@@ -79,6 +79,14 @@ export interface WaitEvaluation {
 	/** The option the evaluation selected for a choice question. */
 	selectedOption?: string;
 	/**
+	 * The position of the selected option in the evaluated alternatives.
+	 *
+	 * The position travels with the evaluation, so the harness can name
+	 * the option by its place instead of by its text. It is empty when
+	 * the evaluation selected no option.
+	 */
+	selectedOptionIndex?: number;
+	/**
 	 * The recommendation provenance of the selected option.
 	 *
 	 * It is the evidence of the preference of the source. It is not a

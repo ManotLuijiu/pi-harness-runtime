@@ -236,7 +236,7 @@ export function reconciliationCounts(open: TodoReconciliationItem[]): Reconcilia
  * fixed, so two runs of the harness report the same state the same way.
  */
 export const TODO_PARTIAL_COMPLETION_REMINDER: string =
-	"Report this request as partially complete: name the work that is finished, name every check that is still blocked with the reason it waits, and give the number of items that remain open. Do not report a blocked check as done, and do not close an item whose validation has not passed.";
+	"Partially complete—live verification blocked. Report this request as partially complete: name the work that is finished, name every check that is still blocked with the reason it waits, and give the number of items that remain open. Do not report a blocked check as done, and do not close an item whose validation has not passed.";
 
 /**
  * The request that asks the agent to reconcile the list before the wait.
