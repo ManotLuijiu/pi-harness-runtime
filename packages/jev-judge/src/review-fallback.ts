@@ -319,6 +319,16 @@ const REVIEW_RESPONSE_PATTERNS: readonly RegExp[] = [
 ];
 
 /**
+ * The clause of a text that holds a match, with the part before the match.
+ */
+interface ObligationClause {
+	/** The whole clause. */
+	text: string;
+	/** The part of the clause that stands before the match. */
+	before: string;
+}
+
+/**
  * The clause of a text that holds a match.
  *
  * A clause is a sentence or a part of one. The requirement of a review
@@ -326,7 +336,11 @@ const REVIEW_RESPONSE_PATTERNS: readonly RegExp[] = [
  * constraint of the implementation lives in another one. The clause of a
  * match that spans a line break holds the whole match.
  */
-function clauseAround(text: string, start: number, end: number): string {
+function clauseAround(
+	text: string,
+	start: number,
+	end: number,
+): ObligationClause {
 	const boundary = /[.;!?\n]/;
 	let from = 0;
 	for (let i = start - 1; i >= 0; i -= 1) {
@@ -342,7 +356,7 @@ function clauseAround(text: string, start: number, end: number): string {
 			break;
 		}
 	}
-	return text.slice(from, to);
+	return { text: text.slice(from, to), before: text.slice(from, start) };
 }
 
 /**
@@ -363,6 +377,17 @@ interface ObligationGroup {
 	before: string;
 	/** The text after the match, without the obligation after it. */
 	after: string;
+	/** The text of the match itself. */
+	match: string;
+	/**
+	 * The whole obligation, the match included.
+	 *
+	 * The intact text is the unit of the negation: "owner review is not
+	 * required" is one phrase, and a check that looks at the text around
+	 * the requirement word alone sees "review is not" and misses the
+	 * negation.
+	 */
+	intact: string;
 }
 
 /**
@@ -384,7 +409,12 @@ function separatorRanges(text: string): Array<[number, number]> {
  * The group is the obligation that the match belongs to: the text around
  * the match without another obligation of the same clause.
  */
-function groupAround(text: string, start: number, end: number): ObligationGroup {
+function groupAround(
+	text: string,
+	start: number,
+	end: number,
+	match: string,
+): ObligationGroup {
 	let from = 0;
 	for (let i = start - 1; i >= 0; i -= 1) {
 		if (/[.;!?\n]/.test(text.charAt(i))) {
@@ -403,12 +433,17 @@ function groupAround(text: string, start: number, end: number): ObligationGroup 
 	const after = text.slice(end, to);
 	const beforeRanges = separatorRanges(before);
 	const afterRanges = separatorRanges(after);
+	const groupBefore =
+		beforeRanges.length > 0
+			? before.slice(beforeRanges[beforeRanges.length - 1][1])
+			: before;
+	const groupAfter =
+		afterRanges.length > 0 ? after.slice(0, afterRanges[0][0]) : after;
 	return {
-		before:
-			beforeRanges.length > 0
-				? before.slice(beforeRanges[beforeRanges.length - 1][1])
-				: before,
-		after: afterRanges.length > 0 ? after.slice(0, afterRanges[0][0]) : after,
+		before: groupBefore,
+		after: groupAfter,
+		match,
+		intact: `${groupBefore}${match}${groupAfter}`,
 	};
 }
 
@@ -420,33 +455,53 @@ function marksOptionalResponse(text: string): boolean {
 }
 
 /**
- * The relation of a plain requirement to the response of a reviewer.
+ * The relation of a requirement to the response of a reviewer.
  *
- * A plain requirement word only concerns the review when it demands the
- * response itself. The target of a requirement is the text that follows it
- * up to the next obligation, or its subject when the subject stands before
- * it ("owner review is required"). A response that is marked optional is
- * never the target. A requirement that demands a response that the same
- * clause marks optional is contradictory, and a contradiction stays
- * unclear.
+ * A requirement concerns the review when it binds a response that the
+ * owner did not mark optional. The response is bound when it is the
+ * condition of the completion ("do not close until the owner approves"),
+ * the subject of the requirement ("owner review is required") or the
+ * review that the requirement names itself ("until the owner reviews").
+ * A requirement may also refer back to an open response of the same
+ * clause ("please review when you have time, but do not close until it
+ * is done").
+ *
+ * A response that is marked optional is never bound. The negation ("owner
+ * review is not required") and the independent target ("you must finish
+ * the tests, and owner review is optional") leave the review alone. A
+ * requirement that binds a response that the same clause marks optional
+ * is contradictory, and a contradiction stays unclear.
  */
 function relationOfRequirement(
 	group: ObligationGroup,
-	clause: string,
+	clause: ObligationClause,
 ): "demands" | "ignores" | "contradictory" {
-	if (marksOptionalResponse(`${group.before} ${group.after}`)) return "ignores";
-	if (namesAResponse(group.after)) {
-		return marksOptionalResponse(clause) ? "contradictory" : "demands";
+	if (marksOptionalResponse(group.intact)) return "ignores";
+	const bound =
+		mentionsAnOpenResponse(group.after) ||
+		mentionsAnOpenResponse(group.before) ||
+		mentionsAnOpenResponse(group.match);
+	if (bound) {
+		return marksOptionalResponse(clause.text) ? "contradictory" : "demands";
 	}
-	if (namesAResponse(group.before)) return "demands";
+	if (mentionsAnOpenResponse(clause.before)) return "demands";
 	return "ignores";
 }
 
 /**
- * Does the clause name a response to a review?
+ * Does the text name a response of a reviewer that is not marked optional?
+ *
+ * A response that the owner marked optional is closed: it never binds a
+ * requirement.
  */
-function namesAResponse(clause: string): boolean {
-	return REVIEW_RESPONSE_PATTERNS.some((pattern) => pattern.test(clause));
+function mentionsAnOpenResponse(text: string): boolean {
+	for (const pattern of REVIEW_RESPONSE_PATTERNS) {
+		for (const match of matchesOf(pattern, text)) {
+			const after = text.slice(match.index ?? 0);
+			if (!marksOptionalResponse(after)) return true;
+		}
+	}
+	return false;
 }
 
 /**
@@ -473,6 +528,9 @@ function matchesOf(pattern: RegExp, text: string): RegExpExecArray[] {
 const COURTESY_REVIEW_PATTERNS: readonly RegExp[] = [
 	/\bcourtesy\b/i,
 	/\boptional\b/i,
+	/\bnot\s+required\b/i,
+	/\bnot\s+mandatory\b/i,
+	/\bnot\s+needed\b/i,
 	/\bif\s+you\s+have\s+time\b/i,
 	/\bwhen\s+you\s+have\s+a\s+moment\b/i,
 	/\bat\s+your\s+convenience\b/i,
@@ -538,80 +596,123 @@ function classifyTexts(
 			provenance,
 		};
 	}
-	// A requirement that names the completion or the continuation binds the
-	// response of a reviewer inside its own clause. A constraint of the
-	// implementation ("you must preserve the existing settings") binds no
-	// response, so it stays an obligation of the work and never makes the
-	// review mandatory.
+	const binding = bindingRequirement(joined, provenance);
+	if (binding) return binding;
+	const plain = plainRequirement(joined, provenance);
+	if (plain) return plain;
+	return mentionObligation(joined, provenance);
+}
+
+/**
+ * The requirement that a binding pattern states.
+ *
+ * A binding pattern names the completion or the continuation of the work
+ * ("do not close until the owner approves"). It binds the response of a
+ * reviewer when the response is its condition or its subject. A
+ * requirement of another thing ("you must finish the tests") binds no
+ * response, so it stays an obligation of the work and never makes the
+ * review mandatory.
+ */
+function bindingRequirement(
+	joined: string,
+	provenance: string,
+): TextualObligation | undefined {
 	for (const pattern of BINDING_REVIEW_PATTERNS) {
 		for (const match of matchesOf(pattern, joined)) {
 			const index = match.index ?? 0;
-			const clause = clauseAround(joined, index, index + match[0].length);
-			if (!namesAResponse(clause)) continue;
-			return {
-				kind: "requirement",
-				obligation: "mandatory",
-				reason: `the review is a requirement ("${match[0].trim()}")`,
-				provenance,
-			};
+			const end = index + match[0].length;
+			const clause = clauseAround(joined, index, end);
+			const group = groupAround(joined, index, end, match[0]);
+			const relation = relationOfRequirement(group, clause);
+			if (relation === "contradictory") return contradiction(provenance);
+			if (relation === "ignores") continue;
+			return requirement(match[0], provenance);
 		}
 	}
-	// A plain requirement word only concerns the review when it demands the
-	// response itself: "you must get owner review before closing" demands the
-	// review, "owner review is optional but you must run the tests" demands
-	// the tests and leaves the review alone.
+	return undefined;
+}
+
+/**
+ * The requirement that a plain requirement word states.
+ *
+ * A plain requirement word only concerns the review when it demands the
+ * response itself: "you must get owner review before closing" demands the
+ * review, "owner review is optional but you must run the tests" demands
+ * the tests and leaves the review alone.
+ */
+function plainRequirement(
+	joined: string,
+	provenance: string,
+): TextualObligation | undefined {
 	for (const pattern of PLAIN_REQUIREMENT_PATTERNS) {
 		for (const match of matchesOf(pattern, joined)) {
 			const index = match.index ?? 0;
-			const clause = clauseAround(joined, index, index + match[0].length);
-			const group = groupAround(joined, index, index + match[0].length);
+			const end = index + match[0].length;
+			const clause = clauseAround(joined, index, end);
+			const group = groupAround(joined, index, end, match[0]);
 			const relation = relationOfRequirement(group, clause);
-			if (relation === "contradictory") {
-				return {
-					kind: "unclear",
-					obligation: "ambiguous",
-					reason:
-						"the review is stated as optional and as a requirement at the same time",
-					provenance,
-				};
-			}
+			if (relation === "contradictory") return contradiction(provenance);
 			if (relation === "ignores") continue;
+			return requirement(match[0], provenance);
+		}
+	}
+	return undefined;
+}
+
+/**
+ * The obligation of a review that is mentioned without a requirement.
+ *
+ * A review that is mentioned with a word that makes it a courtesy is a
+ * courtesy. A review that is mentioned without such a word has an
+ * unclear requirement, and an unclear requirement is never downgraded to
+ * a courtesy: the work may continue, but the closure of the issue is
+ * never proposed on it.
+ */
+function mentionObligation(joined: string, provenance: string): TextualObligation {
+	if (!REVIEW_MENTION_PATTERNS.some((pattern) => pattern.test(joined))) {
+		return {
+			kind: "none",
+			obligation: "ambiguous",
+			reason: "nothing asks for a review",
+			provenance,
+		};
+	}
+	for (const pattern of COURTESY_REVIEW_PATTERNS) {
+		const match = joined.match(pattern);
+		if (match) {
 			return {
-				kind: "requirement",
-				obligation: "mandatory",
-				reason: `the review is a requirement ("${match[0].trim()}")`,
+				kind: "courtesy",
+				obligation: "optional",
+				reason: `the review is a courtesy ("${match[0].trim()}")`,
 				provenance,
 			};
 		}
 	}
-	if (REVIEW_MENTION_PATTERNS.some((pattern) => pattern.test(joined))) {
-		for (const pattern of COURTESY_REVIEW_PATTERNS) {
-			const match = joined.match(pattern);
-			if (match) {
-				return {
-					kind: "courtesy",
-					obligation: "optional",
-					reason: `the review is a courtesy ("${match[0].trim()}")`,
-					provenance,
-				};
-			}
-		}
-		// A review that is mentioned without a word that makes it a
-		// courtesy and without a word that makes it a requirement has an
-		// unclear requirement. An unclear requirement is never downgraded
-		// to a courtesy: the work may continue, but the closure of the
-		// issue is never proposed on it.
-		return {
-			kind: "unclear",
-			obligation: "ambiguous",
-			reason: "the review is mentioned but its requirement is not clear",
-			provenance,
-		};
-	}
 	return {
-		kind: "none",
+		kind: "unclear",
 		obligation: "ambiguous",
-		reason: "nothing asks for a review",
+		reason: "the review is mentioned but its requirement is not clear",
+		provenance,
+	};
+}
+
+/** The requirement that a match states. */
+function requirement(match: string, provenance: string): TextualObligation {
+	return {
+		kind: "requirement",
+		obligation: "mandatory",
+		reason: `the review is a requirement ("${match.trim()}")`,
+		provenance,
+	};
+}
+
+/** The contradiction of a clause that marks a response both ways. */
+function contradiction(provenance: string): TextualObligation {
+	return {
+		kind: "unclear",
+		obligation: "ambiguous",
+		reason:
+			"the review is stated as optional and as a requirement at the same time",
 		provenance,
 	};
 }

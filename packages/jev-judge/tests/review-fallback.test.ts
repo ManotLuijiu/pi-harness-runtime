@@ -168,6 +168,88 @@ describe("the relation of a plain requirement to its target", () => {
 	});
 });
 
+describe("the table of the obligations of a review", () => {
+	// The table is the contract: a negation of the review is not a
+	// requirement of the review, a requirement of another thing leaves the
+	// review alone, and an affirmative requirement of the review stays a
+	// requirement.
+	const cases: Array<{ text: string; obligation: string }> = [
+		{ text: "Owner review is not required", obligation: "optional" },
+		{ text: "Owner review is not mandatory", obligation: "optional" },
+		{ text: "Owner review is not needed", obligation: "optional" },
+		{
+			text: "You must finish the tests, and owner review is optional",
+			obligation: "optional",
+		},
+		{
+			text: "You must run the tests, and owner review is optional",
+			obligation: "optional",
+		},
+		{
+			text: "You must preserve the existing settings, and owner review is optional",
+			obligation: "optional",
+		},
+		{
+			text: "Owner review is optional but you must run the tests",
+			obligation: "optional",
+		},
+		{
+			text: "You must run the tests but owner review is optional",
+			obligation: "optional",
+		},
+		{ text: "You must get owner review before closing", obligation: "mandatory" },
+		{ text: "Owner review is required before closing", obligation: "mandatory" },
+		{ text: "Owner review is required", obligation: "mandatory" },
+		{ text: "Owner review must happen", obligation: "mandatory" },
+		{ text: "Do not close until the owner approves", obligation: "mandatory" },
+		{ text: "Close only after sign-off", obligation: "mandatory" },
+		{
+			text: "Keep issue open until owner and Codex review",
+			obligation: "mandatory",
+		},
+		{
+			text: "Owner review is a prerequisite to completion",
+			obligation: "mandatory",
+		},
+		{
+			text: "The issue must not be closed before the review",
+			obligation: "mandatory",
+		},
+		{
+			text: "Please review when you have time, but do not close until it is done",
+			obligation: "mandatory",
+		},
+		{
+			text: "Owner review is optional but you must get owner review",
+			obligation: "ambiguous",
+		},
+	];
+
+	for (const { text, obligation } of cases) {
+		it(`reads "${text}" as ${obligation}`, () => {
+			const result = classifyReviewObligation([text]);
+			expect(result.obligation).toBe(obligation);
+		});
+	}
+
+	it("reads a negated review beside an optional declaration as a courtesy", () => {
+		for (const instruction of [
+			"Owner review is not required.",
+			"Owner review is not mandatory.",
+		]) {
+			const textual = classifyReviewObligation([], undefined, instruction);
+			expect(textual.obligation).toBe("optional");
+			expect(textual.reason).toContain("courtesy");
+			const declared = classifyReviewObligation(
+				["Optional owner review when convenient"],
+				{ obligation: "optional", source: "Todo 1" },
+				instruction,
+			);
+			expect(declared.obligation).toBe("optional");
+		}
+	});
+});
+
 describe("the assessment of an unanswered review", () => {
 	it("continues authorized work when the review was optional", () => {
 		const result = assessReviewFallback(facts());

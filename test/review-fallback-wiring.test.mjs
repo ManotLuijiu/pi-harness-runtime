@@ -517,6 +517,64 @@ test("a plain requirement that demands the review keeps the fallback waiting", (
 	assert.equal(assessment.blockerKey, "mandatory-review");
 });
 
+test("a negated review and an independent target keep the fallback from waiting", () => {
+	for (const requestInstruction of [
+		"Owner review is not required.",
+		"Owner review is not mandatory.",
+		"You must finish the tests, and owner review is optional.",
+	]) {
+		const facts = gatherReviewFallbackFacts({
+			requestId: "req-24",
+			risk,
+			snapshot: snapshotOf([
+				{
+					id: 1,
+					subject: "Implement the change",
+					status: "completed",
+					metadata: {
+						bdIssueId: "pi-harness-runtime-e7a",
+						reviewObligation: "optional",
+					},
+				},
+			]),
+			requestInstruction,
+			validationAvailable: true,
+			validationOf: () => passedState(),
+			authorized: true,
+		});
+		const assessment = assessReviewFallback(facts);
+		assert.equal(assessment.obligation, "optional");
+		assert.equal(assessment.recommendation, "close_candidate");
+		assert.equal(assessment.blockerKey, undefined);
+	}
+});
+
+test("an affirmative owner-review prerequisite keeps waiting beside the same optional metadata", () => {
+	const facts = gatherReviewFallbackFacts({
+		requestId: "req-25",
+		risk,
+		snapshot: snapshotOf([
+			{
+				id: 1,
+				subject: "Implement the change",
+				status: "completed",
+				metadata: {
+					bdIssueId: "pi-harness-runtime-e7a",
+					reviewObligation: "optional",
+				},
+			},
+		]),
+		requestInstruction: "You must get owner review before closing.",
+		validationAvailable: true,
+		validationOf: () => passedState(),
+		authorized: true,
+	});
+	const assessment = assessReviewFallback(facts);
+	assert.equal(assessment.obligation, "mandatory");
+	assert.equal(assessment.recommendation, "wait_required");
+	assert.equal(assessment.blockerKey, "mandatory-review");
+});
+
 test("a plan that requires a final tier and declares none is never a passed validation", () => {
 	const state = summarizeValidationState({ finalTierRequired: true }, []);
 	assert.equal(state.planIncomplete, true);
