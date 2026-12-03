@@ -155,6 +155,26 @@ bd --version
 /harness cancel               # Cancel job
 ```
 
+## Reviewed Learning Workflow (planned)
+
+The planned workflow turns session evidence into private skill drafts, then
+reviews and validates them before publication and reuse. Recording logs alone
+does not enable learning. Users choose local storage or their own server;
+shared knowledge, personal memory and diagnostic logs keep separate roles.
+
+You can give your agent this setup prompt:
+
+> Help me configure pi-harness-runtime's reviewed learning workflow on my own
+> local or cloud server. Inspect my installed version first and distinguish
+> implemented features from missing components. Use my chosen domain and private
+> credentials. Set up authenticated session diagnostics, private skill drafts,
+> review and validation before publication, scoped OmniGraph reader/writer
+> access, and Qdrant indexing of approved knowledge. Honcho is optional for
+> personal memory. Keep transcripts off by default and secrets out of chat and
+> Git. Respect required approvals. Verify durable delivery, outage/recovery,
+> one reviewed publication, and retrieval in a fresh session. Report missing
+> components honestly and provide retention, rollback and disable instructions.
+
 ## OmniGraph: the Shared Skill Graph
 
 OmniGraph is a graph of shared skills. A skill that lives in the graph is
