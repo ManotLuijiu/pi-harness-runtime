@@ -19,6 +19,12 @@ export { DEFAULT_SAMPLING_POLICY, LogSampler } from "./sampler.js";
 export { LogBuffer } from "./buffer.js";
 // --- Local spool -----------------------------------------------------------
 export { LogSpool } from "./spool.js";
+// --- Session diagnostics ---------------------------------------------------
+export { CRITICAL_SESSION_DIAGNOSTIC_EVENTS, isCriticalSessionDiagnostic, SESSION_DIAGNOSTIC_EVENTS, SESSION_DIAGNOSTICS_SCHEMA_VERSION, } from "./session-diagnostics.js";
+export { archiveIsWritable, archiveSizeBytes, defaultSessionArchiveDir, resolveSessionDiagnosticsConfig, } from "./session-diagnostics-config.js";
+export { archiveGaps, readSessionArchive, SESSION_REDACTION_OPTIONS, SessionDiagnosticsRecorder, } from "./session-diagnostics-recorder.js";
+export { diagnosticRecord, projectDiagnosticFields, resolveSessionDiagnosticsEndpoint, SESSION_DIAGNOSTICS_SOURCE, SessionDiagnosticsTransport, } from "./session-diagnostics-transport.js";
+export { acknowledgeSpool, appendToSpool, pruneSpool, readSpool, readSpoolDropped, spoolCounters, spoolFiles, spoolSizeBytes, } from "./session-diagnostics-spool.js";
 // --- Transports ------------------------------------------------------------
 export { createR2Transport, r2ObjectKey } from "./transports/r2.js";
 export { createWebhookTransport } from "./transports/webhook.js";

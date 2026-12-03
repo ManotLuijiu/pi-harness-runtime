@@ -93,3 +93,62 @@ test("the instruction names the request and the steps that have no item", () => 
 	// The instruction asks for the work of this request and nothing else.
 	assert.match(instruction, /Do not start unrelated backlog work/i);
 });
+
+test("the status line of the session is not a step of the request", () => {
+	// The host appends the status of the session to the prompt of the
+	// human. It is a status and not work, so no item of the task list
+	// can cover it.
+	assert.deepEqual(stepsOfRequest("  Worked for 1m 52s • 10:56 AM"), []);
+	assert.deepEqual(stepsOfRequest("Worked for 3m 11s • 10:56 AM"), []);
+	assert.deepEqual(stepsOfRequest("Worked for 1h 2m 3s • 9:07 AM"), []);
+	assert.deepEqual(stepsOfRequest("Worked for 6s - 10:58 AM"), []);
+	assert.deepEqual(stepsOfRequest("Worked for 45s – 10:58 PM"), []);
+});
+
+test("the request that follows a status line keeps its steps", () => {
+	// The status line runs directly into the text that follows it.
+	const steps = stepsOfRequest(
+		"  Worked for 6s • 10:58 AM then fix the Jev habit and add these new tasks to the task list",
+	);
+	// The two requests of the sentence are two steps, and the status
+	// line belongs to neither of them.
+	assert.equal(steps.length, 2);
+	assert.match(steps[0], /fix the Jev habit/i);
+	assert.match(steps[1], /new tasks/i);
+	assert.ok(
+		!steps.some((step) => /worked for/i.test(step)),
+		"the status line is not part of the step",
+	);
+});
+
+test("a status line inside a batch of requests leaves the real steps", () => {
+	const steps = stepsOfRequest(
+		"please read the report\n  Worked for 1m 52s • 10:56 AM and fix the parser",
+	);
+	assert.equal(steps.length, 2);
+	assert.match(steps[0], /read the report/i);
+	assert.match(steps[1], /fix the parser/i);
+});
+
+test("a sentence that mentions a duration is a step", () => {
+	// The filter recognises the format of the host and not the word
+	// "worked" alone.
+	const steps = stepsOfRequest("I worked for 3 hours on the parser");
+	assert.equal(steps.length, 1);
+	assert.match(steps[0], /parser/i);
+});
+
+test("the status line of the session covers no step of the reminder", () => {
+	// The reminder named the status line as work that has no item.
+	// It is not work, so the reminder stays quiet about it.
+	const steps = stepsOfRequest(
+		"  Worked for 1m 52s • 10:56 AM then fix the Jev habit",
+	);
+	const todos = [
+		{
+			subject: "Fix the Jev habit: one countdown and the recommended choice",
+			status: "in_progress",
+		},
+	];
+	assert.deepEqual(uncoveredSteps(steps, todos), []);
+});

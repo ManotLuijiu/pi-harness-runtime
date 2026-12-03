@@ -50,6 +50,69 @@ export type { LogBufferOptions } from "./buffer.js";
 export { LogSpool } from "./spool.js";
 export type { LogSpoolOptions } from "./spool.js";
 
+// --- Session diagnostics ---------------------------------------------------
+
+export {
+	CRITICAL_SESSION_DIAGNOSTIC_EVENTS,
+	isCriticalSessionDiagnostic,
+	SESSION_DIAGNOSTIC_EVENTS,
+	SESSION_DIAGNOSTICS_SCHEMA_VERSION,
+} from "./session-diagnostics.js";
+export type {
+	SessionDiagnosticEvent,
+	SessionDiagnosticEventName,
+	SessionDiagnosticFields,
+	SessionDiagnosticInput,
+} from "./session-diagnostics.js";
+
+export {
+	archiveIsWritable,
+	archiveSizeBytes,
+	defaultSessionArchiveDir,
+	resolveSessionDiagnosticsConfig,
+} from "./session-diagnostics-config.js";
+export type {
+	ResolveSessionDiagnosticsOptions,
+	SessionDiagnosticsConfig,
+	SessionDiagnosticsStorage,
+} from "./session-diagnostics-config.js";
+
+export {
+	archiveGaps,
+	readSessionArchive,
+	SESSION_REDACTION_OPTIONS,
+	SessionDiagnosticsRecorder,
+} from "./session-diagnostics-recorder.js";
+export type {
+	SessionDiagnosticsCounters,
+	SessionDiagnosticsRecorderOptions,
+} from "./session-diagnostics-recorder.js";
+
+export {
+	diagnosticRecord,
+	projectDiagnosticFields,
+	resolveSessionDiagnosticsEndpoint,
+	SESSION_DIAGNOSTICS_SOURCE,
+	SessionDiagnosticsTransport,
+} from "./session-diagnostics-transport.js";
+export type {
+	SessionDiagnosticsDeliveryState,
+	SessionDiagnosticsTransportOptions,
+	SessionDiagnosticWireFields,
+} from "./session-diagnostics-transport.js";
+
+export {
+	acknowledgeSpool,
+	appendToSpool,
+	pruneSpool,
+	readSpool,
+	readSpoolDropped,
+	spoolCounters,
+	spoolFiles,
+	spoolSizeBytes,
+} from "./session-diagnostics-spool.js";
+export type { SessionSpoolCounters } from "./session-diagnostics-spool.js";
+
 // --- Transports ------------------------------------------------------------
 
 export { createR2Transport, r2ObjectKey } from "./transports/r2.js";

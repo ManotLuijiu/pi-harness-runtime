@@ -402,6 +402,29 @@ import {
 // with a local spool as the fallback. Optional - without credentials the
 // logs simply stay local.
 import { centralInfo, initCentralLogging, redactText } from "./packages/logging/dist/index.js";
+// The trace of the session: the chain of the decision of Jev, from the
+// detected question to the outcome of the dispatch. The runtime owns the
+// recorder and the policy; the harness only writes the facts.
+import {
+	exportSessionDiagnostics,
+	inspectSessionDiagnostics,
+	recordSessionDiagnostic,
+	sessionDiagnosticsStatus,
+	setSessionDiagnosticsDeliveryListener,
+} from "./harness/session-diagnostics.js";
+import {
+	sessionDiagnosticsChainLines,
+	sessionDiagnosticsStatusLines,
+} from "./harness/session-diagnostics-report.js";
+import {
+	SESSION_DIAGNOSTICS_LABEL,
+	sessionDiagnosticsRow,
+} from "./harness/session-diagnostics-startup.js";
+import {
+	SESSION_DIAGNOSTIC_EVENTS,
+	type SessionDiagnosticEventName,
+	type SessionDiagnosticFields,
+} from "./packages/logging/dist/index.js";
 
 // --- Jev Auto-Continue: Agent autonomous decision-making --------------------
 // Lazy import - only loads when packages/jev-judge exists and API key available
@@ -2823,11 +2846,148 @@ function waitBelongsToRequest(requestId: string | undefined): boolean {
 }
 
 /**
+ * The chain of the decision, as the trace of the session names it.
+ *
+ * The names describe what was OBSERVED, not what was decided: the state
+ * string of the transition is the state of the machine. A state that the
+ * chain does not know is not recorded at all: an unknown link would look
+ * like a link and would make the chain unreconstructable.
+ */
+const DIAGNOSTIC_TRANSITIONS: Record<string, SessionDiagnosticEventName> = {
+	detected: SESSION_DIAGNOSTIC_EVENTS.questionDetected,
+	options: SESSION_DIAGNOSTIC_EVENTS.questionOptions,
+	answered: SESSION_DIAGNOSTIC_EVENTS.questionAnswered,
+	refused: SESSION_DIAGNOSTIC_EVENTS.questionRefused,
+	"wait-scheduled": SESSION_DIAGNOSTIC_EVENTS.countdownScheduled,
+	"deadline-reached": SESSION_DIAGNOSTIC_EVENTS.countdownExpired,
+	"wait-cancelled": SESSION_DIAGNOSTIC_EVENTS.countdownCancelled,
+	"evaluation-started": SESSION_DIAGNOSTIC_EVENTS.evaluationStarted,
+	"evaluation-result": SESSION_DIAGNOSTIC_EVENTS.evaluationResult,
+	"evaluation-error": SESSION_DIAGNOSTIC_EVENTS.evaluationError,
+	"policy-override": SESSION_DIAGNOSTIC_EVENTS.policyOverride,
+	"dispatch-queued": SESSION_DIAGNOSTIC_EVENTS.dispatchQueued,
+	"dispatch-sent": SESSION_DIAGNOSTIC_EVENTS.dispatchSent,
+	"dispatch-failed": SESSION_DIAGNOSTIC_EVENTS.dispatchFailed,
+	applied: SESSION_DIAGNOSTIC_EVENTS.workResumed,
+	settled: SESSION_DIAGNOSTIC_EVENTS.workSettled,
+	"approval-wait": SESSION_DIAGNOSTIC_EVENTS.approvalWait,
+	cancelled: SESSION_DIAGNOSTIC_EVENTS.cancelled,
+};
+
+/**
+ * Record one link of the chain of the decision.
+ *
+ * The facts travel with the event; the reason of the local log line is
+ * not the reason of the event: a local reason may be a sentence, and the
+ * trace carries codes. Nothing here ever throws: a failure of the
+ * diagnostics must never break the work of the agent.
+ */
+function recordDecisionChain(
+	state: string,
+	options: {
+		requestId?: string;
+		questionId?: string;
+		actionId?: string;
+		fields?: SessionDiagnosticFields;
+	} = {},
+): void {
+	try {
+		const event = DIAGNOSTIC_TRANSITIONS[state];
+		if (!event) return;
+		recordSessionDiagnostic(event, {
+			// The chain belongs to the session of the runtime: the session
+			// that asked the question is the session that answers it.
+			sessionId: activeSessionId || `pi-${process.pid}`,
+			requestId: options.requestId,
+			questionId: options.questionId,
+			actionId: options.actionId,
+			fields: options.fields,
+		});
+	} catch {
+		// The trace is best effort: the work of the agent goes first.
+	}
+}
+
+/**
+ * The facts of the options of a question.
+ *
+ * The helper keeps the fields of the link flat and bounded: the trace is
+ * a set of facts, not a copy of the question.
+ */
+function optionFacts(options: {
+	askType?: string;
+	askKind?: string;
+	alternatives?: string[];
+}): SessionDiagnosticFields {
+	return {
+		askType: options.askType,
+		askKind: options.askKind,
+		optionCount: options.alternatives?.length ?? 0,
+		optionIds: options.alternatives?.map((_, index) => `option_${index}`),
+		optionDescriptions: options.alternatives?.map((alternative) =>
+			alternative.slice(0, 120),
+		),
+	};
+}
+
+/**
+ * The facts of the result of an evaluation.
+ *
+ * The recommendation of the source, the rule of the code and the outcome
+ * of the decision stay apart: they are three different judgments, and a
+ * reader has to be able to tell them.
+ */
+function evaluationFacts(decision: {
+	outcome?: string;
+	action?: string;
+	selectedOption?: string;
+	scope?: string;
+	optionRecommendation?: { kind?: string; condition?: string };
+	confidence?: string;
+	probability?: number;
+	preferenceApplied?: string;
+}): SessionDiagnosticFields {
+	return {
+		outcome: decision.outcome ?? decision.action,
+		selectedOption: decision.selectedOption,
+		scope: decision.scope,
+		recommendationKind: decision.optionRecommendation?.kind,
+		recommendationCondition: decision.optionRecommendation?.condition,
+		confidence: decision.confidence,
+		probability: decision.probability,
+		reason: decision.preferenceApplied,
+	};
+}
+
+/**
+ * The facts of a dispatch.
+ *
+ * The three links of a dispatch - queued, sent, failed - share the shape
+ * so that a reader can compare them.
+ */
+function dispatchFacts(
+	applicationOutcome: "dispatched" | "failed",
+	reason?: string,
+	blocker?: string,
+): SessionDiagnosticFields {
+	return {
+		applicationOutcome,
+		reason,
+		blocker: blocker ? blocker.slice(0, 200) : undefined,
+	};
+}
+
+/**
  * Log a state transition of a pending question.
  *
  * The transitions make the decision observable: "no action yet" has to be
  * distinguishable from a stuck timer. Only the request ID and a safe
  * reason code are logged - never the question itself.
+ *
+ * The transition is also a link of the chain of the decision, so it is
+ * recorded in the trace of the session. The reason of the local line is
+ * NOT the reason of the event: the local reason may be a sentence (the
+ * word of a human, for instance), and the trace carries codes.
  */
 function logQuestionTransition(
 	requestId: string | undefined,
@@ -2839,6 +2999,7 @@ function logQuestionTransition(
 		"[PendingQuestion]",
 		`${requestId} ${state}${reason ? ` (${reason})` : ""}`,
 	);
+	recordDecisionChain(state, { requestId });
 }
 
 // --- tooling-preference: the Biome proposal ---------------------------------
@@ -4748,6 +4909,18 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				
 				logToFile("[PendingQuestion]", `Question created: ${question.requestId} - ${result.questionText?.slice(0, 50)}`);
 				logQuestionTransition(question.requestId, "detected", result.askType ?? questionKind);
+				// The alternatives are a separate link of the chain: the
+				// question and the options it offers are two facts, and a
+				// reader has to see both to know what was on the table.
+				recordDecisionChain("options", {
+					requestId: question.requestId,
+					questionId: question.requestId,
+					fields: optionFacts({
+						askType: result.askType,
+						askKind: questionKind,
+						alternatives: result.alternatives,
+					}),
+				});
 
 					_lastNotifiedQuestion = result.questionText;
 
@@ -4777,6 +4950,20 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 						contextText: result.contextText,
 						alternatives: result.alternatives,
 						relevance,
+					});
+					// The wait is scheduled: the deadline of the wait is
+					// the deadline of the decision, and the trace names
+					// the one canonical moment.
+					recordDecisionChain("wait-scheduled", {
+						requestId: questionJobId,
+						questionId: questionJobId,
+						fields: {
+							deadlineAt: new Date(
+								Date.now() + MIN_WAIT_MINUTES * 60_000,
+							).toISOString(),
+							elapsedMs: 0,
+							reason: eligibility.eligible ? "eligible" : undefined,
+						},
 					});
 				} else {
 					logToFile(
@@ -5281,9 +5468,50 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				);
 
 					logQuestionTransition(request.requestId, "eligible", `waited ${Math.round(waitMinutes)}m`);
+				// The deadline was reached: the wait is over and the
+				// evaluation starts. The elapsed time is the one the
+				// controller measured from the moment the question was
+				// asked.
+				recordDecisionChain("deadline-reached", {
+					requestId: request.requestId,
+					questionId: request.requestId,
+					fields: {
+						elapsedMs: waitedMs,
+						deadlineAt: new Date(
+							Date.now() + MIN_WAIT_MINUTES * 60_000,
+						).toISOString(),
+					},
+				});
+				recordDecisionChain("evaluation-started", {
+					requestId: request.requestId,
+					questionId: request.requestId,
+					fields: { elapsedMs: waitedMs },
+				});
 
 				const decision = await judge.decide(taskState);
 				logQuestionTransition(request.requestId, "jev-outcome", decision.outcome ?? decision.action);
+				// The result of the evaluation: what the judge picked, how
+				// sure it was, and which rule decided. The recommendation
+				// of the source, the rule of the code and the outcome stay
+				// apart.
+				recordDecisionChain("evaluation-result", {
+					requestId: request.requestId,
+					questionId: request.requestId,
+					fields: evaluationFacts(decision),
+				});
+				// The policy of the code changed the outcome of the model:
+				// that is a link of its own, because it is the rule that
+				// decided and not the model.
+				if (decision.policyApplied) {
+					recordDecisionChain("policy-override", {
+						requestId: request.requestId,
+						questionId: request.requestId,
+						fields: {
+							policyRule: decision.policyApplied,
+							outcomeAfter: decision.outcome ?? decision.action,
+						},
+					});
+				}
 
 				// The typed outcome of the decision. The action is the
 				// fallback for a judge that does not know the outcome yet.
@@ -5301,6 +5529,11 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				return {
 					outcome,
 					selectedOption: decision.selectedOption,
+					// The provenance of the recommendation travels with the
+					// decision: the status has to be able to say WHY the
+					// option was selected, and the rule that selected it.
+					optionRecommendation: decision.optionRecommendation,
+					preferenceApplied: decision.preferenceApplied,
 					scope: decision.scope,
 					reasoning: decision.reasoning,
 					policyApplied: decision.policyApplied,
@@ -5313,6 +5546,13 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				// is not continued.
 				_inferenceInProgress = false;
 				logToFile("[auto-continue]", "The evaluation of the question failed:", oneLineError(error));
+				// A failed evaluation is an error, not a decision: the
+				// question stays open and the work is not continued.
+				recordDecisionChain("evaluation-error", {
+					requestId: request.requestId,
+					questionId: request.requestId,
+					fields: dispatchFacts("failed", "provider", oneLineError(error)),
+				});
 				return {
 					outcome: "wait",
 					reasoning: "",
@@ -5648,16 +5888,34 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				assessment.recommendation === "close_candidate"
 					? reviewClosureSteer({ assessment, questionText })
 					: reviewContinuationSteer({ assessment, questionText, openTodos });
+			// The dispatch is three links of the chain: it was queued, it
+			// reached the host, or it failed. A reader must never have to
+			// guess which of the three happened.
+			recordDecisionChain("dispatch-queued", {
+				requestId,
+				questionId: requestId,
+				fields: dispatchFacts("dispatched", assessment.recommendation),
+			});
 			try {
 				sendHarnessMessage(pi, steer, { deliverAs: "steer" });
 			} catch (error) {
 				const detail = error instanceof Error ? error.message : String(error);
 				jevDecisions.mark(decision, "failed", detail);
 				showReviewFallbackStatus(assessment, "failed");
+				recordDecisionChain("dispatch-failed", {
+					requestId,
+					questionId: requestId,
+					fields: dispatchFacts("failed", undefined, detail),
+				});
 				throw error;
 			}
 			jevDecisions.mark(decision, "dispatched");
 			showReviewFallbackStatus(assessment, "dispatched");
+			recordDecisionChain("dispatch-sent", {
+				requestId,
+				questionId: requestId,
+				fields: dispatchFacts("dispatched"),
+			});
 			clearWait();
 			_continuation.begin();
 		}
@@ -5920,6 +6178,18 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				// record keeps the decision: the action of the decision is
 				// blocked until a human answers.
 				recordJevDecision(evaluation, "blocked", { requestId });
+				// The decision could not be applied: the work stays
+				// blocked until a human answers. The trace says so, and it
+				// says why.
+				recordDecisionChain("settled", {
+					requestId,
+					questionId: requestId,
+					fields: {
+						...dispatchFacts("failed", outcome ?? "reject"),
+						applicationOutcome: "blocked",
+						blocker: "the judge refused the action",
+					},
+				});
 				// The question of the judge is closed, so a linked question
 				// with a fresh id carries the buttons: live buttons on a
 				// resolved request would be a lie. The work stays blocked
@@ -5968,6 +6238,14 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				waitedMinutes: Math.round(waitMinutes),
 				deadlineMinutes: MIN_WAIT_MINUTES,
 			});
+			// The dispatch is three links of the chain: it was queued, it
+			// reached the host, or it failed. A reader must never have to
+			// guess which of the three happened.
+			recordDecisionChain("dispatch-queued", {
+				requestId,
+				questionId: requestId,
+				fields: dispatchFacts("dispatched", outcome),
+			});
 			try {
 				sendHarnessMessage(pi, instruction, { deliverAs: "steer" });
 			} catch (error) {
@@ -5976,12 +6254,22 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				const detail = error instanceof Error ? error.message : String(error);
 				jevDecisions.mark(decision, "failed", detail);
 				showJevDecision(evaluation, "failed");
+				recordDecisionChain("dispatch-failed", {
+					requestId,
+					questionId: requestId,
+					fields: dispatchFacts("failed", undefined, detail),
+				});
 				throw error;
 			}
 			// The action reached the host. Only now may the row claim that
 			// the work continues.
 			jevDecisions.mark(decision, "dispatched");
 			showJevDecision(evaluation, "dispatched");
+			recordDecisionChain("dispatch-sent", {
+				requestId,
+				questionId: requestId,
+				fields: dispatchFacts("dispatched"),
+			});
 			// The question is closed: the wait and the countdown of
 			// the wait are over with it.
 			clearWait();
@@ -7904,6 +8192,45 @@ function reportRelayConfiguration(): void {
 }
 
 /**
+ * The startup row of the trace of the session.
+ *
+ * The row sits next to the rows of the services (Qdrant, Honcho, the
+ * graph), because it answers the same kind of question: where does the
+ * data of this session go.
+ *
+ * The row is never a promise: it names the mode that is configured, and
+ * it only claims the delivery to the server when the server acknowledged
+ * a batch. A local-only machine gets a healthy row - it never asked for
+ * a server.
+ */
+function reportSessionDiagnostics(): void {
+	try {
+		const status = sessionDiagnosticsStatus();
+		const row = sessionDiagnosticsRow({
+			storage: status.storage,
+			archiveWritable: status.archiveWritable,
+			recorded: status.recorded,
+			archived: status.archived,
+			shipped: status.shipped,
+			failed: status.failed,
+			dropped: status.dropped,
+			deliveryVerified: status.deliveryVerified,
+			remoteUnavailableReason: status.remoteUnavailableReason,
+		});
+		startupStatus.updateAfter(
+			"Qdrant",
+			SESSION_DIAGNOSTICS_LABEL,
+			row.text,
+			row.status,
+			row.details,
+		);
+	} catch {
+		// The row is a convenience: a failure of the diagnostics must not
+		// stop the session from starting.
+	}
+}
+
+/**
  * Put a startup line directly after another one.
  *
  * The notification channels belong together: the Telegram line and the LINE
@@ -9430,7 +9757,7 @@ function processCompletionFile(filePath: string, pi: ExtensionAPI): void {
 // --- Debug logging (file only, no console override) ---------------
 // Logs written to file only. Real console output preserved for pi's TUI.
 import { homedir } from "node:os";
-import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, appendFileSync, realpathSync, statSync, chmodSync, openSync, closeSync, renameSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, appendFileSync, realpathSync, statSync, chmodSync, openSync, closeSync, renameSync, writeFileSync } from "node:fs";
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import { join, dirname } from "node:path";
 import { createRequire } from "node:module";
@@ -10100,12 +10427,18 @@ export default async function (pi: ExtensionAPI) {
 	// discovery of the skills of the graph must not depend on Qdrant.
 	const omnigraphStartup = initOmnigraph(pi);
 	// The row of the graph sits next to the row of Qdrant, so it is
-	// placed once that row exists.
+	// placed once that row exists. The row of the trace of the session
+	// sits there too: it answers the same kind of question.
 	asyncInitPromises.push(
 		initQdrant().then(async () => {
 			(await omnigraphStartup)?.placeRow("Qdrant");
+			reportSessionDiagnostics();
 		}),
 	);
+	// The delivery of the trace is acknowledged long after the row was
+	// written, so the row is refreshed when the state of the delivery
+	// changes.
+	setSessionDiagnosticsDeliveryListener(() => reportSessionDiagnostics());
 
 	// --- tooling-preference: offer Biome.js instead of ESLint/Prettier ------
 	// The proposal is a decision of its own: it never pauses the work.
@@ -12959,6 +13292,96 @@ issue is not authorized work of the current request).
 				`${"-".repeat(40)}`,
 				`Run /harness tasks for task list`,
 			];
+			ctx.ui.notify(lines.join("\n"), "info");
+		},
+	});
+
+	// --- /harness-diagnostics — the trace of the session -------------------
+	//
+	// The owner and the diagnostic review agents read the chain of a
+	// session here. The command shows the status of the trace and the
+	// chain of a session, and it writes a sanitized export on request.
+	// It never shows a credential, an endpoint address or a private path.
+	pi.registerCommand("harness-diagnostics", {
+		description: "Show the diagnostics of the session (the chain of the decisions)",
+		handler: async (args: string, ctx: ExtensionCommandContext) => {
+			const status = sessionDiagnosticsStatus();
+			const parts = args.trim().split(/\s+/).filter(Boolean);
+			const mode = parts[0] ?? "";
+
+			// /harness-diagnostics export [path]
+			if (mode === "export") {
+				const document = exportSessionDiagnostics({});
+				if (!document) {
+					ctx.ui.notify(
+						"The trace of the session is not available (no local archive).",
+						"info",
+					);
+					return;
+				}
+				const target = parts[1];
+				try {
+					const path = target
+						? target
+						: join(
+								homedir(),
+								".pi-harness-runtime",
+								"logs",
+								"sessions",
+								`export-${Date.now()}.json`,
+							);
+					mkdirSync(dirname(path), { recursive: true });
+					writeFileSync(path, `${JSON.stringify(document, null, 2)}\n`, "utf8");
+					ctx.ui.notify(
+						`Exported ${document.eventCount} event(s) of the trace to ${path}.`,
+						"info",
+					);
+				} catch (error) {
+					const detail = error instanceof Error ? error.message : String(error);
+					ctx.ui.notify(`The export failed: ${detail}`, "error");
+				}
+				return;
+			}
+
+			// /harness-diagnostics session <id> | request <id> | limit <n>
+			const filters: {
+				sessionId?: string;
+				requestId?: string;
+				limit?: number;
+			} = {};
+			for (let index = 0; index < parts.length; index++) {
+				const part = parts[index];
+				const value = parts[index + 1];
+				if (part === "session" && value) {
+					filters.sessionId = value;
+					index++;
+				} else if (part === "request" && value) {
+					filters.requestId = value;
+					index++;
+				} else if (part === "limit" && value) {
+					const parsed = Number.parseInt(value, 10);
+					if (Number.isFinite(parsed) && parsed > 0) filters.limit = parsed;
+					index++;
+				}
+			}
+			if (!filters.sessionId && !filters.requestId) {
+				filters.sessionId = activeSessionId || undefined;
+			}
+
+			const lines = sessionDiagnosticsStatusLines(status);
+			const read = inspectSessionDiagnostics(filters);
+			if (read.events.length === 0) {
+				lines.push("");
+				lines.push("No event of the trace matches the filters.");
+			} else {
+				lines.push("");
+				lines.push(
+					`Chain (${read.events.length} event(s), the order of the chain):`,
+				);
+				for (const line of sessionDiagnosticsChainLines(read.events, read.gaps)) {
+					lines.push(line);
+				}
+			}
 			ctx.ui.notify(lines.join("\n"), "info");
 		},
 	});

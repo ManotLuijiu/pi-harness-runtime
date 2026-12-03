@@ -27,6 +27,7 @@
  */
 
 import type { DecisionOutcome, DecisionScope } from "./auto-continue.js";
+import type { OptionRecommendation } from "./recommendation.js";
 
 /**
  * The state of a wait.
@@ -77,6 +78,19 @@ export interface WaitEvaluation {
 	outcome: DecisionOutcome;
 	/** The option the evaluation selected for a choice question. */
 	selectedOption?: string;
+	/**
+	 * The recommendation provenance of the selected option.
+	 *
+	 * It is the evidence of the preference of the source. It is not a
+	 * permission and it never replaced a requirement of the policy.
+	 */
+	optionRecommendation?: OptionRecommendation;
+	/**
+	 * The rule that changed the selection of the decision.
+	 *
+	 * It is empty when the evaluation chose the option itself.
+	 */
+	preferenceApplied?: string;
 	/** The scope the evaluation selected. */
 	scope?: DecisionScope;
 	/** The reasoning of the decision. */

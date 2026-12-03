@@ -22,6 +22,7 @@
  * - Every bound is declared and every cut is reported, so a reader can tell
  *   what the evaluation did not see.
  */
+import { type OptionRecommendation } from "./recommendation.js";
 /** How many options reach the evaluation. */
 export declare const MAX_CHOICE_OPTIONS = 10;
 /** How much of the problem statement reaches the evaluation. */
@@ -57,6 +58,14 @@ export interface ChoiceOptionFacts {
     tradeoffs: string[];
     /** What restricts the option, kept verbatim. */
     constraints: string[];
+    /**
+     * How the source recommends the option, when it does.
+     *
+     * The provenance is evidence about this option alone: a marker of
+     * another option is never part of it. It is absent when the source
+     * says nothing about the option.
+     */
+    recommendation?: OptionRecommendation;
 }
 /** The facts of a decision about a choice. */
 export interface ChoiceDecisionContext {
@@ -141,6 +150,18 @@ export interface ExtractedOption {
     /** The line of the header the facts were found at, -1 when there was none. */
     headerIndex: number;
     /**
+     * The region of the option in the source message.
+     *
+     * The region covers the header of the option and the text that follows
+     * it up to the next option. It is null when the option has no header
+     * of its own. The region is what binds a marker to the option it
+     * belongs to: a marker of another option lies outside it.
+     */
+    sectionRange: {
+        start: number;
+        end: number;
+    } | null;
+    /**
      * Whether the description of the option states a restriction.
      *
      * The wording of the source for an option can carry the caveat of that
@@ -221,7 +242,14 @@ export declare function buildChoiceDecisionContext(input: ChoiceContextInput): C
  * an option whose restriction is invisible is an option the evaluation
  * cannot judge correctly.
  */
-export declare function describeChoiceOption(id: string, label: string, description: string, constraints: string[]): string;
+export declare function describeChoiceOption(id: string, label: string, description: string, constraints: string[], recommendation?: OptionRecommendation): string;
+/**
+ * The recommendation provenance of an option, in one line.
+ *
+ * An explicit recommendation names itself, a conditional one names its
+ * condition. An option the source says nothing about has no line.
+ */
+export declare function describeRecommendation(recommendation: OptionRecommendation | undefined): string;
 /**
  * The bounded text of a choice that reaches the evaluation.
  *

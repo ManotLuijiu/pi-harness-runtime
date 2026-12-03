@@ -23,6 +23,11 @@
  *   what the evaluation did not see.
  */
 
+import {
+	extractOptionRecommendations,
+	type OptionRecommendation,
+} from "./recommendation.js";
+
 /** How many options reach the evaluation. */
 export const MAX_CHOICE_OPTIONS = 10;
 /** How much of the problem statement reaches the evaluation. */
@@ -59,6 +64,14 @@ export interface ChoiceOptionFacts {
 	tradeoffs: string[];
 	/** What restricts the option, kept verbatim. */
 	constraints: string[];
+	/**
+	 * How the source recommends the option, when it does.
+	 *
+	 * The provenance is evidence about this option alone: a marker of
+	 * another option is never part of it. It is absent when the source
+	 * says nothing about the option.
+	 */
+	recommendation?: OptionRecommendation;
 }
 
 /** The facts of a decision about a choice. */
@@ -146,6 +159,15 @@ export interface ExtractedOption {
 	found: boolean;
 	/** The line of the header the facts were found at, -1 when there was none. */
 	headerIndex: number;
+	/**
+	 * The region of the option in the source message.
+	 *
+	 * The region covers the header of the option and the text that follows
+	 * it up to the next option. It is null when the option has no header
+	 * of its own. The region is what binds a marker to the option it
+	 * belongs to: a marker of another option lies outside it.
+	 */
+	sectionRange: { start: number; end: number } | null;
 	/**
 	 * Whether the description of the option states a restriction.
 	 *
@@ -563,6 +585,7 @@ export function extractOptionFacts(
 		constraints: [],
 		found: false,
 		headerIndex: -1,
+		sectionRange: null,
 		descriptionConstraint: false,
 		comparative: [],
 	};
@@ -757,6 +780,7 @@ export function extractOptionFacts(
 		constraints,
 		found: description.length > 0,
 		headerIndex,
+		sectionRange,
 		descriptionConstraint: statesConstraint(description),
 		comparative: comparisons,
 	};
@@ -848,6 +872,14 @@ export function buildChoiceDecisionContext(
 	}
 
 	const options: ChoiceOptionFacts[] = [];
+	// The region of every option in the source message, for the
+	// recommendation extraction.
+	const regions: Array<{
+		id: string;
+		label: string;
+		mentionAnchors: string[];
+		region?: { start: number; end: number };
+	}> = [];
 	const claimed = new Set<number>();
 	let derivedFromStructured = 0;
 	let derivedFromMessage = 0;
@@ -1045,6 +1077,29 @@ export function buildChoiceDecisionContext(
 			tradeoffs: tradeoffsResult.facts,
 			constraints: constraintsResult.facts,
 		});
+
+		// The region of the option in the source message. It is what binds
+		// a recommendation marker to the option it belongs to.
+		regions.push({
+			id: options[options.length - 1]?.id ?? id,
+			label,
+			mentionAnchors,
+			region: extracted.sectionRange ?? undefined,
+		});
+	}
+
+	// The recommendation provenance of every option. The extraction runs
+	// once over the whole message: a wording that names two options is a
+	// statement about both of them, and it cannot be attributed to one.
+	const recommendations = extractOptionRecommendations({
+		source,
+		options: regions,
+	});
+	for (const option of options) {
+		const recommendation = recommendations.get(option.id);
+		if (recommendation && recommendation.kind !== "none") {
+			option.recommendation = recommendation;
+		}
 	}
 
 	// The problem.
@@ -1146,6 +1201,7 @@ export function describeChoiceOption(
 	label: string,
 	description: string,
 	constraints: string[],
+	recommendation?: OptionRecommendation,
 ): string {
 	const meaning =
 		description.length > 0
@@ -1155,7 +1211,36 @@ export function describeChoiceOption(
 	if (constraints.length > 0) {
 		parts.push(`constraints: ${constraints.join(" ")}`);
 	}
+	// The recommendation provenance is evidence about this option, and the
+	// evaluation has to see it: the marker of the source is the reason the
+	// option is the one the agent prefers.
+	const provenance = describeRecommendation(recommendation);
+	if (provenance.length > 0) {
+		parts.push(`recommendation: ${provenance}`);
+	}
 	return parts.join(" - ").slice(0, MAX_OPTION_CRITERION_CHARS);
+}
+
+/**
+ * The recommendation provenance of an option, in one line.
+ *
+ * An explicit recommendation names itself, a conditional one names its
+ * condition. An option the source says nothing about has no line.
+ */
+export function describeRecommendation(
+	recommendation: OptionRecommendation | undefined,
+): string {
+	if (!recommendation) return "";
+	if (recommendation.kind === "explicit") {
+		return "the source recommends this option explicitly";
+	}
+	if (recommendation.kind === "conditional") {
+		const condition = (recommendation.condition ?? "").trim();
+		return condition.length > 0
+			? `the source suggests this option for ${condition}`
+			: "the source suggests this option under a condition";
+	}
+	return "";
 }
 
 /**
@@ -1181,6 +1266,12 @@ export function renderChoiceExcerpt(context: ChoiceDecisionContext): string {
 		}
 		for (const tradeoff of option.tradeoffs) {
 			lines.push(`  - consequence: ${tradeoff}`);
+		}
+		// The recommendation provenance of the option. It is a preference
+		// signal of the source, never a permission.
+		const provenance = describeRecommendation(option.recommendation);
+		if (provenance.length > 0) {
+			lines.push(`  - recommendation: ${provenance}`);
 		}
 	}
 	if (context.problem.length > 0) {

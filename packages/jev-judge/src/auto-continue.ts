@@ -19,6 +19,11 @@ import {
   type ChoiceDecisionContext,
 } from "./decision-context.js";
 import { classifyQuestionRisk, isPermissionRequest } from "./question-risk.js";
+import {
+	conditionMatchesGoal,
+	recommendationWeight,
+	type OptionRecommendation,
+} from "./recommendation.js";
 
 /**
  * Task tracking state
@@ -374,7 +379,94 @@ export function decideOutcomeApplication(
 }
 
 /**
- * Auto-continue decision
+ * The options of a choice, with their recommendation provenance.
+ *
+ * The preference is a ranking among the options that the source
+ * recommends. It says nothing about the eligibility of an option: the
+ * policy decides that, and it decides it after the preference.
+ */
+export interface PreferenceOption {
+	/** The alternative the agent offered. */
+	alternative: string;
+	/** The provenance of the option, when the source has one. */
+	recommendation?: OptionRecommendation;
+}
+
+/**
+ * The result of the preference.
+ */
+export interface PreferenceResult {
+	/** The option the preference selected, when it selected one. */
+	option?: string;
+	/** The provenance of the selected option. */
+	recommendation?: OptionRecommendation;
+	/** The rule that changed the selection. */
+	rule?: string;
+}
+
+/**
+ * The rule of a preference that selected an option.
+ */
+const PREFERENCE_RULE_EXPLICIT = "explicit-recommendation";
+const PREFERENCE_RULE_CONDITIONAL = "conditional-recommendation";
+
+/**
+ * The preference of the source, among the options it recommends.
+ *
+ * The rules are:
+ *
+ * - An explicit recommendation outweighs a conditional one.
+ * - A conditional recommendation counts only when its condition matches
+ *   the goal of the request: a suggestion for a goal the request does not
+ *   have is not a preference for this request.
+ * - An option the source says nothing about is not preferred, but it is
+ *   never excluded either: the preference only ranks what the source
+ *   recommends.
+ * - Two options with the same weight are not resolved by the preference.
+ *   The goal of the request decides, and the preference never guesses.
+ */
+export function applyRecommendationPreference(
+	options: PreferenceOption[],
+	goal: string | undefined,
+): PreferenceResult {
+	const ranked = options
+		.map((option) => ({ option, weight: weightOf(option, goal) }))
+		.filter((entry) => entry.weight > 0);
+	if (ranked.length === 0) return {};
+	const best = Math.max(...ranked.map((entry) => entry.weight));
+	const winners = ranked.filter((entry) => entry.weight === best);
+	// Two options of the same weight are a genuine ambiguity: the
+	// preference does not pick one of them.
+	if (winners.length !== 1) return {};
+	const winner = winners[0] as (typeof ranked)[number];
+	const recommendation = winner.option.recommendation;
+	return {
+		option: winner.option.alternative,
+		recommendation,
+		rule:
+			recommendation?.kind === "explicit"
+				? PREFERENCE_RULE_EXPLICIT
+				: PREFERENCE_RULE_CONDITIONAL,
+	};
+}
+
+/**
+ * The weight of an option in the preference.
+ *
+ * A conditional recommendation without a readable condition has no
+ * weight: an unknown condition is not a preference.
+ */
+function weightOf(option: PreferenceOption, goal: string | undefined): number {
+	const recommendation = option.recommendation;
+	if (!recommendation) return 0;
+	if (recommendation.kind === "explicit") return recommendationWeight(recommendation);
+	if (recommendation.kind !== "conditional") return 0;
+	if (!conditionMatchesGoal(recommendation.condition, goal)) return 0;
+	return recommendationWeight(recommendation);
+}
+
+/**
+ * Auto-Continue decision
  */
 export interface AutoContinueDecision {
   action: "proceed" | "wait" | "proceed_with_caution" | "reject";
@@ -391,6 +483,21 @@ export interface AutoContinueDecision {
   policyApplied?: string;
   /** The option the evaluation selected for a choice question. */
   selectedOption?: string;
+  /**
+   * The recommendation provenance of the selected option.
+   *
+   * It is evidence of the preference of the source, not a permission:
+   * it never overrode a requirement of the policy.
+   */
+  optionRecommendation?: OptionRecommendation;
+  /**
+   * The rule that changed the selection of the decision.
+   *
+   * It names the rule that made the decision pick another option than
+   * the evaluation did. It is empty when the evaluation chose the
+   * option itself.
+   */
+  preferenceApplied?: string;
   /** The scope the evaluation selected. */
   scope?: DecisionScope;
   /**
@@ -592,6 +699,11 @@ export class AutoContinueJudge {
       // question: an alternative can ask for something the question did not
       // mention.
       this.applySelectedOptionRisk(decision, taskState, choiceContext);
+      // The preference of the source. It runs BEFORE the policy, because
+      // the policy judges the option that is actually selected: a
+      // preference that ran afterwards could name an option that the
+      // policy never saw.
+      this.applyPreference(decision, taskState, choiceContext);
       return this.applyPolicy(decision, taskState);
     } catch (error) {
       logError("[AutoContinueJudge]", `Jev call failed: ${error}`);
@@ -645,6 +757,44 @@ export class AutoContinueJudge {
     decision.action = "wait";
     decision.policyApplied = "selected-option-requires-authorization";
     decision.reasoning = `${decision.reasoning} - the selected option needs an explicit human authorization`;
+  }
+
+  /**
+   * Apply the preference of the source to the selection.
+   *
+   * The preference never decides: it names the option the source
+   * recommends, and the policy judges that option afterwards. A selection
+   * the evaluation made itself is kept: the preference only fills a
+   * selection that is missing.
+   */
+  private applyPreference(
+    decision: AutoContinueDecision,
+    taskState: TaskState,
+    choiceContext: ChoiceDecisionContext | null,
+  ): void {
+    if (!choiceContext) return;
+    if (decision.selectedOption) return;
+    const alternatives = taskState.context?.question?.alternatives ?? [];
+    if (alternatives.length < 2) return;
+    const options: PreferenceOption[] = alternatives.map((alternative, index) => {
+      const option = choiceContext.options[index];
+      return {
+        alternative,
+        recommendation: option?.recommendation,
+      };
+    });
+    const preference = applyRecommendationPreference(
+      options,
+      taskState.context?.currentTask,
+    );
+    if (!preference.option) return;
+    decision.selectedOption = preference.option;
+    decision.optionRecommendation = preference.recommendation;
+    decision.preferenceApplied = preference.rule;
+    decision.reasoning = `${decision.reasoning} - the source recommends ${preference.option}`;
+    // The option that the preference selected carries its own risk, and
+    // the policy has to see it.
+    this.applySelectedOptionRisk(decision, taskState, choiceContext);
   }
 
   /**
