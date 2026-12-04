@@ -8451,6 +8451,40 @@ function reportSessionDiagnostics(): void {
 }
 
 /**
+ * The startup row of the reviewed learning workflow.
+ *
+ * The row is only written when the workflow is turned on, because a
+ * machine that does not learn needs no row about learning. The row names
+ * the state that was measured and the ability of the graph of the
+ * machine. It never names a private path, and it never claims a learning
+ * that was not measured: a configured endpoint is not a learning.
+ */
+async function reportLearning(): Promise<void> {
+	try {
+		const { measureLearning, learningRow, learningEnabled } = await import(
+			"./harness/learning/startup.js"
+		);
+		const { defaultLearningDir } = await import(
+			"./harness/learning/journal.js"
+		);
+		if (!learningEnabled()) return;
+		const state = measureLearning(defaultLearningDir());
+		if (state.readiness === "disabled") return;
+		const row = learningRow(state);
+		startupStatus.updateAfter(
+			"Omnigraph",
+			"Learning",
+			row.text,
+			row.status,
+			row.details,
+		);
+	} catch {
+		// The row is a convenience: a failure of the learning must not stop
+		// the session from starting.
+	}
+}
+
+/**
  * Put a startup line directly after another one.
  *
  * The notification channels belong together: the Telegram line and the LINE
@@ -10653,6 +10687,9 @@ export default async function (pi: ExtensionAPI) {
 		initQdrant().then(async () => {
 			(await omnigraphStartup)?.placeRow("Qdrant");
 			reportSessionDiagnostics();
+			// The row of the learning sits after the row of the graph: it
+			// names what the machine does with the knowledge it holds.
+			void reportLearning();
 		}),
 	);
 	// The delivery of the trace is acknowledged long after the row was

@@ -28,6 +28,7 @@
     "/windows.ts",
     "/harness/**/*.ts",
     "!/harness/**/*.test.ts",
+    "/deploy/learning/**",
     "/prompts/**/*",
     "/plugins/**/*",
     "/skills/harness-runtime/**/*",

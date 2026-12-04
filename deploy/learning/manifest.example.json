@@ -1,0 +1,109 @@
+{
+  "schemaVersion": 1,
+  "name": "pi-harness-runtime: the reviewed learning workflow",
+  "status": "planned",
+  "summary": "The shape of the deployment of the reviewed learning workflow. The worker, the publisher against a deployed graph and the receiver of the drafts are not implemented yet: this manifest documents what a deployment looks like, and check-setup.sh reports what a machine already has.",
+  "boundaries": [
+    "The reader of the graph reads published skills and writes nothing.",
+    "The draft writer creates and updates drafts in its own private namespace and promotes nothing.",
+    "The publisher promotes a reviewed revision and authors nothing.",
+    "The indexer reads the publications and writes only its derived index.",
+    "A credential of the logging pipeline is never a credential of the graph."
+  ],
+  "client": {
+    "package": "pi-harness-runtime",
+    "version": "1.1.533",
+    "diagnostics": {
+      "mode": {
+        "env": "PI_SESSION_DIAGNOSTICS",
+        "values": ["off", "local", "server", "both"],
+        "default": "local"
+      },
+      "ingestUrl": {
+        "env": "PI_LOG_WEBHOOK_URL",
+        "example": "https://logs.example.invalid/api/logs"
+      },
+      "ingestToken": {
+        "env": "PI_LOG_WEBHOOK_TOKEN",
+        "file": "log-ingest-token.txt"
+      }
+    },
+    "graph": {
+      "url": {
+        "env": "OMNIGRAPH_URL",
+        "file": "omnigraph-url.txt",
+        "example": "https://graph.example.invalid"
+      },
+      "sourceMode": {
+        "env": "OMNIGRAPH_SOURCE_MODE",
+        "file": "omnigraph-source-mode.txt",
+        "example": "omnigraph"
+      },
+      "writePath": {
+        "env": "OMNIGRAPH_WRITE_PATH",
+        "file": "omnigraph-write-path.txt",
+        "example": "graphs/skills/mutate",
+        "note": "The route of a mutation belongs to the operator. Without it the client reports the scoped write as unsupported and the revision is staged locally."
+      }
+    },
+    "learning": {
+      "env": "PI_LEARNING",
+      "values": ["off", "local"],
+      "default": "off",
+      "note": "The workflow writes no draft and gets no startup row until the owner turns it on."
+    }
+  },
+  "scopes": [
+    {
+      "name": "reader",
+      "env": "OMNIGRAPH_SKILLS_TOKEN",
+      "file": "omnigraph-skills-token.txt",
+      "may": ["read:published"],
+      "mustNot": ["write:drafts", "write:published"]
+    },
+    {
+      "name": "draft-writer",
+      "env": "OMNIGRAPH_DRAFT_TOKEN",
+      "file": "omnigraph-draft-token.txt",
+      "may": ["read:published", "write:drafts:own"],
+      "mustNot": ["write:published"]
+    },
+    {
+      "name": "publisher",
+      "env": "OMNIGRAPH_PUBLISHER_TOKEN",
+      "file": "omnigraph-publisher-token.txt",
+      "may": ["read:published", "write:published"],
+      "mustNot": ["write:drafts"]
+    }
+  ],
+  "worker": {
+    "status": "planned",
+    "note": "The synthesizer is injected. The schedule and the budget are the owner's decision, and the worker never runs inside the bench of a site.",
+    "debounceMs": 1800000,
+    "maxCandidates": 10,
+    "maxTokens": 40000,
+    "maxWallTimeMs": 120000,
+    "concurrency": 1
+  },
+  "retention": {
+    "journal": "the candidates of the machine, in the private namespace",
+    "drafts": "the private drafts of the machine",
+    "feedback": "the retrievals of the published revisions",
+    "delete": "remove the directory of the learning; a private draft never left the machine"
+  },
+  "rollback": {
+    "disable": "unset PI_LEARNING and reload Pi",
+    "draft": "delete the draft of the private namespace",
+    "publication": "the tombstone of the derived index removes the revision from the retrieval",
+    "credential": "revoke the scope at the server and remove its key file"
+  },
+  "acceptance": {
+    "note": "A deployment is accepted with its own authenticated evidence, never with the claim of a loopback.",
+    "steps": [
+      "the authenticated ingest is acknowledged and the query of the server reads the batch back",
+      "a synthetic outage drains the queue after the recovery without a new agent activity",
+      "a harmless synthetic task creates a draft, one draft is rejected, one is approved",
+      "the approved revision is published, indexed and retrieved in a new session"
+    ]
+  }
+}
