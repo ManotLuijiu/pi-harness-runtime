@@ -19,6 +19,8 @@
  * happened, and the scope is only a reading of it.
  */
 
+import { mintRequestToken } from "./intake-ownership.ts";
+
 /**
  * The part of a todo item the scope needs.
  */
@@ -235,6 +237,15 @@ export function scopeSubjects(items: readonly RequestTodoLike[]): string[] {
 export class RequestScopeTracker {
 	/** The number of the request that is running. */
 	private _generation = 0;
+	/**
+	 * The token of the request that is running.
+	 *
+	 * The number of the request is a counter and it starts again at zero
+	 * in every process. The token is what identifies the request across
+	 * a restart of the process, so a message that waits in the queue
+	 * knows which request it belongs to.
+	 */
+	private _request = "";
 	/** The scope of the request that is running, once it was read. */
 	private _pending: Promise<JevRequestScope | null> | null = null;
 	/** The read of the task list. */
@@ -270,6 +281,54 @@ export class RequestScopeTracker {
 	}
 
 	/**
+	 * The token of the request that is running.
+	 *
+	 * It is empty until a request begins, and it changes with every
+	 * request: two requests never share one.
+	 */
+	get request(): string {
+		return this._request;
+	}
+
+	/**
+	 * The owner of the request that is running.
+	 *
+	 * The session is not known here: the runtime owns it.
+	 */
+	owner(session?: string | undefined): {
+		session?: string | undefined;
+		request: string;
+		generation: number;
+	} {
+		return {
+			session: session || undefined,
+			request: this._request,
+			generation: this._generation,
+		};
+	}
+
+	/**
+	 * The request that was running is restored.
+	 *
+	 * A session that is resumed continues the request that was running
+	 * in it, so the owner of that request is restored with it. The
+	 * number of the request continues as well, so the reminder of a
+	 * request is not sent twice because the counter started again.
+	 */
+	restore(owner: {
+		request?: string | undefined;
+		generation?: number | undefined;
+	}): void {
+		if (typeof owner.generation === "number" && Number.isFinite(owner.generation)) {
+			this._generation = owner.generation;
+		}
+		if (typeof owner.request === "string" && owner.request) {
+			this._request = owner.request;
+		}
+		this._pending = null;
+	}
+
+	/**
 	 * A new request of the human begins.
 	 *
 	 * The list is read now, while the request has not touched it: this is
@@ -284,6 +343,7 @@ export class RequestScopeTracker {
 	 */
 	begin(): number {
 		this._generation += 1;
+		this._request = mintRequestToken(this._generation);
 		const generation = this._generation;
 		this._pending = (async () => {
 			let items: readonly RequestTodoLike[] | null | undefined;
@@ -318,6 +378,7 @@ export class RequestScopeTracker {
 	 */
 	reset(): void {
 		this._generation += 1;
+		this._request = mintRequestToken(this._generation);
 		this._pending = null;
 	}
 

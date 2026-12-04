@@ -94,7 +94,22 @@ import { FrappeCountdownDispatcher } from "./harness/frappe-countdown.ts";
 import { readFrappePolicyConfig } from "./harness/frappe-policy-config.ts";
 import { findBench } from "./harness/frappe-bench.ts";
 import { registerTaskMemoryReminders } from "./harness/task-memory-reminder.ts";
-import { stepsOfRequest } from "./harness/request-capture.ts";
+import {
+	stepsOfRequest,
+	uncoveredSteps,
+	type CaptureTodo,
+} from "./harness/request-capture.ts";
+import {
+	captureRequestWork,
+	dropRecordedIntakeAdvisories,
+	filterObsoleteIntakeAdvisories,
+	sendIntakeAdvisory,
+} from "./harness/intake-capture.ts";
+import {
+	readIntakeOwner,
+	writeIntakeOwner,
+} from "./harness/intake-ownership.ts";
+import type { TaskIntakeCoverage } from "./packages/jev-judge/dist/task-intake.js";
 import { contextFillPercent } from "./harness/context-usage.ts";
 import {
 	describeCandidates,
@@ -1894,6 +1909,24 @@ interface MessageHost {
 		content: unknown,
 		options?: { deliverAs?: "steer" | "followUp" },
 	): void | Promise<void>;
+	/**
+	 * Send a custom message to the session.
+	 *
+	 * Pi offers the path for the messages of an extension that are not a
+	 * request of the human: a custom message of the session.
+	 */
+	sendMessage(
+		message: {
+			customType: string;
+			content: string;
+			display: boolean;
+			details?: unknown;
+		},
+		options?: {
+			triggerTurn?: boolean;
+			deliverAs?: "steer" | "followUp" | "nextTurn";
+		},
+	): void | Promise<void>;
 }
 
 /**
@@ -2381,6 +2414,89 @@ const requestScopeTracker = new RequestScopeTracker({
 });
 
 /**
+ * The identity of the request that is running.
+ *
+ * The generation is the identity of the request, and the session is the
+ * identity of the place where it runs. A capture that is sent after the
+ * request was replaced, or after the session changed, is a capture of work
+ * that nobody asked for any more.
+ */
+function identityOfRequest(): {
+	generation: number | undefined;
+	session: string | undefined;
+	request: string | undefined;
+} {
+	return {
+		generation: requestScopeTracker.generation,
+		session: activeSessionId || undefined,
+		request: requestScopeTracker.request || undefined,
+	};
+}
+
+/**
+ * The owner of the request that is running now.
+ *
+ * The owner is the session, the token of the request and the number of
+ * the request. The token is the part of the identity that no counter of
+ * another process can repeat, so it is what tells a resumed session from
+ * a new one.
+ */
+function currentIntakeOwner(): {
+	session?: string | undefined;
+	request: string;
+	generation: number;
+} {
+	return requestScopeTracker.owner(activeSessionId || undefined);
+}
+
+/**
+ * The coverage of the request that is running.
+ *
+ * The request owns its own work: the scope tracker knows which items
+ * belong to it, and the matcher knows which of its steps have no item yet.
+ * A completed item of the request is an item, so it proves that the work
+ * was recorded, and a completed item of an earlier request is nothing.
+ *
+ * `undefined` is an unknown coverage: the list could not be read, or the
+ * scope of the request is unknown. An unknown coverage is neither a
+ * recorded work nor a missing one.
+ */
+async function coverageOfRequest(
+	message: string,
+): Promise<TaskIntakeCoverage | undefined> {
+	const reader = sharedState.todoScopeReader;
+	if (!reader) return undefined;
+	const todos = await reader(undefined);
+	if (!todos) return undefined;
+	const list = todos as CaptureTodo[];
+	const steps = stepsOfRequest(message);
+	const missing = uncoveredSteps(steps, list, { scope: list });
+	return {
+		missingSteps: missing,
+		itemIds: todos
+			.map((todo) => todo.id)
+			.filter((id): id is number => typeof id === "number"),
+	};
+}
+
+/**
+ * Is the work of a set of steps recorded already?
+ *
+ * The list is the scoped list of the request that runs now: the steps of
+ * an advisory of that request are covered by the items of that request.
+ * An unknown list keeps the advisory: unknown stays unknown.
+ */
+async function stepsAreRecorded(steps: string[]): Promise<boolean> {
+	if (steps.length === 0) return false;
+	const reader = sharedState.todoScopeReader;
+	if (!reader) return false;
+	const todos = await reader(undefined);
+	if (!todos) return false;
+	const list = todos as CaptureTodo[];
+	return uncoveredSteps(steps, list, { scope: list }).length === 0;
+}
+
+/**
  * The configuration of the policy of the Frappe operations.
  *
  * The rule of the project and the permission that stands come from the
@@ -2530,6 +2646,7 @@ async function repetitionBudgetSpent(): Promise<boolean> {
  */
 function beginHumanRequest(): void {
 	requestScopeTracker.begin();
+	persistIntakeOwner();
 	// The lifecycle of the request starts with it.
 	requestLifecycle?.beginRequest(requestScopeTracker.generation);
 	// A request of the human began: the work of a handoff that arrives
@@ -2548,8 +2665,28 @@ function beginHumanRequest(): void {
 	// A new request of the human has its own report: the completion of the
 	// previous one was already reported.
 	suppressedResumeReported = false;
-	// The guard of the exploration is active again. The state of the new
-	// request is its own: the counters of the old request do not carry over.
+	resetGuardsOfNewRequest();
+}
+
+/**
+ * Keep the owner of the request with the session.
+ *
+ * A session that is resumed restores the owner of the request that was
+ * running, instead of inferring it from a counter that starts again at
+ * zero in every process.
+ */
+function persistIntakeOwner(): void {
+	writeIntakeOwner(requestScopeTracker.owner(activeSessionId || undefined));
+}
+
+/**
+ * Start the guards of a new request again.
+ *
+ * The state of the new request is its own: the counters of the old
+ * request do not carry over.
+ */
+function resetGuardsOfNewRequest(): void {
+	// The guard of the exploration is active again.
 	explorationGuard?.activate();
 	// The guard of a repeated output starts with the new request as well: a
 	// run that repeated itself belongs to the request that is over. The
@@ -4683,6 +4820,18 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				}
 				_piSessionId = sessionId;
 				activeSessionId = sessionId;
+				// The owner of the request that was running in this session
+				// is restored: a session that is resumed continues the
+				// request that was running in it, and an advisory that
+				// waits in the queue of that session belongs to that
+				// request. A session that carries no owner owns nothing of
+				// an old request: it begins with a request of its own.
+				const restoredOwner = readIntakeOwner(sessionId);
+				if (restoredOwner) {
+					requestScopeTracker.restore(restoredOwner);
+				} else {
+					requestScopeTracker.reset();
+				}
 			}
 			// The instance registers itself in its workspace, so a sender can
 			// find the recipient of a plan here. The registration proves that
@@ -5366,6 +5515,10 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 						const controller = todoContinuationController;
 						const capturedCount = pendingUserPromptCount;
 						const capturedContents = [...pendingPromptContents];
+						// The identity of the request is captured with the
+						// scheduling: a request that is replaced while the
+						// judge thinks is not the request of this judgment.
+						const capturedIdentity = identityOfRequest();
 
 						intakeTimer = setTimeout(async () => {
 							// The capture happens for a batch of prompts and for
@@ -5381,18 +5534,21 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 								pendingPromptContents = [];
 								logToFile("[auto-continue]", "Multiple prompts in queue, evaluating for task capture");
 								try {
-									// Check if stopped before dispatching
-									if (intake.isStopped()) {
-										logToFile("[auto-continue]", "Task intake skipped - stopped after evaluation");
-										return;
-									}
-									// Evaluate all prompts in batch
 									const combinedContent = capturedContents.join("\n---\n");
-									const result = await intake.evaluateWithTodos(combinedContent, controller);
-									if (result.actionable && result.action !== "skip") {
-										await intake.requestCapture(combinedContent, "harness:task-capture");
+									const outcome = await captureRequestWork({
+										controller: intake,
+										coverage: coverageOfRequest,
+										identity: capturedIdentity,
+										currentIdentity: identityOfRequest,
+										message: combinedContent,
+										snapshot: () => controller.getSnapshot(),
+									});
+									if (outcome.sent) {
+										logToFile("[auto-continue]", "Task capture sent:", outcome.reason);
+									} else {
+										logToFile("[auto-continue]", "Task capture skipped:", outcome.reason);
 									}
-									} catch (err) {
+								} catch (err) {
 										logToFile("[auto-continue]", "Task intake error:", String(err));
 									}
 								}
@@ -7078,7 +7234,16 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					// is reminded twice produces a second reminder, and that
 					// one arrives as a new request of the work.
 					requestGeneration: () => requestScopeTracker.generation,
-					dispatch: async (content: string) => {
+					dispatch: async (
+						content: string,
+						options?: {
+							customType?: string;
+							generation?: number | undefined;
+							session?: string | undefined;
+							request?: string | undefined;
+							steps?: string[] | undefined;
+						},
+					) => {
 						// The message is the harness speaking, not a request
 						// of the human: it must not be read as one.
 						// The work of a handoff is recorded with the tool of
@@ -7094,10 +7259,40 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 						const handoff = handoffTodoInstruction(
 							openHandoffsOfRunningRequest(bdHandoffContext, content),
 						);
-						// Queue for next turn so agent processes after current work completes
-						await sendHarnessMessage(pi,
+						// The advisory is a custom message of the session: it
+						// does not enter the editable input of the owner and it
+						// does not arrive as a request of the human. It waits
+						// for the next turn, because an internal instruction
+						// must not start a turn of its own.
+						await sendIntakeAdvisory(
+							pi,
 							handoff ? `${content}\n${handoff}` : content,
-							{ deliverAs: "followUp" },
+							{
+								customType: options?.customType,
+								details: {
+									// The advisory belongs to the request that
+									// was captured: a capture that was decided
+									// for one request must not be attributed
+									// to the request that runs when it is
+									// sent.
+									generation:
+										options?.generation ??
+										requestScopeTracker.generation,
+									session: options?.session,
+									// The token of the request: it is the part of
+									// the identity that no counter of another
+									// process can repeat, so it tells a resumed
+									// session from a new one.
+									request:
+										options?.request ?? requestScopeTracker.request,
+									// The steps of the request: the boundary tells
+									// from them whether the work of the advisory
+									// is still missing when it is consumed.
+									steps: options?.steps,
+								},
+								note: (text) =>
+									messageProvenance.noteHarness(harnessMessageText(text)),
+							},
 						);
 					},
 				});
@@ -12137,9 +12332,40 @@ issue is not authorized work of the current request).
 		// call of the model. The transcript of the session keeps it: the
 		// handler replaces the messages it returns, it does not change the
 		// transcript of the session.
-		const messages = repetitionGuard.quarantine(
+		const quarantined = repetitionGuard.quarantine(
 			event.messages as unknown as ContextMessage[],
 		) as unknown as typeof event.messages;
+		// An advisory of the intake that was queued for a request that has
+		// been replaced is removed before the provider is called: it is a
+		// message of the harness, and it must not instruct the agent about
+		// a request that nobody asks for any more. The typed input of the
+		// owner and every other queued message stay untouched.
+		const advisories = filterObsoleteIntakeAdvisories(
+			quarantined,
+			currentIntakeOwner(),
+		);
+		if (advisories.removed > 0) {
+			logToFile(
+				"[task-intake]",
+				`Obsolete intake advisories removed: ${advisories.removed}`,
+			);
+		}
+		// The work of an advisory can be recorded before the advisory is
+		// consumed: the advisory asks the agent to record a work that
+		// exists, and it is removed. The steps of the advisory are the
+		// steps that had no item, so the scoped list of the request tells
+		// whether they still miss one.
+		const recorded = await dropRecordedIntakeAdvisories(
+			advisories.messages,
+			stepsAreRecorded,
+		);
+		if (recorded.dropped > 0) {
+			logToFile(
+				"[task-intake]",
+				`Recorded intake advisories removed: ${recorded.dropped}`,
+			);
+		}
+		const messages = recorded.messages as typeof quarantined;
 		const index = findAutoResumeIndex(messages);
 		const details =
 			index === -1 ? undefined : autoResumeDetails(messages[index]);

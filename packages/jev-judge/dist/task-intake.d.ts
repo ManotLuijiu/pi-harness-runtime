@@ -8,13 +8,68 @@
  */
 import type { JevJudgeConfig } from "./types.js";
 /**
+ * The coverage of the request that is running.
+ *
+ * The caller owns the request: it knows the scope of the request and the
+ * steps of it. A completed item of the request is an item, so it proves
+ * that the work was recorded, and a completed item of an earlier request
+ * is nothing at all.
+ */
+export interface TaskIntakeCoverage {
+    /** The steps of the request that have no item of the task list yet. */
+    missingSteps: string[];
+    /** The identifiers of the items that belong to the request. */
+    itemIds: number[];
+}
+/**
+ * A short reference of a text.
+ *
+ * The advisory names the request by a short reference and never by its
+ * whole text: a request of six hundred lines does not belong in a message
+ * that asks for a reminder.
+ */
+export declare function shortReferenceOf(text: string, limit?: number): string;
+/**
  * Task intake configuration
  */
 export interface TaskIntakeConfig extends JevJudgeConfig {
     /** Minimum noul threshold for capturing as actionable */
     actionableThreshold?: number;
-    /** Dispatch function to send messages to the agent */
-    dispatch: (content: string) => Promise<void>;
+    /**
+     * Dispatch function to send messages to the agent.
+     *
+     * The type of the message travels with it: the transport needs it to
+     * carry the origin of the message.
+     */
+    dispatch: (content: string, options?: {
+        customType?: string;
+        /**
+         * The generation of the request that the capture belongs to.
+         *
+         * The capture travels with the identity of the request it was
+         * decided for: an advisory of a replaced request must not be
+         * attributed to the request that runs when it is sent.
+         */
+        generation?: number | undefined;
+        /** The session that the capture belongs to. */
+        session?: string | undefined;
+        /**
+         * The token of the request that the capture belongs to.
+         *
+         * The token is the part of the identity of the request that
+         * no counter of another process can repeat, so it is what
+         * tells a resumed session from a new one.
+         */
+        request?: string | undefined;
+        /**
+         * The steps of the request that the advisory names.
+         *
+         * The steps are metadata of the message: they tell the
+         * boundary whether the work of the advisory is still missing
+         * when the advisory is consumed.
+         */
+        steps?: string[] | undefined;
+    }) => Promise<void>;
     /**
      * The name of the tool that records the work.
      *
@@ -56,6 +111,14 @@ export interface TaskIntakeResult {
     action: "create" | "skip" | "amend" | "investigate";
     /** Existing todo ID if duplicate/modifies */
     existingTodoId?: number;
+    /**
+     * Is the coverage of the request unknown?
+     *
+     * The coverage of the request is the authority on the work that is
+     * recorded already. An unknown coverage is neither a recorded work nor
+     * a missing one, so nothing is created from it.
+     */
+    coverageUnknown?: boolean;
 }
 /**
  * Task Intake Controller
@@ -90,6 +153,11 @@ export declare class TaskIntakeController {
     evaluate(userMessage: string, existingTodos?: string[]): Promise<TaskIntakeResult>;
     /**
      * Evaluate with actual todo items from continuation controller
+     *
+     * The coverage of the request is the authority on the work that is
+     * recorded already. The caller owns the request: it knows the scope of
+     * the request and the steps of it. `null` is an unknown coverage, and
+     * an unknown coverage is neither a recorded work nor a missing one.
      */
     evaluateWithTodos(userMessage: string, controller: {
         getSnapshot: () => Promise<{
@@ -99,7 +167,7 @@ export declare class TaskIntakeController {
                 status: string;
             }>;
         }>;
-    }): Promise<TaskIntakeResult>;
+    }, coverage?: TaskIntakeCoverage | null): Promise<TaskIntakeResult>;
     /**
      * Hash a message for deduplication using full content
      */
@@ -125,6 +193,17 @@ export declare class TaskIntakeController {
      */
     resumeIntake(): void;
     /**
+     * The result of a request that needs no capture.
+     */
+    private skipped;
+    /**
+     * The result of a request whose coverage is unknown.
+     *
+     * An unknown coverage is neither a recorded work nor a missing one, so
+     * nothing is created from it.
+     */
+    private unknownCoverage;
+    /**
      * Internal evaluation logic
      */
     private _evaluate;
@@ -134,10 +213,57 @@ export declare class TaskIntakeController {
     private simpleHeuristic;
     /**
      * Dispatch a capture request to the agent
+     *
+     * The advisory names the steps that have no item, never the whole
+     * request: a request of six hundred lines does not belong in a message
+     * that asks for a reminder.
+     *
      * @param userMessage - The original user message to capture
-     * @param _customType - Optional custom type for the message (default: "task-capture") - unused, kept for API compatibility
+     * @param options - The coverage of the request, a short reference of it
+     *   and the type of the message that the host carries
      */
-    requestCapture(userMessage: string, _customType?: string): Promise<void>;
+    requestCapture(userMessage: string, options?: {
+        /** The type of the message that the host carries. */
+        customType?: string;
+        /** The coverage of the request that is captured. */
+        coverage?: TaskIntakeCoverage;
+        /** A short reference of the request that is captured. */
+        reference?: string;
+        /**
+         * The generation of the request that was captured.
+         *
+         * The identity of the request travels with the capture: the
+         * reminder of a request belongs to that request, and the
+         * reminder of a request that was replaced must not take the
+         * reminder of the request that replaced it.
+         */
+        generation?: number | undefined;
+        /** The session that was running when the request was captured. */
+        session?: string | undefined;
+        /**
+         * The token of the request that was captured.
+         *
+         * The token travels with the capture: it is the part of the
+         * identity of the request that no counter of another process
+         * can repeat.
+         */
+        request?: string | undefined;
+        /**
+         * The steps of the request that the advisory names.
+         *
+         * The steps travel with the advisory so that the boundary can
+         * tell whether the work of the advisory is still missing when
+         * the advisory is consumed.
+         */
+        steps?: string[] | undefined;
+    }): Promise<void>;
+    /**
+     * The advisory that asks the agent to record the work.
+     *
+     * The advisory names the steps that have no item and the items that
+     * belong to the request. It never names the whole request.
+     */
+    private captureMessage;
     /**
      * Reset state
      */
