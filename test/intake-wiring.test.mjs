@@ -46,7 +46,7 @@ test("the advisory is a custom message of the session", async () => {
 	});
 	assert.equal(host.sent.messages.length, 1);
 	assert.equal(host.sent.userMessages.length, 0);
-	const { message, options } = host.sent.messages[0];
+	const { message } = host.sent.messages[0];
 	assert.equal(message.customType, "harness:task-capture");
 	assert.equal(message.content, "Record the work of this request.");
 	assert.equal(message.display, false);
@@ -144,7 +144,46 @@ test("the runtime removes an obsolete advisory before the provider is called", (
 	assert.match(indexSource, /filterObsoleteIntakeAdvisories\(/);
 	assert.match(
 		indexSource,
-		/advisories\.messages as typeof quarantined/,
+		/recorded\.messages as typeof quarantined/,
 		"the messages of the run carry no obsolete advisory",
+	);
+});
+test("the runtime filters the advisories with the owner of the request", () => {
+	assert.match(
+		indexSource,
+		/filterObsoleteIntakeAdvisories\(\s*quarantined,\s*currentIntakeOwner\(\)/,
+		"the filter compares the owner of the request, not its number alone",
+	);
+	assert.doesNotMatch(
+		indexSource,
+		/filterObsoleteIntakeAdvisories\(\s*quarantined,\s*requestScopeTracker\.generation/,
+		"the number of the request alone cannot own an advisory",
+	);
+});
+
+test("the runtime removes an advisory whose work is recorded", () => {
+	assert.match(indexSource, /await dropRecordedIntakeAdvisories\(/);
+	assert.match(
+		indexSource,
+		/uncoveredSteps\(steps, list, \{ scope: list \}\)\.length === 0/,
+		"the boundary reads the scoped list of the request",
+	);
+});
+
+test("the runtime keeps the owner of the request with the session", () => {
+	assert.match(indexSource, /writeIntakeOwner\(/);
+	assert.match(indexSource, /readIntakeOwner\(/);
+	assert.match(
+		indexSource,
+		/requestScopeTracker\.restore\(restoredOwner\)/,
+		"a resumed session restores the owner of the request that was running",
+	);
+});
+
+test("the advisory carries the token of the request", () => {
+	assert.match(
+		indexSource,
+		/options\?\.request\s*\?\?\s*requestScopeTracker\.request/,
+		"the advisory carries the token of the captured request",
 	);
 });

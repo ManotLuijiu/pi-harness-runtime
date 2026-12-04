@@ -16,6 +16,7 @@ import assert from "node:assert/strict";
 
 import {
 	captureRequestWork,
+	dropRecordedIntakeAdvisories,
 	filterObsoleteIntakeAdvisories,
 } from "../harness/intake-capture.ts";
 
@@ -428,13 +429,14 @@ test("the capture carries the identity of the request that was captured", async 
 	const state = {
 		generation: 9,
 		session: "session-a",
+		request: "token-a",
 		coverage: { missingSteps: ["Fix the startup parsing"], itemIds: [] },
 	};
 	const controller = recordingController(sent, state);
 	const outcome = await captureRequestWork({
 		controller,
 		coverage: async () => state.coverage,
-		identity: { generation: 9, session: "session-a" },
+		identity: { generation: 9, session: "session-a", request: "token-a" },
 		currentIdentity: () => ({
 			generation: state.generation,
 			session: state.session,
@@ -449,6 +451,12 @@ test("the capture carries the identity of the request that was captured", async 
 	// request that runs when it is sent.
 	assert.equal(sent[0].options.generation, 9);
 	assert.equal(sent[0].options.session, "session-a");
+	// The token of the request travels with the capture as well: it is the
+	// part of the identity that no counter of another process can repeat.
+	assert.equal(sent[0].options.request, "token-a");
+	// The steps of the request travel with the advisory, so the boundary
+	// can tell whether the work of the advisory is still missing.
+	assert.deepEqual(sent[0].options.steps, ["Fix the startup parsing"]);
 });
 
 test("an advisory of a replaced request is removed before the provider is called", () => {
@@ -458,13 +466,13 @@ test("an advisory of a replaced request is removed before the provider is called
 			role: "custom",
 			customType: "harness:task-capture",
 			content: "Record the work of the old request.",
-			details: { generation: 3 },
+			details: { session: "session-a", request: "token-a", generation: 3 },
 		},
 		{
 			role: "custom",
 			customType: "harness:task-capture",
 			content: "Record the work of this request.",
-			details: { generation: 4 },
+			details: { session: "session-a", request: "token-b", generation: 4 },
 		},
 		{
 			role: "custom",
@@ -473,42 +481,187 @@ test("an advisory of a replaced request is removed before the provider is called
 			details: { scope: "request" },
 		},
 	];
-	const filtered = filterObsoleteIntakeAdvisories(messages, 4);
+	const filtered = filterObsoleteIntakeAdvisories(messages, {
+		session: "session-a",
+		request: "token-b",
+		generation: 4,
+	});
 	assert.equal(filtered.removed, 1);
 	assert.equal(filtered.messages.length, 3);
 	// The typed input of the owner and every other queued message stay.
 	assert.equal(filtered.messages[0].role, "user");
-	assert.equal(filtered.messages[1].details.generation, 4);
+	assert.equal(filtered.messages[1].details.request, "token-b");
 	assert.equal(filtered.messages[2].customType, "harness:auto-resume");
 });
 
-test("an advisory whose request cannot be told stays", () => {
+test("an advisory of another session with an equal number is removed", () => {
+	const messages = [
+		{
+			role: "custom",
+			customType: "harness:task-capture",
+			content: "Record the work of the other session.",
+			details: { session: "session-old", request: "token-old", generation: 1 },
+		},
+	];
+	// The number of the request is one in both processes, because the
+	// number starts again in every process. The session and the token are
+	// what tell the two requests apart.
+	const filtered = filterObsoleteIntakeAdvisories(messages, {
+		session: "session-new",
+		request: "token-new",
+		generation: 1,
+	});
+	assert.equal(filtered.removed, 1);
+	assert.equal(filtered.messages.length, 0);
+});
+
+test("an advisory of a restarted process is removed when the request is new", () => {
+	const messages = [
+		{
+			role: "custom",
+			customType: "harness:task-capture",
+			content: "Record the work of the old request.",
+			details: { session: "session-a", request: "token-old", generation: 2 },
+		},
+	];
+	// The process was restarted: the number of the request starts again,
+	// and the request that runs now has a token of its own.
+	const filtered = filterObsoleteIntakeAdvisories(messages, {
+		session: "session-a",
+		request: "token-new",
+		generation: 2,
+	});
+	assert.equal(filtered.removed, 1);
+	assert.equal(filtered.messages.length, 0);
+});
+
+test("the advisory of the restored request stays", () => {
+	const messages = [
+		{
+			role: "custom",
+			customType: "harness:task-capture",
+			content: "Record the work of this request.",
+			details: { session: "session-a", request: "token-a", generation: 2 },
+		},
+	];
+	// The session was resumed and the owner of the request was restored:
+	// the advisory belongs to the request that runs now.
+	const filtered = filterObsoleteIntakeAdvisories(messages, {
+		session: "session-a",
+		request: "token-a",
+		generation: 2,
+	});
+	assert.equal(filtered.removed, 0);
+	assert.equal(filtered.messages.length, 1);
+});
+
+test("an advisory whose owner cannot be told stays", () => {
 	const messages = [
 		{ role: "custom", customType: "harness:task-capture", content: "unknown" },
 		{
 			role: "custom",
 			customType: "harness:task-capture",
-			content: "old",
+			content: "legacy",
+			details: { generation: 5 },
+		},
+	];
+	const filtered = filterObsoleteIntakeAdvisories(messages, {
+		session: "session-a",
+		request: "token-a",
+		generation: 5,
+	});
+	// The advisory without an owner stays: unknown stays unknown. The
+	// advisory of the older version carries no session and no token, so
+	// only the number of the request can be compared, and it is the same.
+	assert.equal(filtered.removed, 0);
+	assert.equal(filtered.messages.length, 2);
+});
+
+test("an advisory of an older request is removed without a token", () => {
+	const messages = [
+		{
+			role: "custom",
+			customType: "harness:task-capture",
+			content: "legacy",
 			details: { generation: 2 },
 		},
 	];
-	const filtered = filterObsoleteIntakeAdvisories(messages, 5);
+	const filtered = filterObsoleteIntakeAdvisories(messages, {
+		session: "session-a",
+		request: "token-a",
+		generation: 5,
+	});
 	assert.equal(filtered.removed, 1);
-	assert.equal(filtered.messages.length, 1);
-	// An advisory without a generation stays: unknown stays unknown.
-	assert.equal(filtered.messages[0].content, "unknown");
+	assert.equal(filtered.messages.length, 0);
 });
 
-test("every advisory stays when the current request cannot be told", () => {
+test("every advisory stays when the current owner cannot be told", () => {
 	const messages = [
 		{
 			role: "custom",
 			customType: "harness:task-capture",
 			content: "old",
-			details: { generation: 2 },
+			details: { session: "session-a", request: "token-a", generation: 2 },
 		},
 	];
 	const filtered = filterObsoleteIntakeAdvisories(messages, undefined);
 	assert.equal(filtered.removed, 0);
 	assert.equal(filtered.messages.length, 1);
+});
+
+test("an advisory whose work is recorded is removed before it is consumed", async () => {
+	const messages = [
+		{
+			role: "custom",
+			customType: "harness:task-capture",
+			content: "Record the work of this request.",
+			details: {
+				session: "session-a",
+				request: "token-a",
+				generation: 3,
+				steps: ["fix the parser of the capture"],
+			},
+		},
+		{ role: "user", content: "Please fix the startup parsing" },
+	];
+	const dropped = await dropRecordedIntakeAdvisories(messages, async (steps) =>
+		steps.includes("fix the parser of the capture"),
+	);
+	assert.equal(dropped.dropped, 1);
+	// The typed input of the owner stays untouched.
+	assert.equal(dropped.messages.length, 1);
+	assert.equal(dropped.messages[0].role, "user");
+});
+
+test("an advisory whose work is missing stays", async () => {
+	const messages = [
+		{
+			role: "custom",
+			customType: "harness:task-capture",
+			content: "Record the work of this request.",
+			details: {
+				session: "session-a",
+				request: "token-a",
+				generation: 3,
+				steps: ["fix the parser of the capture"],
+			},
+		},
+	];
+	const dropped = await dropRecordedIntakeAdvisories(messages, async () => false);
+	assert.equal(dropped.dropped, 0);
+	assert.equal(dropped.messages.length, 1);
+});
+
+test("an advisory without steps stays when the work cannot be told", async () => {
+	const messages = [
+		{
+			role: "custom",
+			customType: "harness:task-capture",
+			content: "Record the work of this request.",
+			details: { session: "session-a", request: "token-a", generation: 3 },
+		},
+	];
+	const dropped = await dropRecordedIntakeAdvisories(messages, async () => true);
+	assert.equal(dropped.dropped, 0);
+	assert.equal(dropped.messages.length, 1);
 });

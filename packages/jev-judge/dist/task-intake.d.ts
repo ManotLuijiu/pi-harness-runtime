@@ -53,6 +53,22 @@ export interface TaskIntakeConfig extends JevJudgeConfig {
         generation?: number | undefined;
         /** The session that the capture belongs to. */
         session?: string | undefined;
+        /**
+         * The token of the request that the capture belongs to.
+         *
+         * The token is the part of the identity of the request that
+         * no counter of another process can repeat, so it is what
+         * tells a resumed session from a new one.
+         */
+        request?: string | undefined;
+        /**
+         * The steps of the request that the advisory names.
+         *
+         * The steps are metadata of the message: they tell the
+         * boundary whether the work of the advisory is still missing
+         * when the advisory is consumed.
+         */
+        steps?: string[] | undefined;
     }) => Promise<void>;
     /**
      * The name of the tool that records the work.
@@ -224,6 +240,22 @@ export declare class TaskIntakeController {
         generation?: number | undefined;
         /** The session that was running when the request was captured. */
         session?: string | undefined;
+        /**
+         * The token of the request that was captured.
+         *
+         * The token travels with the capture: it is the part of the
+         * identity of the request that no counter of another process
+         * can repeat.
+         */
+        request?: string | undefined;
+        /**
+         * The steps of the request that the advisory names.
+         *
+         * The steps travel with the advisory so that the boundary can
+         * tell whether the work of the advisory is still missing when
+         * the advisory is consumed.
+         */
+        steps?: string[] | undefined;
     }): Promise<void>;
     /**
      * The advisory that asks the agent to record the work.

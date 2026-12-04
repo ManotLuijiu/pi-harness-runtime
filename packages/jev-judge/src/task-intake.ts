@@ -36,6 +36,15 @@ const MAX_NAMED_STEPS = 10;
 const MAX_STEP_LENGTH = 200;
 
 /**
+ * The number of steps that travel with an advisory.
+ *
+ * The steps are metadata: they tell the boundary whether the work of the
+ * advisory is still missing. The list is bounded, so the metadata of a
+ * message cannot grow without end.
+ */
+const MAX_CARRIED_STEPS = 50;
+
+/**
  * A short reference of a text.
  *
  * The advisory names the request by a short reference and never by its
@@ -60,6 +69,20 @@ export function shortReferenceOf(text: string, limit = MAX_STEP_LENGTH): string 
  */
 function namedSteps(steps: string[]): string[] {
 	return steps.slice(0, MAX_NAMED_STEPS).map((step) => shortReferenceOf(step));
+}
+
+/**
+ * The steps that travel with an advisory.
+ *
+ * The list is bounded in its length and in the length of every step: the
+ * metadata of a message is kept in the session file, and a session file
+ * does not grow without bound.
+ */
+function boundedSteps(steps: string[] | undefined): string[] | undefined {
+	if (!steps || steps.length === 0) return undefined;
+	return steps
+		.slice(0, MAX_CARRIED_STEPS)
+		.map((step) => step.slice(0, MAX_STEP_LENGTH));
 }
 
 /**
@@ -88,6 +111,22 @@ export interface TaskIntakeConfig extends JevJudgeConfig {
 			generation?: number | undefined;
 			/** The session that the capture belongs to. */
 			session?: string | undefined;
+			/**
+			 * The token of the request that the capture belongs to.
+			 *
+			 * The token is the part of the identity of the request that
+			 * no counter of another process can repeat, so it is what
+			 * tells a resumed session from a new one.
+			 */
+			request?: string | undefined;
+			/**
+			 * The steps of the request that the advisory names.
+			 *
+			 * The steps are metadata of the message: they tell the
+			 * boundary whether the work of the advisory is still missing
+			 * when the advisory is consumed.
+			 */
+			steps?: string[] | undefined;
 		},
 	) => Promise<void>;
 	/**
@@ -527,6 +566,22 @@ export class TaskIntakeController {
 			generation?: number | undefined;
 			/** The session that was running when the request was captured. */
 			session?: string | undefined;
+			/**
+			 * The token of the request that was captured.
+			 *
+			 * The token travels with the capture: it is the part of the
+			 * identity of the request that no counter of another process
+			 * can repeat.
+			 */
+			request?: string | undefined;
+			/**
+			 * The steps of the request that the advisory names.
+			 *
+			 * The steps travel with the advisory so that the boundary can
+			 * tell whether the work of the advisory is still missing when
+			 * the advisory is consumed.
+			 */
+			steps?: string[] | undefined;
 		} = {},
 	): Promise<void> {
 		// Check if stopped - don't dispatch after stop
@@ -582,6 +637,8 @@ export class TaskIntakeController {
 				customType: options.customType ?? "harness:task-capture",
 				generation,
 				session: options.session,
+				request: options.request,
+				steps: boundedSteps(options.steps),
 			});
 		} catch (error) {
 			// The reminder was not sent. The key is released, so the next

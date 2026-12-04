@@ -16,6 +16,14 @@ const MAX_NAMED_STEPS = 10;
 /** The maximum length of one named step. */
 const MAX_STEP_LENGTH = 200;
 /**
+ * The number of steps that travel with an advisory.
+ *
+ * The steps are metadata: they tell the boundary whether the work of the
+ * advisory is still missing. The list is bounded, so the metadata of a
+ * message cannot grow without end.
+ */
+const MAX_CARRIED_STEPS = 50;
+/**
  * A short reference of a text.
  *
  * The advisory names the request by a short reference and never by its
@@ -40,6 +48,20 @@ export function shortReferenceOf(text, limit = MAX_STEP_LENGTH) {
  */
 function namedSteps(steps) {
     return steps.slice(0, MAX_NAMED_STEPS).map((step) => shortReferenceOf(step));
+}
+/**
+ * The steps that travel with an advisory.
+ *
+ * The list is bounded in its length and in the length of every step: the
+ * metadata of a message is kept in the session file, and a session file
+ * does not grow without bound.
+ */
+function boundedSteps(steps) {
+    if (!steps || steps.length === 0)
+        return undefined;
+    return steps
+        .slice(0, MAX_CARRIED_STEPS)
+        .map((step) => step.slice(0, MAX_STEP_LENGTH));
 }
 /**
  * Task Intake Controller
@@ -410,6 +432,8 @@ export class TaskIntakeController {
                 customType: options.customType ?? "harness:task-capture",
                 generation,
                 session: options.session,
+                request: options.request,
+                steps: boundedSteps(options.steps),
             });
         }
         catch (error) {

@@ -23,6 +23,8 @@
  */
 
 import { canonicalRequest } from "./request-capture.ts";
+import { ownersDiffer } from "./intake-ownership.ts";
+import type { IntakeOwner } from "./intake-ownership.ts";
 import { shortReferenceOf } from "../packages/jev-judge/dist/task-intake.js";
 import type { TaskIntakeCoverage } from "../packages/jev-judge/dist/task-intake.js";
 
@@ -90,6 +92,13 @@ export interface IntakeIdentity {
 	generation: number | undefined;
 	/** The identity of the session that is running. */
 	session: string | undefined;
+	/**
+	 * The token of the request that is running.
+	 *
+	 * The token identifies the request beyond the counter, so a request
+	 * of another process is never the request that runs now.
+	 */
+	request?: string | undefined;
 }
 
 /** The snapshot of the task list that the judge reads. */
@@ -132,6 +141,22 @@ export interface IntakeController {
 			generation?: number | undefined;
 			/** The session that was running when the request was captured. */
 			session?: string | undefined;
+			/**
+			 * The token of the request that was captured.
+			 *
+			 * The token travels with the capture: it is the part of the
+			 * identity of the request that no counter of another process
+			 * can repeat.
+			 */
+			request?: string | undefined;
+			/**
+			 * The steps of the request that the advisory names.
+			 *
+			 * The steps travel with the advisory so that the boundary
+			 * can tell whether the work of the advisory is still missing
+			 * when the advisory is consumed.
+			 */
+			steps?: string[] | undefined;
 		},
 	): Promise<void>;
 	isStopped(): boolean;
@@ -182,7 +207,18 @@ function sameRequest(
 	captured: IntakeIdentity,
 	current: IntakeIdentity,
 ): boolean {
-	return captured.generation === current.generation && captured.session === current.session;
+	if (captured.generation !== current.generation) return false;
+	if (captured.session !== current.session) return false;
+	// The token is the part of the identity that no counter repeats. When
+	// both sides know it, it decides.
+	if (
+		captured.request !== undefined &&
+		current.request !== undefined &&
+		captured.request !== current.request
+	) {
+		return false;
+	}
+	return true;
 }
 
 /**
@@ -263,6 +299,11 @@ export async function captureRequestWork(
 		// request that happens to run when it is sent.
 		generation: captured.generation,
 		session: captured.session,
+		request: captured.request,
+		// The steps of the request travel with the advisory: the boundary
+		// tells from them whether the work of the advisory is still
+		// missing when the advisory is consumed.
+		steps: fresh.missingSteps,
 	});
 	return {
 		sent: true,
@@ -284,6 +325,23 @@ export const INTAKE_ADVISORY_TYPE = "harness:task-capture";
  * cannot be told stays: unknown stays unknown.
  */
 export function intakeAdvisoryGeneration(message: unknown): number | undefined {
+	return intakeAdvisoryOwner(message)?.generation;
+}
+
+/**
+ * The owner of the request that an advisory belongs to.
+ *
+ * The owner is the session, the token of the request and the number of
+ * the request. The token is the part that no counter of another process
+ * can repeat, so it is what tells a resumed session from a new one.
+ *
+ * `undefined` is a message that is no advisory of the intake, or an
+ * advisory whose owner cannot be told. An advisory whose owner cannot be
+ * told stays: unknown stays unknown.
+ */
+export function intakeAdvisoryOwner(
+	message: unknown,
+): (IntakeOwner & { steps?: string[] }) | undefined {
 	if (!message || typeof message !== "object") return undefined;
 	const candidate = message as {
 		role?: unknown;
@@ -293,11 +351,51 @@ export function intakeAdvisoryGeneration(message: unknown): number | undefined {
 	if (candidate.role !== "custom") return undefined;
 	if (candidate.customType !== INTAKE_ADVISORY_TYPE) return undefined;
 	if (!candidate.details || typeof candidate.details !== "object") return undefined;
-	const generation = (candidate.details as { generation?: unknown }).generation;
-	if (typeof generation !== "number" || !Number.isFinite(generation)) {
+	return decodeAdvisoryOwner(candidate.details);
+}
+
+/**
+ * Decode the owner that the details of an advisory carry.
+ *
+ * The details are written by the harness, but they are read back from the
+ * queue of the session, so their shape is decoded and not assumed.
+ */
+function decodeAdvisoryOwner(
+	details: unknown,
+): (IntakeOwner & { steps?: string[] }) | undefined {
+	const fields = details as {
+		generation?: unknown;
+		session?: unknown;
+		request?: unknown;
+		steps?: unknown;
+	};
+	const owner: IntakeOwner & { steps?: string[] } = {};
+	if (typeof fields.session === "string" && fields.session) {
+		owner.session = fields.session;
+	}
+	if (typeof fields.request === "string" && fields.request) {
+		owner.request = fields.request;
+	}
+	if (
+		typeof fields.generation === "number" &&
+		Number.isFinite(fields.generation)
+	) {
+		owner.generation = fields.generation;
+	}
+	if (Array.isArray(fields.steps)) {
+		const steps = fields.steps.filter(
+			(step): step is string => typeof step === "string",
+		);
+		if (steps.length > 0) owner.steps = steps;
+	}
+	if (
+		owner.session === undefined &&
+		owner.request === undefined &&
+		owner.generation === undefined
+	) {
 		return undefined;
 	}
-	return generation;
+	return owner;
 }
 
 /**
@@ -308,28 +406,70 @@ export function intakeAdvisoryGeneration(message: unknown): number | undefined {
  * advisory must not instruct the agent about a request that nobody asks
  * for any more.
  *
+ * The owner of the advisory is compared with the owner of the request
+ * that runs now. The session, the token of the request and the number of
+ * the request are compared, and a field that only one of them knows is
+ * unknown: an unknown field is not a difference.
+ *
  * Only the messages that the harness owns are removed: the typed input of
  * the owner and every other queued message stay untouched. An advisory
- * whose request cannot be told stays, because unknown stays unknown.
+ * whose owner cannot be told stays, because unknown stays unknown.
  *
  * The run is not aborted: the advisory never starts a turn of its own, so
  * the run has a reason of its own.
  */
 export function filterObsoleteIntakeAdvisories(
 	messages: readonly unknown[] | null | undefined,
-	currentGeneration: number | undefined,
+	current: IntakeOwner | null | undefined,
 ): { messages: unknown[]; removed: number } {
 	const list = Array.isArray(messages) ? [...messages] : [];
-	if (currentGeneration === undefined) return { messages: list, removed: 0 };
+	if (!current) return { messages: list, removed: 0 };
 	const kept: unknown[] = [];
 	let removed = 0;
 	for (const message of list) {
-		const generation = intakeAdvisoryGeneration(message);
-		if (generation !== undefined && generation !== currentGeneration) {
+		const owner = intakeAdvisoryOwner(message);
+		if (owner && ownersDiffer(owner, current)) {
 			removed += 1;
 			continue;
 		}
 		kept.push(message);
 	}
 	return { messages: kept, removed };
+}
+
+/**
+ * Remove the advisories whose work is recorded already.
+ *
+ * The advisory asks the agent to record the work of the request. When the
+ * work is recorded before the advisory is consumed, the advisory asks for
+ * a record that exists, and it is removed.
+ *
+ * The steps of the advisory are the steps that had no item when the
+ * advisory was made. The caller tells whether they still miss one: an
+ * unknown answer keeps the advisory, because unknown stays unknown.
+ */
+export async function dropRecordedIntakeAdvisories(
+	messages: readonly unknown[] | null | undefined,
+	isRecorded: (steps: string[]) => boolean | Promise<boolean>,
+): Promise<{ messages: unknown[]; dropped: number }> {
+	const list = Array.isArray(messages) ? [...messages] : [];
+	const kept: unknown[] = [];
+	let dropped = 0;
+	for (const message of list) {
+		const owner = intakeAdvisoryOwner(message);
+		if (owner?.steps && owner.steps.length > 0) {
+			let recorded = false;
+			try {
+				recorded = await isRecorded(owner.steps);
+			} catch {
+				recorded = false;
+			}
+			if (recorded) {
+				dropped += 1;
+				continue;
+			}
+		}
+		kept.push(message);
+	}
+	return { messages: kept, dropped };
 }
