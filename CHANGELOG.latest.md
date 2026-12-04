@@ -1,4 +1,4 @@
-## [1.1.535](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.535) (2026-12-04)
+## [1.1.536](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.536) (2026-12-04)
 
 
 ### Features
@@ -95,6 +95,9 @@
 * **honcho:** a tools listing that the end of the session cuts off is not a failure ([62cc8c3](https://github.com/ManotLuijiu/pi-harness-runtime/commit/62cc8c376aade01c953ce2a1c6501ed07b74a1e9))
 * **honcho:** the report names the state of the MCP server, not the registration ([762f4d5](https://github.com/ManotLuijiu/pi-harness-runtime/commit/762f4d59e4eabcab9a1c21a61aa522c3267621b3))
 * **hooks:** a tag is checked through the commit behind it ([c823e8e](https://github.com/ManotLuijiu/pi-harness-runtime/commit/c823e8e1f6973c62b5449a97c101759a4d5cbba5))
+* **intake:** attribute the advisory to the request that was captured ([faf55e6](https://github.com/ManotLuijiu/pi-harness-runtime/commit/faf55e61bdd5a8b1ee6241a52b1f90f979b919ee))
+* **intake:** own the queued advisory with the request that was captured ([3f26286](https://github.com/ManotLuijiu/pi-harness-runtime/commit/3f2628605cefdf2b46d7c3aaf8d4b4a993c83c63))
+* **intake:** revalidate the request before the capture advisory goes out ([d242136](https://github.com/ManotLuijiu/pi-harness-runtime/commit/d242136cd06ac5d906bf3055a8c597f5d90ddf4c))
 * **jev:** a completion question, a stale check and a pending validation ([827120b](https://github.com/ManotLuijiu/pi-harness-runtime/commit/827120b4138b6f5ae253e69154de190085703de8))
 * **jev:** a new request does not inherit the completion of the old one ([0f863c7](https://github.com/ManotLuijiu/pi-harness-runtime/commit/0f863c7fcaf35e261beabebef15b8ab634132fdc))
 * **jev:** a prohibition must not hide a destructive action ([78a6cc1](https://github.com/ManotLuijiu/pi-harness-runtime/commit/78a6cc199e647f812e145483f7e94991358d8f34))
