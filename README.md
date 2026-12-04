@@ -155,6 +155,77 @@ bd --version
 /harness cancel               # Cancel job
 ```
 
+## Reviewed Learning Workflow
+
+The workflow turns the evidence of a session into a private skill draft, then
+reviews and validates it before publication and reuse. Recording logs alone
+does not enable learning. Users choose local storage or their own server;
+shared knowledge, personal memory and diagnostic logs keep separate roles.
+
+The workflow is off until the owner turns it on with `PI_LEARNING=local`. A
+machine that did not turn it on writes no draft, spends no token and gets no
+startup row about learning.
+
+### What works today
+
+| Part | State |
+| --- | --- |
+| The sanitized evidence of a session | implemented |
+| The durable journal of the candidates | implemented |
+| The bounded synthesis of a batch | implemented, the synthesizer is injected |
+| The private draft and its validation | implemented |
+| The named review of a draft | implemented |
+| The publication and the read-back | implemented against a configured route, without one the revision is staged locally |
+| The derived index and its rollback | implemented |
+| The feedback of a retrieval | implemented |
+| The startup row of the workflow | implemented, and only when the workflow is on |
+| The deployed worker that runs the synthesis | planned |
+| The publisher against a deployed graph | planned, the route of a mutation belongs to the operator |
+
+A revision is only published after a review approved it and after the server
+read it back. A failed index write never unpublishes a confirmed revision:
+the publication stays, the index stays pending.
+
+### The three scopes of the graph
+
+The graph of the skills has three separate credentials, and neither the
+runtime nor the workflow turns one into another:
+
+| Scope | Credential | May |
+| --- | --- | --- |
+| reader | `omnigraph-skills-token.txt` | read the published skills |
+| draft writer | `omnigraph-draft-token.txt` | create and update the drafts of its own private namespace |
+| publisher | `omnigraph-publisher-token.txt` | promote a reviewed revision |
+
+The files live in `~/.pi-harness-runtime/keys` with the mode 600. A
+credential of the logging pipeline is never a credential of the graph. The
+client refuses a request that its scope does not allow; the server has to
+enforce the same isolation.
+
+### Check a machine
+
+```bash
+./deploy/learning/check-setup.sh
+```
+
+The check reports what the machine has and what is missing, and it never
+prints the value of a credential. The shape of a deployment is described in
+`deploy/learning/manifest.example.json`, a versioned document that still
+carries the status `planned` for the parts that are not implemented.
+
+You can give your agent this setup prompt:
+
+> Help me configure pi-harness-runtime's reviewed learning workflow on my own
+> local or cloud server. Inspect my installed version first and distinguish
+> implemented features from missing components. Use my chosen domain and private
+> credentials. Set up authenticated session diagnostics, private skill drafts,
+> review and validation before publication, scoped OmniGraph reader/writer
+> access, and Qdrant indexing of approved knowledge. Honcho is optional for
+> personal memory. Keep transcripts off by default and secrets out of chat and
+> Git. Respect required approvals. Verify durable delivery, outage/recovery,
+> one reviewed publication, and retrieval in a fresh session. Report missing
+> components honestly and provide retention, rollback and disable instructions.
+
 ## OmniGraph: the Shared Skill Graph
 
 OmniGraph is a graph of shared skills. A skill that lives in the graph is
@@ -164,9 +235,11 @@ skill of it, and pi lists them like any other skill. A catalog that is
 larger than the advertised limit keeps the rest searchable, but only the
 advertised subset becomes a skill that pi discovers.
 
-The runtime only ever **reads** the graph. It never writes a skill, never
-publishes one, and never changes the schema of the graph. The credential of
-the reader is not the credential of the publisher.
+The startup of the runtime only ever **reads** the graph. It never writes a
+skill, never publishes one, and never changes the schema of the graph. The
+credential of the reader is not the credential of the publisher. The workflow
+of the learning adds a draft writer and a publisher, and only when they are
+configured with their own credential and their own route.
 
 ### Configure it
 
@@ -179,12 +252,16 @@ Use the account that runs Pi; installation already creates the key directory.
   install -m 600 /dev/stdin \
     ~/.pi-harness-runtime/keys/omnigraph-skills-token.txt
 
-export OMNIGRAPH_URL="https://omnigraph.bunchee.online"
-export OMNIGRAPH_SOURCE_MODE="omnigraph"
+printf '%s\n' 'https://omnigraph.bunchee.online' |
+  install -m 600 /dev/stdin ~/.pi-harness-runtime/keys/omnigraph-url.txt
+printf '%s\n' 'omnigraph' |
+  install -m 600 /dev/stdin ~/.pi-harness-runtime/keys/omnigraph-source-mode.txt
 ```
 
 The URL above is this deployment's example; use your own endpoint for
-another deployment. Launch or reload Pi from that environment. If the
+another deployment. These files survive terminal changes; reload Pi after editing
+them. `OMNIGRAPH_URL` and `OMNIGRAPH_SOURCE_MODE` environment settings override
+the corresponding files. No server reboot is needed. If the
 graph server and Pi run on different machines, securely provision the
 reader key file on the machine running Pi. The export uses an existing
 authorized credential; it does not create one or grant access. You may
@@ -195,6 +272,9 @@ takes precedence over the key file.
 | --- | --- | --- |
 | `OMNIGRAPH_URL` | The base address of the graph | unset (the source is off) |
 | `OMNIGRAPH_SKILLS_TOKEN` | The bearer credential of the reader | unset |
+| `OMNIGRAPH_DRAFT_TOKEN` | The bearer credential of the draft writer | unset |
+| `OMNIGRAPH_PUBLISHER_TOKEN` | The bearer credential of the publisher | unset |
+| `OMNIGRAPH_WRITE_PATH` | The route of a mutation of the graph | unset (a write is refused) |
 | `OMNIGRAPH_GRAPH` | The graph that holds the skills | `skills` |
 | `OMNIGRAPH_SOURCE_MODE` | `omnigraph`, `saas` or `off` | decided, not guessed |
 | `OMNIGRAPH_TIMEOUT_MS` | How long one read may take | `15000` |

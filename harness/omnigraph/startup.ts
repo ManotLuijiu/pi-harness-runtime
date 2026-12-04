@@ -125,6 +125,30 @@ export function loadOmnigraphToken(
 	}
 }
 
+/** Resolve per-user files without changing the process environment. */
+export function loadOmnigraphEnvironment(
+	env: OmnigraphEnv = process.env,
+): OmnigraphEnv {
+	const resolved: OmnigraphEnv = { ...env };
+	const home = env.HOME ?? process.env.HOME;
+	for (const [key, name] of [
+		["OMNIGRAPH_URL", "omnigraph-url.txt"],
+		["OMNIGRAPH_SOURCE_MODE", "omnigraph-source-mode.txt"],
+	] as const) {
+		// An explicit environment setting, including off, takes precedence.
+		if (resolved[key]?.trim() || !home) continue;
+		try {
+			const value = readFileSync(join(home, ".pi-harness-runtime", "keys", name), "utf8").trim();
+			if (value) resolved[key] = value;
+		} catch {
+			// Missing or unreadable configuration stays absent.
+		}
+	}
+	const token = loadOmnigraphToken(env);
+	if (token) resolved.OMNIGRAPH_SKILLS_TOKEN = token;
+	return resolved;
+}
+
 /**
  * Start the source of the graph and report it in the startup summary.
  *
@@ -136,9 +160,7 @@ export function initOmnigraphSkills(
 	options: OmnigraphStartupOptions,
 ): OmnigraphStartup {
 	const env = options.env ?? process.env;
-	const token = loadOmnigraphToken(env);
-	const withToken: OmnigraphEnv = { ...env };
-	if (token) withToken.OMNIGRAPH_SKILLS_TOKEN = token;
+	const withToken = loadOmnigraphEnvironment(env);
 
 	const mode = readOmnigraphSourceMode(withToken, {
 		saasConfigured: options.saasConfigured,
@@ -177,7 +199,7 @@ export function initOmnigraphSkills(
 			details: [
 				"How to fix: set OMNIGRAPH_URL to the address of the graph and OMNIGRAPH_SKILLS_TOKEN to the credential of the reader",
 				"Or write the credential into ~/.pi-harness-runtime/keys/omnigraph-skills-token.txt",
-				"Then reload Pi so the graph is read",
+				"For persistent source selection, write omnigraph into ~/.pi-harness-runtime/keys/omnigraph-source-mode.txt; then reload Pi",
 			],
 		});
 	}
@@ -388,12 +410,12 @@ function offRow(
 				"The OmniGraph source is turned off in the configuration",
 				url
 					? `The endpoint of the graph is set at ${url}`
-					: "How to configure it: set OMNIGRAPH_URL to the address of the graph",
+					: "How to configure it: set OMNIGRAPH_URL or write the address into ~/.pi-harness-runtime/keys/omnigraph-url.txt",
 				token
 					? "The credential of the reader is set"
 					: "How to configure it: set OMNIGRAPH_SKILLS_TOKEN to the credential of the reader",
 				"How to turn it on again: remove OMNIGRAPH_SOURCE_MODE=off",
-				"Then reload Pi so the graph is read",
+				"For persistent source selection, write omnigraph into ~/.pi-harness-runtime/keys/omnigraph-source-mode.txt; then reload Pi",
 			],
 		};
 	}
@@ -407,7 +429,7 @@ function offRow(
 		details.push(`The endpoint of the graph is set at ${url}`);
 	} else {
 		details.push(
-			"How to configure it: set OMNIGRAPH_URL to the address of the graph",
+			"How to configure it: set OMNIGRAPH_URL or write the address into ~/.pi-harness-runtime/keys/omnigraph-url.txt",
 		);
 	}
 	if (!token) {

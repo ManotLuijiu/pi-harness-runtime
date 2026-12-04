@@ -89,6 +89,32 @@ export {
 	type OmnigraphResourceManifest,
 	type OmnigraphResourceState,
 } from "./resources.ts";
+export {
+	assertMayWrite,
+	draftNamespaceOf,
+	loadScopedToken,
+	mayMutate,
+	OMNIGRAPH_DRAFT_PREFIX,
+	OMNIGRAPH_PUBLISHED_NAMESPACE,
+	resolveOmnigraphPermissions,
+	writableNamespaceOf,
+	OmnigraphScopeError,
+	type OmnigraphIdentity,
+	type OmnigraphPermissions,
+	type OmnigraphScope,
+} from "./permissions.ts";
+export {
+	idempotencyKeyOf,
+	loadOmnigraphWritePath,
+	omnigraphWriteUrl,
+	readBackRevision,
+	revisionOf,
+	writeRevision,
+	type OmnigraphRevisionRequest,
+	type OmnigraphWriteOptions,
+	type OmnigraphWriteOutcome,
+	type OmnigraphWriteResult,
+} from "./write.ts";
 
 export {
 	cachedSkillOf,

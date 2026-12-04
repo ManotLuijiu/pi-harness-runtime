@@ -358,3 +358,24 @@ test("the range of the entry starts at the release before it", async () => {
 	assert.ok(start, "the release before has to be found");
 	assert.match(start, /^[0-9a-f]{40}$/, "the start of the range is a commit");
 });
+
+test("the release commit carries the history of the notes", async () => {
+	// The history of the notes is normalized before the amend of the
+	// release commit runs. Without the history file in the list of that
+	// amend the published package keeps a heading that the host of Pi
+	// does not read, and the residue stays in the working tree.
+	const { releaseCommitPaths } = await import("../scripts/release-all.ts");
+	const paths = releaseCommitPaths();
+	assert.ok(
+		paths.includes("CHANGELOG.md"),
+		"the history of the notes belongs to the release commit",
+	);
+	assert.ok(
+		paths.includes("package.json"),
+		"the manifest belongs to the release commit",
+	);
+	assert.ok(
+		paths.includes(LATEST_RELEASE_NOTES_FILE),
+		"the file of the notes belongs to the release commit",
+	);
+});

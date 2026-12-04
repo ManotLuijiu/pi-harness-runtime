@@ -13,7 +13,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { initOmnigraphSkills } from "../harness/omnigraph/startup.ts";
+import { initOmnigraphSkills, loadOmnigraphEnvironment } from "../harness/omnigraph/startup.ts";
 
 /** A pi that records what an extension registers. */
 function fakePi() {
@@ -394,4 +394,34 @@ test("a turned-off row does not ask for what is already set", () => {
 	} finally {
 		rmSync(home, { recursive: true, force: true });
 	}
+});
+
+ test("file-backed endpoint and source mode survive a shell without exports", async () => {
+  const home = mkdtempSync(join(tmpdir(), "omnigraph-files-"));
+  const keys = join(home, ".pi-harness-runtime", "keys");
+  mkdirSync(keys, { recursive: true });
+  try {
+    writeFileSync(join(keys, "omnigraph-url.txt"), "https://graph.example\n");
+    writeFileSync(join(keys, "omnigraph-source-mode.txt"), "omnigraph\n");
+    writeFileSync(join(keys, "omnigraph-skills-token.txt"), "test-reader-token\n", { mode: 0o600 });
+    const env = { HOME: home };
+    const resolved = loadOmnigraphEnvironment(env);
+    assert.equal(resolved.OMNIGRAPH_URL, "https://graph.example");
+    assert.equal(resolved.OMNIGRAPH_SOURCE_MODE, "omnigraph");
+    assert.equal(env.OMNIGRAPH_URL, undefined);
+    const pi = fakePi();
+    let requests = 0;
+    const startup = initOmnigraphSkills(pi, {
+      insert: () => {}, log: () => {}, saasConfigured: true, env,
+      fetchImpl: async () => { requests++; return new Response(catalogAnswer(), { status: 200 }); },
+    });
+    await startup.ready;
+    assert.ok(requests > 0);
+    assert.ok(pi.tools.length > 0);
+    const override = loadOmnigraphEnvironment({ HOME: home, OMNIGRAPH_URL: "https://override.example", OMNIGRAPH_SOURCE_MODE: "off", OMNIGRAPH_SKILLS_TOKEN: "override" });
+    assert.equal(override.OMNIGRAPH_URL, "https://override.example");
+    assert.equal(override.OMNIGRAPH_SOURCE_MODE, "off");
+    assert.equal(override.OMNIGRAPH_SKILLS_TOKEN, "override");
+    assert.equal(loadOmnigraphEnvironment({ HOME: join(home, "missing") }).OMNIGRAPH_URL, undefined);
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });

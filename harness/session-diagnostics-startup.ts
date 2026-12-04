@@ -18,7 +18,7 @@
 import type { HarnessStatus } from "../harness-startup-status.ts";
 
 /** The label of the row. */
-export const SESSION_DIAGNOSTICS_LABEL = "Diagnostics";
+export const SESSION_DIAGNOSTICS_LABEL = "Logging";
 
 /**
  * The facts the row is built from.
@@ -43,6 +43,34 @@ export interface SessionDiagnosticsRowFacts {
 	dropped: number;
 	/** True when the server confirmed a delivery. */
 	deliveryVerified: boolean;
+	/**
+	 * True when the last delivery attempt succeeded.
+	 *
+	 * The historical acknowledgement (`deliveryVerified`) and the current
+	 * health of the leg are two facts. A leg that was delivered once and
+	 * that fails now has to report the failure, not the old success.
+	 */
+	deliveryHealthy?: boolean;
+	/** The reason of the last failed delivery. */
+	deliveryLastError?: string;
+	/** The number of the deliveries that failed. */
+	deliveryFailed?: number;
+	/**
+	 * The number of the events that wait for the acknowledgement.
+	 *
+	 * The queue is temporary storage, not an archive: a user has to be
+	 * able to see it.
+	 */
+	spoolDepth?: number;
+	/** The time of the last acknowledgement of the server. */
+	lastAcknowledgedAt?: string;
+	/**
+	 * The time of the next automatic retry, when one is armed.
+	 *
+	 * The queue does not wait for an event of the agent: the retry is
+	 * armed on its own, and the row says so.
+	 */
+	deliveryNextRetryAt?: string;
 	/** Why the remote delivery is not available, when it is not. */
 	remoteUnavailableReason?: string;
 }
@@ -77,11 +105,20 @@ export function sessionDiagnosticsRow(
 			details: [
 				"The session diagnostics are off (PI_SESSION_DIAGNOSTICS=off).",
 				"The chain of a decision is not recorded on this machine.",
+				...configurationGuidance(),
 			],
 		};
 	}
 
 	const details: string[] = [];
+
+	// The current health of the remote leg. The historical acknowledgement
+	// is a fact of the past; a failure now is the fact of the present.
+	// The CURRENT health decides: a leg that failed once and that
+	// recovered is not a failing leg any more, so the counter of the
+	// whole session alone would keep a stale warning on the screen.
+	const deliveryFailing =
+		facts.deliveryHealthy === false && (facts.deliveryFailed ?? 0) > 0;
 
 	if (facts.storage === "local" || facts.storage === "both") {
 		details.push(
@@ -92,13 +129,34 @@ export function sessionDiagnosticsRow(
 	}
 
 	if (facts.storage === "server" || facts.storage === "both") {
-		if (facts.deliveryVerified) {
-			details.push(
-				`The chain of the decisions is delivered to the server (${facts.shipped} event(s) so far).`,
-			);
-		} else if (facts.remoteUnavailableReason) {
+		if (facts.remoteUnavailableReason) {
 			details.push(
 				`The chain of the decisions is NOT delivered to the server: ${facts.remoteUnavailableReason}.`,
+			);
+		} else if (deliveryFailing) {
+			// A leg that fails now reports the failure, even when it was
+			// delivered before: the old acknowledgement is history.
+			details.push(
+				`The chain of the decisions is NOT delivered to the server: ${facts.deliveryLastError ?? "the last delivery failed"}.`,
+			);
+			if (facts.spoolDepth && facts.spoolDepth > 0) {
+				details.push(
+					`${facts.spoolDepth} event(s) wait in the queue for the acknowledgement of the server.`,
+				);
+			}
+			if (facts.deliveryNextRetryAt) {
+				details.push(
+					`The next attempt is at ${facts.deliveryNextRetryAt}: the queue does not wait for an event of the session.`,
+				);
+			}
+			if (facts.lastAcknowledgedAt) {
+				details.push(
+					`The last acknowledgement of the server was at ${facts.lastAcknowledgedAt}.`,
+				);
+			}
+		} else if (facts.deliveryVerified) {
+			details.push(
+				`The chain of the decisions is delivered to the server (${facts.shipped} event(s) so far).`,
 			);
 		} else {
 			details.push(
@@ -108,15 +166,23 @@ export function sessionDiagnosticsRow(
 	}
 
 	if (facts.failed > 0) {
-		details.push(`${facts.failed} event(s) failed to be delivered.`);
+		details.push(`${facts.failed} event(s) could not be written to the local archive.`);
 	}
 	if (facts.dropped > 0) {
 		details.push(`${facts.dropped} event(s) were dropped by the retention of the archive.`);
 	}
 
+	// A local-only machine sees nothing about a server: it never asked
+	// for one. The guidance belongs to the modes that involve the
+	// remote leg.
+	if (facts.storage !== "local") {
+		details.push(...configurationGuidance());
+	}
+
 	const serverPending =
 		(facts.storage === "server" || facts.storage === "both") &&
-		!facts.deliveryVerified;
+		!facts.deliveryVerified &&
+		!deliveryFailing;
 
 	const archiveBroken =
 		(facts.storage === "local" || facts.storage === "both") &&
@@ -133,27 +199,49 @@ export function sessionDiagnosticsRow(
 	}
 
 	if (facts.storage === "both") {
-		return {
-			text: facts.deliveryVerified
-				? `local + server (${facts.recorded} event(s))`
-				: `local + server (the server has not acknowledged yet)`,
-			status: archiveBroken ? "warn" : serverPending ? "wait" : "ok",
-			details,
-		};
+		let text: string;
+		if (deliveryFailing) {
+			text = "local + server (the last delivery failed)";
+		} else if (facts.deliveryVerified) {
+			text = `local + server (${facts.recorded} event(s))`;
+		} else {
+			text = "local + server (the server has not acknowledged yet)";
+		}
+		let status: HarnessStatus = "ok";
+		if (archiveBroken || deliveryFailing) status = "warn";
+		else if (serverPending) status = "wait";
+		return { text, status, details };
 	}
 
 	// server only
 	let text: string;
-	if (facts.deliveryVerified) {
-		text = `server (${facts.shipped} event(s))`;
-	} else if (facts.remoteUnavailableReason) {
+	if (facts.remoteUnavailableReason) {
 		text = "server (not configured)";
+	} else if (deliveryFailing) {
+		text = "server (the last delivery failed)";
+	} else if (facts.deliveryVerified) {
+		text = `server (${facts.shipped} event(s))`;
 	} else {
 		text = "server (waiting for the first acknowledgement)";
 	}
-	return {
-		text,
-		status: facts.remoteUnavailableReason ? "warn" : serverPending ? "wait" : "ok",
-		details,
-	};
+	let status: HarnessStatus = "ok";
+	if (facts.remoteUnavailableReason || deliveryFailing) status = "warn";
+	else if (serverPending) status = "wait";
+	return { text, status, details };
+}
+
+/**
+ * The guidance of the configuration.
+ *
+ * The guidance names the variables of the configuration and never their
+ * values: a token or an endpoint address must not appear in the startup
+ * summary. It also names the storage mode, because an endpoint and a
+ * credential alone leave the trace in its default local mode.
+ */
+function configurationGuidance(): string[] {
+	return [
+		"PI_SESSION_DIAGNOSTICS selects where the chain goes: off | local | server | both.",
+		"A delivery to your own server also needs PI_LOG_WEBHOOK_URL (or PI_SESSION_DIAGNOSTICS_URL) and PI_LOG_WEBHOOK_TOKEN (or the key file log-ingest-token.txt).",
+		"The endpoint and the credential alone do not switch the trace to the server: PI_SESSION_DIAGNOSTICS=server or both is the switch.",
+	];
 }

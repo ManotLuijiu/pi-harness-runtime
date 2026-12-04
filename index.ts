@@ -407,6 +407,7 @@ import { centralInfo, initCentralLogging, redactText } from "./packages/logging/
 // detected question to the outcome of the dispatch. The runtime owns the
 // recorder and the policy; the harness only writes the facts.
 import {
+	disposeSessionDiagnostics,
 	exportSessionDiagnostics,
 	inspectSessionDiagnostics,
 	recordSessionDiagnostic,
@@ -4808,6 +4809,10 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			// The chain of the trace ends with the session.
 			recordSessionLifecycle(SESSION_DIAGNOSTIC_EVENTS.sessionEnd);
 			activeSessionId = "";
+			// The automatic retry of the diagnostics does not outlive the
+			// session: the queue stays on the disk and the next process
+			// continues it.
+			disposeSessionDiagnostics();
 
 			// Reset state
 			_inferenceInProgress = false;
@@ -8425,6 +8430,11 @@ function reportSessionDiagnostics(): void {
 			failed: status.failed,
 			dropped: status.dropped,
 			deliveryVerified: status.deliveryVerified,
+			deliveryHealthy: status.deliveryHealthy,
+			deliveryLastError: status.lastError,
+			deliveryFailed: status.deliveryFailed,
+			spoolDepth: status.spoolDepth,
+			lastAcknowledgedAt: status.lastAcknowledgedAt,
 			remoteUnavailableReason: status.remoteUnavailableReason,
 		});
 		startupStatus.updateAfter(
@@ -8437,6 +8447,40 @@ function reportSessionDiagnostics(): void {
 	} catch {
 		// The row is a convenience: a failure of the diagnostics must not
 		// stop the session from starting.
+	}
+}
+
+/**
+ * The startup row of the reviewed learning workflow.
+ *
+ * The row is only written when the workflow is turned on, because a
+ * machine that does not learn needs no row about learning. The row names
+ * the state that was measured and the ability of the graph of the
+ * machine. It never names a private path, and it never claims a learning
+ * that was not measured: a configured endpoint is not a learning.
+ */
+async function reportLearning(): Promise<void> {
+	try {
+		const { measureLearning, learningRow, learningEnabled } = await import(
+			"./harness/learning/startup.js"
+		);
+		const { defaultLearningDir } = await import(
+			"./harness/learning/journal.js"
+		);
+		if (!learningEnabled()) return;
+		const state = measureLearning(defaultLearningDir());
+		if (state.readiness === "disabled") return;
+		const row = learningRow(state);
+		startupStatus.updateAfter(
+			"Omnigraph",
+			"Learning",
+			row.text,
+			row.status,
+			row.details,
+		);
+	} catch {
+		// The row is a convenience: a failure of the learning must not stop
+		// the session from starting.
 	}
 }
 
@@ -10643,6 +10687,9 @@ export default async function (pi: ExtensionAPI) {
 		initQdrant().then(async () => {
 			(await omnigraphStartup)?.placeRow("Qdrant");
 			reportSessionDiagnostics();
+			// The row of the learning sits after the row of the graph: it
+			// names what the machine does with the knowledge it holds.
+			void reportLearning();
 		}),
 	);
 	// The delivery of the trace is acknowledged long after the row was

@@ -11,7 +11,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
+	canonicalRequest,
 	captureInstruction,
+	originOfRequest,
 	stepsOfRequest,
 	uncoveredSteps,
 } from "../harness/request-capture.ts";
@@ -151,4 +153,196 @@ test("the status line of the session covers no step of the reminder", () => {
 		},
 	];
 	assert.deepEqual(uncoveredSteps(steps, todos), []);
+});
+test("a reminder that quotes the request is not decomposed again", () => {
+	// The harness writes the reminder of the list as a message of its
+	// own. A reference that is decomposed again turns one request into
+	// instructions about recording the request.
+	const reminder = [
+		"The task list of this session does not hold the work of this request.",
+		"This request is the work to record: Deploy the runtime reader on the server and verify the installation.",
+		"These steps of it have no item in the task list yet: Deploy the runtime reader on the server; verify the installation.",
+		"Use todo (the local Todos list, not bd). Read the pending and the in_progress items first; reuse the existing items and avoid duplicates.",
+		"Add one item per missing step, the subject in the imperative, and the description with what the step is and how it is checked.",
+		"Update progress, blockers and the exact next action, and mark an item completed only when its required validation has passed.",
+		"Do not start unrelated backlog work.",
+	].join(" ");
+	const steps = stepsOfRequest(reminder);
+	// The two steps of the request of the human, and nothing else.
+	assert.equal(steps.length, 2);
+	assert.match(steps[0], /Deploy the runtime reader/i);
+	assert.match(steps[1], /verify the installation/i);
+	assert.ok(
+		!steps.some((step) => /pending and the in_progress/i.test(step)),
+		"the instruction about reading the list is not a step",
+	);
+	assert.ok(
+		!steps.some((step) => /one item per missing step/i.test(step)),
+		"the instruction about adding an item is not a step",
+	);
+});
+test("the request of the capture is the request of the human", () => {
+	// The harness asks the agent to record the work of a request with
+	// a sentence of its own. The request is what follows the arrow.
+	const capture =
+		"Please record the work of this request in the task list (todo): also don't forget to implement this -> Deploy the runtime reader on the server and verify the installation";
+	const steps = stepsOfRequest(capture);
+	assert.equal(steps.length, 2);
+	assert.match(steps[0], /Deploy the runtime reader/i);
+	assert.match(steps[1], /verify the installation/i);
+});
+test("the request and the message that quotes it have one identity", () => {
+	const request = "Deploy the runtime reader on the server";
+	const reminder = `This request is the work to record: ${request} These steps of it have no item in the task list yet: ${request}. Use todo (the local Todos list, not bd).`;
+	const canonical = canonicalRequest(reminder);
+	assert.equal(canonical.quoted, true);
+	assert.equal(canonical.request, request);
+	// The identity of the request is the identity of the reference to it.
+	assert.equal(canonical.origin, originOfRequest(request));
+	assert.equal(canonicalRequest(request).quoted, false);
+});
+test("the reminder quotes the request and not another reminder", () => {
+	// A reminder that quotes a reminder would grow with every round.
+	const reminder =
+		"This request is the work to record: Deploy the runtime reader on the server These steps of it have no item in the task list yet: Deploy the runtime reader on the server. Use todo (the local Todos list, not bd).";
+	const instruction = captureInstruction(reminder, ["Deploy the runtime reader on the server"]);
+	assert.ok(
+		!instruction.includes("This request is the work to record: This request is the work to record:"),
+		"the reminder does not quote a reminder",
+	);
+});
+test("a status statement is not a step of the request", () => {
+	// The probes of the review of the coverage of the request steps.
+	assert.deepEqual(stepsOfRequest("Validation: 98 OmniGraph tests"), []);
+	assert.deepEqual(stepsOfRequest("Honcho now connects in 85 ms"), []);
+	assert.deepEqual(stepsOfRequest("No reboot is required"), []);
+	assert.deepEqual(
+		stepsOfRequest(
+			"Validation passed with 98 OmniGraph tests and the root TypeScript check",
+		),
+		[],
+	);
+});
+test("the work of a request stays a step", () => {
+	const steps = stepsOfRequest(
+		"Ensure implementation of persistent OmniGraph settings, environment variables still override the files, the runtime reader change still needs deployment, and record the notes in wiki/minimax-omnigraph-check.md",
+	);
+	assert.ok(steps.length >= 4, "the work of the request is named");
+	assert.ok(
+		steps.some((step) => /needs deployment/i.test(step)),
+		"the deployment is named",
+	);
+	assert.ok(
+		steps.some((step) => /record the notes/i.test(step)),
+		"the recording is named",
+	);
+});
+test("the work the human reports is a step of the request", () => {
+	// A human that asks for the work it did to be recorded names it.
+	const steps = stepsOfRequest(
+		"I documented the complete Minimax plan (wiki/minimax-plan.md) and I added a setup prompt to README.md",
+	);
+	assert.equal(steps.length, 2);
+	assert.match(steps[0], /documented/i);
+	assert.match(steps[1], /added/i);
+});
+test("an item that covers a step through its description covers it", () => {
+	const steps = stepsOfRequest("Deploy the runtime reader on the server");
+	const todos = [
+		{
+			subject: "",
+			description:
+				"Deploy the runtime reader on the server and verify the installation of the published version",
+			status: "pending",
+		},
+	];
+	assert.deepEqual(uncoveredSteps(steps, todos), []);
+});
+test("a removed item covers no step", () => {
+	// A removed item stands for no work: the reminder stays alive for
+	// the step it would have covered.
+	const steps = stepsOfRequest("Deploy the runtime reader on the server");
+	const removed = [
+		{
+			subject: "Deploy the runtime reader on the server",
+			status: "deleted",
+		},
+	];
+	assert.equal(uncoveredSteps(steps, removed).length, 1);
+	const kept = [
+		{
+			subject: "Deploy the runtime reader on the server",
+			status: "completed",
+		},
+	];
+	assert.deepEqual(uncoveredSteps(steps, kept), []);
+});
+test("a clause that asks for the work and names a fact beside it is a step", () => {
+	// The deployment is work, and the note about the reboot beside it
+	// is a fact: the clause asks for the work.
+	const steps = stepsOfRequest(
+		"The runtime reader change is local and still needs deployment. No reboot is required.",
+	);
+	assert.equal(steps.length, 1);
+	assert.match(steps[0], /deployment/i);
+});
+test("a subject with a predicate beside it reports", () => {
+	// A clause that opens with a gerund names a subject, and a subject
+	// with a predicate reports instead of asking for work.
+	const steps = stepsOfRequest(
+		"Descriptions already count toward coverage; matching every phrase in subjects is unnecessary.",
+	);
+	assert.deepEqual(steps, []);
+});
+test("the review of a round holds no step of the work", () => {
+	// The report of a review names the gaps, the facts and the state of
+	// the work. None of them is a step of the work, and the request
+	// that quotes the report is decomposed once.
+	const report = [
+		'still have some fixable -> The bookkeeping improved, but "zero uncovered steps" proves text coverage-not completion.',
+		"",
+		"Two P2 gaps remain:",
+		"",
+		"- Status statements and quoted reminders become artificial tasks.",
+		"- Deleted Todos still count as covered.",
+		"",
+		"Descriptions already count toward coverage; matching every phrase in subjects is unnecessary.",
+		"",
+		"Also, the reader is committed in f7db049b. A reload only suffices if the installed runtime already contains that change.",
+		"",
+		"Details: review report (wiki/minimax-request-capture-coverage-review-2026-12-04.md). All 23 focused tests passed. Live Todo IDs and deployment remain unverified; no code changed.",
+	].join("\n");
+	const steps = stepsOfRequest(report);
+	assert.deepEqual(
+		steps.filter((step) => /status statement/i.test(step)),
+		[],
+		"a status statement is no step of the work",
+	);
+	assert.equal(
+		steps.length,
+		2,
+		"the report holds the gap of the removed items and the correction of the blocker",
+	);
+	assert.match(steps[0], /Deleted Todos/i);
+	assert.match(steps[1], /reader/i);
+});
+test("an item of another request covers no step", () => {
+	const steps = stepsOfRequest("Deploy the runtime reader on the server");
+	const foreign = [
+		{
+			subject: "Deploy the runtime reader on the server",
+			status: "completed",
+			metadata: { requestOrigin: "another-request" },
+		},
+	];
+	assert.equal(
+		uncoveredSteps(steps, foreign, { origin: "this-request" }).length,
+		1,
+		"an item of another request does not cover the step",
+	);
+	assert.deepEqual(
+		uncoveredSteps(steps, foreign, { origin: "another-request" }),
+		[],
+		"an item of its own request covers the step",
+	);
 });

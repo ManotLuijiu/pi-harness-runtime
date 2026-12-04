@@ -20,6 +20,11 @@
  *      ONCE: an outage does not duplicate a visible event.
  *   4. The delivery is only verified after the acknowledgement, and the
  *      listener of the startup row hears about it.
+ *   5. A QUIET session delivers its queue by itself: the retry of the
+ *      transport does not need a new event of the agent.
+ *   6. A LOST acknowledgement does not duplicate a visible event: the
+ *      retry carries the same identity, so the receiver stores the
+ *      events once.
  */
 
 import { test } from "node:test";
@@ -38,7 +43,15 @@ const TOKEN = "pilot-token";
  * wrote the batch, and it can be told to refuse for a while.
  */
 function startReceiver() {
-	const state = { received: [], authenticated: 0, refused: 0, refuse: false };
+	const state = {
+		received: [],
+		visible: new Map(),
+		seen: new Set(),
+		authenticated: 0,
+		refused: 0,
+		refuse: false,
+		lose: false,
+	};
 	const server = createServer((req, res) => {
 		if (req.method !== "POST") {
 			res.writeHead(405).end();
@@ -56,16 +69,50 @@ function startReceiver() {
 				res.writeHead(503).end();
 				return;
 			}
+			let accepted = 0;
+			let batchId = "";
+			let duplicate = false;
 			try {
 				const batch = JSON.parse(Buffer.concat(chunks).toString("utf8"));
 				state.received.push(batch);
 				state.authenticated++;
+				accepted = batch.records.length;
+				batchId = batch.batchId;
+				// The own server is idempotent: a batch with a known
+				// identity is stored once, so the retry of a slice whose
+				// answer was lost does not duplicate a visible event.
+				if (state.seen.has(batchId)) {
+					duplicate = true;
+				} else {
+					state.seen.add(batchId);
+					for (const record of batch.records) {
+						const id = record.fields.eventId;
+						state.visible.set(id, (state.visible.get(id) ?? 0) + 1);
+					}
+				}
 			} catch {
 				res.writeHead(400).end();
 				return;
 			}
-			// The acknowledgement comes AFTER the durable write.
-			res.writeHead(202).end();
+			if (state.lose) {
+				// The batch is stored, but the answer never arrives: the
+				// client has to retry with the SAME identity.
+				state.lose = false;
+				req.socket.destroy();
+				return;
+			}
+			// The acknowledgement comes AFTER the durable write, and it
+			// names the batch that the server queued: the status alone is
+			// not the proof of a durable delivery.
+			res.writeHead(202, { "Content-Type": "application/json" });
+			res.end(
+				JSON.stringify({
+					accepted,
+					batchId,
+					duplicate,
+					queued: true,
+				}),
+			);
 		});
 	});
 	return new Promise((resolve) => {
@@ -214,18 +261,21 @@ test("an outage keeps the chain and a recovery sends it exactly once", async () 
 		const recovered = await transport.send([]);
 		assert.equal(recovered, true, "the recovery did not deliver the chain");
 
-		const ids = receiver.state.received
-			.flatMap((batch) => batch.records)
-			.map((record) => record.fields.eventId);
+		const ids = [...receiver.state.visible.keys()].sort();
 		assert.deepEqual(
-			ids.sort(),
+			ids,
 			events.map((event) => event.eventId).sort(),
 			"the receiver did not get every event exactly once",
 		);
-		assert.equal(new Set(ids).size, ids.length, "an event was delivered twice");
+		for (const count of receiver.state.visible.values()) {
+			assert.equal(count, 1, "an event was delivered twice");
+		}
 		assert.equal(transport.getState().verified, true);
 		// The spool is empty: the events are not waiting twice.
 		assert.equal(transport.getSpoolCounters().depth, 0);
+		// The transport is disposed: an armed retry must not keep the
+		// process of the test alive.
+		transport.dispose();
 	} finally {
 		await receiver.close();
 		rmSync(dir, { recursive: true, force: true });
@@ -233,6 +283,89 @@ test("an outage keeps the chain and a recovery sends it exactly once", async () 
 		process.env.PI_SESSION_DIAGNOSTICS_DIR = previous.dir;
 		process.env.PI_SESSION_DIAGNOSTICS_URL = previous.url;
 		process.env.PI_LOG_WEBHOOK_TOKEN = previous.token;
+	}
+});
+
+test("a quiet session delivers the queue by itself when the receiver comes back", async () => {
+	const receiver = await startReceiver();
+	const dir = mkdtempSync(join(tmpdir(), "pilot-quiet-"));
+	try {
+		const { SessionDiagnosticsTransport } = await import(
+			"../packages/logging/src/index.ts"
+		);
+		const spoolDir = join(dir, "spool");
+		const transport = new SessionDiagnosticsTransport({
+			url: receiver.url,
+			token: TOKEN,
+			installationId: "pilot-install",
+			spoolDir,
+			maxSpoolEvents: 100,
+			// A short delay: the pilot does not wait for minutes.
+			retryBaseMs: 50,
+			retryMaxMs: 200,
+		});
+
+		// The receiver is down: the events wait.
+		receiver.state.refuse = true;
+		const failed = await transport.send(chainEvents(2));
+		assert.equal(failed, false, "the delivery was reported as a success");
+		assert.ok(transport.getSpoolCounters().depth > 0, "the events were lost");
+
+		// The receiver comes back. NO new event of the agent arrives: the
+		// automatic retry has to deliver the queue by itself.
+		receiver.state.refuse = false;
+		const delivered = await waitFor(() => receiver.state.visible.size === 2);
+		assert.equal(delivered, true, "the quiet session did not deliver the queue");
+		assert.equal(transport.getSpoolCounters().depth, 0, "the queue did not drain");
+		assert.equal(transport.getState().verified, true);
+		transport.dispose();
+	} finally {
+		await receiver.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a lost acknowledgement does not duplicate a visible event", async () => {
+	const receiver = await startReceiver();
+	const dir = mkdtempSync(join(tmpdir(), "pilot-lost-"));
+	try {
+		const { SessionDiagnosticsTransport } = await import(
+			"../packages/logging/src/index.ts"
+		);
+		const spoolDir = join(dir, "spool");
+		const transport = new SessionDiagnosticsTransport({
+			url: receiver.url,
+			token: TOKEN,
+			installationId: "pilot-install",
+			spoolDir,
+			maxSpoolEvents: 100,
+			retryBaseMs: 50,
+			retryMaxMs: 200,
+		});
+
+		// The receiver stores the batch, but the answer never arrives.
+		receiver.state.lose = true;
+		const failed = await transport.send(chainEvents(2));
+		assert.equal(failed, false, "the lost answer was reported as a success");
+
+		// The retry carries the same identity: the receiver recognizes it
+		// and stores the events only once.
+		const drained = await waitFor(() => transport.getSpoolCounters().depth === 0);
+		assert.equal(drained, true, "the queue did not drain after the retry");
+		const ids = [...receiver.state.visible.keys()].sort();
+		assert.deepEqual(
+			ids,
+			["pilot-1", "pilot-2"],
+			"the receiver does not hold every event",
+		);
+		for (const count of receiver.state.visible.values()) {
+			assert.equal(count, 1, "an event is visible twice");
+		}
+		assert.equal(transport.getState().verified, true);
+		transport.dispose();
+	} finally {
+		await receiver.close();
+		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
@@ -257,6 +390,7 @@ test("a receiver without the credential is refused and the events wait", async (
 		assert.equal(transport.getState().verified, false);
 		assert.equal(receiver.state.received.length, 0, "the receiver took the batch");
 		assert.ok(transport.getSpoolCounters().depth > 0, "the events were lost");
+		transport.dispose();
 	} finally {
 		await receiver.close();
 		rmSync(dir, { recursive: true, force: true });

@@ -1,6 +1,6 @@
 {
   "name": "pi-harness-runtime",
-  "version": "1.1.533",
+  "version": "1.1.534",
   "description": "[BETA] Codex-style /usage status + autonomous coding harness for pi. Not production ready — expect breaking changes.",
   "type": "module",
   "scripts": {
@@ -28,6 +28,7 @@
     "/windows.ts",
     "/harness/**/*.ts",
     "!/harness/**/*.test.ts",
+    "/deploy/learning/**",
     "/prompts/**/*",
     "/plugins/**/*",
     "/skills/harness-runtime/**/*",
