@@ -42,6 +42,29 @@ test("the reminder reads the todos of the request that is running", () => {
 	);
 });
 
+test("the reminder reads the list of the scope of the request", () => {
+	// The reminder asks about the work of the request that is running.
+	// The reader of the scope reads the list through the tracker, and it
+	// reads nothing when the scope is unknown: the work of that request
+	// cannot be told from the work of an earlier one, and the reminder
+	// stays away instead of blaming the request for it.
+	assert.match(
+		indexSource,
+		/sharedState\.todoScopeReader = async \(_ctx: unknown\) => \{/,
+		"the reader of the scope is published",
+	);
+	assert.match(
+		indexSource,
+		/sharedState\.todoScopeReader = async[\s\S]*?if \(read\.items === null \|\| read\.scope === null\) return undefined;/,
+		"a request without a scope reads nothing",
+	);
+	assert.match(
+		indexSource,
+		/todoList: async \(ctx: unknown\) => \{\s*const reader = sharedState\.todoScopeReader;/,
+		"the reminder reads the scope of the request",
+	);
+});
+
 test("the status of the task list is read through the guarded refresh", () => {
 	assert.match(
 		indexSource,

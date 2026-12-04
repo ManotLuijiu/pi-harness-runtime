@@ -63,7 +63,14 @@ export interface TodoReminderFacts {
 	 * The todos of the request.
 	 *
 	 * `undefined` means that the list cannot be read: an agent that cannot
-	 * add a task cannot act on the nudge, so no nudge goes out.
+	 * add a task cannot act on the nudge, so no nudge goes out. It also
+	 * covers a request whose scope is unknown: the work of that request
+	 * cannot be told from the work of an earlier one, and the reminder
+	 * stays away instead of blaming the request for it.
+	 *
+	 * The list is the scope of the request: the caller reads it through
+	 * the scope tracker, so an item of it belongs to this request even
+	 * when it names no request at all.
 	 */
 	todos: TodoReminderTodo[] | undefined;
 	/** The occasion of the check. */
@@ -149,7 +156,10 @@ function missingSteps(
 	todos: TodoReminderTodo[] | undefined,
 	origin?: string,
 ): string[] {
-	return uncoveredSteps(requiredSteps ?? [], todos, { origin });
+	// The list of the reminder is the scope of the request: the caller
+	// reads it through the scope tracker, so an item of it belongs to
+	// this request even when it names no request at all.
+	return uncoveredSteps(requiredSteps ?? [], todos, { origin, scope: todos });
 }
 
 /**

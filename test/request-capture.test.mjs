@@ -17,6 +17,10 @@ import {
 	stepsOfRequest,
 	uncoveredSteps,
 } from "../harness/request-capture.ts";
+import {
+	RequestScopeTracker,
+	itemsOfRequest,
+} from "../harness/jev-request-scope.ts";
 
 test("the steps of a request are the work it names", () => {
 	const steps = stepsOfRequest(
@@ -326,6 +330,128 @@ test("the review of a round holds no step of the work", () => {
 	assert.match(steps[0], /Deleted Todos/i);
 	assert.match(steps[1], /reader/i);
 });
+test("a polite request for work on a file is a step", () => {
+	// The name of the file is the target of the work, and it is read
+	// before the words are stripped: the review of the file is work that
+	// is asked for.
+	const steps = stepsOfRequest(
+		"Please review README.md; please test startup.ts",
+	);
+	assert.equal(steps.length, 2);
+	assert.match(steps[0], /review README\.md/i);
+	assert.match(steps[1], /startup\.ts/i);
+});
+
+test("a review that was made is not a step", () => {
+	// The pair of the request above: a review that is reported is a fact
+	// about the work, and it asks for nothing.
+	assert.deepEqual(stepsOfRequest("README.md was reviewed"), []);
+});
+
+test("a validation that asks for the tests is a step", () => {
+	// The label names the kind of the section, and the section decides
+	// what it is.
+	const steps = stepsOfRequest(
+		"Add logging; Validation: run the focused tests",
+	);
+	assert.equal(steps.length, 2);
+	assert.match(steps[0], /Add logging/i);
+	assert.match(steps[1], /run the focused tests/i);
+	assert.deepEqual(
+		stepsOfRequest("Validation: 98 tests passed"),
+		[],
+		"a validation that reports its outcome is not a step",
+	);
+});
+
+test("an untagged item covers no step when the caller vouches for no scope", () => {
+	// The owner of an untagged item is unknown, and an unknown owner
+	// must not silence the reminder about the work of this request.
+	const steps = stepsOfRequest("Deploy the runtime reader on the server");
+	const untagged = [
+		{
+			subject: "Deploy the runtime reader on the server",
+			status: "completed",
+		},
+	];
+	assert.equal(
+		uncoveredSteps(steps, untagged, {
+			origin: originOfRequest(steps[0]),
+		}).length,
+		1,
+		"an untagged item of an earlier request covers no step",
+	);
+	assert.deepEqual(
+		uncoveredSteps(steps, untagged, {
+			origin: originOfRequest(steps[0]),
+			scope: untagged,
+		}),
+		[],
+		"the scope of the request vouches for the items of it",
+	);
+});
+
+test("the finished item of an earlier request covers no step of the new one", async () => {
+	// The scope of the request is the snapshot of the tracker: the items
+	// that the request created or changed. The text of the request is the
+	// same, and the identity of it is the same, but the work of the
+	// earlier request is not the work of this one.
+	const request = "Deploy the runtime reader on the server";
+	const list = [{ id: 1, subject: request, status: "completed" }];
+	const tracker = new RequestScopeTracker({
+		readTodos: async () => list,
+	});
+	tracker.begin();
+	await tracker.read();
+	// The human asks for the same work again.
+	tracker.begin();
+	const read = await tracker.read();
+	const scoped = itemsOfRequest(list, read.scope);
+	assert.deepEqual(
+		scoped,
+		[],
+		"the finished item is not the work of the running request",
+	);
+	const steps = stepsOfRequest(request);
+	assert.equal(
+		uncoveredSteps(steps, scoped, {
+			origin: originOfRequest(request),
+			scope: scoped,
+		}).length,
+		1,
+		"the work of the earlier request covers no step of the new one",
+	);
+});
+
+test("the item that the request changed covers its step", async () => {
+	// The finished work of this request stays in the list, and it covers
+	// the step of it, so the agent does not record it a second time.
+	const request = "Deploy the runtime reader on the server";
+	const list = [{ id: 1, subject: request, status: "pending" }];
+	const tracker = new RequestScopeTracker({
+		readTodos: async () => list,
+	});
+	tracker.begin();
+	await tracker.read();
+	list[0] = { id: 1, subject: request, status: "completed" };
+	const read = await tracker.read();
+	const scoped = itemsOfRequest(list, read.scope);
+	assert.equal(
+		scoped.length,
+		1,
+		"the item that the request changed belongs to the request",
+	);
+	const steps = stepsOfRequest(request);
+	assert.deepEqual(
+		uncoveredSteps(steps, scoped, {
+			origin: originOfRequest(request),
+			scope: scoped,
+		}),
+		[],
+		"the completed item of this request covers its step",
+	);
+});
+
 test("an item of another request covers no step", () => {
 	const steps = stepsOfRequest("Deploy the runtime reader on the server");
 	const foreign = [

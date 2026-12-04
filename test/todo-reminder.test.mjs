@@ -15,6 +15,11 @@ import {
 	todoReminderText,
 	workIsTracked,
 } from "../harness/todo-reminder.ts";
+import {
+	RequestScopeTracker,
+	itemsOfRequest,
+} from "../harness/jev-request-scope.ts";
+import { originOfRequest, stepsOfRequest } from "../harness/request-capture.ts";
 
 /**
  * A todo of the session.
@@ -135,6 +140,74 @@ test("the steps of the request that are unknown keep the old decision", () => {
 	});
 	assert.equal(decision.remind, false);
 	assert.match(decision.reason, /already in the task list/);
+});
+
+test("the reminder asks for the work that no item of the scope covers", async () => {
+	// The scope of the request holds the item that the request worked
+	// on. The other step of the request has no item, and the reminder
+	// asks for it.
+	const request =
+		"Deploy the runtime reader on the server; verify the installation";
+	const list = [
+		{
+			id: 1,
+			subject: "Deploy the runtime reader on the server",
+			status: "pending",
+		},
+	];
+	const tracker = new RequestScopeTracker({
+		readTodos: async () => list,
+	});
+	tracker.begin();
+	await tracker.read();
+	list[0] = {
+		id: 1,
+		subject: "Deploy the runtime reader on the server",
+		status: "in_progress",
+	};
+	const read = await tracker.read();
+	const scoped = itemsOfRequest(list, read.scope);
+	const decision = decideTodoReminder({
+		todos: scoped,
+		occasion: "compaction",
+		now: 1_000,
+		requiredSteps: stepsOfRequest(request),
+		requestText: request,
+	});
+	assert.equal(
+		decision.remind,
+		true,
+		"the step without an item is still requested",
+	);
+	assert.match(decision.text ?? "", /verify the installation/i);
+	assert.equal(
+		originOfRequest(request).length > 0,
+		true,
+		"the request has an identity",
+	);
+});
+
+test("the reminder stays away when the work of the request is done", async () => {
+	// The item of the scope of the request covers the step, and the
+	// reminder stays away: the agent does not record the work twice.
+	const request = "Deploy the runtime reader on the server";
+	const list = [{ id: 1, subject: request, status: "pending" }];
+	const tracker = new RequestScopeTracker({
+		readTodos: async () => list,
+	});
+	tracker.begin();
+	await tracker.read();
+	list[0] = { id: 1, subject: request, status: "completed" };
+	const read = await tracker.read();
+	const scoped = itemsOfRequest(list, read.scope);
+	const decision = decideTodoReminder({
+		todos: scoped,
+		occasion: "compaction",
+		now: 1_000,
+		requiredSteps: stepsOfRequest(request),
+		requestText: request,
+	});
+	assert.equal(decision.remind, false);
 });
 
 test("the text of the reminder names the task list and asks for the work", () => {

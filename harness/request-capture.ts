@@ -156,9 +156,14 @@ const CONTINUATION_WORDS = new Set([
  * A clause that opens with a label of a report says what the work
  * produced: "Validation: 98 tests" is the outcome of the work and not
  * the work itself. A task for it asks for work that is already done.
+ *
+ * The label names the kind of the section and not its content: the
+ * section that follows the label decides what it is. "Validation: run
+ * the focused tests" asks for work, and the label does not turn the
+ * request into a report.
  */
 const STATUS_LABEL =
-	/^(?:validation|validations|result|results|status|note|notes|detail|details|finding|findings|summary|evidence|output|report|reports)\b\s*[:\-–—]/i;
+	/^(?:validation|validations|result|results|status|note|notes|detail|details|finding|findings|summary|evidence|output|report|reports)\b\s*[:\-–—]\s*(.*)$/i;
 /**
  * The words that open a clause that reports a negation.
  *
@@ -740,53 +745,150 @@ function wordsOfClause(clause: string): string[] {
 		.filter((word) => word.length > 0);
 }
 /**
+ * The marker of the name of a file inside the tokens of a clause.
+ *
+ * The name of a file says what the work is about, and a file that a verb
+ * of work names right after it is the target of that work. The marker
+ * keeps the place of the name, so the words around it stay in order.
+ */
+const FILE_MARKER = "filemark";
+/**
+ * The tokens of a clause, with the names of the files marked.
+ *
+ * The tokens keep the order of the text, so two words can be told apart
+ * by what stands between them.
+ */
+function tokensOfClause(clause: string): string[] {
+	return clause
+		.replace(FILE_TOKEN, ` ${FILE_MARKER} `)
+		.toLowerCase()
+		.split(/[^a-z0-9]+/)
+		.filter((token) => token.length > 0);
+}
+/**
+ * The first token of a clause that carries meaning.
+ */
+function firstContentToken(
+	tokens: string[],
+): { index: number; token: string } | null {
+	for (let index = 0; index < tokens.length; index += 1) {
+		const token = tokens[index];
+		if (token === FILE_MARKER) continue;
+		if (STOP_WORDS.has(token)) continue;
+		if (SOCIAL_WORDS.has(token)) continue;
+		return { index, token };
+	}
+	return null;
+}
+/**
+ * Does the clause ask for work on a file?
+ *
+ * A verb of work that names a file right after it asks for work on that
+ * file: "Please review README.md" asks for the review of the file. The
+ * name of the file is read before the words are stripped, because the
+ * file is the target of the work.
+ */
+function asksForWorkOnFile(tokens: string[]): boolean {
+	for (let index = 0; index + 1 < tokens.length; index += 1) {
+		if (tokens[index + 1] !== FILE_MARKER) continue;
+		if (!WORK_VERBS.has(tokens[index])) continue;
+		return true;
+	}
+	return false;
+}
+/**
+ * Does the section after a label ask for work?
+ *
+ * A section that opens with a verb of work asks for work: "Validation:
+ * run the focused tests" is work that is asked for. A section that names
+ * a file right after that verb asks for work on that file, and a file
+ * that names a document after a noun points at the document instead:
+ * "Details: review report (wiki/plan.md)" reports the document.
+ */
+function sectionAsksForWork(section: string): boolean {
+	const tokens = tokensOfClause(section);
+	const head = firstContentToken(tokens);
+	if (!head) return false;
+	if (!WORK_VERBS.has(head.token)) return false;
+	const fileAt = tokens.indexOf(FILE_MARKER);
+	if (fileAt < 0) return true;
+	return fileAt === head.index + 1;
+}
+/**
  * Is the clause a report instead of a step of the work?
  *
  * A report says what came out of the work: a validation, a measurement,
  * a state of the machine. A step asks for work or reports the work that
  * was done, and it names it with a verb or with the file it asks for.
  */
+/**
+ * Does the clause name a result?
+ */
+function namesResult(words: string[]): boolean {
+	return words.some((word) => RESULT_VERBS.has(word));
+}
+/**
+ * Does a work verb at the end of the clause name no work of its own?
+ *
+ * "the root TypeScript check" reports a check, it does not ask for one.
+ * A clause that names another work beside it asks for that work.
+ */
+function isTrailingWorkVerb(words: string[]): boolean {
+	const workVerbs = words.filter((word) => WORK_VERBS.has(word));
+	if (workVerbs.length !== 1) return false;
+	if (namesResult(words)) return false;
+	const last = words.at(-1);
+	return last !== undefined && WORK_VERBS.has(last);
+}
+/**
+ * Does the clause report a result before it names the work?
+ *
+ * A clause that reports a result and names the work beside it reports
+ * that work: "the earlier error was a handshake exceeding 15 seconds.
+ * Using the installed Pi dependency" reports the handshake. A clause
+ * that names the work first and the result after it asks for the work:
+ * "still needs deployment. No reboot is required".
+ */
+function reportsResultBeforeWork(words: string[]): boolean {
+	const firstResult = words.findIndex((word) => RESULT_VERBS.has(word));
+	if (firstResult < 0) return false;
+	const firstWork = words.findIndex((word) => WORK_VERBS.has(word));
+	return firstWork < 0 || firstResult < firstWork;
+}
 function isEvidenceClause(clause: string): boolean {
-	// A clause that opens with a label of a report is a report.
-	if (STATUS_LABEL.test(clause)) return true;
+	// A clause that opens with a label of a report names the kind of the
+	// section, and the section decides what it is: "Validation: run the
+	// focused tests" asks for work, and "Validation: 98 tests passed"
+	// reports the outcome of it.
+	const label = STATUS_LABEL.exec(clause);
+	if (label) return !sectionAsksForWork(label[1] ?? "");
 	// A clause that opens with a negation says what is not the case.
 	if (NEGATION_OPENING.test(clause)) return true;
+	const tokens = tokensOfClause(clause);
 	const words = wordsOfClause(clause);
-	const workVerbs = words.filter((word) => WORK_VERBS.has(word));
-	const hasWork = workVerbs.length > 0;
-	const hasResult = words.some((word) => RESULT_VERBS.has(word));
 	const head = words[0] ?? "";
 	// A clause that opens with a gerund names a subject, and a subject
 	// with a predicate beside it reports: "matching every phrase in
 	// subjects is unnecessary" says what is not needed, and it asks
 	// for nothing.
-	if (hasResult && isGerund(head)) return true;
+	if (namesResult(words) && isGerund(head)) return true;
 	// A clause that opens with a verb of work asks for work, even when
 	// it names the result of it.
 	if (WORK_VERBS.has(head)) return false;
-	// A work verb at the end of a clause names no work of its own: "the
-	// root TypeScript check" reports a check, it does not ask for one.
-	// A clause that names another work beside it asks for that work.
-	if (workVerbs.length === 1 && !hasResult && words.length > 0) {
-		const last = words[words.length - 1];
-		if (WORK_VERBS.has(last)) return true;
-	}
-	// A clause that reports a result and names the work beside it
-	// reports that work: "the earlier error was a handshake exceeding
-	// 15 seconds. Using the installed Pi dependency" reports the
-	// handshake. A clause that names the work first and the result
-	// after it asks for the work: "still needs deployment. No reboot is
-	// required".
-	if (hasWork && hasResult) {
-		const firstWork = words.findIndex((word) => WORK_VERBS.has(word));
-		const firstResult = words.findIndex((word) => RESULT_VERBS.has(word));
-		if (firstResult >= 0 && (firstWork < 0 || firstResult < firstWork)) {
-			return true;
-		}
-	}
-	if (hasWork) return false;
+	// A verb of work that names a file right after it asks for work on
+	// that file: "Please review README.md" asks for the review of the
+	// file. The name of the file is read before the words are stripped,
+	// because the file is the target of the work.
+	if (asksForWorkOnFile(tokens)) return false;
+	// A work verb at the end of a clause names no work of its own.
+	if (isTrailingWorkVerb(words)) return true;
+	// A clause that reports a result before it names the work reports
+	// that work.
+	if (reportsResultBeforeWork(words)) return true;
+	// A clause that names work asks for it.
+	if (words.some((word) => WORK_VERBS.has(word))) return false;
 	// A clause that names a file names the work it asks for.
-	if (FILE_NAME.test(clause) && !hasResult) return false;
+	if (FILE_NAME.test(clause) && !namesResult(words)) return false;
 	// A clause that names no work at all reports something.
 	return true;
 }
@@ -847,14 +949,24 @@ function isRemovedItem(todo: CaptureTodo): boolean {
  * Does the item belong to the scope of the request?
  *
  * An item may name the request it belongs to. An item of another
- * request never satisfies a step of this one, and an item that names no
- * request belongs to the scope of the caller.
+ * request never satisfies a step of this one. An item that names no
+ * request belongs to the request only when the caller vouched for the
+ * list: the owner of an untagged item is unknown, and an unknown owner
+ * must not silence the reminder about the work of this request, because
+ * an item of an earlier request would cover a step that this request
+ * has not done.
  */
-function belongsToScope(todo: CaptureTodo, origin: string | undefined): boolean {
-	if (!origin) return true;
+function belongsToScope(
+	todo: CaptureTodo,
+	origin: string | undefined,
+	vouched: boolean,
+): boolean {
 	const declared = todo?.metadata?.requestOrigin;
-	if (typeof declared !== "string" || declared.length === 0) return true;
-	return declared === origin;
+	if (typeof declared === "string" && declared.length > 0) {
+		return declared === origin;
+	}
+	if (!origin) return true;
+	return vouched;
 }
 /**
  * The scope of a coverage.
@@ -862,7 +974,14 @@ function belongsToScope(todo: CaptureTodo, origin: string | undefined): boolean 
 export interface CoverageOptions {
 	/** The identity of the request whose work may satisfy a step. */
 	origin?: string;
-	/** The items that may satisfy a step. */
+	/**
+	 * The scope of the request: the items that belong to it.
+	 *
+	 * The list is the snapshot of the request scope: the items that the
+	 * request created or changed. The caller vouches for it, so an item
+	 * that names no request belongs to this request. Without it, the
+	 * owner of such an item is unknown, and it covers no step.
+	 */
 	scope?: CaptureTodo[];
 }
 
@@ -881,11 +1000,15 @@ export function uncoveredSteps(
 	options?: CoverageOptions,
 ): string[] {
 	if (!Array.isArray(steps) || steps.length === 0) return [];
-	const list = Array.isArray(options?.scope) ? options.scope : todos;
+	// The scope of the request is the list that the caller vouched for:
+	// the items that belong to the request. Without it, the owner of an
+	// item that names no request is unknown.
+	const vouched = Array.isArray(options?.scope);
+	const list = vouched ? options.scope : todos;
 	if (!Array.isArray(list)) return [...steps];
 	const items = list
 		.filter((todo) => !isRemovedItem(todo))
-		.filter((todo) => belongsToScope(todo, options?.origin))
+		.filter((todo) => belongsToScope(todo, options?.origin, vouched))
 		.map((todo) =>
 			contentWords(`${todo?.subject ?? ""} ${todo?.description ?? ""}`),
 		);
