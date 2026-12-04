@@ -116,11 +116,20 @@ test("the tracker mints a token per request", () => {
 });
 
 test("the tracker mints a token when the session changes", () => {
-    const tracker = new RequestScopeTracker({ readTodos: async () => [] });
-    tracker.begin();
-    const first = tracker.request;
-    tracker.reset();
-    assert.notEqual(tracker.request, first);
+	const tracker = new RequestScopeTracker({ readTodos: async () => [] });
+	tracker.begin();
+	const first = tracker.request;
+	tracker.reset();
+	assert.notEqual(tracker.request, first);
+});
+
+test("the owner of a request that has not begun is unknown", () => {
+	const tracker = new RequestScopeTracker({ readTodos: async () => [] });
+	// No request has begun: the tracker carries no token. An unknown token
+	// is an unknown owner, not an owner that differs from every other one.
+	assert.equal(tracker.owner("session-a").request, undefined);
+	tracker.begin();
+	assert.ok(tracker.owner("session-a").request);
 });
 
 test("the tracker restores the owner of a resumed request", () => {

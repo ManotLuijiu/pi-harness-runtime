@@ -297,12 +297,15 @@ export class RequestScopeTracker {
 	 */
 	owner(session?: string | undefined): {
 		session?: string | undefined;
-		request: string;
+		request?: string | undefined;
 		generation: number;
 	} {
 		return {
 			session: session || undefined,
-			request: this._request,
+			// A request that has not begun has no token. An empty token is
+			// an unknown owner, not an owner that differs from every other
+			// one: an unknown field is not a difference.
+			request: this._request || undefined,
 			generation: this._generation,
 		};
 	}
