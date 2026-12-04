@@ -16,6 +16,7 @@ import {
 	formatEnvForAgentResult,
 	formatEnvStatusLine,
 	formatWorkspacePath,
+	isEnvShapedKey,
 	isLauncherCommand,
 	isLowRamWarning,
 	isSessionVariableKey,
@@ -38,6 +39,35 @@ import type {
 	FrappeBenchFacts,
 	WorkspaceEnvResult,
 } from "../src/workspace-env-format.ts";
+
+/**
+ * Isolate the environment shaped keys of the process that a case does not own.
+ *
+ * The detector names the first environment shaped key of the process it
+ * sees, so a machine that carries a key of its own (the runner of a CI
+ * carries RUNNER_ENVIRONMENT, the shell of a user carries AMOS_ENV)
+ * decides which key the label names. A case that sets a key of its own
+ * has to take the others away, or its expectation depends on the machine
+ * it runs on.
+ *
+ * The keys of `keep` stay. The returned function puts every key it took
+ * away back.
+ */
+function isolateEnvShapedKeys(keep: string[] = []): () => void {
+	const saved = new Map<string, string | undefined>();
+	for (const [key, value] of Object.entries(process.env)) {
+		if (!isEnvShapedKey(key)) continue;
+		if (keep.includes(key)) continue;
+		saved.set(key, value);
+		delete process.env[key];
+	}
+	return () => {
+		for (const [key, value] of saved) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	};
+}
 
 function makeEnv(overrides: Partial<WorkspaceEnvResult> = {}): WorkspaceEnvResult {
 	return {
@@ -1043,6 +1073,11 @@ describe("the mode of a workspace in a repository", () => {
 		const scratch = mkdtempSync(join(tmpdir(), "pi-workspace-mode-"));
 		const previousNodeEnv = process.env["NODE_ENV"];
 		const previousVirtualEnv = process.env["VIRTUAL_ENV"];
+		// A key of the machine, like the runner of a CI carries. The case
+		// sets it before the isolation, so the isolation has to take it away
+		// for the case to name the key it set itself on every machine.
+		process.env["FOREIGN_MODE"] = "/home/tester/.venvs/other";
+		const restoreEnv = isolateEnvShapedKeys(["VIRTUAL_ENV"]);
 		try {
 			// The workspace holds a published package without a runtime of its
 			// own: source code that the user runs on their own machine.
@@ -1062,6 +1097,8 @@ describe("the mode of a workspace in a repository", () => {
 			expect(describeWorkspaceMode(result)).toContain("source-only repository");
 			expect(describeWorkspaceMode(result)).toContain("VIRTUAL_ENV");
 		} finally {
+			delete process.env["FOREIGN_MODE"];
+			restoreEnv();
 			if (previousNodeEnv === undefined) delete process.env["NODE_ENV"];
 			else process.env["NODE_ENV"] = previousNodeEnv;
 			if (previousVirtualEnv === undefined) delete process.env["VIRTUAL_ENV"];

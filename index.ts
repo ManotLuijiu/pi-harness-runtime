@@ -1806,6 +1806,16 @@ const sharedState = {
 	 */
 	todoReader: null as null | ((ctx: unknown) => Promise<TwoPhaseTodoLike[] | undefined>),
 	/**
+	 * Reads the task list of the request that is running.
+	 *
+	 * The list is filtered through the scope of the request, so an item
+	 * of an earlier request is not the work of this one. A request that
+	 * has no scope has no work of its own: the reader reads nothing then,
+	 * and the reminder stays away instead of blaming the request for the
+	 * work of an earlier one.
+	 */
+	todoScopeReader: null as null | ((ctx: unknown) => Promise<TwoPhaseTodoLike[] | undefined>),
+	/**
 	 * Reads the state of the required validations of the work.
 	 *
 	 * The ledger is the source; the row of the footer only names what it
@@ -3322,6 +3332,21 @@ async function initTwoPhaseReview(pi: ExtensionAPI): Promise<void> {
 		// is unknown then, and the reminder stays away.
 		const read = await requestScopeTracker.read();
 		if (read.items === null) return undefined;
+		return itemsOfRequest(
+			read.items as unknown as RequestTodoLike[],
+			read.scope,
+		) as unknown as TwoPhaseTodoLike[];
+	};
+
+	// The reminder asks about the work of the request that is running,
+	// and not about the list of the session. The scope of the request is
+	// the snapshot of the tracker: the items that the request created or
+	// changed. A request without a scope has no work of its own, so the
+	// reader reads nothing then: an item of an earlier request must not
+	// cover a step of this one.
+	sharedState.todoScopeReader = async (_ctx: unknown) => {
+		const read = await requestScopeTracker.read();
+		if (read.items === null || read.scope === null) return undefined;
 		return itemsOfRequest(
 			read.items as unknown as RequestTodoLike[],
 			read.scope,
@@ -10763,7 +10788,7 @@ export default async function (pi: ExtensionAPI) {
 		// phase of the work reads, and a session whose list cannot be
 		// read is never nudged about it.
 		todoList: async (ctx: unknown) => {
-			const reader = sharedState.todoReader;
+			const reader = sharedState.todoScopeReader;
 			if (!reader) return undefined;
 			return reader(ctx);
 		},
