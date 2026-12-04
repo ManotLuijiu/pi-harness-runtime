@@ -1,4 +1,4 @@
-## [1.1.533](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.533) (2026-12-03)
+## [1.1.534](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.534) (2026-12-04)
 
 
 ### Features
@@ -26,8 +26,10 @@
 * **jev:** the pending question counts down to the decision ([d0cc171](https://github.com/ManotLuijiu/pi-harness-runtime/commit/d0cc171223986b2d32c670b6c1c74712fe0a4ad8))
 * **keys:** tell the user what to do about an exposed key file ([7031003](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7031003574307351b7a8f28ee14159b58e17b793))
 * **keys:** the key files are repaired when their permissions are unsafe ([e9c2c26](https://github.com/ManotLuijiu/pi-harness-runtime/commit/e9c2c26b287665b56ed749de269737e8403bb8af))
+* **learning:** review the drafts before the graph publishes them ([2039bd5](https://github.com/ManotLuijiu/pi-harness-runtime/commit/2039bd563cb1bd270c80b445dc7e8b4cb738499e))
 * **mcp:** the harness connects the registered servers when nobody else does ([7fef951](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7fef95137ad4664df57f045cd91b7d233315b0bc))
 * **merge:** a manual run can leave the merge to the pull request event ([b3d1950](https://github.com/ManotLuijiu/pi-harness-runtime/commit/b3d1950b5941c78ccd56951acdafd1d4afbe1bff))
+* **omnigraph:** read the persistent settings of the graph from the key files ([f7db049](https://github.com/ManotLuijiu/pi-harness-runtime/commit/f7db049b5f5d70dae91b31fb05985abd3b8c04b9))
 * **omnigraph:** the row of the graph, on every machine ([3075341](https://github.com/ManotLuijiu/pi-harness-runtime/commit/307534173eab68431dde52fd9296aa830c7ddfbe))
 * **phase:** the agent owns the todo list and the harness says so ([c489370](https://github.com/ManotLuijiu/pi-harness-runtime/commit/c489370bd7926aece8cb1a77aa20ca2d2672f1fb))
 * **providers:** a shared registry of the pending automatic actions and a bounded recovery ([c5f955b](https://github.com/ManotLuijiu/pi-harness-runtime/commit/c5f955bc82adcb6999a89d5bc278fa87fccee022))
@@ -50,12 +52,15 @@
 
 * **approval:** the corrections of the review of the seven findings ([4f13f49](https://github.com/ManotLuijiu/pi-harness-runtime/commit/4f13f49beadf2957acf3a9dd3fc4201bd38d3104))
 * **approval:** the seven findings of the task diff ([7825b1d](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7825b1dc04c54294b6ef474a01bc528bfa399154))
+* **capture:** keep the status of the work out of the steps of the request ([bdd4f19](https://github.com/ManotLuijiu/pi-harness-runtime/commit/bdd4f19bdec3fdc1bf2cff954e9096291ec76c07))
 * **ci:** every run of a required check counts, and the worst one decides ([da9e0da](https://github.com/ManotLuijiu/pi-harness-runtime/commit/da9e0da6b0ca29cb320764fd5fc1b8a8dee8b1e0))
 * **ci:** open release pull requests with the GitHub App token ([7c127a4](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7c127a423017a58c2a20b4d7c1ac703d5b0d7cd5))
 * **ci:** restrict automatic releases to trusted repository bots ([841d480](https://github.com/ManotLuijiu/pi-harness-runtime/commit/841d4800c117924066daea910d74ba6f575c6c74))
 * **ci:** the newest attempt of a run decides, not the attempt that failed ([9d7adcc](https://github.com/ManotLuijiu/pi-harness-runtime/commit/9d7adcc31cbacc517c3c1a9bcd3956be94c908ef))
 * **deps:** migrate Pi documents and gate compatible dependency merges ([78fadb8](https://github.com/ManotLuijiu/pi-harness-runtime/commit/78fadb80f3f4b3a5f9457450efe26c159e28cc18))
 * **deps:** use the native Bun Dependabot ecosystem ([9d6057f](https://github.com/ManotLuijiu/pi-harness-runtime/commit/9d6057ff4a5a66de04a6a7698f23e0c5308cd783))
+* **diagnostics:** retry the delivery by itself and keep the identity of the slice ([388c1d6](https://github.com/ManotLuijiu/pi-harness-runtime/commit/388c1d6d9e738239110967cbc830ef482f83124f))
+* **diagnostics:** retry the delivery from a durable queue and report its health ([3d55a6e](https://github.com/ManotLuijiu/pi-harness-runtime/commit/3d55a6eeee74b5ea737ce51271a7d7bbec363570))
 * **harness:** a folder is not a write, and every provider keeps its outcome ([a8bc305](https://github.com/ManotLuijiu/pi-harness-runtime/commit/a8bc305b2804e6c9eb6ea9c341fc02d1173a9b6e))
 * **harness:** a raw control byte hid the request scope from the review ([852b1ff](https://github.com/ManotLuijiu/pi-harness-runtime/commit/852b1ff3afc21adb71e92b85d21ff1c88e14816a))
 * **harness:** a read that failed is not an empty list ([a1e2114](https://github.com/ManotLuijiu/pi-harness-runtime/commit/a1e2114491001993c222ccf453a9d84d79f20722))
@@ -125,6 +130,7 @@
 * **recovery:** a manual request takes the work back from the countdown ([fa81d8f](https://github.com/ManotLuijiu/pi-harness-runtime/commit/fa81d8fd9d6160166a095e07bdf17049bbafa32d))
 * **recovery:** the predicate of Pi decides the retry, the provider identity is normalized ([6c8c17b](https://github.com/ManotLuijiu/pi-harness-runtime/commit/6c8c17b53302cea1602d192251eacd0ebbd3e8c9))
 * **release:** a manual release keeps the version of its manifest ([122e661](https://github.com/ManotLuijiu/pi-harness-runtime/commit/122e661ea48cb8aff14c71dbd0221a4cf0ba4c8e))
+* **release:** allow the presentation changelog in the published package ([e48c0fd](https://github.com/ManotLuijiu/pi-harness-runtime/commit/e48c0fd36411b3d3754de39c5762e833855856e7))
 * **release:** tag the gated main release automatically ([ea69017](https://github.com/ManotLuijiu/pi-harness-runtime/commit/ea6901774634f8de0bd42bb8eb11f38ae44ca9e9))
 * **release:** the alignment names the reason of a failure ([5814dd0](https://github.com/ManotLuijiu/pi-harness-runtime/commit/5814dd0b780f5839cf8011ed0cbbbb31e7eb0418))
 * **release:** the channels of the package name the release ([a7a273f](https://github.com/ManotLuijiu/pi-harness-runtime/commit/a7a273ffe8398e2b5b07ef1c321777de41792c6e))
