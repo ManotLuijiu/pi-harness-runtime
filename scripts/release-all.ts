@@ -307,14 +307,23 @@ async function tagReleaseBranch(): Promise<void> {
 	}
 }
 
+/**
+ * The files that belong to the release commit.
+ *
+ * The history of the notes carries the section of the release with the
+ * heading that the host of Pi reads, and it is normalized before the
+ * amend runs. Without the history file in this list the published
+ * package keeps the heading level that the host does not read, and the
+ * residue stays in the working tree of the next release.
+ */
+export function releaseCommitPaths(): string[] {
+	return ["packages/*/package.json", "package.json", "CHANGELOG.md", LATEST_RELEASE_NOTES_FILE];
+}
+
 function gitAmendCommit(): void {
 	// The notes of the release and the manifest that names them belong to
 	// the release commit, so the published package carries both.
-	for (const paths of [
-		"packages/*/package.json",
-		"package.json",
-		LATEST_RELEASE_NOTES_FILE,
-	]) {
+	for (const paths of releaseCommitPaths()) {
 		try {
 			execSync(`git add -- ${paths}`, { cwd: ROOT });
 		} catch (err) {
