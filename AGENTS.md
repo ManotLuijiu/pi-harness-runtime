@@ -549,6 +549,82 @@ The `.harness-status` file is consumed by the pi host, which adds its own UI. Ke
 
 ---
 
+## Bounded Probes (a command that must always return)
+
+**A probe of a program answers in bounded time, and the bound is absolute.**
+
+### The three mistakes that break a probe
+
+- **A wait per read is not a deadline.** `select()` with a 0.5 s timeout waits for the *next* chunk, not for the end of the program. A program that repaints forever keeps the loop alive, so the loop never ends and the tool call never returns.
+- **The output never extends the deadline.** The deadline is measured on the monotonic clock (`time.monotonic()`). Every iteration compares the clock against the deadline, and more output does not postpone the end.
+- **Ctrl+Q is not a quit.** The quit of an application belongs to the application, and a terminal may consume the keystroke (the flow control of `IXON` swallows Ctrl+Q). A keystroke is never the way a probe ends: the probe ends the process it owns with a signal.
+
+### The shape of a safe probe
+
+```python
+import os, select, signal, subprocess, time
+
+DEADLINE = time.monotonic() + 30.0      # absolute, monotonic
+MAX_BYTES = 64 * 1024                   # the captured output is bounded
+child = subprocess.Popen(cmd, start_new_session=True)   # the probe owns the group
+
+captured = bytearray()
+try:
+    while True:
+        if time.monotonic() >= DEADLINE:            # the deadline is absolute
+            raise TimeoutError("the deadline of the probe was reached")
+        ready, _, _ = select.select([child.stdout], [], [], 0.5)
+        if ready:
+            chunk = child.stdout.read(4096)
+            if not chunk:
+                break
+            room = MAX_BYTES - len(captured)
+            captured.extend(chunk[:room])             # the bytes beyond the cap are counted
+        if child.poll() is not None:                  # the exit is checked without blocking
+            break
+finally:
+    if child.poll() is None:
+        os.killpg(child.pid, signal.SIGTERM)         # only the group of the probe
+        try:
+            child.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            os.killpg(child.pid, signal.SIGKILL)
+            child.wait()                              # the reap
+```
+
+The rules of the shape:
+
+- The deadline is absolute and monotonic, and the output never extends it.
+- The captured output is bounded by bytes, and the bytes that the bound cuts are counted and reported.
+- The exit of the child is checked without blocking (`poll()`), so the probe never waits for a child that already died.
+- The cleanup runs in `finally` and ends only the process group that the probe created (`start_new_session=True` gives the child its own group). Never `pkill`, never a pattern of a name, never a negative pid that the probe did not create.
+- The child is reaped (`wait`), so no zombie is left behind.
+- The timeout of the host tool call is a backstop, not the cleanup: a child in its own session can survive the timeout of the shell of the host, so the probe owns and reaps it.
+
+### The helper of the harness
+
+The harness ships the same shape in TypeScript: `harness/pty-probe.ts` (`runPtyProbe`). It takes its bounds from the budget of the tool call (`harness/tool-budget.ts`), runs the command under a pseudo terminal when the machine has `script(1)`, caps the captured output, ends only the group it created and reports what it proved.
+
+```ts
+import { runPtyProbe } from "./harness/pty-probe.ts";
+import { decideToolBudget } from "./harness/tool-budget.ts";
+
+const result = await runPtyProbe({
+    command: "python3 probe.py",
+    budget: decideToolBudget({ kind: "probe" }),
+});
+if (result.outcome !== "exited") {
+    // The truth: the probe did not get a clean exit.
+    console.error(result.reason);
+}
+```
+
+### The elapsed time of a user interface is not the proof that a process lives
+
+A time on a screen is not a proof. A program can print its own status and then hang, and a program can repaint forever. The proof that a process ended is the exit of the child, observed with `poll()` and `wait()`. The proof that a child is gone is a reap.
+
+---
+
 ## Default Habits
 
 These habits are automatically enforced by the harness:

@@ -1,0 +1,183 @@
+/**
+ * The wiring of the observer of the tool lifecycle into the host.
+ *
+ * The host of the harness emits the events of a call: `tool_call` before
+ * the call runs and `tool_execution_end` after it ended. The wiring pairs
+ * those events with the observer of the lifecycle, so the report of a call
+ * says what really happened to it.
+ *
+ * The wiring owns the seams that the host cannot decide:
+ *
+ * - The budget of a call is decided from the declared facts, and the
+ *   wiring asks for it through a callback, so the decision stays in the
+ *   module that owns the facts.
+ * - The status of the call is a line of the footer, so it is bounded and
+ *   it is cleared when the call ended without an overrun.
+ * - The events and the notification of an overrun go to the local log and
+ *   to the owner, never to a remote transport by accident.
+ */
+
+import {
+	ToolLifecycleObserver,
+	declaredBudget,
+	type ToolLifecycleRecord,
+} from "./tool-lifecycle.ts";
+import type { ToolBudget } from "./tool-budget.ts";
+
+/**
+ * The call that the host is about to run.
+ */
+export interface ToolCallLike {
+	toolCallId?: string;
+	toolName?: string;
+	input?: unknown;
+}
+
+/**
+ * The call that the host has finished.
+ */
+export interface ToolExecutionEndLike {
+	toolCallId?: string;
+	toolName?: string;
+	result?: unknown;
+	isError?: boolean;
+	durationMs?: number;
+}
+
+/**
+ * The part of the host that the wiring needs.
+ */
+export interface ToolLifecycleHost {
+	on(
+		event: "tool_call",
+		handler: (event: ToolCallLike, ctx: unknown) => void,
+	): void;
+	on(
+		event: "tool_execution_end",
+		handler: (event: ToolExecutionEndLike, ctx: unknown) => void,
+	): void;
+}
+
+/**
+ * The outcome of the budget of a call.
+ */
+export interface ToolBudgetApplicationResult {
+	/** True when the host timeout of the call was written. */
+	applied: boolean;
+	/** The budget of the call, when there is one. */
+	budget: ToolBudget | undefined;
+	/** Why the budget is what it is. */
+	reason: string;
+}
+
+/**
+ * The seams of the wiring.
+ */
+export interface ToolLifecycleWiringOptions {
+	/**
+	 * The budget of a call.
+	 *
+	 * It decides the budget from the declared facts of the request, and it
+	 * may write the timeout of the input of the call.
+	 */
+	applyBudget?: (
+		toolName: string,
+		input: unknown,
+		ctx: unknown,
+	) => Promise<ToolBudgetApplicationResult>;
+	/** The status line of the call. */
+	onStatus?: (line: string | undefined, ctx: unknown) => void;
+	/** The local log of the harness. */
+	log?: (message: string) => void;
+	/** The notification of the owner about an overrun. */
+	notify?: (record: ToolLifecycleRecord) => void;
+	/** The wall clock of the observer. */
+	now?: () => number;
+}
+
+/**
+ * What the wiring returns to its caller.
+ */
+export interface ToolLifecycleWiring {
+	/** The observer of the calls. */
+	observer: ToolLifecycleObserver;
+	/** The wiring stops the tick of the deadline. */
+	stop: () => void;
+}
+
+/**
+ * The status key of the harness.
+ */
+export const TOOL_BUDGET_STATUS_KEY = "harness-tool-budget";
+
+/**
+ * Register the observer of the tool lifecycle on the host.
+ *
+ * The wiring registers itself before the host runs a call, so the budget
+ * of the call is written before the call executes.
+ */
+export function registerToolLifecycle(
+	host: ToolLifecycleHost,
+	options: ToolLifecycleWiringOptions = {},
+): ToolLifecycleWiring {
+	const observer = new ToolLifecycleObserver({
+		now: options.now,
+		onEvent: (event) => {
+			const fields = Object.entries(event.fields)
+				.map(([key, value]) => `${key}=${String(value)}`)
+				.join(" ");
+			options.log?.(
+				`${event.name} ${event.toolName} ${event.toolCallId} ${fields}`,
+			);
+		},
+		notify: options.notify,
+	});
+
+	host.on("tool_call", (event, ctx) => {
+		void (async () => {
+			let budget: ToolBudget | undefined;
+			const toolName = String(event.toolName ?? "");
+			if (options.applyBudget) {
+				const application = await options.applyBudget(
+					toolName,
+					event.input,
+					ctx,
+				);
+				if (application.applied) {
+					options.log?.(
+						`the call got the budget of the request: ${application.budget?.hostTimeoutSeconds}s (${application.budget?.source})`,
+					);
+				}
+				budget = declaredBudget(application.budget);
+			}
+			observer.begin({
+				toolCallId: String(event.toolCallId ?? ""),
+				toolName,
+				budget,
+			});
+		})();
+	});
+
+	host.on("tool_execution_end", (event, ctx) => {
+		const record = observer.end({
+			toolCallId: String(event.toolCallId ?? ""),
+			isError: event.isError === true,
+			result: event.result,
+			durationMs: event.durationMs,
+		});
+		if (!record) return;
+		const line = observer.statusLine(record);
+		if (record.outcome === "timed-out" || record.overrun) {
+			options.onStatus?.(line, ctx);
+		} else {
+			options.onStatus?.(undefined, ctx);
+		}
+	});
+
+	observer.start();
+
+	return {
+		observer,
+		stop: () => observer.stop(),
+	};
+}

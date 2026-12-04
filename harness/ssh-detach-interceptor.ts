@@ -436,3 +436,19 @@ export function addSshTimeoutGuard(
 		command.slice(range.start)
 	);
 }
+
+/**
+ * The timeout that the SSH guard gives to a call.
+ *
+ * A timeout that the call already carries belongs to the call: the budget
+ * of the request is the declared fact, so the guard neither shortens it
+ * nor extends it. The guard only fills the gap of a call that declares no
+ * timeout, and it returns undefined when it has no default of its own.
+ */
+export function sshGuardTimeoutSeconds(current: unknown, seconds: number): number | undefined {
+	if (typeof current === "number" && Number.isFinite(current) && current > 0) {
+		return current;
+	}
+	if (!Number.isFinite(seconds) || seconds <= 0) return undefined;
+	return seconds;
+}

@@ -253,6 +253,15 @@ import {
 } from "./harness/request-lifecycle.ts";
 import { RequestProgress, pathOfCall } from "./harness/request-progress.ts";
 import {
+	applyToolCallBudgetForTool,
+	resolveScopeFacts,
+} from "./harness/tool-budget-wiring.ts";
+import {
+	TOOL_BUDGET_STATUS_KEY,
+	registerToolLifecycle,
+} from "./harness/tool-lifecycle-wiring.ts";
+import { getNotificationCenter } from "./harness/notification-center.ts";
+import {
 	fileObservation,
 	WorkspaceObserver,
 } from "./harness/workspace-fingerprint.ts";
@@ -9949,9 +9958,13 @@ async function initSshDetachInterceptor(pi: ExtensionAPI): Promise<void> {
 			if (interceptor.isForegroundDaemonSsh(command)) {
 				const seconds = interceptor.getDefaultSshTimeoutSeconds();
 				input.command = interceptor.addSshTimeoutGuard(command, seconds);
-				// Also cap the bash tool's own timeout as belt-and-suspenders
-				if (input.timeout === undefined || input.timeout > seconds) {
-					input.timeout = seconds;
+				// A timeout that the call already carries belongs to the call:
+				// the budget of the request is the declared fact, so the guard
+				// never shortens it and never extends it. The guard fills the
+				// gap of a call that declares no timeout.
+				if (input.timeout === undefined) {
+					const guarded = interceptor.sshGuardTimeoutSeconds(undefined, seconds);
+					if (guarded !== undefined) input.timeout = guarded;
 				}
 			}
 			return {};
@@ -10890,6 +10903,64 @@ export default async function (pi: ExtensionAPI) {
 
 	// --- ssh-detach-interceptor: Auto-fix bare ssh & → nohup pattern ---------
 	void initSshDetachInterceptor(pi);
+
+	// --- tool-budget: the observer of the calls of the agent ----------------
+	// The wiring registers itself before the host runs a call, so the budget
+	// of the call is written before the call executes. The tick of the
+	// deadline notices a call that passed its deadline, and the observer
+	// reports it. A session that ends leaves no tick behind.
+	//
+	// The budget of a bash call comes from the declared facts of the
+	// request, never from the syntax of the command: the validation plan
+	// that the Todos of the request declare, read at call time. The harness
+	// never invents a deadline for a request that declares none, because an
+	// invented deadline kills the legitimate work of a build or a test.
+	const toolLifecycleWiring = registerToolLifecycle(pi, {
+		applyBudget: async (toolName, input, ctx) => {
+			if (toolName !== "bash") {
+				return {
+					applied: false,
+					budget: undefined,
+					reason: "only the bash tool has a host timeout",
+				};
+			}
+			const reader = sharedState.todoScopeReader;
+			const items = reader ? await reader(ctx) : undefined;
+			const facts = resolveScopeFacts(items);
+			const application = applyToolCallBudgetForTool(toolName, input, facts);
+			return {
+				applied: application.applied,
+				budget: application.budget ?? undefined,
+				reason: application.reason,
+			};
+		},
+		onStatus: (line, ctx) => {
+			const ui = (
+				ctx as
+					| {
+							ui?: {
+								setStatus?: (key: string, text: string | undefined) => void;
+							};
+					  }
+					| undefined
+			)?.ui;
+			ui?.setStatus?.(TOOL_BUDGET_STATUS_KEY, line);
+		},
+		log: (message) => logToFile("[ToolBudget]", message),
+		notify: (record) => {
+			void getNotificationCenter()
+				.notify({
+					type: "tool-overrun",
+					emoji: "[!]",
+					title: "A tool call passed its deadline",
+					message: `The call ${record.toolName} (${record.toolCallId}) ran ${Math.round(record.elapsedMs / 1000)}s and its deadline passed. The host of Pi cannot cancel a single call, so the harness reports the overrun instead of claiming a kill.`,
+				})
+				.catch(() => {});
+		},
+	});
+	pi.on("session_shutdown", () => {
+		toolLifecycleWiring.stop();
+	});
 
 	// --- jev-auto-continue: Agent autonomous decision when user unavailable -----
 	asyncInitPromises.push(initAutoContinue(pi));

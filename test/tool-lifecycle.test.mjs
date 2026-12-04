@@ -1,0 +1,204 @@
+/**
+ * The lifecycle of a tool call.
+ *
+ * The observer reports what really happened to a call, and the tests are
+ * about that truth: a call that ends inside its budget completed, a call
+ * that the host killed timed out, a call whose deadline passed while it
+ * still ran is an overrun, and the owner is notified once about it.
+ *
+ * The clock and the timer are injected, so the tests never sleep.
+ */
+import { test } from "node:test";
+import assert from "node:assert/strict";
+
+import {
+	TOOL_LIFECYCLE_EVENTS,
+	ToolLifecycleObserver,
+	looksLikeHostTimeout,
+} from "../harness/tool-lifecycle.ts";
+import { decideToolBudget } from "../harness/tool-budget.ts";
+
+/**
+ * A clock that the test moves by hand.
+ */
+function fakeClock(start = 1_000_000) {
+	let value = start;
+	return {
+		now: () => value,
+		advance: (ms) => {
+			value += ms;
+		},
+	};
+}
+
+/**
+ * The budget of a call that declares the plan of the request.
+ */
+function planBudget(planMs = 600_000) {
+	return decideToolBudget({ declaredPlanDurationMs: planMs });
+}
+
+/**
+ * An observer with a fake clock and a recorded event list.
+ */
+function observer(clock, options = {}) {
+	const events = [];
+	const notified = [];
+	const instance = new ToolLifecycleObserver({
+		now: clock.now,
+		onEvent: (event) => events.push(event),
+		notify: (record) => notified.push(record),
+		...options,
+	});
+	return { instance, events, notified };
+}
+
+test("a call that ends inside its budget completed", () => {
+	const clock = fakeClock();
+	const { instance, events } = observer(clock);
+	const budget = planBudget();
+	instance.begin({ toolCallId: "call-1", toolName: "bash", budget });
+	clock.advance(1_000);
+	const record = instance.end({ toolCallId: "call-1", result: { exit_code: 0 } });
+	assert.ok(record);
+	assert.equal(record.outcome, "completed");
+	assert.equal(record.overrun, false);
+	assert.equal(record.elapsedMs, 1_000);
+	assert.ok(events.some((event) => event.name === TOOL_LIFECYCLE_EVENTS.start));
+	assert.ok(events.some((event) => event.name === TOOL_LIFECYCLE_EVENTS.exit));
+});
+
+test("a call that the host killed at its timeout timed out", () => {
+	const clock = fakeClock();
+	const { instance, events } = observer(clock);
+	instance.begin({ toolCallId: "call-2", toolName: "bash", budget: planBudget() });
+	clock.advance(901_000);
+	const record = instance.end({
+		toolCallId: "call-2",
+		isError: true,
+		result: "Command timed out after 901 seconds",
+	});
+	assert.ok(record);
+	assert.equal(record.outcome, "timed-out");
+	assert.equal(record.overrun, true);
+	assert.ok(events.some((event) => event.name === TOOL_LIFECYCLE_EVENTS.timeout));
+	// A timed-out call is never a completed one.
+	assert.notEqual(record.outcome, "completed");
+});
+
+test("the timeout of the host is recognized in its two shapes", () => {
+	assert.equal(looksLikeHostTimeout("Command timed out after 30 seconds"), true);
+	assert.equal(looksLikeHostTimeout("timeout:30"), true);
+	assert.equal(looksLikeHostTimeout({ error: "timeout:30" }), true);
+	assert.equal(looksLikeHostTimeout("exit_code 0"), false);
+	assert.equal(looksLikeHostTimeout(undefined), false);
+});
+
+test("a call whose deadline passes while it runs is an overrun", () => {
+	const clock = fakeClock();
+	const { instance, events, notified } = observer(clock);
+	instance.begin({ toolCallId: "call-3", toolName: "bash", budget: planBudget() });
+	clock.advance(900_001);
+	const records = instance.tick();
+	assert.equal(records.length, 1);
+	assert.equal(records[0].overrun, true);
+	assert.equal(records[0].outcome, "running");
+	// The host of Pi has no per-call cancellation, so the harness reports
+	// the limitation instead of claiming a termination.
+	assert.equal(records[0].cancelOutcome, "not-supported");
+	assert.equal(notified.length, 1);
+	assert.ok(events.some((event) => event.name === TOOL_LIFECYCLE_EVENTS.deadline));
+	assert.ok(events.some((event) => event.name === TOOL_LIFECYCLE_EVENTS.overrun));
+});
+
+test("the owner is notified once per overrun", () => {
+	const clock = fakeClock();
+	const { instance, notified } = observer(clock);
+	instance.begin({ toolCallId: "call-4", toolName: "bash", budget: planBudget() });
+	clock.advance(900_001);
+	instance.tick();
+	clock.advance(60_000);
+	instance.tick();
+	assert.equal(notified.length, 1);
+});
+
+test("a call that the harness cancelled is cancelled", () => {
+	const clock = fakeClock();
+	const { instance } = observer(clock, {
+		cancel: () => "accepted",
+	});
+	instance.begin({ toolCallId: "call-5", toolName: "bash", budget: planBudget() });
+	clock.advance(900_001);
+	instance.tick();
+	const record = instance.end({ toolCallId: "call-5", isError: true });
+	assert.ok(record);
+	assert.equal(record.outcome, "cancelled");
+	assert.equal(record.cancelOutcome, "accepted");
+});
+
+test("a call that failed failed, with a bounded reason", () => {
+	const clock = fakeClock();
+	const { instance } = observer(clock);
+	instance.begin({ toolCallId: "call-6", toolName: "bash", budget: planBudget() });
+	clock.advance(100);
+	const record = instance.end({
+		toolCallId: "call-6",
+		isError: true,
+		error: `x${"y".repeat(500)}`,
+	});
+	assert.ok(record);
+	assert.equal(record.outcome, "failed");
+	assert.ok(record.error);
+	assert.ok((record.error?.length ?? 0) <= 200);
+});
+
+test("the start and the end of a call are paired by its id", () => {
+	const clock = fakeClock();
+	const { instance } = observer(clock);
+	instance.begin({ toolCallId: "call-7", toolName: "bash", budget: planBudget() });
+	// The end of an unknown call belongs to no observation.
+	assert.equal(instance.end({ toolCallId: "call-unknown" }), undefined);
+	const record = instance.end({ toolCallId: "call-7", result: { exit_code: 0 } });
+	assert.ok(record);
+	assert.equal(record.toolCallId, "call-7");
+	assert.equal(instance.openCalls(), 0);
+});
+
+test("the events carry no text of a command", () => {
+	const clock = fakeClock();
+	const { instance, events } = observer(clock);
+	instance.begin({
+		toolCallId: "call-8",
+		toolName: "bash",
+		budget: planBudget(),
+	});
+	clock.advance(10);
+	instance.end({ toolCallId: "call-8", result: { exit_code: 0, output: "secret-token" } });
+	for (const event of events) {
+		const fields = JSON.stringify(event.fields);
+		assert.equal(fields.includes("secret-token"), false);
+		assert.equal(fields.includes("command"), false);
+	}
+});
+
+test("the status line is bounded and names the facts of the call", () => {
+	const clock = fakeClock();
+	const { instance } = observer(clock);
+	instance.begin({ toolCallId: "call-9", toolName: "bash", budget: planBudget() });
+	clock.advance(900_001);
+	const [record] = instance.tick();
+	const line = instance.statusLine(record);
+	assert.ok(line.length <= 120);
+	assert.match(line, /bash/);
+	assert.match(line, /overrun/);
+	assert.match(line, /cancel=not-supported/);
+});
+
+test("the observation of the calls is bounded", () => {
+	const clock = fakeClock();
+	const { instance } = observer(clock, { maxOpenCalls: 2 });
+	instance.begin({ toolCallId: "a", toolName: "bash", budget: planBudget() });
+	instance.begin({ toolCallId: "b", toolName: "bash", budget: planBudget() });
+	instance.begin({ toolCallId: "c", toolName: "bash", budget: planBudget() });
+	assert.equal(instance.openCalls(), 2);
+});

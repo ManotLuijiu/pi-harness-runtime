@@ -69,6 +69,36 @@ timeout 60s ssh -o BatchMode=yes user@host "long-command; echo DONE"
 
 **Status:** v0.3.0 | **RFCs:** 18 defined | **Implementation:** Phase 1-6
 
+## Bounded Probes (a command that must always return)
+
+**A probe of a program answers in bounded time, and the bound is absolute.**
+
+- **A wait per read is not a deadline.** `select()` with a 0.5 s timeout waits for the *next* chunk, not for the end of the program. A program that repaints forever keeps the loop alive, so the loop never ends and the tool call never returns.
+- **The output never extends the deadline.** The deadline is absolute and measured on the monotonic clock (`time.monotonic()`); more output does not postpone the end.
+- **Ctrl+Q is not a quit.** The quit of an application belongs to the application, and a terminal may consume the keystroke (the flow control of `IXON` swallows Ctrl+Q). A probe ends the process it owns with a signal, never with a keystroke.
+- **The captured output is bounded by bytes**, and the bytes that the bound cuts are counted and reported.
+- **The exit of the child is checked without blocking** (`poll()`), so the probe never waits for a child that already died.
+- **The cleanup owns the child**: it ends only the process group that the probe created (`start_new_session=True`), never with `pkill`, never with a pattern of a name, never with a negative pid that the probe did not create, and it reaps the child (`wait()`).
+- **The elapsed time of a user interface is not the proof that a process lives.** The proof is the observed exit and the reap.
+
+The harness ships this shape in TypeScript: `harness/pty-probe.ts` (`runPtyProbe`), with the bounds of `harness/tool-budget.ts` (`decideToolBudget({ kind: "probe" })`).
+
+```ts
+import { runPtyProbe } from "./harness/pty-probe.ts";
+import { decideToolBudget } from "./harness/tool-budget.ts";
+
+const result = await runPtyProbe({
+    command: "python3 probe.py",
+    budget: decideToolBudget({ kind: "probe" }),
+});
+if (result.outcome !== "exited") {
+    // The truth: the probe did not get a clean exit.
+    console.error(result.reason);
+}
+```
+
+---
+
 ## Overview
 
 pi-harness-runtime is a local-first, provider-agnostic AI coding harness runtime for pi.dev. It coordinates multiple AI models to complete software engineering tasks with minimal human intervention.

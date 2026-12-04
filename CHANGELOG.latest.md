@@ -1,4 +1,4 @@
-## [1.1.537](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.537) (2026-12-04)
+## [1.1.538](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.538) (2026-12-04)
 
 
 ### Features
@@ -52,6 +52,7 @@
 
 * **approval:** the corrections of the review of the seven findings ([4f13f49](https://github.com/ManotLuijiu/pi-harness-runtime/commit/4f13f49beadf2957acf3a9dd3fc4201bd38d3104))
 * **approval:** the seven findings of the task diff ([7825b1d](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7825b1dc04c54294b6ef474a01bc528bfa399154))
+* **budget:** bound every tool call with the declared facts of the request ([d355202](https://github.com/ManotLuijiu/pi-harness-runtime/commit/d3552028ed337f31d54740c1539640858cc0634e))
 * **capture:** keep the requested work in the steps and the scope of the request ([4a07e35](https://github.com/ManotLuijiu/pi-harness-runtime/commit/4a07e35398ee7081ddac2fb6ba9a9c7fc6a9fd2f))
 * **capture:** keep the status of the work out of the steps of the request ([bdd4f19](https://github.com/ManotLuijiu/pi-harness-runtime/commit/bdd4f19bdec3fdc1bf2cff954e9096291ec76c07))
 * **ci:** every run of a required check counts, and the worst one decides ([da9e0da](https://github.com/ManotLuijiu/pi-harness-runtime/commit/da9e0da6b0ca29cb320764fd5fc1b8a8dee8b1e0))

@@ -645,8 +645,15 @@ test("the deadline of the timer claims the decision", async () => {
 			recordedAt: 500,
 		});
 		await runtime.open(requestInput({ deadlineAt: Date.now() + 50 }));
-		// The timer of the runtime fires the claim on its own.
-		await new Promise((resolve) => setTimeout(resolve, 150));
+		// The timer of the runtime fires the claim on its own. The test waits
+		// for the claim instead of guessing a duration: a loaded machine
+		// delays the timer of the runtime, and a slow timer is not a failure
+		// of the claim. The bound keeps the test finite when the claim never
+		// comes, so a real defect still fails the test.
+		const bound = Date.now() + 10_000;
+		while (runtime.get("q-1").state === "pending" && Date.now() < bound) {
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		}
 		assert.equal(resumes.length, 1);
 		assert.equal(runtime.get("q-1").state, "claimed");
 		assert.equal(runtime.get("q-1").answer.source, "delegated-timeout");
