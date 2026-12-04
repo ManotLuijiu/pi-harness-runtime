@@ -15,7 +15,11 @@
  * decides whether the reminder is due.
  */
 
-import { captureInstruction, uncoveredSteps } from "./request-capture.ts";
+import {
+	canonicalRequest,
+	captureInstruction,
+	uncoveredSteps,
+} from "./request-capture.ts";
 
 /**
  * The shape of a todo that the reminder reads.
@@ -143,8 +147,9 @@ export function workIsTracked(todos: TodoReminderTodo[] | undefined): boolean {
 function missingSteps(
 	requiredSteps: string[] | undefined,
 	todos: TodoReminderTodo[] | undefined,
+	origin?: string,
 ): string[] {
-	return uncoveredSteps(requiredSteps ?? [], todos);
+	return uncoveredSteps(requiredSteps ?? [], todos, { origin });
 }
 
 /**
@@ -178,7 +183,8 @@ export function decideTodoReminder(
 	// the other steps, and the reminder stays alive for the ones that
 	// have no item.
 	const required = facts.requiredSteps ?? [];
-	const missing = missingSteps(required, facts.todos);
+	const origin = canonicalRequest(facts.requestText).origin;
+	const missing = missingSteps(required, facts.todos, origin || undefined);
 	if (required.length > 0) {
 		if (missing.length === 0) {
 			return {
