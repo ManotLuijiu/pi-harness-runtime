@@ -609,6 +609,26 @@ test("every advisory stays when the current owner cannot be told", () => {
 	assert.equal(filtered.messages.length, 1);
 });
 
+test("an advisory of a request stays when the running request has no token", () => {
+	const messages = [
+		{
+			role: "custom",
+			customType: "harness:task-capture",
+			content: "Record the work of this request.",
+			details: { session: "session-a", request: "token-a", generation: 3 },
+		},
+	];
+	// The running request has no token: the owner is unknown, and an
+	// unknown field is not a difference. The advisory stays.
+	const filtered = filterObsoleteIntakeAdvisories(messages, {
+		session: "session-a",
+		request: undefined,
+		generation: 3,
+	});
+	assert.equal(filtered.removed, 0);
+	assert.equal(filtered.messages.length, 1);
+});
+
 test("an advisory whose work is recorded is removed before it is consumed", async () => {
 	const messages = [
 		{

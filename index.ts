@@ -2443,7 +2443,7 @@ function identityOfRequest(): {
  */
 function currentIntakeOwner(): {
 	session?: string | undefined;
-	request: string;
+	request?: string | undefined;
 	generation: number;
 } {
 	return requestScopeTracker.owner(activeSessionId || undefined);
