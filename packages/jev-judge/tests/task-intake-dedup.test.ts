@@ -190,3 +190,51 @@ test("the advisory counts the steps that it does not name", async () => {
 	expect(advisory).toContain("(14)");
 	expect(advisory).toContain("and 4 more steps");
 });
+
+test("the reminder of a captured request is keyed by the captured generation", async () => {
+	const dispatched: string[] = [];
+	const controller = controllerWith(dispatched, () => 5);
+	// The capture was decided for the request 4, and the request that runs
+	// now is the request 5: the reminder belongs to the request 4.
+	await controller.requestCapture("fix the phase of the workflow", {
+		generation: 4,
+	});
+	// The reminder of the request that runs now is still owed.
+	await controller.requestCapture("fix the phase of the workflow");
+	expect(dispatched.length).toBe(2);
+	// The same captured request is reminded once.
+	await controller.requestCapture("fix the phase of the workflow", {
+		generation: 4,
+	});
+	await controller.requestCapture("fix the phase of the workflow");
+	expect(dispatched.length).toBe(2);
+});
+
+test("the dispatch of a capture carries the request that was captured", async () => {
+	const dispatched: Array<{
+		content: string;
+		generation?: number | undefined;
+		session?: string | undefined;
+	}> = [];
+	const controller = new TaskIntakeController({
+		providers: [],
+		dispatch: async (
+			content: string,
+			options?: { generation?: number | undefined; session?: string | undefined },
+		) => {
+			dispatched.push({
+				content,
+				generation: options?.generation,
+				session: options?.session,
+			});
+		},
+		requestGeneration: () => 5,
+	});
+	await controller.requestCapture("fix the phase of the workflow", {
+		generation: 4,
+		session: "session-a",
+	});
+	expect(dispatched.length).toBe(1);
+	expect(dispatched[0].generation).toBe(4);
+	expect(dispatched[0].session).toBe("session-a");
+});

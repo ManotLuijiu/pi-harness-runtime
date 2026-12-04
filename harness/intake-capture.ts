@@ -122,6 +122,16 @@ export interface IntakeController {
 			customType?: string;
 			coverage?: TaskIntakeCoverage;
 			reference?: string;
+			/**
+			 * The generation of the request that was captured.
+			 *
+			 * The identity of the request travels with the capture: a
+			 * capture that was decided for one request must not be
+			 * attributed to the request that runs when it is sent.
+			 */
+			generation?: number | undefined;
+			/** The session that was running when the request was captured. */
+			session?: string | undefined;
 		},
 	): Promise<void>;
 	isStopped(): boolean;
@@ -194,6 +204,15 @@ export async function captureRequestWork(
 	}
 
 	const coverage = await options.coverage(options.message);
+	// The request can be replaced while the coverage is read: the
+	// judgment that follows would be about a request that nobody asks
+	// for any more.
+	if (!sameRequest(captured, options.currentIdentity())) {
+		return { sent: false, reason: "another request is running now", missingSteps: [] };
+	}
+	if (options.controller.isStopped()) {
+		return { sent: false, reason: "the intake is stopped", missingSteps: [] };
+	}
 	const result = await options.controller.evaluateWithTodos(
 		options.message,
 		{ getSnapshot: options.snapshot },
@@ -225,15 +244,92 @@ export async function captureRequestWork(
 	if (fresh.missingSteps.length === 0) {
 		return { sent: false, reason: "the work of the request is recorded", missingSteps: [] };
 	}
+	// The request can be replaced while the last coverage is read: the
+	// advisory of a request that nobody asks for any more must not go
+	// out, and it must not take the reminder of the new request.
+	if (!sameRequest(captured, options.currentIdentity())) {
+		return { sent: false, reason: "another request is running now", missingSteps: [] };
+	}
+	if (options.controller.isStopped()) {
+		return { sent: false, reason: "the intake is stopped", missingSteps: [] };
+	}
 
 	await options.controller.requestCapture(options.message, {
-		customType: "harness:task-capture",
+		customType: INTAKE_ADVISORY_TYPE,
 		coverage: fresh,
 		reference: shortReferenceOf(canonicalRequest(options.message).request),
+		// The identity of the request travels with the capture: the
+		// advisory belongs to the request that was captured, not to the
+		// request that happens to run when it is sent.
+		generation: captured.generation,
+		session: captured.session,
 	});
 	return {
 		sent: true,
 		reason: "the work of the request has no item",
 		missingSteps: fresh.missingSteps,
 	};
+}
+
+/**
+ * The type of the custom message that carries the advisory of the intake.
+ */
+export const INTAKE_ADVISORY_TYPE = "harness:task-capture";
+
+/**
+ * The generation of the request that an advisory belongs to.
+ *
+ * `undefined` is a message that is no advisory of the intake, or an
+ * advisory whose request cannot be told. An advisory whose request
+ * cannot be told stays: unknown stays unknown.
+ */
+export function intakeAdvisoryGeneration(message: unknown): number | undefined {
+	if (!message || typeof message !== "object") return undefined;
+	const candidate = message as {
+		role?: unknown;
+		customType?: unknown;
+		details?: unknown;
+	};
+	if (candidate.role !== "custom") return undefined;
+	if (candidate.customType !== INTAKE_ADVISORY_TYPE) return undefined;
+	if (!candidate.details || typeof candidate.details !== "object") return undefined;
+	const generation = (candidate.details as { generation?: unknown }).generation;
+	if (typeof generation !== "number" || !Number.isFinite(generation)) {
+		return undefined;
+	}
+	return generation;
+}
+
+/**
+ * Remove the advisories of the intake that belong to a replaced request.
+ *
+ * An advisory is queued for the next turn: it can wait there while the
+ * request that asked for it is replaced. When the turn comes, the
+ * advisory must not instruct the agent about a request that nobody asks
+ * for any more.
+ *
+ * Only the messages that the harness owns are removed: the typed input of
+ * the owner and every other queued message stay untouched. An advisory
+ * whose request cannot be told stays, because unknown stays unknown.
+ *
+ * The run is not aborted: the advisory never starts a turn of its own, so
+ * the run has a reason of its own.
+ */
+export function filterObsoleteIntakeAdvisories(
+	messages: readonly unknown[] | null | undefined,
+	currentGeneration: number | undefined,
+): { messages: unknown[]; removed: number } {
+	const list = Array.isArray(messages) ? [...messages] : [];
+	if (currentGeneration === undefined) return { messages: list, removed: 0 };
+	const kept: unknown[] = [];
+	let removed = 0;
+	for (const message of list) {
+		const generation = intakeAdvisoryGeneration(message);
+		if (generation !== undefined && generation !== currentGeneration) {
+			removed += 1;
+			continue;
+		}
+		kept.push(message);
+	}
+	return { messages: kept, removed };
 }

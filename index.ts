@@ -101,6 +101,7 @@ import {
 } from "./harness/request-capture.ts";
 import {
 	captureRequestWork,
+	filterObsoleteIntakeAdvisories,
 	sendIntakeAdvisory,
 } from "./harness/intake-capture.ts";
 import type { TaskIntakeCoverage } from "./packages/jev-judge/dist/task-intake.js";
@@ -7162,7 +7163,11 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					requestGeneration: () => requestScopeTracker.generation,
 					dispatch: async (
 						content: string,
-						options?: { customType?: string },
+						options?: {
+							customType?: string;
+							generation?: number | undefined;
+							session?: string | undefined;
+						},
 					) => {
 						// The message is the harness speaking, not a request
 						// of the human: it must not be read as one.
@@ -7190,7 +7195,15 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 							{
 								customType: options?.customType,
 								details: {
-									generation: requestScopeTracker.generation,
+									// The advisory belongs to the request that
+									// was captured: a capture that was decided
+									// for one request must not be attributed
+									// to the request that runs when it is
+									// sent.
+									generation:
+										options?.generation ??
+										requestScopeTracker.generation,
+									session: options?.session,
 								},
 								note: (text) =>
 									messageProvenance.noteHarness(harnessMessageText(text)),
@@ -12234,9 +12247,25 @@ issue is not authorized work of the current request).
 		// call of the model. The transcript of the session keeps it: the
 		// handler replaces the messages it returns, it does not change the
 		// transcript of the session.
-		const messages = repetitionGuard.quarantine(
+		const quarantined = repetitionGuard.quarantine(
 			event.messages as unknown as ContextMessage[],
 		) as unknown as typeof event.messages;
+		// An advisory of the intake that was queued for a request that has
+		// been replaced is removed before the provider is called: it is a
+		// message of the harness, and it must not instruct the agent about
+		// a request that nobody asks for any more. The typed input of the
+		// owner and every other queued message stay untouched.
+		const advisories = filterObsoleteIntakeAdvisories(
+			quarantined,
+			requestScopeTracker.generation,
+		);
+		if (advisories.removed > 0) {
+			logToFile(
+				"[task-intake]",
+				`Obsolete intake advisories removed: ${advisories.removed}`,
+			);
+		}
+		const messages = advisories.messages as typeof quarantined;
 		const index = findAutoResumeIndex(messages);
 		const details =
 			index === -1 ? undefined : autoResumeDetails(messages[index]);

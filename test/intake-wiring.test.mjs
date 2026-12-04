@@ -130,3 +130,21 @@ test("the editable input of the owner is never touched", () => {
 	assert.doesNotMatch(indexSource, /setEditorText/);
 	assert.doesNotMatch(indexSource, /pasteToEditor/);
 });
+
+
+test("the runtime stamps the advisory with the request that was captured", () => {
+	assert.match(
+		indexSource,
+		/options\?\.generation\s*\?\?\s*requestScopeTracker\.generation/,
+		"the advisory carries the generation of the captured request",
+	);
+});
+
+test("the runtime removes an obsolete advisory before the provider is called", () => {
+	assert.match(indexSource, /filterObsoleteIntakeAdvisories\(/);
+	assert.match(
+		indexSource,
+		/advisories\.messages as typeof quarantined/,
+		"the messages of the run carry no obsolete advisory",
+	);
+});

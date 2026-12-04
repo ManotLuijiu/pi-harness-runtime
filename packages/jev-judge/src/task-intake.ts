@@ -74,7 +74,22 @@ export interface TaskIntakeConfig extends JevJudgeConfig {
 	 * The type of the message travels with it: the transport needs it to
 	 * carry the origin of the message.
 	 */
-	dispatch: (content: string, options?: { customType?: string }) => Promise<void>;
+	dispatch: (
+		content: string,
+		options?: {
+			customType?: string;
+			/**
+			 * The generation of the request that the capture belongs to.
+			 *
+			 * The capture travels with the identity of the request it was
+			 * decided for: an advisory of a replaced request must not be
+			 * attributed to the request that runs when it is sent.
+			 */
+			generation?: number | undefined;
+			/** The session that the capture belongs to. */
+			session?: string | undefined;
+		},
+	) => Promise<void>;
 	/**
 	 * The name of the tool that records the work.
 	 *
@@ -501,6 +516,17 @@ export class TaskIntakeController {
 			coverage?: TaskIntakeCoverage;
 			/** A short reference of the request that is captured. */
 			reference?: string;
+			/**
+			 * The generation of the request that was captured.
+			 *
+			 * The identity of the request travels with the capture: the
+			 * reminder of a request belongs to that request, and the
+			 * reminder of a request that was replaced must not take the
+			 * reminder of the request that replaced it.
+			 */
+			generation?: number | undefined;
+			/** The session that was running when the request was captured. */
+			session?: string | undefined;
 		} = {},
 	): Promise<void> {
 		// Check if stopped - don't dispatch after stop
@@ -512,7 +538,10 @@ export class TaskIntakeController {
 		// and the text of the request: the same work of the same request
 		// must not produce a second reminder, and that reminder would
 		// arrive as a new request of the work.
-		const generation = this.config.requestGeneration?.();
+		// The generation of the request that was captured wins over the
+		// generation that is current now: the reminder belongs to the
+		// request it was decided for.
+		const generation = options.generation ?? this.config.requestGeneration?.();
 		const key =
 			generation === undefined
 				? ""
@@ -551,6 +580,8 @@ export class TaskIntakeController {
 		try {
 			await this.config.dispatch(message, {
 				customType: options.customType ?? "harness:task-capture",
+				generation,
+				session: options.session,
 			});
 		} catch (error) {
 			// The reminder was not sent. The key is released, so the next

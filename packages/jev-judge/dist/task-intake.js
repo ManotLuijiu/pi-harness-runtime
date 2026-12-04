@@ -369,7 +369,10 @@ export class TaskIntakeController {
         // and the text of the request: the same work of the same request
         // must not produce a second reminder, and that reminder would
         // arrive as a new request of the work.
-        const generation = this.config.requestGeneration?.();
+        // The generation of the request that was captured wins over the
+        // generation that is current now: the reminder belongs to the
+        // request it was decided for.
+        const generation = options.generation ?? this.config.requestGeneration?.();
         const key = generation === undefined
             ? ""
             : `${generation}:${this.hashMessage(userMessage)}`;
@@ -405,6 +408,8 @@ export class TaskIntakeController {
         try {
             await this.config.dispatch(message, {
                 customType: options.customType ?? "harness:task-capture",
+                generation,
+                session: options.session,
             });
         }
         catch (error) {
