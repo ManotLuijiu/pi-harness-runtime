@@ -17,24 +17,32 @@ The components are the shipped ones of `packages/logging`: `LogCredentialStore`,
 
 ## The files
 
-| File              | Meaning                                                              |
-| ----------------- | -------------------------------------------------------------------- |
-| `receiver.ts`     | The bootstrap of the receiver: the wiring, the paths, the listener.  |
-| `start.sh`        | Starts the receiver detached and writes its pid.                     |
-| `stop.sh`         | Stops the receiver through its own pid.                              |
-| `acceptance.ts`   | The acceptance of a deployed receiver.                                |
-| `verify-final.sh` | The full validation: the acceptance after a restart, plus the proof that nothing in production moved. |
+| File                          | Meaning                                                              |
+| ----------------------------- | -------------------------------------------------------------------- |
+| `receiver.ts`                 | The bootstrap of the receiver: the wiring, the paths, the listener.  |
+| `start.sh`                    | Starts the receiver detached and writes its pid.                     |
+| `stop.sh`                     | Stops the receiver through its own pid.                              |
+| `acceptance.ts`               | The acceptance of a deployed receiver.                                |
+| `verify-final.sh`             | The full validation: the acceptance after a restart, plus the proof that nothing in production moved. |
+| `verify-client.sh`            | The acceptance of the CLIENT: the configuration of the trace, a live session, the delivery in the view of the receiver. |
+| `verify-outage.sh`            | The acceptance of the outage and the recovery of the receiver.        |
+| `verify-lost-ack.sh`          | The acceptance of a lost acknowledgement: the retry must not duplicate the views. |
+| `drop-ack-proxy.ts`           | The proxy that forwards a batch to the receiver and drops the answer of the first delivery. |
+| `verify-diagnostics-final.sh` | The final validation of the diagnostics of the machine: the three acceptances of the client, the deployed artifacts against the repository, and the proof that nothing in production moved. |
 
 ## The deployment
 
 ```sh
 mkdir -p ~/.pi-harness-runtime/diagnostics-receiver
-cp receiver.ts start.sh stop.sh acceptance.ts verify-final.sh ~/.pi-harness-runtime/diagnostics-receiver/
+cp receiver.ts start.sh stop.sh acceptance.ts verify-final.sh \
+   verify-client.sh verify-outage.sh verify-lost-ack.sh drop-ack-proxy.ts \
+   verify-diagnostics-final.sh ~/.pi-harness-runtime/diagnostics-receiver/
 cd ~/.pi-harness-runtime/diagnostics-receiver
 mkdir -p vendor
 cp -r <the built packages/logging> vendor/logging
-chmod 700 start.sh stop.sh verify-final.sh
-chmod 600 receiver.ts
+chmod 700 start.sh stop.sh verify-final.sh verify-client.sh verify-outage.sh \
+   verify-lost-ack.sh verify-diagnostics-final.sh
+chmod 600 receiver.ts drop-ack-proxy.ts
 ```
 
 The receiver needs the **built** logging package. It is a TypeScript package:
@@ -77,18 +85,60 @@ therefore the **user crontab**:
 (crontab -l 2>/dev/null; echo '@reboot ~/.pi-harness-runtime/diagnostics-receiver/start.sh >> ~/.pi-harness-runtime/diagnostics-receiver/boot.log 2>&1') | crontab -
 ```
 
+## The client
+
+The receiver only answers a client that is configured. The trace of the
+sessions leaves the machine over the **ingest route**, with the mode that
+delivers to the server:
+
+```sh
+# in ~/.pi/agent/settings.json, in the section "env"
+"PI_SESSION_DIAGNOSTICS": "both",
+"PI_SESSION_DIAGNOSTICS_URL": "http://127.0.0.1:18099/api/logs",
+"PI_LOG_INSTALLATION_ID": "<the value of ~/.pi-harness-runtime/installation-id.txt>"
+```
+
+Three facts of the client are worth knowing, and all three were measured on
+the target:
+
+- The endpoint is the **full ingest route**. The transport of the trace posts
+  to the URL as it is given, so a base address answers `404`.
+- The **installation id** has to match the schema of the ingest (8 to 64
+  characters). The client sends the literal `unknown` when
+  `PI_LOG_INSTALLATION_ID` is unset, and the receiver refuses such a batch
+  with `400`. The configuration above bridges it; the shipped client resolves
+  the id from the key file itself.
+- **No token belongs in the settings.** The client reads the same key file
+  the receiver reads (`~/.pi-harness-runtime/keys/log-ingest-token.txt`).
+
+The startup row of a fresh session names the state of the delivery:
+`[OK] Logging: local + server` when the chain is delivered, and the details
+below the row name the queue when it is not.
+
 ## The checks
 
 ```sh
 cd ~/.pi-harness-runtime/diagnostics-receiver
 bun run acceptance.ts      # the acceptance of the deployed receiver
 ./verify-final.sh          # the acceptance after a restart cycle, plus the proof that nothing in production moved
+./verify-client.sh         # the configuration of the client and a live delivery
+./verify-outage.sh         # the outage of the receiver and the recovery through the armed retry
+./verify-lost-ack.sh       # the lost acknowledgement: the retry must not duplicate the views
+./verify-diagnostics-final.sh /path/to/the/repository/deploy/diagnostics-receiver
 ```
 
-Both read the token from its key file. `acceptance.ts` is **relative to the
-state before the run**: the stores accumulate, so the property to measure is
-the number of entries **of the batch that was just delivered** and the growth
-of the total, never an absolute count.
+The last one runs the three acceptances of the client, compares the deployed
+artifacts with the repository (byte by byte, the SHA-256) and proves that
+nothing in production moved. It takes the directory of the repository
+sources as its first argument, because the checkout of the production on the
+target stays at its own commit.
+
+Every check reads the token from its key file. `acceptance.ts` is **relative
+to the state before the run**: the stores accumulate, so the property to
+measure is the number of entries **of the batch that was just delivered** and
+the growth of the total, never an absolute count. The same holds for the
+acceptances of the client: one entry of the view per **record** of a batch,
+and one file of the outbox per **batch**.
 
 ## The rollback
 
