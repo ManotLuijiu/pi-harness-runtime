@@ -29,6 +29,8 @@ The components are the shipped ones of `packages/logging`: `LogCredentialStore`,
 | `verify-lost-ack.sh`          | The acceptance of a lost acknowledgement: the retry must not duplicate the views. |
 | `drop-ack-proxy.ts`           | The proxy that forwards a batch to the receiver and drops the answer of the first delivery. |
 | `verify-diagnostics-final.sh` | The final validation of the diagnostics of the machine: the three acceptances of the client, the deployed artifacts against the repository, and the proof that nothing in production moved. |
+| `verify-repaired-client.sh`   | The acceptance of the REPAIRED client of the machine.                |
+| `probe-client.mjs`            | The probe of the client: one event, and what the delivery did.       |
 
 ## The deployment
 
@@ -36,13 +38,14 @@ The components are the shipped ones of `packages/logging`: `LogCredentialStore`,
 mkdir -p ~/.pi-harness-runtime/diagnostics-receiver
 cp receiver.ts start.sh stop.sh acceptance.ts verify-final.sh \
    verify-client.sh verify-outage.sh verify-lost-ack.sh drop-ack-proxy.ts \
-   verify-diagnostics-final.sh ~/.pi-harness-runtime/diagnostics-receiver/
+   verify-diagnostics-final.sh verify-repaired-client.sh probe-client.mjs \
+   ~/.pi-harness-runtime/diagnostics-receiver/
 cd ~/.pi-harness-runtime/diagnostics-receiver
 mkdir -p vendor
 cp -r <the built packages/logging> vendor/logging
 chmod 700 start.sh stop.sh verify-final.sh verify-client.sh verify-outage.sh \
-   verify-lost-ack.sh verify-diagnostics-final.sh
-chmod 600 receiver.ts drop-ack-proxy.ts
+   verify-lost-ack.sh verify-diagnostics-final.sh verify-repaired-client.sh
+chmod 600 receiver.ts drop-ack-proxy.ts probe-client.mjs
 ```
 
 The receiver needs the **built** logging package. It is a TypeScript package:
@@ -125,7 +128,20 @@ bun run acceptance.ts      # the acceptance of the deployed receiver
 ./verify-outage.sh         # the outage of the receiver and the recovery through the armed retry
 ./verify-lost-ack.sh       # the lost acknowledgement: the retry must not duplicate the views
 ./verify-diagnostics-final.sh /path/to/the/repository/deploy/diagnostics-receiver
+sh verify-repaired-client.sh /path/to/session-diagnostics.repaired.ts
 ```
+
+The last one is the acceptance of the **repaired** client. The shipped
+client of the target sends the literal `"unknown"` as the installation id of
+its batch when the environment does not name one, and the receiver refuses
+such a batch (the schema of the ingest wants 8 to 64 characters). The script
+proves both sides with the real key files of the machine and without any
+installation id in the environment: the shipped client is refused with
+`HTTP 400`, and the repaired client is acknowledged and leaves the queue
+empty. The repaired harness file is its first argument; the default is
+`session-diagnostics.repaired.ts` next to the script. The archive and the
+queue of the probe live in a temporary directory, so the archive and the
+queue of the real client are never touched.
 
 The last one runs the three acceptances of the client, compares the deployed
 artifacts with the repository (byte by byte, the SHA-256) and proves that
