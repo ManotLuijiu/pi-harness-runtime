@@ -11,6 +11,7 @@ import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+	IncidentStore,
 	LogCredentialStore,
 	LogIndexStore,
 	LogIngestService,
@@ -69,6 +70,8 @@ function batch(overrides: Record<string, unknown> = {}): Record<string, unknown>
 async function startServer(options: { configured?: boolean } = {}): Promise<{
 	url: string;
 	outbox: LogOutbox;
+	index: LogIndexStore;
+	incidents: IncidentStore;
 }> {
 	const dir = tempDir();
 	const credentialsPath = join(dir, "log-ingest-credentials.json");
@@ -91,6 +94,7 @@ async function startServer(options: { configured?: boolean } = {}): Promise<{
 
 	const outbox = new LogOutbox({ dir: join(dir, "outbox") });
 	const index = new LogIndexStore({ dir: join(dir, "index"), now: () => NOW });
+	const incidents = new IncidentStore({ dir: join(dir, "incidents") });
 	const service = new LogIngestService({
 		credentials: LogCredentialStore.load({
 			path: credentialsPath,
@@ -99,6 +103,7 @@ async function startServer(options: { configured?: boolean } = {}): Promise<{
 		}),
 		outbox,
 		index,
+		incidents,
 	});
 
 	const handler = createLogHttpHandler({ service, outbox, index });
@@ -110,7 +115,7 @@ async function startServer(options: { configured?: boolean } = {}): Promise<{
 	const address = server.address();
 	const port = typeof address === "object" && address ? address.port : 0;
 
-	return { url: `http://127.0.0.1:${port}`, outbox };
+	return { url: `http://127.0.0.1:${port}`, outbox, index, incidents };
 }
 
 describe("ingest over http", () => {
@@ -173,6 +178,47 @@ describe("ingest over http", () => {
 		expect(second.status).toBe(202);
 		expect(((await second.json()) as { duplicate: boolean }).duplicate).toBe(true);
 		expect(outbox.listPending()).toHaveLength(1);
+	});
+
+	test("keeps the read-back at one entry when the batch is delivered again", async () => {
+		const { url, outbox, index, incidents } = await startServer();
+
+		const send = () =>
+			fetch(`${url}/api/logs`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json", Authorization: `Bearer ${TOKEN}` },
+				body: JSON.stringify(batch()),
+			});
+
+		await send();
+		const second = await send();
+
+		expect(second.status).toBe(202);
+		expect(((await second.json()) as { duplicate: boolean }).duplicate).toBe(true);
+
+		// The archive holds the batch once ...
+		expect(outbox.listPending()).toHaveLength(1);
+
+		// ... so the metadata index holds it once too. The index is the
+		// read-only view of the archive, so a re-delivered batch must not
+		// answer the query with the same record twice.
+		const response = await fetch(`${url}/api/logs/query`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", Authorization: `Bearer ${TOKEN}` },
+			body: JSON.stringify({}),
+		});
+		expect(response.status).toBe(200);
+		const body = (await response.json()) as { entries: unknown[] };
+		expect(body.entries).toHaveLength(1);
+
+		// The same holds for the entries of the index on disk.
+		const stored = index.query({ tenantId: "acme" });
+		expect(stored.entries).toHaveLength(1);
+
+		// And the derived incident counts one occurrence, not two.
+		const derived = incidents.query({ tenantId: "acme" });
+		expect(derived.incidents).toHaveLength(1);
+		expect(derived.incidents[0].count).toBe(1);
 	});
 
 	test("rejects a malformed batch", async () => {

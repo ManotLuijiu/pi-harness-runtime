@@ -151,12 +151,26 @@ export class LogIngestService {
 
 		try {
 			const result = this.outbox.enqueue(batch);
-			// The metadata index is best effort: a failing index never loses
-			// the batch itself.
-			this.index.append(batch, serverObjectKey(batch));
-			// The same holds for the derived incidents: they are a view of
-			// the batch, never a precondition for accepting it.
-			this.recordIncidents(batch);
+			// The durable queue decides what was accepted, and it decides
+			// it durably: the key of the batch is a digest of tenant,
+			// installation and batch id, and the queue keeps the batch in
+			// its pending or done directory until the retention ends.
+			//
+			// A re-delivered batch (the acknowledgement of the first
+			// delivery was lost, so the client presents the same batch
+			// again) is therefore ONE delivery. The archive holds it once,
+			// so the views of the archive must hold it once too: the
+			// metadata index would otherwise answer the query with the
+			// same record twice, and the derived incidents would count
+			// one occurrence twice.
+			if (!result.duplicate) {
+				// The metadata index is best effort: a failing index never
+				// loses the batch itself.
+				this.index.append(batch, serverObjectKey(batch));
+				// The same holds for the derived incidents: they are a view
+				// of the batch, never a precondition for accepting it.
+				this.recordIncidents(batch);
+			}
 			return {
 				status: 202,
 				body: {
