@@ -60,7 +60,11 @@ run_suite "lost acknowledgement" "$DEPLOY/verify-lost-ack.sh"
 
 echo ""
 echo "=== the deployed artifacts are the ones of the repository ==="
-for file in receiver.ts acceptance.ts verify-client.sh verify-outage.sh verify-lost-ack.sh drop-ack-proxy.ts; do
+# EVERY deployed artifact is compared: a file that is not in this list
+# can drift from the repository without anything noticing.
+for file in acceptance.ts drop-ack-proxy.ts probe-client.mjs receiver.ts \
+	start.sh stop.sh verify-client.sh verify-diagnostics-final.sh verify-final.sh \
+	verify-lost-ack.sh verify-outage.sh verify-reboot.sh verify-repaired-client.sh; do
 	LOCAL=$(sha256sum "$REPO_DIR/$file" 2>/dev/null | cut -d' ' -f1)
 	REMOTE=$(sha256sum "$DEPLOY/$file" 2>/dev/null | cut -d' ' -f1)
 	check "the deployed $file is the one of the repository" "$LOCAL" "$REMOTE"

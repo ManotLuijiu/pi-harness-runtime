@@ -31,6 +31,7 @@ The components are the shipped ones of `packages/logging`: `LogCredentialStore`,
 | `verify-diagnostics-final.sh` | The final validation of the diagnostics of the machine: the three acceptances of the client, the deployed artifacts against the repository, and the proof that nothing in production moved. |
 | `verify-repaired-client.sh`   | The acceptance of the REPAIRED client of the machine.                |
 | `probe-client.mjs`            | The probe of the client: one event, and what the delivery did.       |
+| `verify-reboot.sh`            | The acceptance of the reboot: the entry of the crontab in a cron.    |
 
 ## The deployment
 
@@ -88,6 +89,20 @@ therefore the **user crontab**:
 (crontab -l 2>/dev/null; echo '@reboot ~/.pi-harness-runtime/diagnostics-receiver/start.sh >> ~/.pi-harness-runtime/diagnostics-receiver/boot.log 2>&1') | crontab -
 ```
 
+`verify-reboot.sh` proves what that promise needs **without** a reboot: the
+command of the entry works in the environment of a cron job (the minimal
+`PATH` of cron, no terminal, the home as the working directory), the pid file
+holds the pid of the **running** receiver, and a second invocation of the
+entry does not start a second receiver. The script replays the command
+without the redirection of the entry, so the output of the simulation goes to
+its own file and the boot log stays empty - the emptiness of the boot log is
+the honest proof that no real boot has happened since the entry was
+installed.
+
+What stays unproven: that the cron daemon of the target runs the entry at
+the boot. Only a real reboot can show that, and a reboot is the decision of
+the owner.
+
 ## The client
 
 The receiver only answers a client that is configured. The trace of the
@@ -129,6 +144,7 @@ bun run acceptance.ts      # the acceptance of the deployed receiver
 ./verify-lost-ack.sh       # the lost acknowledgement: the retry must not duplicate the views
 ./verify-diagnostics-final.sh /path/to/the/repository/deploy/diagnostics-receiver
 sh verify-repaired-client.sh /path/to/session-diagnostics.repaired.ts
+./verify-reboot.sh          # the entry of the crontab in the environment of a cron job
 ```
 
 The last one is the acceptance of the **repaired** client. The shipped
@@ -143,11 +159,18 @@ empty. The repaired harness file is its first argument; the default is
 queue of the probe live in a temporary directory, so the archive and the
 queue of the real client are never touched.
 
-The last one runs the three acceptances of the client, compares the deployed
-artifacts with the repository (byte by byte, the SHA-256) and proves that
-nothing in production moved. It takes the directory of the repository
-sources as its first argument, because the checkout of the production on the
-target stays at its own commit.
+`verify-diagnostics-final.sh` runs the three acceptances of the client,
+compares the deployed artifacts with the repository (byte by byte, the
+SHA-256) and proves that nothing in production moved. It takes the directory
+of the repository sources as its first argument, because the checkout of the
+production on the target stays at its own commit: without that argument the
+expected hashes are empty and every comparison fails.
+
+The comparison names **every** deployed artifact, so a file that is not in
+the list cannot drift from the repository unnoticed. Two drifts were found
+that way: a script that had been repaired in the repository and never
+redeployed, and a probe that had only ever been staged in a temporary
+directory.
 
 Every check reads the token from its key file. `acceptance.ts` is **relative
 to the state before the run**: the stores accumulate, so the property to

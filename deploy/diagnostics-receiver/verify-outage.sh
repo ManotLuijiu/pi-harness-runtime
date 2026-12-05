@@ -112,7 +112,10 @@ echo ""
 echo "=== the receiver comes back ==="
 "$DEPLOY/start.sh" >/dev/null 2>&1
 UP=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 "$URL/api/logs/health" \
-	-H "Authorization: Bearer $TOKEN" 2>/dev/null || echo 000)
+	-H "Authorization: Bearer $TOKEN" 2>/dev/null)
+# curl prints the code and exits non zero when the receiver is down, so the
+# value is normalised - never appended to.
+[ -n "$UP" ] || UP=000
 check "the receiver answers again" "200" "$UP"
 
 echo ""

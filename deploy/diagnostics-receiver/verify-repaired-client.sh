@@ -117,7 +117,10 @@ print(json.load(sys.stdin).get('$1', ''))
 echo "=== the shipped client of the target ==="
 SHIPPED="$EXT/harness/session-diagnostics.ts"
 check "the shipped harness is there" "yes" "$([ -f "$SHIPPED" ] && echo yes || echo no)"
-FALLBACK=$(grep -c 'PI_LOG_INSTALLATION_ID ?? "unknown"' "$SHIPPED" 2>/dev/null || echo 0)
+# grep -c prints 0 and exits non zero when there is no match, so the value
+# is normalised - never appended to.
+FALLBACK=$(grep -c 'PI_LOG_INSTALLATION_ID ?? "unknown"' "$SHIPPED" 2>/dev/null)
+[ -n "$FALLBACK" ] || FALLBACK=0
 check "the shipped harness sends the literal fallback" "1" "$FALLBACK"
 
 BEFORE_ENTRIES=$(probe_entries)
