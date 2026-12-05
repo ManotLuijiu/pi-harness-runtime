@@ -73,6 +73,18 @@ export interface SessionDiagnosticsRowFacts {
 	deliveryNextRetryAt?: string;
 	/** Why the remote delivery is not available, when it is not. */
 	remoteUnavailableReason?: string;
+	/**
+	 * The state of the pairing of this machine.
+	 *
+	 * It is a fact of the machine and not of the leg: `paired` means a
+	 * verified credential and a selected endpoint, `pending` means a
+	 * credential that waits for its verification, `rejected` means that
+	 * the receiver refused the last pairing, and `unconfigured` means
+	 * that this machine never paired.
+	 */
+	pairing?: "paired" | "pending" | "rejected" | "unconfigured";
+	/** The reason of the last rejected pairing, when it was rejected. */
+	pairingReason?: string;
 }
 
 /** The row of the startup summary. */
@@ -98,27 +110,29 @@ export interface SessionDiagnosticsRow {
 export function sessionDiagnosticsRow(
 	facts: SessionDiagnosticsRowFacts,
 ): SessionDiagnosticsRow {
-	if (facts.storage === "off") {
-		return {
-			text: "off (the trace of the session is disabled)",
-			status: "info",
-			details: [
-				"The session diagnostics are off (PI_SESSION_DIAGNOSTICS=off).",
-				"The chain of a decision is not recorded on this machine.",
-				...configurationGuidance(),
-			],
-		};
-	}
+	if (facts.storage === "off") return offRow(facts);
+	const details = rowDetails(facts);
+	if (facts.storage === "local") return localRow(facts, details);
+	if (facts.storage === "both") return bothRow(facts, details);
+	return serverRow(facts, details);
+}
 
+/** The row of a machine that turned the trace off. */
+function offRow(facts: SessionDiagnosticsRowFacts): SessionDiagnosticsRow {
+	return {
+		text: "off (the trace of the session is disabled)",
+		status: "info",
+		details: [
+			"The session diagnostics are off (PI_SESSION_DIAGNOSTICS=off).",
+			"The chain of a decision is not recorded on this machine.",
+			...configurationGuidance(facts),
+		],
+	};
+}
+
+/** The details of the row, in the order the owner reads them. */
+function rowDetails(facts: SessionDiagnosticsRowFacts): string[] {
 	const details: string[] = [];
-
-	// The current health of the remote leg. The historical acknowledgement
-	// is a fact of the past; a failure now is the fact of the present.
-	// The CURRENT health decides: a leg that failed once and that
-	// recovered is not a failing leg any more, so the counter of the
-	// whole session alone would keep a stale warning on the screen.
-	const deliveryFailing =
-		facts.deliveryHealthy === false && (facts.deliveryFailed ?? 0) > 0;
 
 	if (facts.storage === "local" || facts.storage === "both") {
 		details.push(
@@ -129,40 +143,7 @@ export function sessionDiagnosticsRow(
 	}
 
 	if (facts.storage === "server" || facts.storage === "both") {
-		if (facts.remoteUnavailableReason) {
-			details.push(
-				`The chain of the decisions is NOT delivered to the server: ${facts.remoteUnavailableReason}.`,
-			);
-		} else if (deliveryFailing) {
-			// A leg that fails now reports the failure, even when it was
-			// delivered before: the old acknowledgement is history.
-			details.push(
-				`The chain of the decisions is NOT delivered to the server: ${facts.deliveryLastError ?? "the last delivery failed"}.`,
-			);
-			if (facts.spoolDepth && facts.spoolDepth > 0) {
-				details.push(
-					`${facts.spoolDepth} event(s) wait in the queue for the acknowledgement of the server.`,
-				);
-			}
-			if (facts.deliveryNextRetryAt) {
-				details.push(
-					`The next attempt is at ${facts.deliveryNextRetryAt}: the queue does not wait for an event of the session.`,
-				);
-			}
-			if (facts.lastAcknowledgedAt) {
-				details.push(
-					`The last acknowledgement of the server was at ${facts.lastAcknowledgedAt}.`,
-				);
-			}
-		} else if (facts.deliveryVerified) {
-			details.push(
-				`The chain of the decisions is delivered to the server (${facts.shipped} event(s) so far).`,
-			);
-		} else {
-			details.push(
-				"The chain of the decisions is waiting for the first acknowledgement of the server.",
-			);
-		}
+		details.push(...remoteLegDetails(facts));
 	}
 
 	if (facts.failed > 0) {
@@ -172,52 +153,125 @@ export function sessionDiagnosticsRow(
 		details.push(`${facts.dropped} event(s) were dropped by the retention of the archive.`);
 	}
 
-	// A local-only machine sees nothing about a server: it never asked
-	// for one. The guidance belongs to the modes that involve the
-	// remote leg.
+	// A local-only machine never asked for a receiver, so it hears
+	// nothing about a pairing.
 	if (facts.storage !== "local") {
-		details.push(...configurationGuidance());
+		details.push(...pairingDetailsOf(facts));
+		details.push(...configurationGuidance(facts));
 	}
 
-	const serverPending =
+	return details;
+}
+
+/**
+ * The details of the remote leg.
+ *
+ * The current health of the leg decides: a leg that failed once and
+ * that recovered is not a failing leg any more, so the counter of the
+ * whole session alone would keep a stale warning on the screen.
+ */
+function remoteLegDetails(facts: SessionDiagnosticsRowFacts): string[] {
+	if (facts.remoteUnavailableReason) {
+		return [
+			`The chain of the decisions is NOT delivered to the server: ${facts.remoteUnavailableReason}.`,
+		];
+	}
+
+	if (!deliveryFailing(facts)) {
+		if (facts.deliveryVerified) {
+			return [
+				`The chain of the decisions is delivered to the server (${facts.shipped} event(s) so far).`,
+			];
+		}
+		return ["The chain of the decisions is waiting for the first acknowledgement of the server."];
+	}
+
+	const details = [
+		`The chain of the decisions is NOT delivered to the server: ${facts.deliveryLastError ?? "the last delivery failed"}.`,
+	];
+	if (facts.spoolDepth && facts.spoolDepth > 0) {
+		details.push(
+			`${facts.spoolDepth} event(s) wait in the queue for the acknowledgement of the server.`,
+		);
+	}
+	if (facts.deliveryNextRetryAt) {
+		details.push(
+			`The next attempt is at ${facts.deliveryNextRetryAt}: the queue does not wait for an event of the session.`,
+		);
+	}
+	if (facts.lastAcknowledgedAt) {
+		details.push(
+			`The last acknowledgement of the server was at ${facts.lastAcknowledgedAt}.`,
+		);
+	}
+	return details;
+}
+
+/** True when the remote leg fails now. */
+function deliveryFailing(facts: SessionDiagnosticsRowFacts): boolean {
+	return facts.deliveryHealthy === false && (facts.deliveryFailed ?? 0) > 0;
+}
+
+/** True when the server has not acknowledged yet. */
+function serverPending(facts: SessionDiagnosticsRowFacts): boolean {
+	return (
 		(facts.storage === "server" || facts.storage === "both") &&
 		!facts.deliveryVerified &&
-		!deliveryFailing;
+		!deliveryFailing(facts)
+	);
+}
 
-	const archiveBroken =
+/** True when the local archive cannot be written. */
+function archiveBroken(facts: SessionDiagnosticsRowFacts): boolean {
+	return (
 		(facts.storage === "local" || facts.storage === "both") &&
-		!facts.archiveWritable;
+		!facts.archiveWritable
+	);
+}
 
-	if (facts.storage === "local") {
-		return {
-			text: facts.archiveWritable
-				? `local (${facts.recorded} event(s))`
-				: "local (the archive is not writable)",
-			status: facts.archiveWritable ? "ok" : "warn",
-			details,
-		};
+/** The row of a machine that archives locally. */
+function localRow(
+	facts: SessionDiagnosticsRowFacts,
+	details: string[],
+): SessionDiagnosticsRow {
+	return {
+		text: facts.archiveWritable
+			? `local (${facts.recorded} event(s))`
+			: "local (the archive is not writable)",
+		status: facts.archiveWritable ? "ok" : "warn",
+		details,
+	};
+}
+
+/** The row of a machine that archives locally and delivers. */
+function bothRow(
+	facts: SessionDiagnosticsRowFacts,
+	details: string[],
+): SessionDiagnosticsRow {
+	const failing = deliveryFailing(facts);
+	let text: string;
+	if (failing) {
+		text = "local + server (the last delivery failed)";
+	} else if (facts.deliveryVerified) {
+		text = `local + server (${facts.recorded} event(s))`;
+	} else {
+		text = "local + server (the server has not acknowledged yet)";
 	}
+	let status: HarnessStatus = "ok";
+	if (archiveBroken(facts) || failing) status = "warn";
+	else if (serverPending(facts)) status = "wait";
+	return { text, status, details };
+}
 
-	if (facts.storage === "both") {
-		let text: string;
-		if (deliveryFailing) {
-			text = "local + server (the last delivery failed)";
-		} else if (facts.deliveryVerified) {
-			text = `local + server (${facts.recorded} event(s))`;
-		} else {
-			text = "local + server (the server has not acknowledged yet)";
-		}
-		let status: HarnessStatus = "ok";
-		if (archiveBroken || deliveryFailing) status = "warn";
-		else if (serverPending) status = "wait";
-		return { text, status, details };
-	}
-
-	// server only
+/** The row of a machine that only delivers. */
+function serverRow(
+	facts: SessionDiagnosticsRowFacts,
+	details: string[],
+): SessionDiagnosticsRow {
 	let text: string;
 	if (facts.remoteUnavailableReason) {
 		text = "server (not configured)";
-	} else if (deliveryFailing) {
+	} else if (deliveryFailing(facts)) {
 		text = "server (the last delivery failed)";
 	} else if (facts.deliveryVerified) {
 		text = `server (${facts.shipped} event(s))`;
@@ -225,9 +279,38 @@ export function sessionDiagnosticsRow(
 		text = "server (waiting for the first acknowledgement)";
 	}
 	let status: HarnessStatus = "ok";
-	if (facts.remoteUnavailableReason || deliveryFailing) status = "warn";
-	else if (serverPending) status = "wait";
+	if (facts.remoteUnavailableReason || deliveryFailing(facts)) status = "warn";
+	else if (serverPending(facts)) status = "wait";
 	return { text, status, details };
+}
+
+/**
+ * The details of the pairing of this machine.
+ *
+ * The row names the state and the command that repairs it. It never
+ * names a token, a secret, an address or a private path.
+ */
+function pairingDetailsOf(facts: SessionDiagnosticsRowFacts): string[] {
+	switch (facts.pairing) {
+		case "paired":
+			return ["This machine is paired with a receiver: its credential was verified."];
+		case "pending":
+			return [
+				"A credential of this machine waits for its verification: run `harness-logs status` to see the state.",
+			];
+		case "rejected":
+			return [
+				`The receiver refused the last pairing of this machine${
+					facts.pairingReason ? `: ${facts.pairingReason}` : ""
+				}. The previous credential keeps working.`,
+			];
+		case "unconfigured":
+			return [
+				"This machine is not paired with a receiver yet: run `harness-logs pair --endpoint <url> --invitation <secret>` with the secret of an invitation.",
+			];
+		default:
+			return [];
+	}
 }
 
 /**
@@ -238,10 +321,19 @@ export function sessionDiagnosticsRow(
  * summary. It also names the storage mode, because an endpoint and a
  * credential alone leave the trace in its default local mode.
  */
-function configurationGuidance(): string[] {
-	return [
+function configurationGuidance(facts: SessionDiagnosticsRowFacts): string[] {
+	const lines = [
 		"PI_SESSION_DIAGNOSTICS selects where the chain goes: off | local | server | both.",
 		"A delivery to your own server also needs PI_LOG_WEBHOOK_URL (or PI_SESSION_DIAGNOSTICS_URL) and PI_LOG_WEBHOOK_TOKEN (or the key file log-ingest-token.txt).",
 		"The endpoint and the credential alone do not switch the trace to the server: PI_SESSION_DIAGNOSTICS=server or both is the switch.",
 	];
+	if (facts.pairing === "paired") {
+		// A paired machine needs no invitation: it only needs the state.
+		lines.push("harness-logs status shows the state of the pairing of this machine.");
+	} else {
+		lines.push(
+			"harness-logs status shows the state of the pairing of this machine; harness-logs pair --endpoint <url> --invitation <secret> pairs it with the secret of an invitation.",
+		);
+	}
+	return lines;
 }

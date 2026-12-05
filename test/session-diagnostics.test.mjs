@@ -1080,6 +1080,61 @@ test("a local machine sees no guidance about a server", () => {
 	);
 });
 
+// --- the pairing of the machine ------------------------------------------------
+
+test("the row names the state of the pairing of the machine", () => {
+	const paired = sessionDiagnosticsRow(
+		localFacts({ storage: "server", pairing: "paired" }),
+	);
+	const pairedText = paired.details.join(" ");
+	assert.match(pairedText, /paired with a receiver/);
+	assert.equal(/harness-logs pair/.test(pairedText), false, "a paired machine needs no command");
+
+	const unconfigured = sessionDiagnosticsRow(
+		localFacts({ storage: "server", pairing: "unconfigured" }),
+	);
+	const unconfiguredText = unconfigured.details.join(" ");
+	assert.match(unconfiguredText, /not paired with a receiver yet/);
+	assert.match(unconfiguredText, /harness-logs pair --endpoint <url> --invitation <secret>/);
+});
+
+test("a pending credential of the machine is named", () => {
+	const row = sessionDiagnosticsRow(
+		localFacts({ storage: "server", pairing: "pending" }),
+	);
+	const text = row.details.join(" ");
+	assert.match(text, /waits for its verification/);
+	assert.match(text, /harness-logs status/);
+});
+
+test("a rejected pairing is named with its reason and the old credential lives", () => {
+	const row = sessionDiagnosticsRow(
+		localFacts({ storage: "server", pairing: "rejected", pairingReason: "installation_mismatch" }),
+	);
+	const text = row.details.join(" ");
+	assert.match(text, /refused the last pairing/);
+	assert.match(text, /installation_mismatch/, "the reason of the refusal is named");
+	assert.match(text, /previous credential keeps working/);
+});
+
+test("the row of the pairing never holds a secret, an address or a private path", () => {
+	for (const pairing of ["paired", "pending", "rejected", "unconfigured"]) {
+		const row = sessionDiagnosticsRow(
+			localFacts({
+				storage: "server",
+				pairing,
+				pairingReason: "installation_mismatch",
+			}),
+		);
+		const text = row.details.join(" ");
+		assert.equal(/https?:\/\//.test(text), false, `${pairing} names no address`);
+		assert.equal(/Bearer/.test(text), false, `${pairing} names no credential`);
+		assert.equal(/log_[A-Za-z0-9]{16,}/.test(text), false, `${pairing} names no token`);
+		assert.equal(/\/home\//.test(text), false, `${pairing} names no private path`);
+		assert.equal(/pinv_/.test(text), false, `${pairing} names no invitation`);
+	}
+});
+
 // --- the round-two repair: the retry and the identity of a slice --------------
 
 test("a failed delivery retries by itself when the receiver comes back", async () => {

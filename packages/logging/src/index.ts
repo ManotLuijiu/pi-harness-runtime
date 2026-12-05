@@ -211,3 +211,26 @@ export {
 	resolveLogSinkConfig,
 } from "./config.js";
 export type { LogSinkConfig, LogSinkMode, ResolveConfigOptions } from "./config.js";
+
+// --- Pairing (the credential of a machine, the invitation of the owner) -----
+
+export {
+	LOG_INGEST_ENDPOINT_FILE,
+	LOG_INGEST_PENDING_TOKEN_FILE,
+	LOG_INGEST_TOKEN_FILE,
+	PAIRING_PROBE_EVENT,
+	checkPairingEndpoint,
+	isLoopbackEndpoint,
+	pairWithReceiver,
+	pairingGuidance,
+	pairingPaths,
+	readConfiguredEndpoint,
+	readPairingState,
+} from "./pairing-client.js";
+export type {
+	PairingClientOptions,
+	PairingOutcome,
+	PairingPaths,
+	PairingReport,
+	PairingState,
+} from "./pairing-client.js";

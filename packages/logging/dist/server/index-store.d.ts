@@ -23,6 +23,8 @@ export interface LogIndexEntry {
     tenantId: string;
     installationId: string;
     sessionId?: string;
+    /** The project of the batch, when it names one. */
+    project?: string;
     ts: string;
     level: LogLevel;
     source: string;
@@ -35,7 +37,19 @@ export interface LogQueryParams {
     /** Tenant of the authenticated caller. Required. */
     tenantId: string;
     installationId?: string;
+    /**
+     * The installations of a query.
+     *
+     * A read credential with a filter names the machines it may see, and
+     * the limit belongs to the credential: the server applies it, so a
+     * querying agent cannot widen its own view.
+     */
+    installationIds?: string[];
     sessionId?: string;
+    /** The sessions of a read credential with a filter. */
+    sessions?: string[];
+    /** The projects of a read credential with a filter. */
+    projects?: string[];
     /** ISO timestamp, inclusive lower bound. */
     since?: string;
     /** ISO timestamp, exclusive upper bound. */
@@ -106,6 +120,12 @@ export declare class LogIndexStore {
      */
     query(params: LogQueryParams): LogQueryResult;
     private matches;
+    /** The machine limits of the query. */
+    private matchesInstallation;
+    /** The session limits of the query. */
+    private matchesSession;
+    /** The project limits of the query. */
+    private matchesProject;
     /** Does the tenant hold a day that is older than the scanned window? */
     private holdsOlderDays;
     private dayRange;

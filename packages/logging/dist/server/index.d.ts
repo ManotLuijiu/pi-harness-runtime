@@ -5,8 +5,10 @@
  * batches to the ingest endpoint, the server derives the tenant from the
  * credential, queues the batch durably and a worker uploads it.
  */
-export { DEFAULT_TENANT_ID, LOG_READ_SCOPE, LOG_WRITE_SCOPE, LogCredentialStore, hashToken, readBearerToken, } from "./credentials.js";
-export type { AuthenticatedCredential, LogCredential, LogCredentialStoreOptions, } from "./credentials.js";
+export { DEFAULT_TENANT_ID, LOG_ADMIN_SCOPE, LOG_READ_SCOPE, LOG_WRITE_SCOPE, LogCredentialStore, hashToken, readBearerToken, } from "./credentials.js";
+export type { AuthenticatedCredential, CredentialFilters, IssueCredentialOptions, IssuedCredential, LogCredential, LogCredentialStoreOptions, } from "./credentials.js";
+export { DEFAULT_INVITATION_TTL_SECONDS, PAIRING_INVITATIONS_FILE, PairingInvitationStore, generateInvitationId, generateInvitationSecret, hashInvitationSecret, } from "./pairing.js";
+export type { IssuedInvitation, IssueInvitationOptions, PairingInvitation, PairingInvitationFile, PairingInvitationStoreOptions, RedeemFailure, RedeemResult, } from "./pairing.js";
 export { LogOutbox, outboxKey, safeSegment } from "./outbox.js";
 export type { EnqueueResult, LogOutboxOptions, OutboxBatch, OutboxEntry, OutboxStats, } from "./outbox.js";
 export { LogOutboxWorker } from "./outbox-worker.js";

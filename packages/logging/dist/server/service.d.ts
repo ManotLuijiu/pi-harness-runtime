@@ -16,6 +16,7 @@ import type { LogIndexStore, LogQueryParams, LogQueryResult } from "./index-stor
 import type { IncidentQueryParams, IncidentStore } from "./incident-store.js";
 import type { IncidentQdrantWriter } from "./incident-qdrant.js";
 import type { LogOutbox } from "./outbox.js";
+import type { PairingInvitationStore } from "./pairing.js";
 export interface IngestSuccess {
     accepted: number;
     batchId: string;
@@ -49,6 +50,25 @@ export interface LogIngestServiceOptions {
     incidentIndex?: IncidentQdrantWriter;
     /** Validation limits for an inbound batch. */
     limits?: Partial<BatchValidationLimits>;
+    /**
+     * The pairing invitations of the receiver.
+     *
+     * Without it the receiver has no pairing: the routes of the pairing
+     * refuse with a clear status instead of pretending to work.
+     */
+    pairing?: PairingInvitationStore;
+    /** The rate limit of the redemption attempts. Optional. */
+    redemptionLimit?: {
+        maxAttempts: number;
+        windowMs: number;
+    };
+    /** The clock (tests). */
+    now?: () => number;
+}
+/** The result of an operation of the management of the credentials. */
+export interface ManagementResult {
+    status: number;
+    body: Record<string, unknown>;
 }
 export interface IncidentQuerySuccess {
     incidents: LogIncident[];
@@ -63,6 +83,9 @@ export declare class LogIngestService {
     private readonly incidents;
     private readonly incidentIndex;
     private readonly limits;
+    private readonly pairing;
+    private readonly limiter;
+    private readonly now;
     constructor(options: LogIngestServiceOptions);
     /** True when the ingest endpoint has at least one usable credential. */
     get configured(): boolean;
@@ -85,6 +108,17 @@ export declare class LogIngestService {
      */
     ingest(body: unknown, bearerToken: string | undefined): IngestResult;
     /**
+     * The limits of the credential against a batch.
+     *
+     * The machine binding and the project limit belong to the
+     * credential, and the server applies them: a label is not
+     * authorization, and a request never widens a limit.
+     *
+     * A credential without a limit (the legacy shared token and the
+     * legacy entries of the file) keeps working exactly as before.
+     */
+    private limitFailure;
+    /**
      * Query the metadata index for the tenant of the caller.
      *
      * The `tenantId` of the request is ignored on purpose - only the
@@ -94,6 +128,14 @@ export declare class LogIngestService {
         status: number;
         body: QuerySuccess | IngestFailure;
     };
+    /**
+     * The query of the caller, limited by the filters of its credential.
+     *
+     * A filter is a limit of the CREDENTIAL and not a label of the
+     * request: the server applies it, so a querying agent cannot widen
+     * its own view by naming another machine in the body.
+     */
+    private effectiveQuery;
     /**
      * Derive the incidents of a batch and store them.
      *
@@ -112,5 +154,58 @@ export declare class LogIngestService {
         status: number;
         body: IncidentQuerySuccess | IngestFailure;
     };
+    /**
+     * Issue a credential.
+     *
+     * The administrator of the tenant issues it; the tenant comes from
+     * the credential of the administrator and never from the body. The
+     * plaintext of the token travels in this response and nowhere else.
+     *
+     * The scopes are limited to the reading and the writing of the logs:
+     * an administrator never hands out the administration itself.
+     */
+    issueCredential(body: unknown, bearerToken: string | undefined): ManagementResult;
+    /**
+     * Issue a pairing invitation.
+     *
+     * The caller is an administrator of the management and the tenant
+     * comes from that credential, never from the body. The plaintext of
+     * the invitation travels in this response and nowhere else.
+     */
+    issueInvitation(body: unknown, bearerToken: string | undefined): ManagementResult;
+    /**
+     * Redeem a pairing invitation.
+     *
+     * The invitation IS the credential of the redemption, so this is the
+     * only unauthenticated write of the receiver: it is rate limited per
+     * source, the invitation is bound to one machine, and its consumption
+     * is atomic.
+     */
+    redeemInvitation(body: unknown, source: string): ManagementResult;
+    /**
+     * List the credentials of the tenant of the caller.
+     *
+     * The list never holds a hash and never a token.
+     */
+    listCredentials(bearerToken: string | undefined): ManagementResult;
+    /**
+     * Revoke a credential of the tenant of the caller.
+     *
+     * A credential of another tenant is unknown here: the management of
+     * one tenant never reaches into another one.
+     */
+    revokeCredential(body: unknown, bearerToken: string | undefined): ManagementResult;
+    /**
+     * Rotate a credential of the tenant of the caller.
+     *
+     * The new token keeps the binding and the scopes, and the old token
+     * stops working. The other credentials of the tenant are untouched.
+     * The plaintext of the new token travels in this response only.
+     */
+    rotateCredential(body: unknown, bearerToken: string | undefined): ManagementResult;
+    /**
+     * Authenticate an administrator of the management.
+     */
+    private requireAdmin;
 }
 //# sourceMappingURL=service.d.ts.map

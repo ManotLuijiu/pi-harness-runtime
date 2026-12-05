@@ -27,6 +27,8 @@ export interface LogIndexEntry {
 	tenantId: string;
 	installationId: string;
 	sessionId?: string;
+	/** The project of the batch, when it names one. */
+	project?: string;
 	ts: string;
 	level: LogLevel;
 	source: string;
@@ -40,7 +42,19 @@ export interface LogQueryParams {
 	/** Tenant of the authenticated caller. Required. */
 	tenantId: string;
 	installationId?: string;
+	/**
+	 * The installations of a query.
+	 *
+	 * A read credential with a filter names the machines it may see, and
+	 * the limit belongs to the credential: the server applies it, so a
+	 * querying agent cannot widen its own view.
+	 */
+	installationIds?: string[];
 	sessionId?: string;
+	/** The sessions of a read credential with a filter. */
+	sessions?: string[];
+	/** The projects of a read credential with a filter. */
+	projects?: string[];
 	/** ISO timestamp, inclusive lower bound. */
 	since?: string;
 	/** ISO timestamp, exclusive upper bound. */
@@ -143,6 +157,7 @@ export class LogIndexStore {
 			};
 			if (batch.sessionId) entry.sessionId = batch.sessionId;
 			else if (record.sessionId) entry.sessionId = record.sessionId;
+			if (batch.project) entry.project = batch.project;
 			if (r2Key) entry.r2Key = r2Key;
 			lines.push(JSON.stringify(entry));
 		}
@@ -231,8 +246,9 @@ export class LogIndexStore {
 
 	private matches(entry: LogIndexEntry, params: LogQueryParams): boolean {
 		if (entry.tenantId !== params.tenantId) return false;
-		if (params.installationId && entry.installationId !== params.installationId) return false;
-		if (params.sessionId && entry.sessionId !== params.sessionId) return false;
+		if (!this.matchesInstallation(entry, params)) return false;
+		if (!this.matchesSession(entry, params)) return false;
+		if (!this.matchesProject(entry, params)) return false;
 		if (params.levels && params.levels.length > 0 && !params.levels.includes(entry.level)) {
 			return false;
 		}
@@ -241,6 +257,40 @@ export class LogIndexStore {
 		if (params.since && entry.ts < params.since) return false;
 		if (params.until && entry.ts >= params.until) return false;
 		return true;
+	}
+
+	/** The machine limits of the query. */
+	private matchesInstallation(entry: LogIndexEntry, params: LogQueryParams): boolean {
+		if (params.installationId !== undefined && entry.installationId !== params.installationId) {
+			return false;
+		}
+		if (
+			params.installationIds &&
+			params.installationIds.length > 0 &&
+			!params.installationIds.includes(entry.installationId)
+		) {
+			return false;
+		}
+		return true;
+	}
+
+	/** The session limits of the query. */
+	private matchesSession(entry: LogIndexEntry, params: LogQueryParams): boolean {
+		if (params.sessionId !== undefined && entry.sessionId !== params.sessionId) return false;
+		if (
+			params.sessions &&
+			params.sessions.length > 0 &&
+			(entry.sessionId === undefined || !params.sessions.includes(entry.sessionId))
+		) {
+			return false;
+		}
+		return true;
+	}
+
+	/** The project limits of the query. */
+	private matchesProject(entry: LogIndexEntry, params: LogQueryParams): boolean {
+		if (!params.projects || params.projects.length === 0) return true;
+		return entry.project !== undefined && params.projects.includes(entry.project);
 	}
 
 	/** Does the tenant hold a day that is older than the scanned window? */

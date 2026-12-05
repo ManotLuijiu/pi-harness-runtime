@@ -33,6 +33,14 @@ export type BatchValidationResult = {
     ok: false;
     error: BatchValidationError;
 };
+export declare function isPlainObject(value: unknown): value is Record<string, unknown>;
+/**
+ * True when the value is a well formed installation id.
+ *
+ * The client and the server share the rule, so a pairing that names a
+ * machine and an ingest that names a machine agree on what a machine is.
+ */
+export declare function isValidInstallationIdValue(value: unknown): value is string;
 /**
  * Validate an inbound batch.
  *

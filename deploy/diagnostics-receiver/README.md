@@ -123,6 +123,87 @@ the same file**, so one file serves both sides. The value is never printed
 and never travels in a command line. The tenant comes from the credential
 (`LOG_INGEST_TENANT`), never from the body of a request.
 
+## The pairing of a machine
+
+The shared token of the section above is the credential of the machine that
+runs the receiver itself. A **remote** machine needs its own credential, and
+the pairing issues it: the owner creates an invitation for one installation id
+and the machine redeems it exactly once.
+
+### The owner side (on the machine that runs the receiver)
+
+```sh
+# the first administrator, once, and only locally
+harness-logs admin bootstrap --tenant frappe-target
+
+# an invitation for one machine (the installation id of that machine)
+harness-logs admin invite --installation <the installation id of the machine> \
+  --label <a name for the owner> --ttl 3600
+
+harness-logs admin list
+harness-logs admin revoke --id <the id of the credential>
+harness-logs admin rotate --id <the id of the credential>
+```
+
+The administrator is **bootstrapped locally**: there is no route that creates
+an administrator without a credential, so nobody can become an administrator
+over the network. The address of the receiver comes from `--receiver` or from
+`LOG_RECEIVER_URL`; the command line never guesses an address.
+
+The plaintext of an invitation is returned exactly once. It is never written
+to a file of the receiver and never printed in a log; the receiver keeps the
+hash of it in `~/.pi-harness-runtime/keys/log-pairing-invitations.json` with
+the mode `600`.
+
+### The machine side (the copyable setup prompt)
+
+```text
+This machine delivers the trace of its sessions to a receiver of the owner.
+
+1. Run this command with the secret of the invitation and the address of the
+   receiver:
+
+   harness-logs pair --endpoint <the url of the receiver> --invitation <the secret>
+
+2. The command verifies the credential before it uses it. When it answers
+   "paired", the trace of the sessions is delivered. When it answers
+   "failed", the reason is named and the previous credential keeps working.
+
+3. `harness-logs status` shows the state of the machine at any time.
+```
+
+The command stores the credential, the endpoint and the state of the last
+attempt in `~/.pi-harness-runtime/keys/`, every file with the mode `600`:
+
+| File | Meaning |
+|------|---------|
+| `log-ingest-token.txt` | The credential of this machine, verified. |
+| `log-ingest-token.pending.txt` | A credential that waits for its verification. |
+| `log-ingest-endpoint.txt` | The paired receiver. |
+| `log-ingest-pairing-status.json` | The outcome of the last attempt: the outcome, the code and the time. Never a secret. |
+
+### The requirements of the address
+
+- A **remote** receiver needs **HTTPS**. A plain HTTP is only accepted on a
+  loopback address, so the receiver of the target (`127.0.0.1:18099`) is
+  reachable without a certificate, and a receiver across the network needs a
+  name that resolves, a certificate that the machine trusts and a reachable
+  port.
+- A **redirect is never followed** with an invitation or with a credential.
+  The pairing is refused with the code `redirect_refused` instead of sending
+  the secret to another origin.
+- The **binding** is the installation id of the machine: a credential of one
+  machine may not write the batch of another machine.
+
+### The recovery
+
+| Situation | What happens | What the owner does |
+|-----------|--------------|---------------------|
+| The pairing failed | The working credential of the machine is untouched | `harness-logs status` names the reason, `harness-logs pair` retries |
+| The machine is lost | Its credential is revoked | `harness-logs admin revoke --id <id>` |
+| The credential leaked | It is rotated, the binding and the limits stay | `harness-logs admin rotate --id <id>` |
+| The machine is unpaired | The credential is revoked and the key files are removed | `harness-logs admin revoke --id <id>` |
+
 ## The ports
 
 The receiver takes a **loopback** port that belongs to no other service. The

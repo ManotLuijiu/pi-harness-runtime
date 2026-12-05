@@ -71,6 +71,8 @@ export class LogIndexStore {
                 entry.sessionId = batch.sessionId;
             else if (record.sessionId)
                 entry.sessionId = record.sessionId;
+            if (batch.project)
+                entry.project = batch.project;
             if (r2Key)
                 entry.r2Key = r2Key;
             lines.push(JSON.stringify(entry));
@@ -159,9 +161,11 @@ export class LogIndexStore {
     matches(entry, params) {
         if (entry.tenantId !== params.tenantId)
             return false;
-        if (params.installationId && entry.installationId !== params.installationId)
+        if (!this.matchesInstallation(entry, params))
             return false;
-        if (params.sessionId && entry.sessionId !== params.sessionId)
+        if (!this.matchesSession(entry, params))
+            return false;
+        if (!this.matchesProject(entry, params))
             return false;
         if (params.levels && params.levels.length > 0 && !params.levels.includes(entry.level)) {
             return false;
@@ -175,6 +179,35 @@ export class LogIndexStore {
         if (params.until && entry.ts >= params.until)
             return false;
         return true;
+    }
+    /** The machine limits of the query. */
+    matchesInstallation(entry, params) {
+        if (params.installationId !== undefined && entry.installationId !== params.installationId) {
+            return false;
+        }
+        if (params.installationIds &&
+            params.installationIds.length > 0 &&
+            !params.installationIds.includes(entry.installationId)) {
+            return false;
+        }
+        return true;
+    }
+    /** The session limits of the query. */
+    matchesSession(entry, params) {
+        if (params.sessionId !== undefined && entry.sessionId !== params.sessionId)
+            return false;
+        if (params.sessions &&
+            params.sessions.length > 0 &&
+            (entry.sessionId === undefined || !params.sessions.includes(entry.sessionId))) {
+            return false;
+        }
+        return true;
+    }
+    /** The project limits of the query. */
+    matchesProject(entry, params) {
+        if (!params.projects || params.projects.length === 0)
+            return true;
+        return entry.project !== undefined && params.projects.includes(entry.project);
     }
     /** Does the tenant hold a day that is older than the scanned window? */
     holdsOlderDays(dir, oldestScannedDay) {

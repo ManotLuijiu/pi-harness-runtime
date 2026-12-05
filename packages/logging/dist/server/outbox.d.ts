@@ -31,6 +31,8 @@ export interface OutboxBatch {
     appVersion?: string;
     hostLabel?: string;
     sessionId?: string;
+    /** The project of the batch, when it names one. */
+    project?: string;
     sentAt: string;
     records: LogRecord[];
 }

@@ -8665,6 +8665,8 @@ function reportSessionDiagnostics(): void {
 			spoolDepth: status.spoolDepth,
 			lastAcknowledgedAt: status.lastAcknowledgedAt,
 			remoteUnavailableReason: status.remoteUnavailableReason,
+			pairing: status.pairing,
+			pairingReason: status.pairingReason,
 		});
 		startupStatus.updateAfter(
 			"Qdrant",

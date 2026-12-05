@@ -45,4 +45,6 @@ export * from "./server/index.js";
 export { INCIDENT_COLLECTION, INCIDENT_SCHEMA_VERSION, extractIncidents, incidentFingerprint, isKnownIncidentSchema, mergeIncident, normalizeForFingerprint, } from "./incidents/schema.js";
 // --- Configuration ---------------------------------------------------------
 export { defaultKeysDir, defaultSpoolDir, resolveLogSinkConfig, } from "./config.js";
+// --- Pairing (the credential of a machine, the invitation of the owner) -----
+export { LOG_INGEST_ENDPOINT_FILE, LOG_INGEST_PENDING_TOKEN_FILE, LOG_INGEST_TOKEN_FILE, PAIRING_PROBE_EVENT, checkPairingEndpoint, isLoopbackEndpoint, pairWithReceiver, pairingGuidance, pairingPaths, readConfiguredEndpoint, readPairingState, } from "./pairing-client.js";
 //# sourceMappingURL=index.js.map
