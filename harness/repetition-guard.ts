@@ -36,6 +36,34 @@ export const REPETITION_MAX_TAIL = 8_192;
 export const REPETITION_MAX_MOTIF = 4;
 
 /**
+ * The longest motif of the framed rule.
+ *
+ * The generic rule accepts a motif of at most four characters. A control
+ * token of a provider is longer than that, so the framed rule has its own
+ * bound and stays bounded.
+ */
+export const REPETITION_FRAMED_MAX_MOTIF = 64;
+
+/**
+ * The longest word of a framed motif.
+ */
+export const REPETITION_FRAMED_MAX_WORD = 32;
+
+/**
+ * How many times a framed motif has to repeat inside the window.
+ *
+ * The number is a deliberate bound: a framed unit that repeats over and
+ * over inside a small window is a degeneration of the model, while a file
+ * tree that repeats a directory name is a normal answer.
+ */
+export const REPETITION_FRAMED_MIN_REPEATS = 32;
+
+/**
+ * The window in which the repeats of a framed motif are counted.
+ */
+export const REPETITION_FRAMED_WINDOW = 2_048;
+
+/**
  * What the guard found.
  */
 export interface RepetitionFinding {
@@ -83,6 +111,120 @@ function motifAtEnd(text: string): { motif: string; repeats: number } | undefine
 }
 
 /**
+ * Is the character a framing character?
+ *
+ * A framing character carries no letter, no digit and no space: it is the
+ * punctuation of a control token, and it is what separates a word from
+ * the text around it.
+ */
+function isFraming(character: string): boolean {
+	return !isLetter(character) && !/\p{N}/u.test(character) && !/\s/u.test(character);
+}
+
+/**
+ * How many times the motif repeats at the end of the text.
+ */
+function countRun(text: string, motif: string): number {
+	let repeats = 0;
+	let index = text.length;
+	while (index >= motif.length && text.slice(index - motif.length, index) === motif) {
+		repeats += 1;
+		index -= motif.length;
+	}
+	return repeats;
+}
+
+/**
+ * The framed motif that repeats at the end of the text.
+ *
+ * A motif of more than four characters is not a refrain of words: an
+ * answer does not repeat a long string of characters in a row. The motif
+ * has to carry a letter (otherwise the generic rule has it already) and a
+ * framing character (otherwise a repeated word would be a failure of the
+ * model).
+ */
+function framedMotifAtEnd(text: string): { motif: string; repeats: number } | undefined {
+	for (let length = REPETITION_MAX_MOTIF + 1; length <= REPETITION_FRAMED_MAX_MOTIF; length += 1) {
+		if (text.length < length * REPETITION_MIN_REPEATS) continue;
+		const motif = text.slice(-length);
+		const characters = [...motif];
+		if (characters.some((character) => /\s/u.test(character))) continue;
+		if (!characters.some((character) => isLetter(character))) continue;
+		if (!characters.some((character) => isFraming(character))) continue;
+		const repeats = countRun(text, motif);
+		if (repeats >= REPETITION_MIN_REPEATS) return { motif, repeats };
+	}
+	return undefined;
+}
+
+/**
+ * The pattern of a framed word: framing characters and the word itself.
+ *
+ * The framing is reluctant, so the unit of the first occurrence of a
+ * marker and the unit of the hundredth are the same string.
+ */
+const FRAMED_WORD_PATTERN = String.raw`[^\p{L}\p{N}\s]{1,4}?[\p{L}]{2,${REPETITION_FRAMED_MAX_WORD}}`;
+
+/**
+ * Is the character an invisible control character?
+ *
+ * A control token of a provider carries one: a zero width space between
+ * the framing and the word. An ordinary answer carries none, so a repeated
+ * token that carries one is not a table, not a file tree and not a refrain.
+ */
+function isInvisibleControl(character: string): boolean {
+	return /[\p{Cf}\p{Cc}]/u.test(character);
+}
+
+/**
+ * Does the text carry an invisible control character?
+ */
+function hasInvisibleControl(text: string): boolean {
+	return [...text].some((character) => isInvisibleControl(character));
+}
+
+/**
+ * The most occurrences of the unit inside one window.
+ */
+function densestWindow(starts: number[]): number {
+	let best = 0;
+	let left = 0;
+	for (let right = 0; right < starts.length; right += 1) {
+		while (starts[right] - starts[left] >= REPETITION_FRAMED_WINDOW) left += 1;
+		best = Math.max(best, right - left + 1);
+	}
+	return best;
+}
+
+/**
+ * The framed word that repeats densely inside the tail.
+ *
+ * A control token of a provider arrives in pieces, with prose between the
+ * pieces, so the run of the framed rule never completes. The dense rule
+ * counts the same framed unit inside a window: the same unit, over and
+ * over, inside a small window is a degeneration of the model.
+ */
+function denseFramedMotif(text: string): { motif: string; repeats: number } | undefined {
+	const groups = new Map<string, number[]>();
+	for (const match of text.matchAll(new RegExp(FRAMED_WORD_PATTERN, "gu"))) {
+		const unit = match[0];
+		const starts = groups.get(unit) ?? [];
+		starts.push(match.index ?? 0);
+		groups.set(unit, starts);
+	}
+	for (const [motif, starts] of groups) {
+		// A visible unit may repeat in a normal answer: a file tree that
+		// repeats a directory name, a table that repeats a cell. A unit
+		// that carries an invisible control character is the token of a
+		// provider, and the model does not repeat it on purpose.
+		if (!hasInvisibleControl(motif)) continue;
+		const repeats = densestWindow(starts);
+		if (repeats >= REPETITION_FRAMED_MIN_REPEATS) return { motif, repeats };
+	}
+	return undefined;
+}
+
+/**
  * The detector of a repeated output.
  *
  * The detector keeps the tail of the stream and nothing else: the
@@ -100,13 +242,39 @@ export class RepetitionDetector {
 		if (this.buffer.length > REPETITION_MAX_TAIL * 2) {
 			this.buffer = this.buffer.slice(-REPETITION_MAX_TAIL);
 		}
-		const tail = this.buffer.slice(-REPETITION_MAX_TAIL);
-		const motif = motifAtEnd(tail);
-		if (!motif) return undefined;
+		return this.findingIn(this.buffer.slice(-REPETITION_MAX_TAIL));
+	}
+
+	/**
+	 * The repetition in the tail, if there is one.
+	 *
+	 * The generic rule comes first: a run of one symbol is the plain case.
+	 * The framed rule comes second: a control token of a provider is longer
+	 * than the generic bound and carries letters.
+	 */
+	private findingIn(tail: string): RepetitionFinding | undefined {
+		const symbol = motifAtEnd(tail);
+		if (symbol) {
+			return {
+				motif: symbol.motif,
+				repeats: symbol.repeats,
+				tail: tail.slice(-symbol.motif.length * symbol.repeats),
+			};
+		}
+		const framed = framedMotifAtEnd(tail);
+		if (framed) {
+			return {
+				motif: framed.motif,
+				repeats: framed.repeats,
+				tail: tail.slice(-framed.motif.length * framed.repeats),
+			};
+		}
+		const dense = denseFramedMotif(tail);
+		if (!dense) return undefined;
 		return {
-			motif: motif.motif,
-			repeats: motif.repeats,
-			tail: tail.slice(-motif.motif.length * motif.repeats),
+			motif: dense.motif,
+			repeats: dense.repeats,
+			tail: tail.slice(-REPETITION_FRAMED_WINDOW),
 		};
 	}
 
