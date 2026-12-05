@@ -164,7 +164,12 @@ compares the deployed artifacts with the repository (byte by byte, the
 SHA-256) and proves that nothing in production moved. It takes the directory
 of the repository sources as its first argument, because the checkout of the
 production on the target stays at its own commit: without that argument the
-expected hashes are empty and every comparison fails.
+expected hashes are empty and every comparison fails. The directory of the
+sources is staged on the target with
+
+```sh
+scp -r deploy/diagnostics-receiver frappe@<target>:/tmp/sd-repo
+```
 
 The comparison names **every** deployed artifact, so a file that is not in
 the list cannot drift from the repository unnoticed. Two drifts were found
