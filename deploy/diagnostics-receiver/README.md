@@ -20,8 +20,9 @@ The components are the shipped ones of `packages/logging`: `LogCredentialStore`,
 | File                          | Meaning                                                              |
 | ----------------------------- | -------------------------------------------------------------------- |
 | `receiver.ts`                 | The bootstrap of the receiver: the wiring, the paths, the listener.  |
-| `start.sh`                    | Starts the receiver detached and writes its pid.                     |
-| `stop.sh`                     | Stops the receiver through its own pid.                              |
+| `lib.sh`                      | The shared parts of the start and the stop: the ownership of the process, the lock, the readiness. |
+| `start.sh`                    | Starts the receiver detached, proves it is ready, and writes its pid and its state. |
+| `stop.sh`                     | Stops the receiver through its own pid, after the ownership of the pid is proven. |
 | `acceptance.ts`               | The acceptance of a deployed receiver.                                |
 | `verify-final.sh`             | The full validation: the acceptance after a restart, plus the proof that nothing in production moved. |
 | `verify-client.sh`            | The acceptance of the CLIENT: the configuration of the trace, a live session, the delivery in the view of the receiver. |
@@ -37,7 +38,7 @@ The components are the shipped ones of `packages/logging`: `LogCredentialStore`,
 
 ```sh
 mkdir -p ~/.pi-harness-runtime/diagnostics-receiver
-cp receiver.ts start.sh stop.sh acceptance.ts verify-final.sh \
+cp receiver.ts lib.sh start.sh stop.sh acceptance.ts verify-final.sh \
    verify-client.sh verify-outage.sh verify-lost-ack.sh drop-ack-proxy.ts \
    verify-diagnostics-final.sh verify-repaired-client.sh probe-client.mjs \
    ~/.pi-harness-runtime/diagnostics-receiver/
@@ -54,6 +55,57 @@ build it with `bun scripts/build-packages.ts` (or
 `bun node_modules/typescript/bin/tsc -p packages/logging/tsconfig.json` when
 the machine has no `node`), and vendor the result. The scripts in this
 directory expect the built package at `vendor/logging/dist`.
+
+`lib.sh` is sourced by `start.sh` and `stop.sh`, so it has to travel with
+them. The three files share the paths of the machine: the deployment comes
+from `HOME` (`~/.pi-harness-runtime/diagnostics-receiver`), the credential
+from `~/.pi-harness-runtime/keys/log-ingest-token.txt`. Every path and every
+bound (`HOST`, `PORT`, `BUN`, `REQUEST_TIMEOUT`, `START_TIMEOUT`,
+`STOP_TIMEOUT`) can be overridden from the environment, which is what lets
+the scripts be exercised against a temporary home without touching the
+machine.
+
+## The process of the receiver
+
+The receiver is a user-level process, so the deployment manages it through
+its own pid. **A pid is not a proof**: the kernel reuses the numbers, so a
+pid file that outlived its process can name an unrelated program of the same
+user. The scripts therefore prove the ownership of a pid before they signal
+it:
+
+- the pid is a positive number (a zero is a process group, a negative number
+  is every process),
+- the process belongs to this user,
+- the command line of the process names the receiver of **this** deployment,
+- the birth identity of the process (the start time of `/proc/<pid>/stat`)
+  matches the state file, when there is one.
+
+A pid that fails the proof is a residue: the file is removed and **the
+process is not signalled**. The start and the stop are serialized with a
+lock (the atomic creation of a directory), and the pid file and the state
+file are written atomically, so a crash never leaves a half written state.
+
+The state file `receiver.state` holds the pid and the birth identity. The pid
+file `receiver.pid` holds the pid alone, so every other script of the
+deployment keeps reading it.
+
+## The readiness of the receiver
+
+`start.sh` does not believe that the receiver is up because a socket
+answers. The health route of the receiver answers `503` without a
+credential, `401` without the right one and `200` with the body of the
+receiver, so the readiness
+
+- sends the credential of the key file (the value is never printed),
+- requires the status `200` **and** the body of the receiver
+  (`"configured":true`), so an unrelated listener cannot pass for it,
+- bounds every attempt (`REQUEST_TIMEOUT`, three seconds), so a listener
+  that never answers cannot hold the startup,
+- bounds the whole startup (`START_TIMEOUT`, sixty seconds).
+
+When the startup fails, only the process that the script started and that is
+proven to be ours is stopped; the reason stays visible in the log and in the
+exit code.
 
 ## The credential
 

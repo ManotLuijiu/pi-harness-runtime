@@ -50,6 +50,10 @@ const NOT_NODE_COMPATIBLE = new Map([
 		"the source uses a TypeScript parameter property, which node's strip-only mode cannot transform",
 	],
 	[
+		"test/diagnostics-receiver-scripts.test.mjs",
+		"drives the deployed shell scripts with a fake receiver of the deployment, and the deployment runs its TypeScript entry with bun, which node cannot run",
+	],
+	[
 		"test/loop-runtime.test.mjs",
 		"reaches a harness module that imports siblings with the compiled '.js' convention, and the repository does not compile the harness",
 	],
