@@ -9937,36 +9937,9 @@ async function initSshDetachInterceptor(pi: ExtensionAPI): Promise<void> {
 		pi.on("tool_call", (event, _api) => {
 			if (event.toolName !== "bash") return {};
 			const input = event.input as { command?: string; timeout?: number };
-			const command = input.command ?? "";
-			if (!interceptor.isSshCommand(command)) return {};
-
-			// 1) Detach transform: bare `ssh ... &` or `ssh "a && b &"` chains
-			if (
-				!interceptor.isDetachedPattern(command) &&
-				(interceptor.hasBareAmpersand(command) ||
-					interceptor.hasCommandChainWithAmpersand(command))
-			) {
-				const transformed = interceptor.transformToDetached(command);
-				if (transformed !== command) {
-					input.command = transformed;
-					return {};
-				}
-			}
-
-			// 2) Timeout guard: foreground SSH running a daemon-ish remote command
-			//    (e.g. `ssh -tt host "python -m amos_worker --video | head -10"`)
-			if (interceptor.isForegroundDaemonSsh(command)) {
-				const seconds = interceptor.getDefaultSshTimeoutSeconds();
-				input.command = interceptor.addSshTimeoutGuard(command, seconds);
-				// A timeout that the call already carries belongs to the call:
-				// the budget of the request is the declared fact, so the guard
-				// never shortens it and never extends it. The guard fills the
-				// gap of a call that declares no timeout.
-				if (input.timeout === undefined) {
-					const guarded = interceptor.sshGuardTimeoutSeconds(undefined, seconds);
-					if (guarded !== undefined) input.timeout = guarded;
-				}
-			}
+			// The guard of the SSH commands lives in its own module, so the
+			// same code that runs here is the code that the tests exercise.
+			interceptor.applySshToolCall(input);
 			return {};
 		});
 	} catch {
