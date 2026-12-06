@@ -1,4 +1,4 @@
-## [1.1.539](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.539) (2026-12-06)
+## [1.1.540](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.540) (2026-12-06)
 
 
 ### Features
@@ -159,6 +159,7 @@
 * **release:** the release pull request names the version of its branch ([a846e83](https://github.com/ManotLuijiu/pi-harness-runtime/commit/a846e83e6de6e529f4bca05e869db0b5eebb37c5))
 * **release:** the release scans the tree of the commit it publishes ([7d47a0b](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7d47a0b5406480a1e1d3a52623a76aabd1e2d0ba))
 * **resume:** keep a review-pending request alive when a late resume is suppressed ([3e8cd0c](https://github.com/ManotLuijiu/pi-harness-runtime/commit/3e8cd0c26b07983e6368078fcf5183932ab9a7e1))
+* **resume:** keep the actionable steer of the workflow alive and classify the review todo by its kind ([67a2db5](https://github.com/ManotLuijiu/pi-harness-runtime/commit/67a2db5de53dff3b7cbd399135c8d13ec52e9d56))
 * **runtime:** show only the latest installed release in the startup notes ([787ba6c](https://github.com/ManotLuijiu/pi-harness-runtime/commit/787ba6c5bb077161d0b218f38a4f9c3caa811732))
 * **scope:** a session that ends leaves no proposal behind ([9aad01e](https://github.com/ManotLuijiu/pi-harness-runtime/commit/9aad01e1f13446da1d01032e9967cadf66772792))
 * **scope:** the findings of the review of the scope expansion ([92372e5](https://github.com/ManotLuijiu/pi-harness-runtime/commit/92372e51ca31198593025ce8671b226d2ca7182e))
