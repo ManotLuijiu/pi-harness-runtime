@@ -48,10 +48,11 @@ function around(needle, before = 0, after = 1200) {
 	return indexSource.slice(Math.max(0, at - before), at + after);
 }
 
-const todo = (id, status, subject = `task ${id}`) => ({
+const todo = (id, status, subject = `task ${id}`, metadata) => ({
 	id,
 	status,
 	subject,
+	...(metadata ? { metadata } : {}),
 });
 
 /**
@@ -117,6 +118,23 @@ test("a review todo is a review todo and a fix todo is not", () => {
 	assert.equal(isReviewTodo(todo(1, "pending", "[REVIEW-FIX] the finding")), false);
 	assert.equal(isReviewTodo(todo(1, "pending", "[IMPLEMENT] the work")), false);
 	assert.equal(isReviewTodo(todo(1, "pending")), false);
+});
+
+test("the explicit kind of the metadata decides, like the workflow decides", () => {
+	// The metadata names the review without a prefix in the subject: the
+	// canonical classifier of the workflow calls it a review todo.
+	const metadataOnly = todo(1, "completed", "Review chunk-1", { kind: "review" });
+	assert.equal(isReviewTodo(metadataOnly), true);
+	assert.equal(reviewPendingOf("review", [metadataOnly]), false);
+	// The subject names the review but the metadata names another kind: the
+	// metadata wins, so the prefix alone is not the proof of the review.
+	const conflicting = todo(1, "completed", "[REVIEW] chunk-1", { kind: "implement" });
+	assert.equal(isReviewTodo(conflicting), false);
+	assert.equal(reviewPendingOf("review", [conflicting]), true);
+	// A tombstoned todo is not review work: the agent removed it.
+	const removed = todo(1, "deleted", "[REVIEW] chunk-1");
+	assert.equal(isReviewTodo(removed), false);
+	assert.equal(reviewPendingOf("review", [removed]), true);
 });
 
 test("a request whose review is to come is not finished", () => {
@@ -258,7 +276,88 @@ test("a request of the human after the continuation keeps the run alive", () => 
 		index: 0,
 	});
 	assert.equal(consumption.abort, false);
-	assert.match(consumption.reason, /request of the human follows/);
+	assert.match(consumption.reason, /request of the human/);
+});
+
+test("a pending workflow steer is not dropped by the cleanup of the resume", () => {
+	// The workflow persisted the phase of the review and sent its steer.
+	// The steer reaches the provider in this turn, and the cleanup of the
+	// obsolete resume must not abort the run that carries it: the
+	// workflow does not send that steer a second time.
+	const steer = {
+		role: "user",
+		content: [
+			{
+				type: "text",
+				text: "[harness:two-phase] The implementation todos of this request are done. Phase 2 (review) starts now.",
+			},
+		],
+	};
+	const resume = {
+		role: "custom",
+		customType: "harness:auto-resume",
+		content: "continue",
+		details: { reason: "post-compact", scope: "request", nonce: "n1" },
+	};
+	const assistant = {
+		role: "assistant",
+		content: [{ type: "text", text: "the implementation is done" }],
+	};
+	// The steer precedes the obsolete resume: the order in the tail is
+	// irrelevant.
+	const before = consumeObsoleteContinuation({
+		messages: [assistant, steer, resume],
+		index: 2,
+		isHarnessText: (text) => text.startsWith("[harness:"),
+	});
+	assert.equal(before.abort, false);
+	assert.match(before.reason, /instruction of the workflow/);
+	assert.equal(before.messages.length, 2);
+	// The steer follows the obsolete resume: the same answer.
+	const after = consumeObsoleteContinuation({
+		messages: [assistant, resume, steer],
+		index: 1,
+		isHarnessText: (text) => text.startsWith("[harness:"),
+	});
+	assert.equal(after.abort, false);
+	assert.match(after.reason, /instruction of the workflow/);
+	// The steer is gone from the messages of the aborted run: the run
+	// that carried the continuation alone is still aborted.
+	const alone = consumeObsoleteContinuation({
+		messages: [assistant, resume],
+		index: 1,
+		isHarnessText: (text) => text.startsWith("[harness:"),
+	});
+	assert.equal(alone.abort, true);
+});
+
+test("an advisory message of the harness does not keep the run alive", () => {
+	const advice = {
+		role: "user",
+		content: [
+			{
+				type: "text",
+				text: "[harness:task-memory-reminder] Keep this request's work and findings durable.",
+			},
+		],
+	};
+	const resume = {
+		role: "custom",
+		customType: "harness:auto-resume",
+		content: "continue",
+		details: { reason: "post-compact", scope: "request", nonce: "n1" },
+	};
+	const assistant = {
+		role: "assistant",
+		content: [{ type: "text", text: "the implementation is done" }],
+	};
+	const consumption = consumeObsoleteContinuation({
+		messages: [assistant, advice, resume],
+		index: 2,
+		isHarnessText: (text) => text.startsWith("[harness:"),
+	});
+	assert.equal(consumption.abort, true);
+	assert.match(consumption.reason, /obsolete continuation only/);
 });
 
 test("the handler ends the request only on a proven completion", () => {
