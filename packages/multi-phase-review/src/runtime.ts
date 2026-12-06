@@ -658,7 +658,9 @@ export async function initTwoPhaseReview(
 			try {
 				sentMessages.add(message);
 				await pi.sendUserMessage?.(message, { deliverAs: "steer" });
-				log(`review started (${scope.files.length} file(s))`);
+				log(
+					`review started (${scope.files.length} file(s), phase=${next.phase}, chunks=${next.chunks.length}, producer=two-phase-review)`,
+				);
 			} catch (error) {
 				log(`review steer failed: ${errorMessage(error)}`);
 			}

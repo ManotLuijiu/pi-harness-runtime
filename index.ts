@@ -232,6 +232,12 @@ import {
 	textDeltaOf,
 	type ContextMessage,
 } from "./harness/repetition-guard.ts";
+import {
+	clearInternalControlTurnStop,
+	markInternalControlTurnStop,
+	takeInternalControlTurnStop,
+} from "./harness/run-stop.ts";
+import { reviewPendingOf as reviewPendingOfPhase } from "./harness/review-pending.ts";
 import { RepetitionGuardRuntime } from "./harness/repetition-guard-runtime.ts";
 import { decideRepetitionRecovery } from "./harness/repetition-recovery.ts";
 import {
@@ -2106,7 +2112,7 @@ async function readRequestWorkSnapshot(): Promise<RequestWorkSnapshot> {
 			validationPending: (item) =>
 				Boolean(ledger?.isFinalTierPending?.(item)),
 			validationAvailability,
-			reviewPending: reviewPendingOf(),
+			reviewPending: reviewPendingOf(own),
 			authorizedIssues: authorized,
 			authorizedOutstanding: reconciliation.outstanding,
 			authorizedAvailability: reconciliation.available
@@ -2125,20 +2131,18 @@ async function readRequestWorkSnapshot(): Promise<RequestWorkSnapshot> {
 /**
  * Is the review work of the request still to come?
  *
- * The workflow of the session owns the review: while its phase is the
- * implementation or the queued review, the review todos are not
- * materialized yet, and a request whose implementation todos are done is
- * not finished.
+ * The phase of the workflow of the session decides it, and the task list
+ * proves it: while the review todos of the request are not on the list,
+ * the review work is still to come.
  */
-function reviewPendingOf(): boolean {
+function reviewPendingOf(items: readonly LifecycleTodo[]): boolean {
 	try {
 		const runtime = sharedState.twoPhaseRuntime as
 			| { getPhase?: () => string }
 			| null
 			| undefined;
 		if (!runtime?.getPhase) return false;
-		const phase = runtime.getPhase();
-		return phase === "implementation" || phase === "review_pending";
+		return reviewPendingOfPhase(runtime.getPhase(), items);
 	} catch {
 		// The phase is not known: the request is not held back by a phase
 		// that nobody can read.
@@ -12204,6 +12208,10 @@ issue is not authorized work of the current request).
 	});
 
 	pi.on("agent_start", async () => {
+		// A run that ended without an assistant message leaves no boundary
+		// that could take the fact of an internal stop. The next run does
+		// not inherit it.
+		clearInternalControlTurnStop();
 		taskTracking.agentStarted();
 		await refreshTaskTracking();
 		refreshTaskTrackingFooter();
@@ -12451,6 +12459,14 @@ issue is not authorized work of the current request).
 			reportSuppressedResume(report);
 			if (consumption.abort) {
 				try {
+					// The stop is the one of the harness: the boundary of
+					// the run reads it apart from the stop of the human.
+					// The fact is set before the abort, because a host
+					// that ends the run while the abort is still on the
+					// stack would let the boundary read an empty fact
+					// and would classify the stop as the stop of the
+					// human.
+					markInternalControlTurnStop();
 					// The run carried the obsolete continuation only. The
 					// abort stops it before the provider is called.
 					ctx.abort();
@@ -12504,9 +12520,14 @@ issue is not authorized work of the current request).
 			}
 			return { messages };
 		}
-		// The request is over: the transition is the single end of it, and
-		// the continuations it owns are given back.
-		requestLifecycle?.markTerminal(decision.reason);
+		// A complete request is over: the transition is the single end of
+		// it, and the continuations it owns are given back. A request that
+		// waits for the review phase of its workflow is not over: it keeps
+		// its generation, its lifecycle and the workflow actions that own
+		// the review, and the workflow advances it.
+		if (decision.terminal) {
+			requestLifecycle?.markTerminal(decision.reason);
+		}
 		return consume(
 			decision.report ??
 				`The work of the request is complete; the automatic resume (${details?.reason ?? "auto-resume"}) is not sent.`,
@@ -12550,13 +12571,17 @@ issue is not authorized work of the current request).
 			};
 		};
 
-		// The stop of the guard and the stop of the human are two different
-		// things. The guard stops a run that repeats itself, and that stop
-		// may be recovered; the human stops a run, and that stop may not.
+		// The stop of the guard, the stop of the harness and the stop of the
+		// human are three different things. The guard stops a run that
+		// repeats itself, and that stop may be recovered; the harness stops
+		// a turn that carried nothing but an obsolete control message, and
+		// that stop belongs to no human; the human stops a run, and that
+		// stop may not.
 		const stop = classifyRunStop({
 			// The fact is taken by the boundary of the run: the next run of
 			// the model does not inherit it.
 			stoppedByGuard: repetitionGuard.takeStoppedByGuard(),
+			stoppedInternally: takeInternalControlTurnStop(),
 			stopReason: m.stopReason,
 			signalAborted: ctx.signal?.aborted === true,
 		});
@@ -12569,6 +12594,19 @@ issue is not authorized work of the current request).
 			logToFile(
 				"[repetition-guard]",
 				"the run was stopped by the guard of the repetition",
+			);
+			return;
+		}
+		if (stop === "internal") {
+			// The harness stopped the run itself: the turn carried the
+			// obsolete continuation only. The provider is not at fault, and
+			// the human cancelled nothing: the request keeps its state and
+			// waits for the work that is still to come.
+			providerRecoveryRuntime?.cancel();
+			providerFailureAttemptsInRun = 0;
+			logToFile(
+				"[resume-scope]",
+				"the run was stopped by the harness: it carried the obsolete continuation only (this is not a cancellation of the human)",
 			);
 			return;
 		}

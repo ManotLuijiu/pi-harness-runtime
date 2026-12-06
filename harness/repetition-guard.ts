@@ -666,13 +666,23 @@ export function textDeltaOf(event: unknown): string | undefined {
 export function classifyRunStop(input: {
 	/** The guard of the repetition stopped the run. */
 	stoppedByGuard: boolean;
+	/**
+	 * The harness stopped the run itself.
+	 *
+	 * The harness stops a turn that carried nothing but an obsolete
+	 * control message. That stop is not a decision of the human and not a
+	 * failure of the provider, so it is told apart from both.
+	 */
+	stoppedInternally?: boolean;
 	/** The reason the run ended, as Pi reports it. */
 	stopReason?: unknown;
 	/** The signal of the run was aborted. */
 	signalAborted?: boolean;
-}): "guard" | "human" | "none" {
+}): "guard" | "internal" | "human" | "none" {
 	const aborted =
 		input.stopReason === "aborted" || input.signalAborted === true;
 	if (!aborted) return "none";
-	return input.stoppedByGuard ? "guard" : "human";
+	if (input.stoppedByGuard) return "guard";
+	if (input.stoppedInternally === true) return "internal";
+	return "human";
 }
