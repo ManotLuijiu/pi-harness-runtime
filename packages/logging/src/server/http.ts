@@ -200,7 +200,15 @@ export function createLogHttpHandler(options: LogHttpOptions): LogHttpHandler {
 				sendJson(res, 401, { error: "unauthorized", code: "unauthorized" });
 				return;
 			}
-			sendJson(res, 200, { configured: true, outbox: options.outbox.stats() });
+			sendJson(res, 200, {
+				configured: true,
+				outbox: options.outbox.stats(),
+				// The state of the metadata index. A batch that never reached
+				// the index is invisible to the query, so the failure of the
+				// write has to be visible somewhere. The report carries the
+				// code of the failure and never a path.
+				index: options.index.stats(),
+			});
 			return;
 		}
 
@@ -229,7 +237,29 @@ interface ManagementRouteContext {
 async function handleManagementRoutes(context: ManagementRouteContext): Promise<boolean> {
 	if (await handleCredentialRoutes(context)) return true;
 	if (await handleCredentialActionRoutes(context)) return true;
+	if (await handleIndexRoutes(context)) return true;
 	return handlePairingRoutes(context);
+}
+
+/**
+ * The route that repairs the metadata index.
+ *
+ * The repair reads the durable queue of the receiver, so it needs the
+ * admin scope: a machine write token may not rebuild the index of a
+ * tenant. The request has no body: the queue is the truth.
+ *
+ * Returns true when the request was answered.
+ */
+async function handleIndexRoutes(context: ManagementRouteContext): Promise<boolean> {
+	const { options, req, res, url, token } = context;
+
+	if (url.pathname === "/api/logs/admin/rebuild-index" && req.method === "POST") {
+		const result = options.service.rebuildIndex(token);
+		sendJson(res, result.status, result.body);
+		return true;
+	}
+
+	return false;
 }
 
 /**

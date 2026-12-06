@@ -147,7 +147,10 @@ export class LogIngestService {
             // one occurrence twice.
             if (!result.duplicate) {
                 // The metadata index is best effort: a failing index never
-                // loses the batch itself.
+                // loses the batch itself. The store counts the failure, so
+                // the drift between the queue and the index is visible in
+                // the health route instead of silent, and the rebuild can
+                // repair it from the durable queue.
                 this.index.append(batch, serverObjectKey(batch));
                 // The same holds for the derived incidents: they are a view
                 // of the batch, never a precondition for accepting it.
@@ -501,6 +504,29 @@ export class LogIngestService {
             .list()
             .filter((credential) => credential.tenantId === admin.credential.tenantId);
         return { status: 200, body: { credentials, tenantId: admin.credential.tenantId } };
+    }
+    /**
+     * Rebuild the metadata index of the tenant of the caller.
+     *
+     * The durable queue holds the truth of what was accepted: the payload
+     * of every accepted batch stays in the queue until the retention ends.
+     * The rebuild re-derives the entries of those batches, so a write of
+     * the index that failed is repaired, and it never doubles an entry.
+     *
+     * The batches of another tenant are never touched: the payload
+     * carries its own tenant, and only the payloads of the tenant of the
+     * caller are rebuilt.
+     */
+    rebuildIndex(bearerToken) {
+        const admin = this.requireAdmin(bearerToken);
+        if (admin.error)
+            return admin.error;
+        const tenantId = admin.credential.tenantId;
+        const batches = this.outbox
+            .listPayloads()
+            .filter((batch) => batch.tenantId === tenantId);
+        const report = this.index.rebuild(batches);
+        return { status: 200, body: { ...report, tenantId } };
     }
     /**
      * Revoke a credential of the tenant of the caller.

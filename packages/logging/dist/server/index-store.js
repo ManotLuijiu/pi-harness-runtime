@@ -19,6 +19,8 @@
  */
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { indexEntries } from "./index-entries.js";
+import { rebuildIndexFiles, } from "./index-rebuild.js";
 import { safeSegment } from "./outbox.js";
 function toIsoDay(value) {
     return value.toISOString().slice(0, 10);
@@ -34,12 +36,30 @@ function decodeCursor(value) {
         return undefined;
     }
 }
+/**
+ * The code of a failure, never its message.
+ *
+ * The message of a file system error carries the path of the store, and
+ * the health route answers to every valid credential.
+ */
+function failureCode(error) {
+    if (error instanceof Error) {
+        const code = error.code;
+        if (typeof code === "string" && code.length > 0)
+            return code.slice(0, 32);
+    }
+    return "unknown";
+}
 export class LogIndexStore {
     dir;
     maxScanDays;
     defaultLimit;
     maxLimit;
     now;
+    /** Number of index writes that failed. */
+    failures = 0;
+    /** The last failure: the code and the time, never the message. */
+    lastFailure;
     constructor(options) {
         this.dir = options.dir;
         this.maxScanDays = Math.min(options.maxScanDays ?? 7, 31);
@@ -51,32 +71,15 @@ export class LogIndexStore {
      * Index the metadata of a batch.
      *
      * Returns the number of entries that were written. The write is best
-     * effort: a failing index must not lose the batch itself.
+     * effort: a failing index must not lose the batch itself. The failure
+     * is counted, so the drift between the queue and the index is visible
+     * instead of silent.
      */
     append(batch, r2Key) {
-        if (!Array.isArray(batch.records) || batch.records.length === 0)
+        const entries = indexEntries(batch, r2Key);
+        if (entries.length === 0)
             return 0;
-        const lines = [];
-        for (const record of batch.records) {
-            const entry = {
-                tenantId: batch.tenantId,
-                installationId: batch.installationId,
-                ts: record.ts,
-                level: record.level,
-                source: record.source,
-                event: record.event,
-                batchId: batch.batchId,
-            };
-            if (batch.sessionId)
-                entry.sessionId = batch.sessionId;
-            else if (record.sessionId)
-                entry.sessionId = record.sessionId;
-            if (batch.project)
-                entry.project = batch.project;
-            if (r2Key)
-                entry.r2Key = r2Key;
-            lines.push(JSON.stringify(entry));
-        }
+        const lines = entries.map((entry) => JSON.stringify(entry));
         try {
             const day = toIsoDay(new Date(batch.sentAt));
             const dir = join(this.dir, safeSegment(batch.tenantId));
@@ -84,9 +87,50 @@ export class LogIndexStore {
             appendFileSync(join(dir, `${day}.ndjson`), `${lines.join("\n")}\n`, { mode: 0o600 });
             return lines.length;
         }
-        catch {
+        catch (error) {
+            this.recordFailure(error);
             return 0;
         }
+    }
+    /**
+     * The state of the index: the failures of the writes.
+     */
+    stats() {
+        const stats = { failures: this.failures };
+        if (this.lastFailure) {
+            stats.lastError = this.lastFailure.code;
+            stats.lastFailureAt = this.lastFailure.at;
+        }
+        return stats;
+    }
+    recordFailure(error) {
+        this.failures++;
+        this.lastFailure = { at: Date.now(), code: failureCode(error) };
+    }
+    /**
+     * Rebuild the metadata index from the accepted batches.
+     *
+     * The queue is the truth: it holds the payload of every accepted batch
+     * until the retention ends. The rebuild re-derives the entries of those
+     * batches, so a write that failed is repaired, and it merges them with
+     * the entries that are already there, so nothing is lost: the entry of
+     * a batch whose payload is already pruned stays.
+     *
+     * The entries of a rebuilt batch replace the entries of that batch, so
+     * a partial batch becomes whole and no entry is ever doubled.
+     *
+     * The day file is written atomically (a temp file and a rename), so a
+     * crash never leaves a half written index behind.
+     */
+    rebuild(batches, options = {}) {
+        return rebuildIndexFiles({
+            dir: this.dir,
+            batches,
+            maxDays: options.maxDays,
+            maxBatches: options.maxBatches,
+            // A day that could not be written is a failure of the index.
+            onFailure: (error) => this.recordFailure(error),
+        });
     }
     /**
      * Query the index for one tenant.

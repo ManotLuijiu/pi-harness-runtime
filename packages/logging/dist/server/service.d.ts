@@ -189,6 +189,19 @@ export declare class LogIngestService {
      */
     listCredentials(bearerToken: string | undefined): ManagementResult;
     /**
+     * Rebuild the metadata index of the tenant of the caller.
+     *
+     * The durable queue holds the truth of what was accepted: the payload
+     * of every accepted batch stays in the queue until the retention ends.
+     * The rebuild re-derives the entries of those batches, so a write of
+     * the index that failed is repaired, and it never doubles an entry.
+     *
+     * The batches of another tenant are never touched: the payload
+     * carries its own tenant, and only the payloads of the tenant of the
+     * caller are rebuilt.
+     */
+    rebuildIndex(bearerToken: string | undefined): ManagementResult;
+    /**
      * Revoke a credential of the tenant of the caller.
      *
      * A credential of another tenant is unknown here: the management of

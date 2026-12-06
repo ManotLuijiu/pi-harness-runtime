@@ -195,6 +195,43 @@ export class LogOutbox {
 		return entries.slice(0, limit);
 	}
 
+	/**
+	 * The payloads of the queue: every batch that was accepted.
+	 *
+	 * The pending directory holds the batches that wait for the upload and
+	 * the done directory the batches that were uploaded and are still
+	 * inside the retention. The queue is the truth of what was accepted,
+	 * so a rebuild of the metadata index reads both directories.
+	 */
+	listPayloads(limit = Number.MAX_SAFE_INTEGER): OutboxBatch[] {
+		const batches: OutboxBatch[] = [];
+
+		for (const dir of [this.pendingDir, this.doneDir]) {
+			let names: string[];
+			try {
+				names = readdirSync(dir);
+			} catch {
+				continue;
+			}
+			for (const name of names) {
+				if (!name.endsWith(".json") || name.endsWith(".meta.json")) continue;
+				try {
+					const batch = JSON.parse(
+						readFileSync(join(dir, name), "utf8"),
+					) as OutboxBatch;
+					if (batch && typeof batch.batchId === "string" && batch.batchId.length > 0) {
+						batches.push(batch);
+					}
+				} catch {
+					// A payload that cannot be read is skipped: the rebuild
+					// repairs what it can read and never guesses.
+				}
+			}
+		}
+
+		return batches.slice(0, limit);
+	}
+
 	/** Mark a batch as uploaded and move it out of the pending directory. */
 	markUploaded(entry: OutboxEntry): void {
 		try {

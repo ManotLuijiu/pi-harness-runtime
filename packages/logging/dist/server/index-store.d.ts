@@ -18,21 +18,11 @@
  * never used.
  */
 import type { LogLevel } from "../types.js";
+import { type LogIndexEntry } from "./index-entries.js";
+import { type IndexRebuildOptions, type IndexRebuildReport } from "./index-rebuild.js";
 import { type OutboxBatch } from "./outbox.js";
-export interface LogIndexEntry {
-    tenantId: string;
-    installationId: string;
-    sessionId?: string;
-    /** The project of the batch, when it names one. */
-    project?: string;
-    ts: string;
-    level: LogLevel;
-    source: string;
-    event: string;
-    batchId: string;
-    /** Object key of the archived batch, when it was uploaded. */
-    r2Key?: string;
-}
+export type { LogIndexEntry } from "./index-entries.js";
+export type { IndexRebuildOptions, IndexRebuildReport } from "./index-rebuild.js";
 export interface LogQueryParams {
     /** Tenant of the authenticated caller. Required. */
     tenantId: string;
@@ -79,6 +69,28 @@ export interface LogQueryResult {
      */
     truncated: boolean;
 }
+/**
+ * The state of the metadata index.
+ *
+ * The index is a view of the accepted batches and never a precondition of
+ * accepting one, so a failing write must not fail the request. It must
+ * not disappear either: a batch that never reached the index is invisible
+ * to the query, and only a visible failure can be repaired.
+ */
+export interface LogIndexStats {
+    /** Number of index writes that failed. */
+    failures: number;
+    /**
+     * The code of the last failure (for example "EACCES").
+     *
+     * It is the code and never the message: the message of a file system
+     * error carries the path of the store, and the health route answers to
+     * every valid credential.
+     */
+    lastError?: string;
+    /** When the last failure happened, in milliseconds since the epoch. */
+    lastFailureAt?: number;
+}
 export interface LogIndexStoreOptions {
     dir: string;
     /** Days a query may scan back. Default 7, hard maximum 31. */
@@ -102,14 +114,41 @@ export declare class LogIndexStore {
     private readonly defaultLimit;
     private readonly maxLimit;
     private readonly now;
+    /** Number of index writes that failed. */
+    private failures;
+    /** The last failure: the code and the time, never the message. */
+    private lastFailure?;
     constructor(options: LogIndexStoreOptions);
     /**
      * Index the metadata of a batch.
      *
      * Returns the number of entries that were written. The write is best
-     * effort: a failing index must not lose the batch itself.
+     * effort: a failing index must not lose the batch itself. The failure
+     * is counted, so the drift between the queue and the index is visible
+     * instead of silent.
      */
     append(batch: OutboxBatch, r2Key?: string): number;
+    /**
+     * The state of the index: the failures of the writes.
+     */
+    stats(): LogIndexStats;
+    private recordFailure;
+    /**
+     * Rebuild the metadata index from the accepted batches.
+     *
+     * The queue is the truth: it holds the payload of every accepted batch
+     * until the retention ends. The rebuild re-derives the entries of those
+     * batches, so a write that failed is repaired, and it merges them with
+     * the entries that are already there, so nothing is lost: the entry of
+     * a batch whose payload is already pruned stays.
+     *
+     * The entries of a rebuilt batch replace the entries of that batch, so
+     * a partial batch becomes whole and no entry is ever doubled.
+     *
+     * The day file is written atomically (a temp file and a rename), so a
+     * crash never leaves a half written index behind.
+     */
+    rebuild(batches: OutboxBatch[], options?: IndexRebuildOptions): IndexRebuildReport;
     /**
      * Query the index for one tenant.
      *

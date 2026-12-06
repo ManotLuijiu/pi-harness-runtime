@@ -145,7 +145,34 @@ function decodeReceiverAnswer(status, value) {
     if (Array.isArray(body.credentials)) {
         answer.credentials = body.credentials.map((entry) => decodeCredentialAnswer(entry));
     }
+    const rebuild = decodeRebuildAnswer(body);
+    if (rebuild)
+        answer.rebuild = rebuild;
     return answer;
+}
+/**
+ * Decode the report of the rebuild of the metadata index.
+ *
+ * The report carries counts and the names of the days, never a path and
+ * never content.
+ */
+function decodeRebuildAnswer(value) {
+    if (!Array.isArray(value.days))
+        return undefined;
+    return {
+        days: value.days.filter((day) => typeof day === "string"),
+        batches: typeof value.batches === "number" ? value.batches : 0,
+        entriesWritten: typeof value.entriesWritten === "number" ? value.entriesWritten : 0,
+        entriesRebuilt: typeof value.entriesRebuilt === "number" ? value.entriesRebuilt : 0,
+        entriesKept: typeof value.entriesKept === "number" ? value.entriesKept : 0,
+        repairedBatches: typeof value.repairedBatches === "number" ? value.repairedBatches : 0,
+        repairedPartials: typeof value.repairedPartials === "number" ? value.repairedPartials : 0,
+        brokenLines: typeof value.brokenLines === "number" ? value.brokenLines : 0,
+        failedDays: Array.isArray(value.failedDays)
+            ? value.failedDays.filter((day) => typeof day === "string")
+            : [],
+        truncated: value.truncated === true,
+    };
 }
 /** The headers of a request to the receiver. */
 function buildHeaders(token, hasBody) {
@@ -158,9 +185,9 @@ function buildHeaders(token, hasBody) {
  * A redirect is never followed: a credential must not travel to another
  * origin.
  */
-async function callReceiver(base, path, token, body) {
+async function callReceiver(base, path, token, body, method) {
     const init = {
-        method: body === undefined ? "GET" : "POST",
+        method: method ?? (body === undefined ? "GET" : "POST"),
         headers: buildHeaders(token, body !== undefined),
         redirect: "manual",
     };
@@ -359,6 +386,43 @@ async function issueReadCredential(flags) {
     process.stdout.write(`${issued}\n`);
     return 0;
 }
+/**
+ * Repair the metadata index of the receiver.
+ *
+ * The receiver rebuilds the index from its durable queue: the entries of
+ * the accepted batches are re-derived, so a write of the index that
+ * failed is repaired and no entry is doubled. The report carries counts
+ * only.
+ */
+async function rebuildIndex(flags) {
+    const base = receiverUrl(flags);
+    if (!base)
+        return fail("the receiver is unknown (--receiver or LOG_RECEIVER_URL)");
+    const token = adminToken();
+    if (!token)
+        return fail("the token of the administrator is missing");
+    const response = await callReceiver(base, "/api/logs/admin/rebuild-index", token, undefined, "POST");
+    if (response.status !== 200) {
+        return fail(`the receiver refused the request (${response.status})`);
+    }
+    const report = response.rebuild;
+    if (!report)
+        return fail("the receiver returned no report");
+    const parts = [
+        `days=${report.days.join(",")}`,
+        `batches=${report.batches}`,
+        `entries=${report.entriesWritten}`,
+        `rebuilt=${report.entriesRebuilt}`,
+        `kept=${report.entriesKept}`,
+        `repaired=${report.repairedBatches}`,
+        `partials=${report.repairedPartials}`,
+        `broken=${report.brokenLines}`,
+        `failed=${report.failedDays.join(",")}`,
+        `truncated=${report.truncated ? "yes" : "no"}`,
+    ];
+    process.stdout.write(`${parts.join(" ")}\n`);
+    return 0;
+}
 /** The help of the command line. */
 function help() {
     process.stdout.write([
@@ -372,6 +436,7 @@ function help() {
         "  admin revoke --id <id>",
         "  admin rotate --id <id>",
         "  admin read [--installation <id>] [--session <id>] [--project <name>]",
+        "  admin rebuild-index             repair the metadata index from the queue",
         "",
         "the receiver of the admin commands: --receiver <url> or LOG_RECEIVER_URL",
         "",
@@ -393,6 +458,8 @@ async function admin(flags) {
             return changeCredential(flags, "rotate");
         case "read":
             return issueReadCredential(flags);
+        case "rebuild-index":
+            return rebuildIndex(flags);
         case "":
             return help();
         default:
