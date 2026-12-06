@@ -690,6 +690,59 @@ test("a malformed variant of the control token is contained", () => {
 	assert.ok(detector.push(variant.repeat(200)), "the malformed variant is a repetition");
 });
 
+/**
+ * A control token of a provider as the transcripts carry it: the unit is
+ * framed on both sides and it carries no invisible character. The word is
+ * synthetic on purpose, like the word of the token above.
+ */
+const FRAMED_CONTROL_TOKEN = "]<]token>[<";
+
+test("a control token that is framed on both sides and repeats densely is contained", () => {
+	const detector = new RepetitionDetector();
+	const stream = Array.from(
+		{ length: 40 },
+		(index) => `${FRAMED_CONTROL_TOKEN} step ${index} `,
+	).join("");
+	assert.ok(detector.push(stream), "the dense framed control token is a repetition");
+});
+
+test("a malformed control token without an invisible character is contained", () => {
+	const detector = new RepetitionDetector();
+	const variant = "((]token>((";
+	const stream = Array.from(
+		{ length: 40 },
+		(index) => `${variant} step ${index} `,
+	).join("");
+	assert.ok(detector.push(stream), "the dense malformed variant is a repetition");
+});
+
+test("a word that only one side frames does not fire the dense rule", () => {
+	const detector = new RepetitionDetector();
+	const stream = Array.from(
+		{ length: 40 },
+		(index) => `;const step ${index} `,
+	).join("");
+	assert.equal(detector.push(stream), undefined);
+});
+
+test("a marked word does not fire the dense rule", () => {
+	const detector = new RepetitionDetector();
+	const stream = Array.from(
+		{ length: 40 },
+		(index) => `**bold** step ${index} `,
+	).join("");
+	assert.equal(detector.push(stream), undefined);
+});
+
+test("a tool call that repeats does not fire the dense rule", () => {
+	const detector = new RepetitionDetector();
+	const stream = Array.from(
+		{ length: 40 },
+		(index) => `</invoke> step ${index} `,
+	).join("");
+	assert.equal(detector.push(stream), undefined);
+});
+
 test("a control token that carries another invisible character is contained", () => {
 	const detector = new RepetitionDetector();
 	const variant = "]<]\u200ctoken[>[";

@@ -166,6 +166,23 @@ function framedMotifAtEnd(text: string): { motif: string; repeats: number } | un
 const FRAMED_WORD_PATTERN = String.raw`[^\p{L}\p{N}\s]{1,4}?[\p{L}]{2,${REPETITION_FRAMED_MAX_WORD}}`;
 
 /**
+ * The pattern of a word without its framing.
+ */
+const WORD_PATTERN = String.raw`[\p{L}]{2,${REPETITION_FRAMED_MAX_WORD}}`;
+
+/**
+ * Is the character a bracket?
+ *
+ * A control token of a provider is framed on both sides: the frame that
+ * opens the unit and the frame that closes it. The punctuation of a
+ * normal answer opens a word but does not close it (`;const`, `/module`),
+ * so a word that a bracket opens and a bracket closes is a token.
+ */
+function isBracket(character: string): boolean {
+	return /[\[\]{}()<>]/u.test(character);
+}
+
+/**
  * Is the character an invisible control character?
  *
  * A control token of a provider carries one: a zero width space between
@@ -218,6 +235,35 @@ function denseFramedMotif(text: string): { motif: string; repeats: number } | un
 		// that carries an invisible control character is the token of a
 		// provider, and the model does not repeat it on purpose.
 		if (!hasInvisibleControl(motif)) continue;
+		const repeats = densestWindow(starts);
+		if (repeats >= REPETITION_FRAMED_MIN_REPEATS) return { motif, repeats };
+	}
+	return denseDoubleFramedMotif(text);
+}
+
+/**
+ * The double framed word that repeats densely inside the tail.
+ *
+ * The token of a provider carries an invisible character in the unit that
+ * was recorded first. The unit of the transcripts carries none, and it is
+ * framed on both sides instead: the frame that opens the unit and the
+ * frame that closes it. The word between the frames is the stable part of
+ * the unit, so the count uses the word: the frames of two adjacent units
+ * are ambiguous, the word is not.
+ */
+function denseDoubleFramedMotif(text: string): { motif: string; repeats: number } | undefined {
+	const groups = new Map<string, number[]>();
+	for (const match of text.matchAll(new RegExp(WORD_PATTERN, "gu"))) {
+		const word = match[0];
+		const at = match.index ?? 0;
+		const before = at > 0 ? text[at - 1] : "";
+		const after = text[at + word.length] ?? "";
+		if (!isBracket(before) || !isBracket(after)) continue;
+		const starts = groups.get(word) ?? [];
+		starts.push(at);
+		groups.set(word, starts);
+	}
+	for (const [motif, starts] of groups) {
 		const repeats = densestWindow(starts);
 		if (repeats >= REPETITION_FRAMED_MIN_REPEATS) return { motif, repeats };
 	}
