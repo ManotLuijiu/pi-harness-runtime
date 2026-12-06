@@ -18,10 +18,13 @@
  * the request in the pending state until it happens.
  */
 
+import { classifyTodo } from "../packages/multi-phase-review/dist/index.js";
+
 /** The subject of a todo, as far as this decision needs it. */
 export interface ReviewTodoLike {
 	subject?: string;
 	status?: string;
+	metadata?: Record<string, unknown> | null;
 }
 
 /** The phases of the workflow that own a review. */
@@ -36,10 +39,28 @@ const PENDING_REVIEW_PHASES = new Set(["implementation", "review_pending"]);
  * The workflow asks the agent for one `[REVIEW]` todo per chunk, and the
  * chunk id is in its subject. A `[REVIEW-FIX]` todo is a confirmed finding
  * of the review, not the review itself.
+ *
+ * The classification is the canonical one of the workflow: the explicit
+ * kind of the metadata wins over the title, so a todo that carries
+ * `kind: "review"` is a review todo whatever its subject says, and a
+ * title that says `[REVIEW]` is not a review todo when its metadata names
+ * another kind. The presence of the prefix alone is never the proof.
+ *
+ * A tombstoned todo is not review work: the agent removed it, so the
+ * review it named is not on the list.
  */
 export function isReviewTodo(item: ReviewTodoLike): boolean {
-	const subject = (item.subject ?? "").trim().toUpperCase();
-	return subject === "[REVIEW]" || subject.startsWith("[REVIEW] ");
+	const status = (item.status ?? "").trim().toLowerCase();
+	if (status === "deleted") return false;
+	// The classifier of the workflow reads the subject and the metadata
+	// only, so the item is narrowed to what it needs.
+	return (
+		classifyTodo({
+			subject: item.subject,
+			status: item.status,
+			metadata: item.metadata ?? undefined,
+		}) === "review"
+	);
 }
 
 /**
