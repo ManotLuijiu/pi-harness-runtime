@@ -31,6 +31,8 @@ export interface OutboxBatch {
     appVersion?: string;
     hostLabel?: string;
     sessionId?: string;
+    /** The project of the batch, when it names one. */
+    project?: string;
     sentAt: string;
     records: LogRecord[];
 }
@@ -96,6 +98,15 @@ export declare class LogOutbox {
     enqueue(batch: OutboxBatch): EnqueueResult;
     /** The batches waiting for an upload, oldest first. */
     listPending(limit?: number): OutboxEntry[];
+    /**
+     * The payloads of the queue: every batch that was accepted.
+     *
+     * The pending directory holds the batches that wait for the upload and
+     * the done directory the batches that were uploaded and are still
+     * inside the retention. The queue is the truth of what was accepted,
+     * so a rebuild of the metadata index reads both directories.
+     */
+    listPayloads(limit?: number): OutboxBatch[];
     /** Mark a batch as uploaded and move it out of the pending directory. */
     markUploaded(entry: OutboxEntry): void;
     /**

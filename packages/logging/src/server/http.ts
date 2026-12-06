@@ -200,10 +200,174 @@ export function createLogHttpHandler(options: LogHttpOptions): LogHttpHandler {
 				sendJson(res, 401, { error: "unauthorized", code: "unauthorized" });
 				return;
 			}
-			sendJson(res, 200, { configured: true, outbox: options.outbox.stats() });
+			sendJson(res, 200, {
+				configured: true,
+				outbox: options.outbox.stats(),
+				// The state of the metadata index. A batch that never reached
+				// the index is invisible to the query, so the failure of the
+				// write has to be visible somewhere. The report carries the
+				// code of the failure and never a path.
+				index: options.index.stats(),
+			});
 			return;
 		}
 
+		// The management of the credentials and the pairing. The handler
+		// answers the request when it knows the route.
+		if (await handleManagementRoutes({ options, req, res, url, token })) return;
+
 		sendJson(res, 404, { error: "not found" });
 	};
+}
+
+/** What a route of the management needs. */
+interface ManagementRouteContext {
+	options: LogHttpOptions;
+	req: IncomingMessage;
+	res: ServerResponse;
+	url: URL;
+	token: string | undefined;
+}
+
+/**
+ * The routes of the management of the credentials and of the pairing.
+ *
+ * Returns true when the request was answered.
+ */
+async function handleManagementRoutes(context: ManagementRouteContext): Promise<boolean> {
+	if (await handleCredentialRoutes(context)) return true;
+	if (await handleCredentialActionRoutes(context)) return true;
+	if (await handleIndexRoutes(context)) return true;
+	return handlePairingRoutes(context);
+}
+
+/**
+ * The route that repairs the metadata index.
+ *
+ * The repair reads the durable queue of the receiver, so it needs the
+ * admin scope: a machine write token may not rebuild the index of a
+ * tenant. The request has no body: the queue is the truth.
+ *
+ * Returns true when the request was answered.
+ */
+async function handleIndexRoutes(context: ManagementRouteContext): Promise<boolean> {
+	const { options, req, res, url, token } = context;
+
+	if (url.pathname === "/api/logs/admin/rebuild-index" && req.method === "POST") {
+		const result = options.service.rebuildIndex(token);
+		sendJson(res, result.status, result.body);
+		return true;
+	}
+
+	return false;
+}
+
+/**
+ * The routes that issue and that list the credentials.
+ *
+ * Returns true when the request was answered.
+ */
+async function handleCredentialRoutes(context: ManagementRouteContext): Promise<boolean> {
+	const { options, req, res, url, token } = context;
+
+	if (url.pathname === "/api/logs/credentials" && req.method === "POST") {
+		const body = await readJsonBody(req, res, options.maxQueryBytes ?? 64 * 1024);
+		if (!body.ok) return true;
+		const result = options.service.issueCredential(body.body, token);
+		sendJson(res, result.status, result.body);
+		return true;
+	}
+
+	if (url.pathname === "/api/logs/credentials" && req.method === "GET") {
+		const result = options.service.listCredentials(token);
+		sendJson(res, result.status, result.body);
+		return true;
+	}
+
+	return false;
+}
+
+/**
+ * The routes that revoke and that rotate a credential.
+ *
+ * Returns true when the request was answered.
+ */
+async function handleCredentialActionRoutes(context: ManagementRouteContext): Promise<boolean> {
+	const { options, req, res, url, token } = context;
+
+	if (url.pathname === "/api/logs/credentials/revoke" && req.method === "POST") {
+		const body = await readJsonBody(req, res, options.maxQueryBytes ?? 64 * 1024);
+		if (!body.ok) return true;
+		const result = options.service.revokeCredential(body.body, token);
+		sendJson(res, result.status, result.body);
+		return true;
+	}
+
+	if (url.pathname === "/api/logs/credentials/rotate" && req.method === "POST") {
+		const body = await readJsonBody(req, res, options.maxQueryBytes ?? 64 * 1024);
+		if (!body.ok) return true;
+		const result = options.service.rotateCredential(body.body, token);
+		sendJson(res, result.status, result.body);
+		return true;
+	}
+
+	return false;
+}
+
+/**
+ * The routes of the pairing.
+ *
+ * The invitation is issued by an administrator and redeemed by the
+ * machine it is bound to.
+ *
+ * Returns true when the request was answered.
+ */
+async function handlePairingRoutes(context: ManagementRouteContext): Promise<boolean> {
+	const { options, req, res, url } = context;
+
+	if (url.pathname === "/api/logs/pairing/invitations" && req.method === "POST") {
+		const body = await readJsonBody(req, res, options.maxQueryBytes ?? 64 * 1024);
+		if (!body.ok) return true;
+		const result = options.service.issueInvitation(body.body, context.token);
+		sendJson(res, result.status, result.body);
+		return true;
+	}
+
+	if (url.pathname === "/api/logs/pairing/redeem" && req.method === "POST") {
+		const body = await readJsonBody(req, res, options.maxQueryBytes ?? 64 * 1024);
+		if (!body.ok) return true;
+		// The invitation is the credential of this route, so it does not
+		// need a token - but it is rate limited per source, and the
+		// source is the peer of the connection.
+		const source = req.socket.remoteAddress ?? "unknown";
+		const result = options.service.redeemInvitation(body.body, source);
+		sendJson(res, result.status, result.body);
+		return true;
+	}
+
+	return false;
+}
+
+/**
+ * Read a JSON body.
+ *
+ * The helper answers the request itself when the body is unusable, so the
+ * caller only has to know whether the body arrived.
+ */
+async function readJsonBody(
+	req: IncomingMessage,
+	res: ServerResponse,
+	maxBytes: number,
+): Promise<{ ok: true; body: unknown } | { ok: false }> {
+	const raw = await readBody(req, maxBytes);
+	if (!raw) {
+		sendJson(res, 413, { error: "payload too large", code: "payload_too_large" });
+		return { ok: false };
+	}
+	try {
+		return { ok: true, body: JSON.parse(raw.toString()) };
+	} catch {
+		sendJson(res, 400, { error: "invalid json", code: "invalid_json" });
+		return { ok: false };
+	}
 }

@@ -21,26 +21,34 @@
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { LogLevel } from "../types.js";
+import { indexEntries, type LogIndexEntry } from "./index-entries.js";
+import {
+	rebuildIndexFiles,
+	type IndexRebuildOptions,
+	type IndexRebuildReport,
+} from "./index-rebuild.js";
 import { safeSegment, type OutboxBatch } from "./outbox.js";
 
-export interface LogIndexEntry {
-	tenantId: string;
-	installationId: string;
-	sessionId?: string;
-	ts: string;
-	level: LogLevel;
-	source: string;
-	event: string;
-	batchId: string;
-	/** Object key of the archived batch, when it was uploaded. */
-	r2Key?: string;
-}
+export type { LogIndexEntry } from "./index-entries.js";
+export type { IndexRebuildOptions, IndexRebuildReport } from "./index-rebuild.js";
 
 export interface LogQueryParams {
 	/** Tenant of the authenticated caller. Required. */
 	tenantId: string;
 	installationId?: string;
+	/**
+	 * The installations of a query.
+	 *
+	 * A read credential with a filter names the machines it may see, and
+	 * the limit belongs to the credential: the server applies it, so a
+	 * querying agent cannot widen its own view.
+	 */
+	installationIds?: string[];
 	sessionId?: string;
+	/** The sessions of a read credential with a filter. */
+	sessions?: string[];
+	/** The projects of a read credential with a filter. */
+	projects?: string[];
 	/** ISO timestamp, inclusive lower bound. */
 	since?: string;
 	/** ISO timestamp, exclusive upper bound. */
@@ -70,6 +78,29 @@ export interface LogQueryResult {
 	 * result is complete for the window and incomplete for the store.
 	 */
 	truncated: boolean;
+}
+
+/**
+ * The state of the metadata index.
+ *
+ * The index is a view of the accepted batches and never a precondition of
+ * accepting one, so a failing write must not fail the request. It must
+ * not disappear either: a batch that never reached the index is invisible
+ * to the query, and only a visible failure can be repaired.
+ */
+export interface LogIndexStats {
+	/** Number of index writes that failed. */
+	failures: number;
+	/**
+	 * The code of the last failure (for example "EACCES").
+	 *
+	 * It is the code and never the message: the message of a file system
+	 * error carries the path of the store, and the health route answers to
+	 * every valid credential.
+	 */
+	lastError?: string;
+	/** When the last failure happened, in milliseconds since the epoch. */
+	lastFailureAt?: number;
 }
 
 export interface LogIndexStoreOptions {
@@ -106,12 +137,30 @@ function decodeCursor(value: string): string | undefined {
 	}
 }
 
+/**
+ * The code of a failure, never its message.
+ *
+ * The message of a file system error carries the path of the store, and
+ * the health route answers to every valid credential.
+ */
+function failureCode(error: unknown): string {
+	if (error instanceof Error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (typeof code === "string" && code.length > 0) return code.slice(0, 32);
+	}
+	return "unknown";
+}
+
 export class LogIndexStore {
 	private readonly dir: string;
 	private readonly maxScanDays: number;
 	private readonly defaultLimit: number;
 	private readonly maxLimit: number;
 	private readonly now: () => number;
+	/** Number of index writes that failed. */
+	private failures = 0;
+	/** The last failure: the code and the time, never the message. */
+	private lastFailure?: { at: number; code: string };
 
 	constructor(options: LogIndexStoreOptions) {
 		this.dir = options.dir;
@@ -125,27 +174,15 @@ export class LogIndexStore {
 	 * Index the metadata of a batch.
 	 *
 	 * Returns the number of entries that were written. The write is best
-	 * effort: a failing index must not lose the batch itself.
+	 * effort: a failing index must not lose the batch itself. The failure
+	 * is counted, so the drift between the queue and the index is visible
+	 * instead of silent.
 	 */
 	append(batch: OutboxBatch, r2Key?: string): number {
-		if (!Array.isArray(batch.records) || batch.records.length === 0) return 0;
+		const entries = indexEntries(batch, r2Key);
+		if (entries.length === 0) return 0;
 
-		const lines: string[] = [];
-		for (const record of batch.records) {
-			const entry: LogIndexEntry = {
-				tenantId: batch.tenantId,
-				installationId: batch.installationId,
-				ts: record.ts,
-				level: record.level,
-				source: record.source,
-				event: record.event,
-				batchId: batch.batchId,
-			};
-			if (batch.sessionId) entry.sessionId = batch.sessionId;
-			else if (record.sessionId) entry.sessionId = record.sessionId;
-			if (r2Key) entry.r2Key = r2Key;
-			lines.push(JSON.stringify(entry));
-		}
+		const lines = entries.map((entry) => JSON.stringify(entry));
 
 		try {
 			const day = toIsoDay(new Date(batch.sentAt));
@@ -153,9 +190,53 @@ export class LogIndexStore {
 			mkdirSync(dir, { recursive: true });
 			appendFileSync(join(dir, `${day}.ndjson`), `${lines.join("\n")}\n`, { mode: 0o600 });
 			return lines.length;
-		} catch {
+		} catch (error) {
+			this.recordFailure(error);
 			return 0;
 		}
+	}
+
+	/**
+	 * The state of the index: the failures of the writes.
+	 */
+	stats(): LogIndexStats {
+		const stats: LogIndexStats = { failures: this.failures };
+		if (this.lastFailure) {
+			stats.lastError = this.lastFailure.code;
+			stats.lastFailureAt = this.lastFailure.at;
+		}
+		return stats;
+	}
+
+	private recordFailure(error: unknown): void {
+		this.failures++;
+		this.lastFailure = { at: Date.now(), code: failureCode(error) };
+	}
+
+	/**
+	 * Rebuild the metadata index from the accepted batches.
+	 *
+	 * The queue is the truth: it holds the payload of every accepted batch
+	 * until the retention ends. The rebuild re-derives the entries of those
+	 * batches, so a write that failed is repaired, and it merges them with
+	 * the entries that are already there, so nothing is lost: the entry of
+	 * a batch whose payload is already pruned stays.
+	 *
+	 * The entries of a rebuilt batch replace the entries of that batch, so
+	 * a partial batch becomes whole and no entry is ever doubled.
+	 *
+	 * The day file is written atomically (a temp file and a rename), so a
+	 * crash never leaves a half written index behind.
+	 */
+	rebuild(batches: OutboxBatch[], options: IndexRebuildOptions = {}): IndexRebuildReport {
+		return rebuildIndexFiles({
+			dir: this.dir,
+			batches,
+			maxDays: options.maxDays,
+			maxBatches: options.maxBatches,
+			// A day that could not be written is a failure of the index.
+			onFailure: (error) => this.recordFailure(error),
+		});
 	}
 
 	/**
@@ -231,8 +312,9 @@ export class LogIndexStore {
 
 	private matches(entry: LogIndexEntry, params: LogQueryParams): boolean {
 		if (entry.tenantId !== params.tenantId) return false;
-		if (params.installationId && entry.installationId !== params.installationId) return false;
-		if (params.sessionId && entry.sessionId !== params.sessionId) return false;
+		if (!this.matchesInstallation(entry, params)) return false;
+		if (!this.matchesSession(entry, params)) return false;
+		if (!this.matchesProject(entry, params)) return false;
 		if (params.levels && params.levels.length > 0 && !params.levels.includes(entry.level)) {
 			return false;
 		}
@@ -241,6 +323,40 @@ export class LogIndexStore {
 		if (params.since && entry.ts < params.since) return false;
 		if (params.until && entry.ts >= params.until) return false;
 		return true;
+	}
+
+	/** The machine limits of the query. */
+	private matchesInstallation(entry: LogIndexEntry, params: LogQueryParams): boolean {
+		if (params.installationId !== undefined && entry.installationId !== params.installationId) {
+			return false;
+		}
+		if (
+			params.installationIds &&
+			params.installationIds.length > 0 &&
+			!params.installationIds.includes(entry.installationId)
+		) {
+			return false;
+		}
+		return true;
+	}
+
+	/** The session limits of the query. */
+	private matchesSession(entry: LogIndexEntry, params: LogQueryParams): boolean {
+		if (params.sessionId !== undefined && entry.sessionId !== params.sessionId) return false;
+		if (
+			params.sessions &&
+			params.sessions.length > 0 &&
+			(entry.sessionId === undefined || !params.sessions.includes(entry.sessionId))
+		) {
+			return false;
+		}
+		return true;
+	}
+
+	/** The project limits of the query. */
+	private matchesProject(entry: LogIndexEntry, params: LogQueryParams): boolean {
+		if (!params.projects || params.projects.length === 0) return true;
+		return entry.project !== undefined && params.projects.includes(entry.project);
 	}
 
 	/** Does the tenant hold a day that is older than the scanned window? */

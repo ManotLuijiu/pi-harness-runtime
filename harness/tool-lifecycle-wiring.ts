@@ -22,6 +22,7 @@ import {
 	declaredBudget,
 	type ToolLifecycleRecord,
 } from "./tool-lifecycle.ts";
+import { oneLineError } from "./startup-report.ts";
 import type { ToolBudget } from "./tool-budget.ts";
 
 /**
@@ -50,7 +51,7 @@ export interface ToolExecutionEndLike {
 export interface ToolLifecycleHost {
 	on(
 		event: "tool_call",
-		handler: (event: ToolCallLike, ctx: unknown) => void,
+		handler: (event: ToolCallLike, ctx: unknown) => void | Promise<void>,
 	): void;
 	on(
 		event: "tool_execution_end",
@@ -133,29 +134,42 @@ export function registerToolLifecycle(
 		notify: options.notify,
 	});
 
-	host.on("tool_call", (event, ctx) => {
-		void (async () => {
-			let budget: ToolBudget | undefined;
-			const toolName = String(event.toolName ?? "");
-			if (options.applyBudget) {
-				const application = await options.applyBudget(
-					toolName,
-					event.input,
-					ctx,
+	// The handler waits for the budget of the call before it returns.
+	//
+	// The host runs the handlers of an event one after the other and waits
+	// for each of them, so a handler that returns before its work is done
+	// lets the next handler see a call that is not prepared yet. The budget
+	// of a call is written into the input of the call, and a later handler
+	// reads that input: a budget that arrives late is a budget that a later
+	// handler has already decided about. The wait makes the order of the
+	// handlers the order of the facts.
+	host.on("tool_call", async (event, ctx) => {
+		let budget: ToolBudget | undefined;
+		const toolName = String(event.toolName ?? "");
+		if (options.applyBudget) {
+			let application: ToolBudgetApplicationResult | undefined;
+			try {
+				application = await options.applyBudget(toolName, event.input, ctx);
+			} catch (error) {
+				// A budget that cannot be read is no budget: the call keeps
+				// the timeout it carries, and the failure never stops the
+				// call from running.
+				options.log?.(
+					`the budget of the call could not be read: ${oneLineError(error)}`,
 				);
-				if (application.applied) {
-					options.log?.(
-						`the call got the budget of the request: ${application.budget?.hostTimeoutSeconds}s (${application.budget?.source})`,
-					);
-				}
-				budget = declaredBudget(application.budget);
 			}
-			observer.begin({
-				toolCallId: String(event.toolCallId ?? ""),
-				toolName,
-				budget,
-			});
-		})();
+			if (application?.applied) {
+				options.log?.(
+					`the call got the budget of the request: ${application.budget?.hostTimeoutSeconds}s (${application.budget?.source})`,
+				);
+			}
+			budget = declaredBudget(application?.budget);
+		}
+		observer.begin({
+			toolCallId: String(event.toolCallId ?? ""),
+			toolName,
+			budget,
+		});
 	});
 
 	host.on("tool_execution_end", (event, ctx) => {

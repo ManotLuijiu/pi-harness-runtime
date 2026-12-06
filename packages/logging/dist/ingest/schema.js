@@ -19,7 +19,7 @@ export const DEFAULT_BATCH_LIMITS = {
     maxStringLength: 8192,
     maxFieldKeys: 64,
 };
-function isPlainObject(value) {
+export function isPlainObject(value) {
     return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function isIsoTimestamp(value) {
@@ -28,6 +28,15 @@ function isIsoTimestamp(value) {
 /** Batch ids are opaque but must stay safe to use in an object key. */
 const BATCH_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 const INSTALLATION_ID_PATTERN = /^[A-Za-z0-9._:-]{8,64}$/;
+/**
+ * True when the value is a well formed installation id.
+ *
+ * The client and the server share the rule, so a pairing that names a
+ * machine and an ingest that names a machine agree on what a machine is.
+ */
+export function isValidInstallationIdValue(value) {
+    return typeof value === "string" && INSTALLATION_ID_PATTERN.test(value);
+}
 /**
  * Validate an inbound batch.
  *
@@ -141,6 +150,8 @@ export function validateBatch(input, options = {}) {
         batch.hostLabel = input.hostLabel.slice(0, 128);
     if (typeof input.sessionId === "string")
         batch.sessionId = input.sessionId.slice(0, 128);
+    if (typeof input.project === "string")
+        batch.project = input.project.slice(0, 128);
     return { ok: true, batch, warnings };
 }
 /** Record keys that are accepted. Everything else is dropped. */

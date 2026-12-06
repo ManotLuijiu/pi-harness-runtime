@@ -24,7 +24,9 @@
 import {
 	archiveGaps,
 	archiveIsWritable,
+	readPairingState,
 	readSessionArchive,
+	resolveInstallationId,
 	resolveSessionDiagnosticsConfig,
 	SessionDiagnosticsRecorder,
 	SessionDiagnosticsTransport,
@@ -97,6 +99,19 @@ function ensureRecorder(): SessionDiagnosticsRecorder {
 	config = resolveSessionDiagnosticsConfig();
 	remoteReason = undefined;
 
+	// The installation id is a fact that the ingest schema validates: it
+	// wants 8 to 64 characters. The literal "unknown" was 7, so every
+	// batch of the trace was refused with 400 and no trace ever left the
+	// machine. The id of the machine is already stored in its key file, and
+	// the log pipeline reads it from there (config.ts). The environment
+	// still wins, so a deployment that names its own id keeps it.
+	//
+	// The id is resolved once and given to the transport and to the
+	// recorder, so the batch on the wire and the events in the local
+	// archive never disagree about the machine they come from.
+	const installationId =
+		process.env.PI_LOG_INSTALLATION_ID ?? resolveInstallationId();
+
 	let ship: ((event: SessionDiagnosticEvent) => void) | undefined;
 	if (config.remoteEnabled) {
 		const endpoint = resolveSessionDiagnosticsEndpoint({});
@@ -104,7 +119,7 @@ function ensureRecorder(): SessionDiagnosticsRecorder {
 			transport = new SessionDiagnosticsTransport({
 				url: endpoint.url,
 				token: endpoint.token,
-				installationId: process.env.PI_LOG_INSTALLATION_ID ?? "unknown",
+				installationId,
 				appVersion: process.env.PI_LOG_APP_VERSION,
 				// The spool is the temporary home of the events that the
 				// server has not acknowledged. It is bounded, and it is
@@ -137,7 +152,7 @@ function ensureRecorder(): SessionDiagnosticsRecorder {
 
 	recorder = new SessionDiagnosticsRecorder({
 		config,
-		installationId: process.env.PI_LOG_INSTALLATION_ID,
+		installationId,
 		appVersion: process.env.PI_LOG_APP_VERSION,
 		ship,
 	});
@@ -251,6 +266,18 @@ export interface SessionDiagnosticsStatus {
 	lastError?: string;
 	/** Why the remote delivery is not available, when it is not. */
 	remoteUnavailableReason?: string;
+	/**
+	 * The state of the pairing of this machine.
+	 *
+	 * It is a fact of the machine and not of the leg: `paired` means a
+	 * verified credential and a selected endpoint, `pending` means a
+	 * credential that waits for its verification, `rejected` means that
+	 * the receiver refused the last pairing, and `unconfigured` means
+	 * that this machine never paired.
+	 */
+	pairing?: "paired" | "pending" | "rejected" | "unconfigured";
+	/** The code of the last rejected pairing. */
+	pairingReason?: string;
 	/** The notes of the configuration. */
 	notes: string[];
 	/**
@@ -299,6 +326,11 @@ export function sessionDiagnosticsStatus(): SessionDiagnosticsStatus {
 		if (delivery?.nextRetryAt) status.deliveryNextRetryAt = delivery.nextRetryAt;
 		if (delivery?.lastError) status.lastError = delivery.lastError;
 		if (remoteReason) status.remoteUnavailableReason = remoteReason;
+		const pairing = pairingStateSafe();
+		if (pairing) {
+			status.pairing = pairing.state;
+			if (pairing.reason) status.pairingReason = pairing.reason;
+		}
 		if (delivery) {
 			status.spoolDepth = delivery.spoolDepth;
 			status.spoolDropped = delivery.spoolDropped;
@@ -317,6 +349,36 @@ export function sessionDiagnosticsStatus(): SessionDiagnosticsStatus {
 			deliveryVerified: false,
 			notes: ["the session diagnostics are unavailable"],
 		};
+	}
+}
+
+/**
+ * The state of the pairing of this machine.
+ *
+ * It is read from the files of the pairing, and a failure of the read
+ * never breaks the diagnostics: the row then knows nothing about a
+ * pairing instead of claiming a state it did not measure.
+ *
+ * A rejected pairing is reported before a working credential, because
+ * the owner has to know that the last attempt failed even when the
+ * previous credential still delivers.
+ */
+function pairingStateSafe():
+	| { state: "paired" | "pending" | "rejected" | "unconfigured"; reason?: string }
+	| undefined {
+	try {
+		const pairing = readPairingState();
+		if (pairing.lastOutcome === "failed") {
+			return {
+				state: "rejected",
+				...(pairing.lastCode ? { reason: pairing.lastCode } : {}),
+			};
+		}
+		if (pairing.hasPendingToken) return { state: "pending" };
+		if (pairing.hasToken && pairing.endpoint) return { state: "paired" };
+		return { state: "unconfigured" };
+	} catch {
+		return undefined;
 	}
 }
 

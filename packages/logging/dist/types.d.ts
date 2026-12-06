@@ -72,6 +72,13 @@ export interface LogBatch {
     installationId: string;
     /** Optional user-editable display label (never an identity). */
     hostLabel?: string;
+    /**
+     * Optional project of the batch.
+     *
+     * It is a limit that a read credential may carry, so the server can
+     * keep the view of a credential inside the projects of the owner.
+     */
+    project?: string;
     /** Opaque session id, when the producer knows one. */
     sessionId?: string;
     /** ISO-8601 timestamp of the send. */

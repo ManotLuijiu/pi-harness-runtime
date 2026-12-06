@@ -452,3 +452,76 @@ export function sshGuardTimeoutSeconds(current: unknown, seconds: number): numbe
 	if (!Number.isFinite(seconds) || seconds <= 0) return undefined;
 	return seconds;
 }
+
+/**
+ * The input of a bash call that the SSH guard may change.
+ */
+export interface SshToolCallInput {
+	command?: string;
+	timeout?: number;
+}
+
+/**
+ * What the SSH guard did to a call.
+ */
+export interface SshToolCallOutcome {
+	/** True when the guard rewrote the command of the call. */
+	commandRewritten: boolean;
+	/** True when the guard wrote a timeout into the call. */
+	timeoutWritten: boolean;
+}
+
+/**
+ * Apply the guard of the SSH commands to the input of a bash call.
+ *
+ * The guard has two parts, and they are independent of each other:
+ *
+ * - The detach transform rewrites a command that leaves an SSH session
+ *   hanging in the background.
+ * - The timeout guard prefixes a foreground daemon command with
+ *   `timeout Ns`, so the local call always returns, and it fills the
+ *   host timeout of a call that declares none.
+ *
+ * The timeout of a call is never shortened: a timeout that the call
+ * already carries belongs to the call, and the budget of the request is
+ * the declared fact.
+ */
+export function applySshToolCall(input: SshToolCallInput): SshToolCallOutcome {
+	const command = input.command ?? "";
+	if (!isSshCommand(command)) {
+		return { commandRewritten: false, timeoutWritten: false };
+	}
+
+	// 1) Detach transform: bare `ssh ... &` or `ssh "a && b &"` chains
+	if (
+		!isDetachedPattern(command) &&
+		(hasBareAmpersand(command) || hasCommandChainWithAmpersand(command))
+	) {
+		const transformed = transformToDetached(command);
+		if (transformed !== command) {
+			input.command = transformed;
+			return { commandRewritten: true, timeoutWritten: false };
+		}
+	}
+
+	// 2) Timeout guard: foreground SSH running a daemon-ish remote command
+	//    (e.g. `ssh -tt host "python -m amos_worker --video | head -10"`)
+	if (isForegroundDaemonSsh(command)) {
+		const seconds = getDefaultSshTimeoutSeconds();
+		input.command = addSshTimeoutGuard(command, seconds);
+		// A timeout that the call already carries belongs to the call:
+		// the budget of the request is the declared fact, so the guard
+		// never shortens it and never extends it. The guard fills the
+		// gap of a call that declares no timeout.
+		if (input.timeout === undefined) {
+			const guarded = sshGuardTimeoutSeconds(undefined, seconds);
+			if (guarded !== undefined) {
+				input.timeout = guarded;
+				return { commandRewritten: true, timeoutWritten: true };
+			}
+		}
+		return { commandRewritten: true, timeoutWritten: false };
+	}
+
+	return { commandRewritten: false, timeoutWritten: false };
+}

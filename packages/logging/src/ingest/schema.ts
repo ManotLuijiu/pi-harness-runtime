@@ -41,7 +41,7 @@ export type BatchValidationResult =
 	| { ok: true; batch: LogBatch; warnings: string[] }
 	| { ok: false; error: BatchValidationError };
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
@@ -52,6 +52,16 @@ function isIsoTimestamp(value: string): boolean {
 /** Batch ids are opaque but must stay safe to use in an object key. */
 const BATCH_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 const INSTALLATION_ID_PATTERN = /^[A-Za-z0-9._:-]{8,64}$/;
+
+/**
+ * True when the value is a well formed installation id.
+ *
+ * The client and the server share the rule, so a pairing that names a
+ * machine and an ingest that names a machine agree on what a machine is.
+ */
+export function isValidInstallationIdValue(value: unknown): value is string {
+	return typeof value === "string" && INSTALLATION_ID_PATTERN.test(value);
+}
 
 /**
  * Validate an inbound batch.
@@ -175,6 +185,7 @@ export function validateBatch(
 	if (typeof input.appVersion === "string") batch.appVersion = input.appVersion.slice(0, 32);
 	if (typeof input.hostLabel === "string") batch.hostLabel = input.hostLabel.slice(0, 128);
 	if (typeof input.sessionId === "string") batch.sessionId = input.sessionId.slice(0, 128);
+	if (typeof input.project === "string") batch.project = input.project.slice(0, 128);
 
 	return { ok: true, batch, warnings };
 }

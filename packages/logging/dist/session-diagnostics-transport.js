@@ -26,6 +26,7 @@ import { readFileSync, } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { isLocalOnlyFieldKey } from "./sensitive-keys.js";
+import { readConfiguredEndpoint } from "./pairing-client.js";
 import { acknowledgeSpool, appendToSpool, clearInflightSlice, readInflightSlice, readSpool, spoolCounters, writeInflightSlice, } from "./session-diagnostics-spool.js";
 /** The source of the trace records. */
 export const SESSION_DIAGNOSTICS_SOURCE = "harness.session-diagnostics";
@@ -633,7 +634,13 @@ export class SessionDiagnosticsTransport {
 export function resolveSessionDiagnosticsEndpoint(options) {
     const env = options.env ?? process.env;
     const keysDir = options.keysDir ?? join(homedir(), ".pi-harness-runtime", "keys");
-    const url = env.PI_SESSION_DIAGNOSTICS_URL ?? env.PI_LOG_WEBHOOK_URL;
+    // The environment of the running process wins, because an explicit
+    // setting of the user is the stronger statement. The durable file of
+    // the endpoint is the selection of a paired machine: a shell export
+    // in another terminal does not configure a running Pi.
+    const url = env.PI_SESSION_DIAGNOSTICS_URL ??
+        env.PI_LOG_WEBHOOK_URL ??
+        readConfiguredEndpoint(keysDir);
     if (!url) {
         return { reason: "no ingest endpoint is configured" };
     }

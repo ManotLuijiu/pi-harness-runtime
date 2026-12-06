@@ -1,0 +1,354 @@
+#!/usr/bin/env node
+/**
+ * The deployment scripts of the receiver of the target manage a process
+ * through its pid, and the pid of a process is not a proof: the kernel
+ * reuses the numbers.
+ *
+ * These tests drive the SHIPPED scripts (deploy/diagnostics-receiver) against
+ * a temporary home, so nothing of the machine is touched:
+ *
+ * 1. an unrelated process survives a stale pid file,
+ * 2. a malformed pid is refused without any signal,
+ * 3. two concurrent starts leave exactly one receiver,
+ * 4. a genuine receiver is stopped and its files are removed,
+ * 5. a listener that answers 404 is not the receiver,
+ * 6. a listener that answers 401 is not the receiver,
+ * 7. a listener that never answers fails inside the bounded attempt,
+ * 8. a port that is already in use fails visibly and leaves nothing behind,
+ * 9. the genuine receiver is ready and its state holds the birth identity.
+ *
+ * The scripts run in a process group of their own, so a wrong signal inside
+ * them cannot reach this test.
+ */
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import {
+	chmodSync,
+	copyFileSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
+import net from "node:net";
+
+const REPO = fileURLToPath(new URL("..", import.meta.url));
+const SCRIPTS = join(REPO, "deploy", "diagnostics-receiver");
+const TOKEN = "test-credential-of-the-suite";
+
+/**
+ * The runner of bun stops a test after five seconds, and a startup that
+ * fails waits for its own deadline (eight seconds in these tests).
+ */
+const TIMEOUT_MS = 45_000;
+
+/** The fake receiver of the tests: it answers the health route of the real one. */
+const FAKE_RECEIVER = `
+const mode = process.env.FAKE_MODE ?? "ok";
+const token = process.env.FAKE_TOKEN ?? "";
+const json = (body, status) =>
+	new Response(JSON.stringify(body), {
+		status,
+		headers: { "content-type": "application/json" },
+	});
+const server = Bun.serve({
+	port: Number(process.env.PORT ?? "0"),
+	hostname: "127.0.0.1",
+	async fetch(req) {
+		if (mode === "stall") {
+			return new Promise(() => {});
+		}
+		const url = new URL(req.url);
+		if (url.pathname !== "/api/logs/health" || mode === "notfound") {
+			return json({ error: "not found" }, 404);
+		}
+		const auth = req.headers.get("authorization") ?? "";
+		if (mode === "unauthorized" || auth !== \`Bearer \${token}\`) {
+			return json({ error: "unauthorized", code: "unauthorized" }, 401);
+		}
+		return json({ configured: true, outbox: { pending: 0 } }, 200);
+	},
+});
+console.log(\`fake receiver listening on \${server.port}\`);
+`;
+
+/**
+ * The deployment of the receiver runs its TypeScript entry with bun, so this
+ * suite needs bun. Under node the cases fail at once instead of waiting for
+ * a receiver that can never answer.
+ */
+function requireBun() {
+	assert.ok(
+		process.versions.bun,
+		"the deployment of the receiver runs its TypeScript entry with bun, so this suite needs bun",
+	);
+}
+
+/** A free loopback port. */
+function freePort() {
+	return new Promise((resolve, reject) => {
+		const server = net.createServer();
+		server.unref();
+		server.on("error", reject);
+		server.listen(0, "127.0.0.1", () => {
+			const { port } = server.address();
+			server.close(() => resolve(port));
+		});
+	});
+}
+
+/** A temporary home with the deployment of the receiver and the credential. */
+function makeHome() {
+	const home = mkdtempSync(join(tmpdir(), "sd-scripts-"));
+	const deploy = join(home, ".pi-harness-runtime", "diagnostics-receiver");
+	const keys = join(home, ".pi-harness-runtime", "keys");
+	mkdirSync(deploy, { recursive: true });
+	mkdirSync(keys, { recursive: true });
+	for (const name of ["lib.sh", "start.sh", "stop.sh"]) {
+		copyFileSync(join(SCRIPTS, name), join(deploy, name));
+		chmodSync(join(deploy, name), 0o755);
+	}
+	writeFileSync(join(deploy, "receiver.ts"), FAKE_RECEIVER);
+	writeFileSync(join(keys, "log-ingest-token.txt"), TOKEN);
+	return home;
+}
+
+/** The environment of the scripts: the temporary home and the bounds. */
+function scriptEnv(home, port, extra = {}) {
+	return {
+		...process.env,
+		HOME: home,
+		DEPLOY: join(home, ".pi-harness-runtime", "diagnostics-receiver"),
+		KEYS: join(home, ".pi-harness-runtime", "keys"),
+		HOST: "127.0.0.1",
+		PORT: String(port),
+		BUN: process.execPath,
+		FAKE_TOKEN: TOKEN,
+		REQUEST_TIMEOUT: "2",
+		START_TIMEOUT: "8",
+		STOP_TIMEOUT: "5",
+		...extra,
+	};
+}
+
+/** Run a script of the deployment in a process group of its own. */
+function run(script, home, port, extra = {}, timeoutMs = 60_000) {
+	return new Promise((resolve) => {
+		const child = spawn(
+			"sh",
+			[join(home, ".pi-harness-runtime", "diagnostics-receiver", script)],
+			{ env: scriptEnv(home, port, extra), detached: true, stdio: ["ignore", "pipe", "pipe"] },
+		);
+		let out = "";
+		let err = "";
+		child.stdout.on("data", (d) => (out += d));
+		child.stderr.on("data", (d) => (err += d));
+		const timer = setTimeout(() => {
+			try {
+				process.kill(-child.pid, "SIGKILL");
+			} catch {
+				/* the group is already gone */
+			}
+			resolve({ code: null, signal: null, out, err, timedOut: true });
+		}, timeoutMs);
+		child.on("close", (code, signal) => {
+			clearTimeout(timer);
+			resolve({ code, signal, out, err, timedOut: false });
+		});
+	});
+}
+
+/** Is a process alive? */
+function isAlive(pid) {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/** The receivers of a deployment that run right now. */
+function runningReceivers(home) {
+	const entry = join(home, ".pi-harness-runtime", "diagnostics-receiver", "receiver.ts");
+	const result = spawnSync("pgrep", ["-f", entry], { encoding: "utf8" });
+	if (result.status !== 0) return [];
+	return result.stdout.split("\n").filter((line) => line.trim().length > 0);
+}
+
+/** Stop everything the test left behind. */
+function cleanup(home) {
+	for (const pid of runningReceivers(home)) {
+		try {
+			process.kill(Number(pid), "SIGKILL");
+		} catch {
+			/* the process is already gone */
+		}
+	}
+	rmSync(home, { recursive: true, force: true });
+}
+
+test("a stale pid file never signals an unrelated process", { timeout: TIMEOUT_MS }, async () => {
+	requireBun();
+	const home = makeHome();
+	try {
+		const port = await freePort();
+		const victim = spawn("sleep", ["300"], { detached: true, stdio: "ignore" });
+		await new Promise((resolve) => setTimeout(resolve, 250));
+		const pidFile = join(home, ".pi-harness-runtime", "diagnostics-receiver", "receiver.pid");
+		writeFileSync(pidFile, `${victim.pid}\n`);
+
+		const result = await run("stop.sh", home, port);
+		assert.equal(result.code, 0, `the stop refused the pid: ${result.err}`);
+		assert.match(`${result.out}${result.err}`, /does not belong to the receiver/);
+		assert.ok(isAlive(victim.pid), "the unrelated process was signalled");
+		assert.ok(!existsSync(pidFile), "the residue was not removed");
+
+		try {
+			process.kill(victim.pid, "SIGKILL");
+		} catch {
+			/* the process is already gone */
+		}
+	} finally {
+		cleanup(home);
+	}
+});
+
+test("a malformed pid is refused without any signal", { timeout: TIMEOUT_MS }, async () => {
+	requireBun();
+	for (const value of ["0", "-1", "abc", ""]) {
+		const home = makeHome();
+		try {
+			const port = await freePort();
+			const pidFile = join(home, ".pi-harness-runtime", "diagnostics-receiver", "receiver.pid");
+			writeFileSync(pidFile, value);
+
+			const result = await run("stop.sh", home, port);
+			assert.equal(result.code, 0, `the pid ${JSON.stringify(value)} was not refused: ${result.err}`);
+			assert.match(`${result.out}${result.err}`, /no usable pid|does not belong to the receiver/);
+			assert.ok(!existsSync(pidFile), "the residue was not removed");
+		} finally {
+			cleanup(home);
+		}
+	}
+});
+
+test("two concurrent starts leave exactly one receiver", { timeout: TIMEOUT_MS }, async () => {
+	requireBun();
+	const home = makeHome();
+	try {
+		const port = await freePort();
+		const [first, second] = await Promise.all([
+			run("start.sh", home, port),
+			run("start.sh", home, port),
+		]);
+		const messages = `${first.out}${first.err}${second.out}${second.err}`;
+		assert.match(messages, /the receiver listens on/);
+		assert.match(messages, /the receiver already runs/);
+		const running = runningReceivers(home);
+		assert.equal(running.length, 1, `expected one receiver, found ${running.join(",")}`);
+	} finally {
+		cleanup(home);
+	}
+});
+
+test("a genuine receiver is stopped and its files are removed", { timeout: TIMEOUT_MS }, async () => {
+	requireBun();
+	const home = makeHome();
+	try {
+		const port = await freePort();
+		const deploy = join(home, ".pi-harness-runtime", "diagnostics-receiver");
+		const started = await run("start.sh", home, port);
+		assert.equal(started.code, 0, `the receiver did not start: ${started.err}`);
+		assert.match(started.out, /the receiver listens on/);
+
+		const pid = Number(readFileSync(join(deploy, "receiver.pid"), "utf8").trim());
+		assert.ok(Number.isInteger(pid) && pid > 0, "the pid file holds no usable pid");
+		assert.ok(isAlive(pid), "the receiver does not run");
+
+		const state = readFileSync(join(deploy, "receiver.state"), "utf8").trim().split(/\s+/);
+		assert.equal(state[0], String(pid), "the state does not name the receiver");
+		assert.ok(state[1] && state[1] !== "unknown", "the state holds no birth identity");
+
+		const stopped = await run("stop.sh", home, port);
+		assert.equal(stopped.code, 0, `the receiver was not stopped: ${stopped.err}`);
+		assert.match(stopped.out, /is stopped|was killed/);
+		assert.ok(!isAlive(pid), "the receiver still runs");
+		assert.ok(!existsSync(join(deploy, "receiver.pid")), "the pid file was left behind");
+		assert.ok(!existsSync(join(deploy, "receiver.state")), "the state was left behind");
+	} finally {
+		cleanup(home);
+	}
+});
+
+test("a listener that answers 404 is not the receiver", { timeout: TIMEOUT_MS }, async () => {
+	requireBun();
+	const home = makeHome();
+	try {
+		const port = await freePort();
+		const deploy = join(home, ".pi-harness-runtime", "diagnostics-receiver");
+		const result = await run("start.sh", home, port, { FAKE_MODE: "notfound" });
+		assert.notEqual(result.code, 0, "a wrong listener was accepted as the receiver");
+		assert.match(result.err, /did not answer/);
+		assert.equal(runningReceivers(home).length, 0, "the failed start left a process behind");
+		assert.ok(!existsSync(join(deploy, "receiver.pid")), "the failed start left a pid file behind");
+	} finally {
+		cleanup(home);
+	}
+});
+
+test("a listener that answers 401 is not the receiver", { timeout: TIMEOUT_MS }, async () => {
+	requireBun();
+	const home = makeHome();
+	try {
+		const port = await freePort();
+		const result = await run("start.sh", home, port, { FAKE_MODE: "unauthorized" });
+		assert.notEqual(result.code, 0, "an unauthorized answer was accepted as the receiver");
+		assert.match(result.err, /did not answer/);
+		assert.equal(runningReceivers(home).length, 0, "the failed start left a process behind");
+	} finally {
+		cleanup(home);
+	}
+});
+
+test("a listener that never answers fails inside the bounded attempt", { timeout: TIMEOUT_MS }, async () => {
+	requireBun();
+	const home = makeHome();
+	try {
+		const port = await freePort();
+		const began = Date.now();
+		const result = await run("start.sh", home, port, { FAKE_MODE: "stall" }, 40_000);
+		const elapsed = Date.now() - began;
+		assert.notEqual(result.code, 0, "a hanging listener was accepted as the receiver");
+		assert.ok(elapsed < 30_000, `the startup waited ${elapsed}ms`);
+		assert.equal(runningReceivers(home).length, 0, "the failed start left a process behind");
+	} finally {
+		cleanup(home);
+	}
+});
+
+test("a port that is already in use fails visibly and leaves nothing behind", { timeout: TIMEOUT_MS }, async () => {
+	requireBun();
+	const home = makeHome();
+	try {
+		const port = await freePort();
+		const blocker = net.createServer();
+		await new Promise((resolve) => blocker.listen(port, "127.0.0.1", resolve));
+		try {
+			const result = await run("start.sh", home, port);
+			assert.notEqual(result.code, 0, "the start reported success on a busy port");
+			assert.match(`${result.out}${result.err}`, /did not answer/);
+			assert.equal(runningReceivers(home).length, 0, "the failed start left a process behind");
+		} finally {
+			await new Promise((resolve) => blocker.close(resolve));
+		}
+	} finally {
+		cleanup(home);
+	}
+});

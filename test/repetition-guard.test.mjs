@@ -9,6 +9,9 @@ import assert from "node:assert/strict";
 
 import {
 	GenerationLoopGuard,
+	REPETITION_FRAMED_MAX_MOTIF,
+	REPETITION_FRAMED_MIN_REPEATS,
+	REPETITION_FRAMED_WINDOW,
 	REPETITION_MIN_REPEATS,
 	RepetitionDetector,
 	classifyRunStop,
@@ -638,4 +641,177 @@ test("a request that waits for its review is not recovered", () => {
 	const decision = decideRepetitionRecovery({ ...base, work: "pending" });
 	assert.equal(decision.action, "skip");
 	assert.match(decision.reason, /review phase/);
+});
+
+/**
+ * A control token of a provider.
+ *
+ * The word of the token is synthetic on purpose: the shape of the token
+ * is the fact that the detector uses, and the name of a provider is not a
+ * fact that belongs in the source of a public repository.
+ */
+const CONTROL_TOKEN = "]<]\u200btoken[>[";
+
+test("a control token that repeats is contained", () => {
+	const detector = new RepetitionDetector();
+	const finding = detector.push(CONTROL_TOKEN.repeat(200));
+	assert.ok(finding, "the repeated control token is a repetition");
+});
+
+test("the contiguous run of a control token is counted as a whole", () => {
+	const detector = new RepetitionDetector();
+	const finding = detector.push(CONTROL_TOKEN.repeat(200));
+	// The run of the token is one motif and it repeats as a whole: the
+	// count of the run is the count of the repetitions.
+	assert.ok((finding?.repeats ?? 0) >= 200, "the whole run is counted");
+});
+
+test("a control token that arrives in pieces with prose between them is contained", () => {
+	const detector = new RepetitionDetector();
+	const stream = Array.from(
+		{ length: 64 },
+		(_, index) => `${CONTROL_TOKEN} step ${index} `,
+	).join("");
+	assert.ok(detector.push(stream), "the dense control token is a repetition");
+});
+
+test("a control token that is split over the chunks is contained", () => {
+	const detector = new RepetitionDetector();
+	let finding;
+	for (let index = 0; index < 200; index += 1) {
+		finding = detector.push(CONTROL_TOKEN) ?? finding;
+	}
+	assert.ok(finding, "the split control token is a repetition");
+});
+
+test("a malformed variant of the control token is contained", () => {
+	const detector = new RepetitionDetector();
+	const variant = "((]\u200btoken>((";
+	assert.ok(detector.push(variant.repeat(200)), "the malformed variant is a repetition");
+});
+
+/**
+ * A control token of a provider as the transcripts carry it: the unit is
+ * framed on both sides and it carries no invisible character. The word is
+ * synthetic on purpose, like the word of the token above.
+ */
+const FRAMED_CONTROL_TOKEN = "]<]token>[<";
+
+test("a control token that is framed on both sides and repeats densely is contained", () => {
+	const detector = new RepetitionDetector();
+	const stream = Array.from(
+		{ length: 40 },
+		(index) => `${FRAMED_CONTROL_TOKEN} step ${index} `,
+	).join("");
+	assert.ok(detector.push(stream), "the dense framed control token is a repetition");
+});
+
+test("a malformed control token without an invisible character is contained", () => {
+	const detector = new RepetitionDetector();
+	const variant = "((]token>((";
+	const stream = Array.from(
+		{ length: 40 },
+		(index) => `${variant} step ${index} `,
+	).join("");
+	assert.ok(detector.push(stream), "the dense malformed variant is a repetition");
+});
+
+test("a word that only one side frames does not fire the dense rule", () => {
+	const detector = new RepetitionDetector();
+	const stream = Array.from(
+		{ length: 40 },
+		(index) => `;const step ${index} `,
+	).join("");
+	assert.equal(detector.push(stream), undefined);
+});
+
+test("a marked word does not fire the dense rule", () => {
+	const detector = new RepetitionDetector();
+	const stream = Array.from(
+		{ length: 40 },
+		(index) => `**bold** step ${index} `,
+	).join("");
+	assert.equal(detector.push(stream), undefined);
+});
+
+test("a tool call that repeats does not fire the dense rule", () => {
+	const detector = new RepetitionDetector();
+	const stream = Array.from(
+		{ length: 40 },
+		(index) => `</invoke> step ${index} `,
+	).join("");
+	assert.equal(detector.push(stream), undefined);
+});
+
+test("a control token that carries another invisible character is contained", () => {
+	const detector = new RepetitionDetector();
+	const variant = "]<]\u200ctoken[>[";
+	assert.ok(detector.push(variant.repeat(200)), "the variant is a repetition");
+});
+
+test("a long run of a visible control token is the degeneration of the model", () => {
+	const detector = new RepetitionDetector();
+	const finding = detector.push("<|end|>".repeat(140));
+	assert.ok(finding, "the run of the visible control token is a repetition");
+});
+
+test("the thresholds of the framed rule are deliberate numbers", () => {
+	assert.equal(REPETITION_FRAMED_MIN_REPEATS, 32);
+	assert.equal(REPETITION_FRAMED_WINDOW, 2_048);
+	assert.equal(REPETITION_FRAMED_MAX_MOTIF, 64);
+});
+
+test("a run of the control token that is one short of the threshold does not fire", () => {
+	const detector = new RepetitionDetector();
+	const stream = Array.from(
+		{ length: REPETITION_FRAMED_MIN_REPEATS - 1 },
+		(_, index) => `${CONTROL_TOKEN} ${index} `,
+	).join("");
+	assert.equal(detector.push(stream), undefined);
+});
+
+test("an answer that names a provider does not fire the guard", () => {
+	const detector = new RepetitionDetector();
+	const answer = [
+		"The plan of the work:",
+		"- read the report of the provider",
+		"- change the guard",
+		"- run the tests",
+		"",
+		"The answer of the provider arrives in pieces.",
+	].join("\n");
+	assert.equal(detector.push(answer.repeat(4)), undefined);
+});
+
+test("code that carries an example of a token stays displayable", () => {
+	const detector = new RepetitionDetector();
+	const code = [
+		"```ts",
+		`const token = "${CONTROL_TOKEN}";`,
+		"```",
+		"",
+		"The token above is an example and it is harmless.",
+	].join("\n");
+	assert.equal(detector.push(code), undefined);
+});
+
+test("a document that shows the token a few times stays displayable", () => {
+	const detector = new RepetitionDetector();
+	const document = `The token ${CONTROL_TOKEN} appears in the report.`;
+	assert.equal(detector.push(document.repeat(3)), undefined);
+});
+
+test("a file tree that repeats a directory name is not a repetition", () => {
+	const detector = new RepetitionDetector();
+	const tree = Array.from(
+		{ length: 40 },
+		(_, index) => `src/module-${index}/index.ts`,
+	).join("\n");
+	assert.equal(detector.push(tree), undefined);
+});
+
+test("text in other scripts is not a repetition", () => {
+	const detector = new RepetitionDetector();
+	const text = "äöü 中文 🌍 مرحبا Привет ✓ — the answer is fine\n".repeat(20);
+	assert.equal(detector.push(text), undefined);
 });

@@ -49,4 +49,6 @@ export { INCIDENT_COLLECTION, INCIDENT_SCHEMA_VERSION, extractIncidents, inciden
 export type { IncidentSeverity, IncidentSourceRecord, LogIncident, } from "./incidents/schema.js";
 export { defaultKeysDir, defaultSpoolDir, resolveLogSinkConfig, } from "./config.js";
 export type { LogSinkConfig, LogSinkMode, ResolveConfigOptions } from "./config.js";
+export { LOG_INGEST_ENDPOINT_FILE, LOG_INGEST_PENDING_TOKEN_FILE, LOG_INGEST_TOKEN_FILE, PAIRING_PROBE_EVENT, checkPairingEndpoint, isLoopbackEndpoint, pairWithReceiver, pairingGuidance, pairingPaths, readConfiguredEndpoint, readPairingState, } from "./pairing-client.js";
+export type { PairingClientOptions, PairingOutcome, PairingPaths, PairingReport, PairingState, } from "./pairing-client.js";
 //# sourceMappingURL=index.d.ts.map

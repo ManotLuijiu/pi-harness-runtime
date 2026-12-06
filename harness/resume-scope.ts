@@ -31,6 +31,15 @@ export interface ResumeScopeInput {
 export interface ResumeScopeDecision {
 	/** The action of the guard. */
 	action: ResumeScopeAction;
+	/**
+	 * Is the request over?
+	 *
+	 * Only a proven completion ends the request. A request that waits for
+	 * the review phase of its workflow is not over: it keeps its
+	 * generation, its lifecycle and the workflow actions that own the
+	 * review, and the workflow advances it.
+	 */
+	terminal: boolean;
 	/** The reason of the decision, for the log. */
 	reason: string;
 	/** The line the user sees when the resume is suppressed. */
@@ -72,6 +81,7 @@ export function decideResumeScope(input: ResumeScopeInput): ResumeScopeDecision 
 	if (input.work === "complete") {
 		return {
 			action: "suppress",
+			terminal: true,
 			reason: "the work of the request is complete",
 			report: `The work of the request is complete; the automatic resume (${input.reason}) is not sent.`,
 		};
@@ -79,6 +89,7 @@ export function decideResumeScope(input: ResumeScopeInput): ResumeScopeDecision 
 	if (input.work === "pending") {
 		return {
 			action: "suppress",
+			terminal: false,
 			reason: "the request waits for the review phase of its workflow",
 			report: `The request waits for the review phase of its workflow; the automatic resume (${input.reason}) is not sent.`,
 		};
@@ -86,11 +97,13 @@ export function decideResumeScope(input: ResumeScopeInput): ResumeScopeDecision 
 	if (input.work === "unknown") {
 		return {
 			action: "continue",
+			terminal: false,
 			reason: "the state of the work is unknown; the uncertainty is preserved",
 		};
 	}
 	return {
 		action: "continue",
+		terminal: false,
 		reason: "the work of the request is unfinished",
 	};
 }
