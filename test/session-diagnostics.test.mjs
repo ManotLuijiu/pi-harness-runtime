@@ -1070,14 +1070,15 @@ test("the row of the startup names the configuration of the trace", () => {
 	assert.equal(/Bearer/.test(text), false);
 });
 
-test("a local machine sees no guidance about a server", () => {
+test("a local machine offers optional server setup without a warning", () => {
 	const row = sessionDiagnosticsRow(localFacts({ recorded: 3, archived: 3 }));
 	assert.equal(row.status, "ok");
-	assert.equal(
-		row.details.some((detail) => /server/i.test(detail)),
-		false,
-		"a local-only machine sees nothing about a server",
-	);
+	const text = row.details.join("\n");
+	assert.match(text, /export PI_SESSION_DIAGNOSTICS="both"/);
+	assert.match(text, /export PI_SESSION_DIAGNOSTICS_URL="\{logs_server_url\}"/);
+	assert.match(text, /PI_LOG_WEBHOOK_TOKEN/);
+	assert.match(text, /README\.md.*setup prompt/);
+	assert.doesNotMatch(text, /harness-logs pair/);
 });
 
 // --- the pairing of the machine ------------------------------------------------
@@ -1418,7 +1419,7 @@ test("a local machine gets a healthy row", () => {
 	assert.match(row.text, /local/);
 	// A machine that never asked for a server must not see a warning
 	// about a missing server.
-	assert.equal(row.details.some((detail) => /server/i.test(detail)), false);
+	assert.equal(row.details.some((detail) => /server.*(?:missing|not configured)/i.test(detail)), false);
 });
 
 test("an unwritable archive is a warning", () => {

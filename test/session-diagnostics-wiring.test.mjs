@@ -328,7 +328,7 @@ test("the row is refreshed when the delivery state changes", () => {
 	assert.match(harnessSource, /notifyDeliveryListener\(\)/);
 });
 
-test("the row of a local machine says nothing about a server", () => {
+test("the row of a local machine offers the optional server setup and no warning", () => {
 	const row = sessionDiagnosticsRow({
 		storage: "local",
 		archiveWritable: true,
@@ -341,7 +341,17 @@ test("the row of a local machine says nothing about a server", () => {
 	});
 	assert.equal(row.status, "ok");
 	const text = [row.text, ...row.details].join(" ");
-	assert.equal(/server/i.test(text), false);
+	// The machine is healthy. The offer of the server is optional, so it
+	// names the environment and the credential without a warning that
+	// something is missing.
+	assert.match(text, /export PI_SESSION_DIAGNOSTICS="both"/);
+	assert.match(text, /export PI_SESSION_DIAGNOSTICS_URL="\{logs_server_url\}"/);
+	assert.match(text, /PI_LOG_WEBHOOK_TOKEN/);
+	assert.equal(
+		/server.*(?:missing|not configured)/i.test(text),
+		false,
+		"a local machine is not warned about a server it never asked for",
+	);
 });
 
 test("the row never claims a delivery that was not acknowledged", () => {

@@ -153,9 +153,16 @@ function rowDetails(facts: SessionDiagnosticsRowFacts): string[] {
 		details.push(`${facts.dropped} event(s) were dropped by the retention of the archive.`);
 	}
 
-	// A local-only machine never asked for a receiver, so it hears
-	// nothing about a pairing.
-	if (facts.storage !== "local") {
+	// Local logging stays healthy; offer optional server setup without a pairing warning.
+	if (facts.storage === "local") {
+		details.push(
+			"To upload to your global logs server, the environment that launches Pi needs:",
+			'export PI_SESSION_DIAGNOSTICS="both"',
+			'export PI_SESSION_DIAGNOSTICS_URL="{logs_server_url}"',
+			"An authenticated receiver also needs PI_LOG_WEBHOOK_TOKEN or the key file log-ingest-token.txt. Restart Pi after configuring its launch environment.",
+			"See README.md: Create your own logs server, or copy its setup prompt to your agent.",
+		);
+	} else {
 		details.push(...pairingDetailsOf(facts));
 		details.push(...configurationGuidance(facts));
 	}

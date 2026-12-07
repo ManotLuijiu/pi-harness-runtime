@@ -226,6 +226,45 @@ You can give your agent this setup prompt:
 > one reviewed publication, and retrieval in a fresh session. Report missing
 > components honestly and provide retention, rollback and disable instructions.
 
+## Create your own logs server
+
+Local logging is the default. To collect diagnostics from your own machines in
+one place, deploy an authenticated receiver on your own local or cloud server.
+Use this prompt with your agent:
+
+> Help me set up a private pi-harness-runtime logs server. Inspect the installed
+> runtime and its receiver/deployment tools first, then ask for my server and
+> chosen domain. Use the existing receiver where available, persistent storage,
+> HTTPS and a supervised service that restarts after reboot. Require
+> authentication, issue a separate scoped upload credential for each machine
+> where supported, and keep owner-wide read access private. Store credentials
+> in private files (mode 600), never in chat, source code or Git. Configure
+> retention and disk limits. Give me the complete ingestion URL as logs_server_url.
+> Configure each Pi launch environment for both local and server diagnostics.
+> Verify authenticated delivery and recovery after a receiver outage; confirm
+> unauthenticated access is denied. Report any unsupported setup step honestly
+> and provide backup, revoke and disable instructions. Ask before changes that
+> require approval.
+
+After setup, replace `{logs_server_url}` below with the complete ingestion URL
+provided by your server setup (including its ingestion path):
+
+```bash
+export PI_SESSION_DIAGNOSTICS="both"
+export PI_SESSION_DIAGNOSTICS_URL="{logs_server_url}"
+```
+
+The receiver also requires an upload credential, supplied through
+`PI_LOG_WEBHOOK_TOKEN` or the private file
+`~/.pi-harness-runtime/keys/log-ingest-token.txt`. Keep credentials out of shared
+shell history. An endpoint and token alone do not enable server diagnostics.
+Persist these settings in the environment that actually launches Pi (your shell
+profile, launcher or service), then restart Pi. Exports in one terminal do not
+update other terminals or running Pi processes. Confirm that Logging reports
+server delivery; configuration alone does not prove that events were received.
+This configures the harness diagnostics; independent Codex and Claude Code logs
+need their own supported capture integration.
+
 ## OmniGraph: the Shared Skill Graph
 
 OmniGraph is a graph of shared skills. A skill that lives in the graph is
