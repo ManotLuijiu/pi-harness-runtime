@@ -31,6 +31,9 @@ TOKENFILE=${TOKENFILE:-$KEYS/log-ingest-token.txt}
 # The bounds of the startup: every attempt has a deadline of its own and the
 # whole startup has a deadline of its own.
 REQUEST_TIMEOUT=${REQUEST_TIMEOUT:-3}
+# The timeout of the probe that proves a port free. It is the timeout of the
+# readiness probe, because both ask the same listener the same question.
+PORT_PROBE_TIMEOUT=${PORT_PROBE_TIMEOUT:-$REQUEST_TIMEOUT}
 START_TIMEOUT=${START_TIMEOUT:-60}
 # The bound of the polite stop of the receiver.
 STOP_TIMEOUT=${STOP_TIMEOUT:-15}
@@ -239,27 +242,39 @@ lock_acquire() {
 	i=0
 	while [ "$i" -lt "$LOCK_ATTEMPTS" ]; do
 		if mkdir "$LOCKDIR" 2>/dev/null; then
-			printf '%s\n' "$$" >"$LOCK_OWNER" 2>/dev/null || true
+			# The owner is written atomically: a reader can find the file
+			# of the owner ABSENT or COMPLETE, never empty and never half
+			# written. A pid that was read half way names a stranger, and a
+			# stranger is taken for a dead owner.
+			owner_tmp="$LOCK_OWNER.tmp.$$"
+			printf '%s\n' "$$" >"$owner_tmp" 2>/dev/null || true
+			mv -f "$owner_tmp" "$LOCK_OWNER" 2>/dev/null || true
 			LOCKED=yes
 			return 0
 		fi
-		if ! lock_owner_is_alive; then
-			# The owner is gone (or the lock has no owner and is old):
-			# the residue is taken over.
-			now=$(date +%s)
-			created=$(stat -c %Y "$LOCKDIR" 2>/dev/null || echo "$now")
-			if [ -z "$(lock_owner_pid || true)" ] && [ "$((now - created))" -le 60 ]; then
-				# A lock without an owner is only a residue when it is
-				# old: a young one may still be written.
-				i=$((i + 1))
-				sleep "$LOCK_SLEEP"
-				continue
-			fi
-			rm -rf "$LOCKDIR" 2>/dev/null || true
+		# ONE reading of the owner decides. Two readings can disagree: the
+		# owner writes its pid right after its mkdir, so a lock whose owner
+		# file was empty a moment ago can hold a LIVE owner now. A lock
+		# whose owner lives is never taken over, and a lock whose owner is
+		# gone is the residue of a crash.
+		owner=$(lock_owner_pid || true)
+		if [ -n "$owner" ] && kill -0 "$owner" 2>/dev/null; then
+			i=$((i + 1))
+			sleep "$LOCK_SLEEP"
 			continue
 		fi
-		i=$((i + 1))
-		sleep "$LOCK_SLEEP"
+		now=$(date +%s)
+		created=$(stat -c %Y "$LOCKDIR" 2>/dev/null || echo "$now")
+		if [ -z "$owner" ] && [ "$((now - created))" -le 60 ]; then
+			# A lock without an owner is only a residue when it is old:
+			# a young one may still be written by its owner.
+			i=$((i + 1))
+			sleep "$LOCK_SLEEP"
+			continue
+		fi
+		# The owner is gone: the lock is the residue of a crash.
+		rm -rf "$LOCKDIR" 2>/dev/null || true
+		continue
 	done
 	echo "another process holds the lock of the deployment: $LOCKDIR" >&2
 	return 1
@@ -291,4 +306,26 @@ readiness() {
 		*'"configured":true'*) return 0 ;;
 	esac
 	return 1
+}
+
+# Is the port of the receiver busy?
+#
+# The answer of the health route is not the only evidence of a running
+# receiver: a listener that answers late, answers something else or never
+# answers is still a listener, and a second receiver must never be launched
+# on a busy port. The kernel refuses a connection to a port that nobody
+# listens on, and that refusal is the only proof that the port is free.
+#
+# The status of curl is the evidence: 7 is the refused connection, every
+# other status belongs to a listener that answered or that did not answer in
+# time. The safe answer is the busy one, because a port that cannot be
+# proven free is never launched on.
+port_busy() {
+	status=0
+	curl -s -o /dev/null --max-time "$PORT_PROBE_TIMEOUT" \
+		"http://$HOST:$PORT/" >/dev/null 2>&1 || status=$?
+	if [ "$status" -eq 7 ]; then
+		return 1
+	fi
+	return 0
 }

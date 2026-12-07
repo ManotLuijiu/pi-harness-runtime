@@ -68,6 +68,12 @@ import {
 import { DelegatedApprovalRuntime } from "./harness/delegated-approval-runtime.ts";
 import { coveredBuildForm } from "./harness/build-authorization.ts";
 import { DelegationStore } from "./harness/delegation-store.ts";
+import { DecisionRuntime, judgeQuestionOf } from "./harness/decision-runtime.ts";
+import { DecisionBundleStore } from "./harness/decision-bundle-store.ts";
+import {
+	decisionStatusLine,
+	decisionStatusOf,
+} from "./harness/decision-status.ts";
 import {
 	applyDelegationCommand,
 	parseDelegationCommand,
@@ -1825,6 +1831,15 @@ const sharedState = {
 	pendingCountdown: null as PendingQuestionCountdown | null,
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	pqController: null as any,
+	/**
+	 * The runtime of the decisions of the session.
+	 *
+	 * A message that mixes work and decisions carries more than one
+	 * decision, and every one of them is authorized on its own. The runtime
+	 * holds the plan of the decisions, so that the countdown, the dispatch
+	 * and the status read the same state.
+	 */
+	decisionRuntime: null as DecisionRuntime | null,
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	delegationHarness: null as any,
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -4566,11 +4581,28 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 		// answer. The work continues at the deadline only when the user
 		// delegated that outcome in advance, and only for the kinds of
 		// operation the delegation names.
-		sharedState.delegatedApproval = new DelegatedApprovalRuntime({
+		const delegationStore = new DelegationStore(
+			join(homedir(), ".pi-harness-runtime"),
+		);
+		// The runtime of the decisions of the session: a message that mixes
+		// work and decisions carries more than one decision, and every one
+		// of them is authorized on its own. The delegations of the user are
+		// read here, so a delegation of the workspace covers the decision
+		// it names.
+		sharedState.decisionRuntime = new DecisionRuntime({
+			workspace: delegationWorkspace(),
+			delegations: () => delegationStore.list(delegationWorkspace()),
 			now: () => Date.now(),
-			delegations: new DelegationStore(
+			// The state of the decisions is kept between two runs: a
+			// decision that was dispatched is never dispatched again and
+			// the window of the owner does not start again after a reload.
+			persistence: new DecisionBundleStore(
 				join(homedir(), ".pi-harness-runtime"),
 			),
+		});
+		sharedState.delegatedApproval = new DelegatedApprovalRuntime({
+			now: () => Date.now(),
+			delegations: delegationStore,
 			decisions: new ApprovalDecisionStore(
 				join(homedir(), ".pi-harness-runtime"),
 			),
@@ -4654,6 +4686,52 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			_countdownStatusOwned = false;
 			_currentAutoContinueState = jevDecisionStatus(evaluation, application);
 			_setAutoContinueStatus?.(_currentAutoContinueState);
+			// The decisions of the message have their own line beside the
+			// row of the judge: the row belongs to the judge, and the line
+			// says what happened with every decision.
+			showDecisionStatus();
+		}
+
+		/**
+		 * Show the state of the decisions of the message.
+		 *
+		 * The line of the decisions is added to the row of the judge and
+		 * never takes it away: the judge owns the row, and the decisions
+		 * are told beside it.
+		 */
+		function showDecisionStatus(): void {
+			const runtime = sharedState.decisionRuntime;
+			if (!runtime) return;
+			const line = decisionStatusLine(
+				decisionStatusOf(runtime.current(), Date.now()),
+			);
+			if (!line) return;
+			const base = _currentAutoContinueState
+				? `${_currentAutoContinueState} | `
+				: "";
+			const statusText = `${base}${line}`;
+			if (statusText === _currentAutoContinueState) return;
+			_currentAutoContinueState = statusText;
+			_setAutoContinueStatus?.(statusText);
+		}
+
+		/**
+		 * The decision of the bundle that the judge answered.
+		 *
+		 * The question of the judge carries the id of the decision it is
+		 * about, so the dispatch is recorded against the decision and not
+		 * against the text of the question. The plan of the session is the
+		 * fallback when the question is already gone.
+		 */
+		function decisionIdOfJudgeQuestion(
+			requestId: string | undefined,
+		): string | undefined {
+			if (!requestId) return undefined;
+			const question = sharedState.pqController?.getQuestion?.(requestId) as
+				| { decisionId?: string }
+				| undefined;
+			if (question?.decisionId) return question.decisionId;
+			return sharedState.decisionRuntime?.current()?.dispatch?.unitId;
 		}
 
 		/**
@@ -5145,24 +5223,88 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			// agent is really waiting for ("I need your OK before ...").
 			const result = pqController.detectQuestion(content, { contextText: content });
 
+			// The decisions of the message are planned beside the question:
+			// a message that mixes work and decisions carries more than one
+			// decision, and every one of them is authorized on its own. The
+			// plan decides what happens with every decision, so a decision
+			// that the request already authorizes never reaches the judge
+			// and a blocked decision never holds the other decisions.
+			const decisionRuntime = sharedState.decisionRuntime;
+			if (decisionRuntime) {
+				// The work spoke after a dispatch of the judge: the decision
+				// was taken, and the next decision of the message may run.
+				// The acknowledgement is what makes a dispatch a progress.
+				const pending = decisionRuntime.pendingDispatch();
+				if (pending) {
+					decisionRuntime.acknowledge(pending.unitId);
+					logToFile(
+						"[jev-decision]",
+						`The work acknowledged the decision ${pending.unitId}`,
+					);
+				}
+				const decisions = pqController.detectDecisions(content, {
+					contextText: content,
+				});
+				decisionRuntime.planOf({
+					sessionId: _sessionId,
+					generation: requestScopeTracker.generation,
+					units: decisions.units,
+					requestText: currentRequestText,
+				});
+				// The state of the decisions is visible beside the row of
+				// the judge.
+				showDecisionStatus();
+			}
+
 			// Only trigger if: we found a question AND it's different from last notification
 			// Skip routine continuation questions - let Jev/todo controller decide
-			if (result.detected && result.questionText && result.questionText !== _lastNotifiedQuestion && !isWaitingForUser()) {
+			// The question that the judge answers.
+			//
+			// A message that mixes work and decisions carries more than one
+			// decision, and the single question of the controller is the
+			// question of one of them. The judge answers the decision that
+			// may run now: the decision of the question of the message when
+			// the judge may answer it, and the decision that the bundle
+			// dispatched otherwise. A decision that waits for the human never
+			// becomes the question of the judge.
+			const judgeQuestion = judgeQuestionOf(
+				result.questionText,
+				decisionRuntime,
+			);
+			// The question that is asked: the question of the message when it
+			// is the question of the judge, and the text of the decision
+			// otherwise.
+			const questionText = judgeQuestion?.text ?? result.questionText;
+			// The question of the message is asked once, and a decision is
+			// dispatched once: the guard of the repetition sees the text of
+			// the question that is asked.
+			const questionIsTheDecision =
+				judgeQuestion !== undefined &&
+				judgeQuestion.text === result.questionText;
+			if (
+				(result.detected || judgeQuestion !== undefined) &&
+				questionText &&
+				questionText !== _lastNotifiedQuestion &&
+				!isWaitingForUser()
+			) {
 				// Skip routine continuation - don't block automatic continuation
-				if (result.isRoutine) {
+				if (
+					result.isRoutine &&
+					(judgeQuestion === undefined || questionIsTheDecision)
+				) {
 					logToFile("[auto-continue]", "Routine continuation detected, not blocking");
 					return;
 				}
 				
 				// Create question in controller
-				const questionKind = result.kind || "approval";
+				const questionKind = judgeQuestion?.kind ?? result.kind ?? "approval";
 				// A narrowly scoped deletion of a temporary path is refused
 				// by the harness itself: the answer is always "No", so
 				// neither the judge nor the human is asked. The deletion of
 				// a temporary file is a chore of the human, not a decision
 				// of the session.
 				const temporaryDeletion = classifyTemporaryDeletionRequest(
-					result.questionText,
+					questionText,
 				);
 				if (temporaryDeletion.applies) {
 					logToFile(
@@ -5172,6 +5314,31 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					refuseTemporaryDeletion(result, questionKind);
 					return;
 				}
+				// A decision that nobody has to answer never reaches the
+				// judge: when the question of the message carries a decision
+				// that the request already authorizes, the work continues
+				// through the ordinary path and nobody is asked.
+				const suppressed = decisionRuntime?.suppressedBy(result.questionText);
+				if (suppressed) {
+					logToFile(
+						"[PendingQuestion]",
+						`The question carries a decision that nobody has to answer: ${suppressed.unitId}`,
+					);
+					return;
+				}
+				// A decision that waits for the human never reaches the judge
+				// either: it stays open and visible in the status of the
+				// decisions, and it never holds the decisions that may run.
+				const decisionEntry = decisionRuntime?.entryFor(result.questionText);
+				if (decisionEntry && decisionEntry.answer === "human") {
+					logToFile(
+						"[PendingQuestion]",
+						`The question carries a decision that waits for the human: ${decisionEntry.unitId}`,
+					);
+					// The decision that may run now is still asked: a decision
+					// that waits for the human never holds it.
+					if (!judgeQuestion) return;
+				}
 				// The risk is about the action that is proposed, not about the
 				// whole message: a message that talks about many things
 				// carries words that have nothing to do with the action that
@@ -5180,17 +5347,17 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				// a proposal.
 				const proposedAction = extractProposedAction(
 					result.contextText,
-					result.questionText,
+					questionText,
 				);
 				// The action of the question is assessed on its own text: a
 				// long message around it cannot push it out of the
 				// assessment, and a negation of the message cannot govern
 				// it.
-				const questionAction = extractQuestionAction(result.questionText);
+				const questionAction = extractQuestionAction(questionText);
 				const riskFacts = classifyQuestionRisk({
 					kind: questionKind,
-					askType: result.askType,
-					text: result.questionText,
+					askType: judgeQuestion?.askType ?? result.askType,
+					text: questionText,
 					proposedAction,
 					questionAction,
 				});
@@ -5206,7 +5373,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				const workState = workContext.work;
 				_lastWorkState = workState;
 				const relevance = questionRelevance({
-					text: result.questionText,
+					text: questionText,
 					work: workState,
 					scope: workContext.scope,
 					action: questionAction,
@@ -5229,14 +5396,22 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					return;
 				}
 				const question = pqController.createQuestion({
-					text: result.questionText,
+					text: questionText,
 					sessionId: _sessionId,
 					workspacePath: _piSessionCwd || "/",
 					kind: questionKind,
-					askType: result.askType,
-					alternatives: result.alternatives,
+					askType: judgeQuestion?.askType ?? result.askType,
+					alternatives: judgeQuestion?.alternatives ?? result.alternatives,
 					contextText: result.contextText,
 					relevance,
+					// The countdown of the question is the countdown of the
+					// decision it carries: the window of the owner ends
+					// when the deadline of the decision ends.
+					dueAt:
+						judgeQuestion?.decision.deadlineAt === undefined
+							? undefined
+							: new Date(judgeQuestion.decision.deadlineAt),
+					decisionId: judgeQuestion?.decision.unitId,
 					risk: {
 						requiresExplicitAuthorization: riskFacts.requiresExplicitAuthorization,
 						destructive: riskFacts.destructive,
@@ -5246,8 +5421,8 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					},
 				});
 				
-				logToFile("[PendingQuestion]", `Question created: ${question.requestId} - ${result.questionText?.slice(0, 50)}`);
-				logQuestionTransition(question.requestId, "detected", result.askType ?? questionKind);
+				logToFile("[PendingQuestion]", `Question created: ${question.requestId} - ${questionText?.slice(0, 50)}`);
+				logQuestionTransition(question.requestId, "detected", judgeQuestion?.askType ?? result.askType ?? questionKind);
 				// The alternatives are a separate link of the chain: the
 				// question and the options it offers are two facts, and a
 				// reader has to see both to know what was on the table.
@@ -5255,13 +5430,13 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					requestId: question.requestId,
 					questionId: question.requestId,
 					fields: optionFacts({
-						askType: result.askType,
+						askType: judgeQuestion?.askType ?? result.askType,
 						askKind: questionKind,
-						alternatives: result.alternatives,
+						alternatives: judgeQuestion?.alternatives ?? result.alternatives,
 					}),
 				});
 
-					_lastNotifiedQuestion = result.questionText;
+					_lastNotifiedQuestion = questionText;
 
 					// Use question.requestId as the jobId for callback matching
 					const questionJobId = question.requestId;
@@ -6613,6 +6788,12 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					questionId: requestId,
 					fields: dispatchFacts("failed", undefined, detail),
 				});
+				// The decision of the bundle was not dispatched: it stays
+				// visible and may be dispatched again.
+				const failedDecision = decisionIdOfJudgeQuestion(requestId);
+				if (failedDecision) {
+					sharedState.decisionRuntime?.failDispatch(failedDecision);
+				}
 				throw error;
 			}
 			// The action reached the host. Only now may the row claim that
@@ -6624,6 +6805,13 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				questionId: requestId,
 				fields: dispatchFacts("dispatched"),
 			});
+			// The decision of the bundle is dispatched: it is claimed, so it
+			// is never dispatched again, and the state of the session keeps
+			// the claim across a reload.
+			const dispatchedDecision = decisionIdOfJudgeQuestion(requestId);
+			if (dispatchedDecision) {
+				sharedState.decisionRuntime?.claim(dispatchedDecision);
+			}
 			// The question is closed: the wait and the countdown of
 			// the wait are over with it.
 			clearWait();

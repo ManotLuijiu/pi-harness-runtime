@@ -1,4 +1,4 @@
-## [1.1.543](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.543) (2026-12-07)
+## [1.1.544](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.544) (2026-12-07)
 
 
 ### Features
@@ -121,8 +121,16 @@
 * **jev:** a rejection during the countdown pauses the work ([9b018ce](https://github.com/ManotLuijiu/pi-harness-runtime/commit/9b018ce1152b6724dee73cdc901b8a360ecc91ab))
 * **jev:** a session switch ends the wait of the old session ([ca03d39](https://github.com/ManotLuijiu/pi-harness-runtime/commit/ca03d399c0d4a1b2dd428ac39836ab53c0e51ab6))
 * **jev:** an open question is not a permission to answer it ([e20eca2](https://github.com/ManotLuijiu/pi-harness-runtime/commit/e20eca24bb88d385198bb12ee3ebf573af9aea86))
+* **jev:** ask the judge about the decision that the bundle dispatched ([d10e934](https://github.com/ManotLuijiu/pi-harness-runtime/commit/d10e934e85593f52fd45769f0998fd831420d5c7))
+* **jev:** detect the decisions of a mixed handoff separately ([0b5cc6c](https://github.com/ManotLuijiu/pi-harness-runtime/commit/0b5cc6c01179e95ae0aa4e06567b74014b2315cc))
 * **jev:** keep a comparative caveat with the option it constrains ([7be306b](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7be306b0d0872713ebca9386d613ae5a8da9d5b6))
+* **jev:** keep the state of the decisions across a reload of the harness ([c3d2fd4](https://github.com/ManotLuijiu/pi-harness-runtime/commit/c3d2fd469d97f14992ae9f3c73ba91c1dbba064b))
+* **jev:** let the countdown of a decision follow the bundle ([706b646](https://github.com/ManotLuijiu/pi-harness-runtime/commit/706b646543c16566e350475fa3d4f65be544e102))
 * **jev:** reconcile the open todos before the wait and keep one countdown ([7d66c1e](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7d66c1e6baab553d164987c2f75355f295780b5d))
+* **jev:** repair the window, the authority and the dispatch of a decision ([87fbab4](https://github.com/ManotLuijiu/pi-harness-runtime/commit/87fbab41f6047d0b8fe833d082c561dda07f0710))
+* **jev:** resolve the authorization of a decision before the judge is asked ([2c99d06](https://github.com/ManotLuijiu/pi-harness-runtime/commit/2c99d062344334e4ca059db3689de5f2ce85e8cc))
+* **jev:** schedule the decisions of a message without a global block ([de2614f](https://github.com/ManotLuijiu/pi-harness-runtime/commit/de2614feb219ca7d7c2e015c012cd2a6e7b350f3))
+* **jev:** show the state of every decision in the status of the judge ([e91896a](https://github.com/ManotLuijiu/pi-harness-runtime/commit/e91896a298281daee8afa9e00e09361718c68751))
 * **jev:** the action of the question on its own text, and a reply is not an authorization ([7c3fdd6](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7c3fdd6822b58bd6ccfa3bcdf1c5282cb3db52dd))
 * **jev:** the action of the question, and an open question blocks the work ([1f9ff39](https://github.com/ManotLuijiu/pi-harness-runtime/commit/1f9ff39efc4ee17464c54c2ca9b583245093dbac))
 * **jev:** the alternatives of a question are parsed without a quadratic pattern ([63016a3](https://github.com/ManotLuijiu/pi-harness-runtime/commit/63016a3f0488acb801990dd46770c00d382b5858))
@@ -131,6 +139,7 @@
 * **jev:** the scope decides the question, the identity guards the awaits ([ed348b2](https://github.com/ManotLuijiu/pi-harness-runtime/commit/ed348b2f94460a3b3ac11c01afd4420ee4ec1020))
 * **jev:** the scope of a request on every human path, and the todos it touched ([cec8f36](https://github.com/ManotLuijiu/pi-harness-runtime/commit/cec8f3644333b1d13a203340df80a30fef5c1ac0))
 * **jev:** the subject of the scope decides, a clarification is preserved ([faf6a0f](https://github.com/ManotLuijiu/pi-harness-runtime/commit/faf6a0fe7d0dce94d4fa48d0d7a57d126556ba6d))
+* **jev:** wire the decisions of a message into the harness ([498774c](https://github.com/ManotLuijiu/pi-harness-runtime/commit/498774cb192098d43730a66b6f1084ed893dcd12))
 * **keys:** the key directory is audited as a tree ([081cc75](https://github.com/ManotLuijiu/pi-harness-runtime/commit/081cc75ac8ceff36b0d619c3f76371dc08459d3c))
 * **logging:** keep the views of the archive at one entry per delivered batch ([c855e86](https://github.com/ManotLuijiu/pi-harness-runtime/commit/c855e864b4bfe81a44294451fbda16c0a93df7af))
 * **logging:** repair the metadata index from the durable queue ([b867269](https://github.com/ManotLuijiu/pi-harness-runtime/commit/b867269f77bc56cd6935d4b28b44ab46134bf1b5))
@@ -149,6 +158,7 @@
 * **providers:** the escape of the user stops the recovery, and a permanent failure clears it ([cfe5797](https://github.com/ManotLuijiu/pi-harness-runtime/commit/cfe57976bf463c327e45b874fd297c3e942246b8))
 * **providers:** the pause wins over a retry, and the retry starts when the run settles ([e016dd2](https://github.com/ManotLuijiu/pi-harness-runtime/commit/e016dd2a5add5b0f3c848a225a28a59e0f5fc7f3))
 * **receiver:** adopt a running receiver instead of starting a second one ([0776965](https://github.com/ManotLuijiu/pi-harness-runtime/commit/077696515a00e07ac428e8cc505fb48c3d8d4945))
+* **receiver:** never launch a second receiver on a busy port ([52ace91](https://github.com/ManotLuijiu/pi-harness-runtime/commit/52ace910cff281eb742af41ba335ba7caf4c4ed0))
 * **recovery:** a cancelled countdown does not own the next attempt ([7b79f30](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7b79f301389fae48201e696d3086d257ed722fb9))
 * **recovery:** a cancelled retry of Pi is a cancelled decision, a spent budget is not ([7e13f15](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7e13f156a279cded2b2d4b0c99358100b3d5e038))
 * **recovery:** a manual request takes the work back from the countdown ([fa81d8f](https://github.com/ManotLuijiu/pi-harness-runtime/commit/fa81d8fd9d6160166a095e07bdf17049bbafa32d))

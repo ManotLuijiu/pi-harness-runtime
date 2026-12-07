@@ -1,6 +1,6 @@
 {
   "name": "pi-harness-runtime",
-  "version": "1.1.543",
+  "version": "1.1.544",
   "description": "[BETA] Codex-style /usage status + autonomous coding harness for pi. Not production ready — expect breaking changes.",
   "type": "module",
   "scripts": {
@@ -229,6 +229,11 @@
   "workspaces": [
     "packages/*"
   ],
+  "overrides": {
+    "@aws-sdk/types": "3.975.2",
+    "@smithy/core": "3.42.0",
+    "@smithy/types": "4.21.0"
+  },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1152.0",
     "@aws-sdk/s3-request-presigner": "^3.1152.0",

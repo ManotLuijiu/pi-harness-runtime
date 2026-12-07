@@ -10,6 +10,8 @@
  * 1. an unrelated process survives a stale pid file,
  * 2. a malformed pid is refused without any signal,
  * 3. two concurrent starts leave exactly one receiver,
+ * 3b. the lock of a live owner survives a reader that finds it a moment later,
+ * 3a. a busy port never gets a second receiver,
  * 4. a genuine receiver is stopped and its files are removed,
  * 5. a listener that answers 404 is not the receiver,
  * 6. a listener that answers 401 is not the receiver,
@@ -53,12 +55,22 @@ const TIMEOUT_MS = 45_000;
  * The rounds of the concurrent start: the race lives in the timing of the
  * two starts, so one round can pass by luck.
  */
-const CONCURRENT_ROUNDS = 6;
+const CONCURRENT_ROUNDS = Number(process.env.PI_RECEIVER_ROUNDS ?? 6);
 
 /** The fake receiver of the tests: it answers the health route of the real one. */
 const FAKE_RECEIVER = `
 const mode = process.env.FAKE_MODE ?? "ok";
 const token = process.env.FAKE_TOKEN ?? "";
+// A receiver that is starting: it runs and its command line holds the entry
+// of the deployment, and it takes the port only after a delay. A start that
+// runs in that window sees no listener, so the port looks free.
+// A receiver that hangs never takes the port at all.
+if (mode === "delayed") {
+	await new Promise((resolve) => setTimeout(resolve, 3000));
+}
+if (mode === "hang") {
+	await new Promise(() => {});
+}
 const json = (body, status) =>
 	new Response(JSON.stringify(body), {
 		status,
@@ -144,13 +156,41 @@ function scriptEnv(home, port, extra = {}) {
 	};
 }
 
-/** Run a script of the deployment in a process group of its own. */
-function run(script, home, port, extra = {}, timeoutMs = 60_000) {
+/**
+ * The trace of the shell, marked.
+ *
+ * The scripts of the deployment run under the tracer of the shell, so a
+ * failing race names the line that every start took. The tracer writes on the
+ * error stream, so every trace line carries a marker of its own: the
+ * assertions of the case then read the output of the scripts and never the
+ * trace, and the evidence of a failure reads both.
+ */
+const TRACE_MARK = "@@T@@ ";
+
+/** Is this line of the error stream a line of the trace? */
+function isTraceLine(line) {
+	return line.startsWith(TRACE_MARK);
+}
+
+/**
+ * Run a script of the deployment in a process group of its own.
+ *
+ * The tracer is used when the case asks for it: it changes the timing of the
+ * scripts, so it is a property of the case and not of the runner.
+ */
+function run(script, home, port, extra = {}, timeoutMs = 60_000, trace = false) {
 	return new Promise((resolve) => {
+		const scriptPath = join(home, ".pi-harness-runtime", "diagnostics-receiver", script);
 		const child = spawn(
 			"sh",
-			[join(home, ".pi-harness-runtime", "diagnostics-receiver", script)],
-			{ env: scriptEnv(home, port, extra), detached: true, stdio: ["ignore", "pipe", "pipe"] },
+			trace ? ["-x", scriptPath] : [scriptPath],
+			{
+				env: trace
+					? { ...scriptEnv(home, port, extra), PS4: TRACE_MARK }
+					: scriptEnv(home, port, extra),
+				detached: true,
+				stdio: ["ignore", "pipe", "pipe"],
+			},
 		);
 		let out = "";
 		let err = "";
@@ -203,6 +243,35 @@ function shadowSs(home) {
 	return `${dir}:${process.env.PATH ?? ""}`;
 }
 
+/** Does the port accept a connection? */
+function waitForThePort(port, timeoutMs = 15_000) {
+	return new Promise((resolve) => {
+		const deadline = Date.now() + timeoutMs;
+		const attempt = () => {
+			const socket = net.connect(port, "127.0.0.1");
+			let settled = false;
+			const done = (busy) => {
+				if (settled) return;
+				settled = true;
+				socket.destroy();
+				if (busy) {
+					resolve(true);
+					return;
+				}
+				if (Date.now() >= deadline) {
+					resolve(false);
+					return;
+				}
+				setTimeout(attempt, 100);
+			};
+			socket.on("connect", () => done(true));
+			socket.on("error", () => done(false));
+			socket.setTimeout(500, () => done(false));
+		};
+		attempt();
+	});
+}
+
 /** Is a process alive? */
 function isAlive(pid) {
 	try {
@@ -234,6 +303,54 @@ function runningReceivers(home) {
 		if (raw.toString("utf8").split("\0").includes(entry)) pids.push(Number(dir));
 	}
 	return pids;
+}
+
+/**
+ * The last lines of a text.
+ *
+ * The trace of the scripts is long: the evidence of a failing race keeps the
+ * end of it, which is the part that names the line.
+ */
+function tail(text, lines = 120) {
+	const all = String(text ?? "").split("\n");
+	return all.length <= lines ? all.join("\n") : all.slice(-lines).join("\n");
+}
+
+/**
+ * The text of a file of the deployment, or a marker when it is absent.
+ *
+ * A failure of a race is only readable when the state of the deployment is
+ * named with it: the pid that the deployment recorded, the birth identity it
+ * recorded with it and the log of the receiver say what the two starts did.
+ */
+function textOf(path) {
+	try {
+		return readFileSync(path, "utf8").trim() || "(empty)";
+	} catch {
+		return "(absent)";
+	}
+}
+
+/** The state of a deployment, as the evidence of a failing race. */
+function evidenceOf(home, results) {
+	const deploy = join(home, ".pi-harness-runtime", "diagnostics-receiver");
+	const lines = results.map(
+		(result, index) =>
+			`start ${index + 1}: code=${result.code} signal=${result.signal}\n${tail(result.err, 80)}`,
+	);
+	lines.push(`pid file: ${textOf(join(deploy, "receiver.pid"))}`);
+	lines.push(`state file: ${textOf(join(deploy, "receiver.state"))}`);
+	lines.push(`receiver log: ${tail(textOf(join(deploy, "receiver.log")), 40)}`);
+	return lines.join("\n");
+}
+
+/** The output of the scripts, without the trace of the shell. */
+function outputOf(result) {
+	const errors = String(result.err ?? "")
+		.split("\n")
+		.filter((line) => !isTraceLine(line))
+		.join("\n");
+	return `${result.out}${errors ? `\n${errors}` : ""}`;
 }
 
 /** Stop everything the test left behind. */
@@ -317,19 +434,23 @@ test("two concurrent starts leave exactly one receiver", { timeout: 150_000 }, a
 						: {};
 
 			const [first, second] = await Promise.all([
-				run("start.sh", home, port, extra),
-				run("start.sh", home, port, extra),
+				run("start.sh", home, port, extra, 60_000, true),
+				run("start.sh", home, port, extra, 60_000, true),
 			]);
-			const messages = `${first.out}${first.err}${second.out}${second.err}`;
+			const messages = tail(
+				`${outputOf(first)}${outputOf(second)}`,
+				200,
+			);
+			const evidence = evidenceOf(home, [first, second]);
 			assert.match(
 				messages,
 				/the receiver listens on/,
-				`round ${round}: no receiver was started: ${messages}`,
+				`round ${round}: no receiver was started: ${messages}\n${evidence}`,
 			);
 			assert.match(
 				messages,
 				/the receiver already runs/,
-				`round ${round}: the second start did not see the first: ${messages}`,
+				`round ${round}: the second start did not see the first: ${messages}\n${evidence}`,
 			);
 			const running = runningReceivers(home);
 			assert.equal(
@@ -355,6 +476,183 @@ test("two concurrent starts leave exactly one receiver", { timeout: 150_000 }, a
 		} finally {
 			cleanup(home);
 		}
+	}
+});
+
+test("a receiver that is starting is waited for and never started twice", { timeout: TIMEOUT_MS }, async () => {
+	requireBun();
+	const home = makeHome();
+	try {
+		const port = await freePort();
+		const deploy = join(home, ".pi-harness-runtime", "diagnostics-receiver");
+		// A receiver of this deployment that is starting: it runs, its command
+		// line holds the entry of the deployment, and it has not taken the port
+		// yet. This is the window of the race of two starts: the port looks
+		// free, so a start that does not look at the process table launches a
+		// second receiver.
+		const starting = spawn(process.execPath, ["run", join(deploy, "receiver.ts")], {
+			env: { ...scriptEnv(home, port), FAKE_MODE: "delayed" },
+			detached: true,
+			stdio: "ignore",
+		});
+		try {
+			await new Promise((resolve) => setTimeout(resolve, 250));
+			const before = runningReceivers(home);
+			assert.deepEqual(
+				before,
+				[starting.pid],
+				`the receiver that is starting was not found: ${before.join(",")}`,
+			);
+
+			const result = await run("start.sh", home, port);
+			assert.equal(result.code, 0, `the start refused the receiver that was starting: ${result.err}`);
+			assert.match(
+				result.out,
+				/the receiver already runs/,
+				`the start did not adopt the receiver that was starting: ${result.out}${result.err}`,
+			);
+			const after = runningReceivers(home);
+			assert.deepEqual(
+				after,
+				before,
+				`the start started a second receiver: ${after.join(",")}`,
+			);
+			const logFile = join(deploy, "receiver.log");
+			const log = existsSync(logFile) ? readFileSync(logFile, "utf8") : "";
+			assert.ok(
+				!log.includes("EADDRINUSE"),
+				`a second receiver was launched on the port of the first one: ${log}`,
+			);
+		} finally {
+			try {
+				process.kill(starting.pid, "SIGKILL");
+			} catch {
+				/* the process is already gone */
+			}
+		}
+	} finally {
+		cleanup(home);
+	}
+});
+
+test("a receiver that never answers is never started twice and never signalled", { timeout: TIMEOUT_MS }, async () => {
+	requireBun();
+	const home = makeHome();
+	try {
+		const port = await freePort();
+		const deploy = join(home, ".pi-harness-runtime", "diagnostics-receiver");
+		// A receiver of this deployment that runs and never answers: it does
+		// not take the port, so the port looks free, and a start that does not
+		// look at the process table launches a second receiver.
+		const hanging = spawn(process.execPath, ["run", join(deploy, "receiver.ts")], {
+			env: { ...scriptEnv(home, port), FAKE_MODE: "hang" },
+			detached: true,
+			stdio: "ignore",
+		});
+		try {
+			await new Promise((resolve) => setTimeout(resolve, 250));
+			const before = runningReceivers(home);
+			assert.deepEqual(
+				before,
+				[hanging.pid],
+				`the receiver that never answers was not found: ${before.join(",")}`,
+			);
+
+			const result = await run("start.sh", home, port, { START_TIMEOUT: "4" });
+			assert.notEqual(
+				result.code,
+				0,
+				`the start accepted a receiver that never answers: ${result.out}${result.err}`,
+			);
+			assert.match(
+				`${result.out}${result.err}`,
+				/no second receiver was started/,
+				`the start did not report that it started no second receiver: ${result.out}${result.err}`,
+			);
+			const after = runningReceivers(home);
+			assert.deepEqual(
+				after,
+				before,
+				`the start started a second receiver: ${after.join(",")}`,
+			);
+			assert.ok(isAlive(hanging.pid), "the receiver that never answers was signalled");
+			const logFile = join(deploy, "receiver.log");
+			const log = existsSync(logFile) ? readFileSync(logFile, "utf8") : "";
+			assert.ok(
+				!log.includes("EADDRINUSE"),
+				`a second receiver was launched on the port of the first one: ${log}`,
+			);
+		} finally {
+			try {
+				process.kill(hanging.pid, "SIGKILL");
+			} catch {
+				/* the process is already gone */
+			}
+		}
+	} finally {
+		cleanup(home);
+	}
+});
+
+test("a busy port never gets a second receiver and the running receiver survives", { timeout: TIMEOUT_MS }, async () => {
+	requireBun();
+	const home = makeHome();
+	try {
+		const port = await freePort();
+		const deploy = join(home, ".pi-harness-runtime", "diagnostics-receiver");
+		// A receiver that holds the port and never answers the health
+		// route: the port is busy and the answer of the route does not
+		// arrive in time. This is the shape of a slow machine, and it is
+		// the shape that let a second start launch a second receiver on a
+		// busy port.
+		const running = spawn(process.execPath, ["run", join(deploy, "receiver.ts")], {
+			env: { ...scriptEnv(home, port), FAKE_MODE: "stall" },
+			detached: true,
+			stdio: "ignore",
+		});
+		try {
+			assert.ok(
+				await waitForThePort(port),
+				"the receiver of the fixture never took the port",
+			);
+			const before = runningReceivers(home);
+			assert.equal(before.length, 1, `expected one receiver, found ${before.join(",")}`);
+
+			const result = await run("start.sh", home, port);
+			assert.notEqual(result.code, 0, "the start accepted a busy port");
+			assert.match(`${result.out}${result.err}`, /did not answer/);
+			// No second receiver was launched: the log of the deployment
+			// holds no EADDRINUSE. A launch that never happened leaves no
+			// log at all, and that is the proof of the strongest kind.
+			const logFile = join(
+				home,
+				".pi-harness-runtime",
+				"diagnostics-receiver",
+				"receiver.log",
+			);
+			const log = existsSync(logFile) ? readFileSync(logFile, "utf8") : "";
+			assert.ok(
+				!log.includes("EADDRINUSE"),
+				`a second receiver was launched on a busy port: ${log}`,
+			);
+			// The receiver that was already running survived the start.
+			const after = runningReceivers(home);
+			assert.equal(
+				after.length,
+				1,
+				`the start left ${after.length} receivers behind: ${after.join(",")}`,
+			);
+			assert.deepEqual(after, before, "the receiver was replaced instead of kept");
+			assert.ok(isAlive(running.pid), "the receiver that was already running was stopped");
+		} finally {
+			try {
+				process.kill(running.pid, "SIGKILL");
+			} catch {
+				/* the process is already gone */
+			}
+		}
+	} finally {
+		cleanup(home);
 	}
 });
 
@@ -415,6 +713,65 @@ test("the lock of a live owner is never taken over and the residue of a dead own
 			encoding: "utf8",
 		});
 		assert.match(taken.stdout, /acquired=0/, `the residue of a dead owner was not taken over: ${taken.stdout}${taken.stderr}`);
+	} finally {
+		cleanup(home);
+	}
+});
+
+test("the lock of a live owner survives a reader that finds it a moment later", { timeout: TIMEOUT_MS }, async () => {
+	requireBun();
+	const home = makeHome();
+	try {
+		const deploy = join(home, ".pi-harness-runtime", "diagnostics-receiver");
+		const lock = join(deploy, ".receiver.lock");
+		mkdirSync(lock, { recursive: true });
+		// The owner of the lock lives: its pid is in the file of the owner.
+		writeFileSync(join(lock, "owner"), `${process.pid}\n`);
+		// The owner of the lock writes its pid right after it creates the
+		// directory, so a reader can find the file of the owner EMPTY and
+		// find the owner ALIVE a moment later. The shim of "cat" reproduces
+		// that window: the first read of the owner file is empty and every
+		// later read holds a live pid. A reader that decides from two
+		// readings takes the lock of a living owner over.
+		const bin = join(home, "bin");
+		mkdirSync(bin, { recursive: true });
+		writeFileSync(
+			join(bin, "cat"),
+			`#!/bin/sh
+for arg in "$@"; do
+	case "$arg" in
+		*.receiver.lock/owner)
+			if [ ! -f "$HOME/.owner-was-read" ]; then
+				: >"$HOME/.owner-was-read"
+				exit 0
+			fi
+			echo ${process.pid}
+			exit 0
+			;;
+	esac
+done
+exec /bin/cat "$@"
+`,
+		);
+		chmodSync(join(bin, "cat"), 0o755);
+		const held = spawnSync(
+			"sh",
+			["-c", `. "${join(deploy, "lib.sh")}"; lock_acquire; status=$?; echo "acquired=$status"`],
+			{
+				env: scriptEnv(home, 12345, {
+					LOCK_ATTEMPTS: "2",
+					LOCK_SLEEP: "0",
+					PATH: `${bin}:${process.env.PATH ?? ""}`,
+				}),
+				encoding: "utf8",
+			},
+		);
+		assert.match(
+			held.stdout,
+			/acquired=1/,
+			`the lock of a live owner was taken over: ${held.stdout}${held.stderr}`,
+		);
+		assert.ok(existsSync(join(lock, "owner")), "the lock of the live owner was removed");
 	} finally {
 		cleanup(home);
 	}
