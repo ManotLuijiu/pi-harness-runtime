@@ -99,6 +99,30 @@ if port_busy; then
 	exit 1
 fi
 
+# A receiver of THIS deployment can run BEFORE it takes the port: the start
+# that launched it needs a moment to bind it, and the port looks free in that
+# window. A start that only looks at the port launches a second receiver, and
+# the second receiver fails with EADDRINUSE.
+#
+# The process table is therefore asked before every launch: a process of this
+# user whose command line holds the entry of the deployment is the receiver of
+# this deployment. The start waits inside its own deadline for it to answer,
+# and it never launches a second receiver and never signals a process it
+# cannot prove.
+RUNNING=$(find_receiver_pid || true)
+if [ -n "$RUNNING" ]; then
+	deadline=$(( $(date +%s) + START_TIMEOUT ))
+	while [ "$(date +%s)" -lt "$deadline" ]; do
+		if readiness; then
+			adopt_the_running_receiver
+		fi
+		sleep 1
+	done
+	echo "a receiver of this deployment runs with the pid $RUNNING but it did not answer on $HOST:$PORT within ${START_TIMEOUT}s - no second receiver was started and no process was signalled" >&2
+	lock_release
+	exit 1
+fi
+
 cd "$DEPLOY"
 PORT="$PORT" HOST="$HOST" LOG_INGEST_TENANT="$LOG_INGEST_TENANT" \
 	setsid nohup "$BUN" run "$RECEIVER_ENTRY" >>"$LOGFILE" 2>&1 &

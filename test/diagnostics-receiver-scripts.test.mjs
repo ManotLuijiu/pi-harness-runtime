@@ -61,6 +61,16 @@ const CONCURRENT_ROUNDS = Number(process.env.PI_RECEIVER_ROUNDS ?? 6);
 const FAKE_RECEIVER = `
 const mode = process.env.FAKE_MODE ?? "ok";
 const token = process.env.FAKE_TOKEN ?? "";
+// A receiver that is starting: it runs and its command line holds the entry
+// of the deployment, and it takes the port only after a delay. A start that
+// runs in that window sees no listener, so the port looks free.
+// A receiver that hangs never takes the port at all.
+if (mode === "delayed") {
+	await new Promise((resolve) => setTimeout(resolve, 3000));
+}
+if (mode === "hang") {
+	await new Promise(() => {});
+}
 const json = (body, status) =>
 	new Response(JSON.stringify(body), {
 		status,
@@ -466,6 +476,121 @@ test("two concurrent starts leave exactly one receiver", { timeout: 150_000 }, a
 		} finally {
 			cleanup(home);
 		}
+	}
+});
+
+test("a receiver that is starting is waited for and never started twice", { timeout: TIMEOUT_MS }, async () => {
+	requireBun();
+	const home = makeHome();
+	try {
+		const port = await freePort();
+		const deploy = join(home, ".pi-harness-runtime", "diagnostics-receiver");
+		// A receiver of this deployment that is starting: it runs, its command
+		// line holds the entry of the deployment, and it has not taken the port
+		// yet. This is the window of the race of two starts: the port looks
+		// free, so a start that does not look at the process table launches a
+		// second receiver.
+		const starting = spawn(process.execPath, ["run", join(deploy, "receiver.ts")], {
+			env: { ...scriptEnv(home, port), FAKE_MODE: "delayed" },
+			detached: true,
+			stdio: "ignore",
+		});
+		try {
+			await new Promise((resolve) => setTimeout(resolve, 250));
+			const before = runningReceivers(home);
+			assert.deepEqual(
+				before,
+				[starting.pid],
+				`the receiver that is starting was not found: ${before.join(",")}`,
+			);
+
+			const result = await run("start.sh", home, port);
+			assert.equal(result.code, 0, `the start refused the receiver that was starting: ${result.err}`);
+			assert.match(
+				result.out,
+				/the receiver already runs/,
+				`the start did not adopt the receiver that was starting: ${result.out}${result.err}`,
+			);
+			const after = runningReceivers(home);
+			assert.deepEqual(
+				after,
+				before,
+				`the start started a second receiver: ${after.join(",")}`,
+			);
+			const logFile = join(deploy, "receiver.log");
+			const log = existsSync(logFile) ? readFileSync(logFile, "utf8") : "";
+			assert.ok(
+				!log.includes("EADDRINUSE"),
+				`a second receiver was launched on the port of the first one: ${log}`,
+			);
+		} finally {
+			try {
+				process.kill(starting.pid, "SIGKILL");
+			} catch {
+				/* the process is already gone */
+			}
+		}
+	} finally {
+		cleanup(home);
+	}
+});
+
+test("a receiver that never answers is never started twice and never signalled", { timeout: TIMEOUT_MS }, async () => {
+	requireBun();
+	const home = makeHome();
+	try {
+		const port = await freePort();
+		const deploy = join(home, ".pi-harness-runtime", "diagnostics-receiver");
+		// A receiver of this deployment that runs and never answers: it does
+		// not take the port, so the port looks free, and a start that does not
+		// look at the process table launches a second receiver.
+		const hanging = spawn(process.execPath, ["run", join(deploy, "receiver.ts")], {
+			env: { ...scriptEnv(home, port), FAKE_MODE: "hang" },
+			detached: true,
+			stdio: "ignore",
+		});
+		try {
+			await new Promise((resolve) => setTimeout(resolve, 250));
+			const before = runningReceivers(home);
+			assert.deepEqual(
+				before,
+				[hanging.pid],
+				`the receiver that never answers was not found: ${before.join(",")}`,
+			);
+
+			const result = await run("start.sh", home, port, { START_TIMEOUT: "4" });
+			assert.notEqual(
+				result.code,
+				0,
+				`the start accepted a receiver that never answers: ${result.out}${result.err}`,
+			);
+			assert.match(
+				`${result.out}${result.err}`,
+				/no second receiver was started/,
+				`the start did not report that it started no second receiver: ${result.out}${result.err}`,
+			);
+			const after = runningReceivers(home);
+			assert.deepEqual(
+				after,
+				before,
+				`the start started a second receiver: ${after.join(",")}`,
+			);
+			assert.ok(isAlive(hanging.pid), "the receiver that never answers was signalled");
+			const logFile = join(deploy, "receiver.log");
+			const log = existsSync(logFile) ? readFileSync(logFile, "utf8") : "";
+			assert.ok(
+				!log.includes("EADDRINUSE"),
+				`a second receiver was launched on the port of the first one: ${log}`,
+			);
+		} finally {
+			try {
+				process.kill(hanging.pid, "SIGKILL");
+			} catch {
+				/* the process is already gone */
+			}
+		}
+	} finally {
+		cleanup(home);
 	}
 });
 

@@ -117,6 +117,15 @@ itself as the receiver and adopts it, and when the listener never does the
 start fails visibly - no second receiver is launched, and the receiver that
 was already running is left alone.
 
+**A receiver that is still starting is never started twice.** A receiver of
+this deployment runs before it takes the port: the start that launched it
+needs a moment to bind it, and the port looks free in that window. So the
+process table is asked before every launch, and a process of this user whose
+command line holds the entry of the deployment is the receiver of this
+deployment. The start waits inside its own deadline for that receiver to
+answer and adopts it, and when it never answers the start fails visibly - a
+second receiver is not launched, and the process is not signalled.
+
 ## The readiness of the receiver
 
 `start.sh` does not believe that the receiver is up because a socket
