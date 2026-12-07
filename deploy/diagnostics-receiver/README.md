@@ -126,6 +126,21 @@ deployment. The start waits inside its own deadline for that receiver to
 answer and adopts it, and when it never answers the start fails visibly - a
 second receiver is not launched, and the process is not signalled.
 
+**The launch has a lock of its own.** The window above is invisible to every
+check of the other start: the receiver has no pid file yet, it does not
+answer yet, the port looks free and the process table does not hold it yet.
+So the launch takes a lock of its own (`.receiver.launch.lock`), and it
+takes it **before** the launch and holds it until the receiver is proven.
+A start that finds that lock held by a living owner waits inside its own
+deadline for the receiver of that owner and adopts it, and when no receiver
+comes the start fails visibly - no second receiver is launched, and no
+process is signalled. The lock of the launch lives in the deployment
+directory and not in the lock of the deployment, so it holds even when two
+starts do not share the lock of the deployment. Its owner is written
+atomically, and it is taken over only when that owner is dead: a lock whose
+owner lives is never taken over, and a lock without an owner is a residue
+only when it is old.
+
 ## The readiness of the receiver
 
 `start.sh` does not believe that the receiver is up because a socket

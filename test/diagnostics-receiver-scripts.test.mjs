@@ -11,6 +11,7 @@
  * 2. a malformed pid is refused without any signal,
  * 3. two concurrent starts leave exactly one receiver,
  * 3b. the lock of a live owner survives a reader that finds it a moment later,
+ * 3c. a start never launches a receiver while another start is launching one,
  * 3a. a busy port never gets a second receiver,
  * 4. a genuine receiver is stopped and its files are removed,
  * 5. a listener that answers 404 is not the receiver,
@@ -317,6 +318,19 @@ function tail(text, lines = 120) {
 }
 
 /**
+ * The first lines of a text.
+ *
+ * The beginning of the trace of a start holds the lock: the token, the
+ * acquisition of the lock and the checks that come before the launch. The end
+ * of the trace names the line that the start took, so the evidence of a
+ * failing race keeps both ends.
+ */
+function head(text, lines = 120) {
+	const all = String(text ?? "").split("\n");
+	return all.length <= lines ? all.join("\n") : all.slice(0, lines).join("\n");
+}
+
+/**
  * The text of a file of the deployment, or a marker when it is absent.
  *
  * A failure of a race is only readable when the state of the deployment is
@@ -336,7 +350,7 @@ function evidenceOf(home, results) {
 	const deploy = join(home, ".pi-harness-runtime", "diagnostics-receiver");
 	const lines = results.map(
 		(result, index) =>
-			`start ${index + 1}: code=${result.code} signal=${result.signal}\n${tail(result.err, 80)}`,
+			`start ${index + 1}: code=${result.code} signal=${result.signal}\n--- head ---\n${head(result.err, 60)}\n--- tail ---\n${tail(result.err, 80)}`,
 	);
 	lines.push(`pid file: ${textOf(join(deploy, "receiver.pid"))}`);
 	lines.push(`state file: ${textOf(join(deploy, "receiver.state"))}`);
@@ -479,6 +493,52 @@ test("two concurrent starts leave exactly one receiver", { timeout: 150_000 }, a
 	}
 });
 
+test("two starts that do not share the lock of the deployment still leave exactly one receiver", { timeout: 120_000 }, async () => {
+	requireBun();
+	const home = makeHome();
+	try {
+		const port = await freePort();
+		const deploy = join(home, ".pi-harness-runtime", "diagnostics-receiver");
+		// The two starts do NOT share the lock of the deployment: the lock of
+		// a deployment is a fact of the machine, and a machine that does not
+		// hold it (a lock that another user left, a lock that was taken
+		// over) lets two starts run at the same time. The receiver that is
+		// still binding its port is invisible to both of them, so the lock
+		// of the launch is the one fact that keeps the second start from
+		// launching a second receiver.
+		const [first, second] = await Promise.all([
+			run("start.sh", home, port, { LOCKDIR: join(home, "lock-first"), PATH: forkingSetsid(home) }, 60_000, true),
+			run("start.sh", home, port, { LOCKDIR: join(home, "lock-second"), PATH: forkingSetsid(home) }, 60_000, true),
+		]);
+		const messages = tail(`${outputOf(first)}${outputOf(second)}`, 200);
+		const evidence = evidenceOf(home, [first, second]);
+		assert.match(
+			messages,
+			/the receiver listens on/,
+			`no receiver was started: ${messages}\n${evidence}`,
+		);
+		assert.match(
+			messages,
+			/the receiver already runs/,
+			`the second start did not see the first: ${messages}\n${evidence}`,
+		);
+		const running = runningReceivers(home);
+		assert.equal(
+			running.length,
+			1,
+			`expected one receiver, found ${running.join(",")}`,
+		);
+		const logFile = join(deploy, "receiver.log");
+		const log = existsSync(logFile) ? readFileSync(logFile, "utf8") : "";
+		assert.ok(
+			!log.includes("EADDRINUSE"),
+			`a second receiver was launched on a busy port: ${log}`,
+		);
+	} finally {
+		cleanup(home);
+	}
+});
+
 test("a receiver that is starting is waited for and never started twice", { timeout: TIMEOUT_MS }, async () => {
 	requireBun();
 	const home = makeHome();
@@ -526,6 +586,62 @@ test("a receiver that is starting is waited for and never started twice", { time
 		} finally {
 			try {
 				process.kill(starting.pid, "SIGKILL");
+			} catch {
+				/* the process is already gone */
+			}
+		}
+	} finally {
+		cleanup(home);
+	}
+});
+
+test("a start never launches a receiver while another start of the deployment is launching one", { timeout: TIMEOUT_MS }, async () => {
+	requireBun();
+	const home = makeHome();
+	try {
+		const port = await freePort();
+		const deploy = join(home, ".pi-harness-runtime", "diagnostics-receiver");
+		// Another start of this deployment is launching a receiver right now.
+		// Its receiver is invisible to every check of this start: it has no
+		// pid file, it does not answer yet, the port looks free and the
+		// process table does not hold it yet. The lock of the launch is the
+		// one fact that the other start leaves behind, so this start has to
+		// wait for its receiver instead of launching a second one.
+		const owner = spawn("sleep", ["30"], { detached: true, stdio: "ignore" });
+		const launchLock = join(deploy, ".receiver.launch.lock");
+		mkdirSync(launchLock, { recursive: true });
+		writeFileSync(join(launchLock, "owner"), `${owner.pid}\n`);
+		try {
+			const result = await run("start.sh", home, port, { START_TIMEOUT: "4" });
+			assert.notEqual(
+				result.code,
+				0,
+				`the start ignored the lock of the launch: ${result.out}${result.err}`,
+			);
+			assert.match(
+				outputOf(result),
+				/another start of this deployment is launching a receiver/,
+				`the start did not report the lock of the launch: ${result.out}${result.err}`,
+			);
+			assert.deepEqual(
+				runningReceivers(home),
+				[],
+				"the start launched a receiver while another start was launching one",
+			);
+			const logFile = join(deploy, "receiver.log");
+			const log = existsSync(logFile) ? readFileSync(logFile, "utf8") : "";
+			assert.ok(
+				!log.includes("EADDRINUSE"),
+				`a second receiver was launched on the port of the first one: ${log}`,
+			);
+			assert.ok(isAlive(owner.pid), "the owner of the lock of the launch was signalled");
+			assert.ok(
+				existsSync(join(launchLock, "owner")),
+				"the lock of the launch of the other start was taken over",
+			);
+		} finally {
+			try {
+				process.kill(owner.pid, "SIGKILL");
 			} catch {
 				/* the process is already gone */
 			}

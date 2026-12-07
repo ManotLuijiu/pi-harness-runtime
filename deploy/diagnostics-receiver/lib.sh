@@ -23,6 +23,7 @@ BUN=${BUN:-/home/frappe/.bun/bin/bun}
 PIDFILE=${PIDFILE:-$DEPLOY/receiver.pid}
 STATEFILE=${STATEFILE:-$DEPLOY/receiver.state}
 LOCKDIR=${LOCKDIR:-$DEPLOY/.receiver.lock}
+LAUNCH_LOCKDIR=${LAUNCH_LOCKDIR:-$DEPLOY/.receiver.launch.lock}
 LOGFILE=${LOGFILE:-$DEPLOY/receiver.log}
 # The entry of the receiver, named by the command line of its process.
 RECEIVER_ENTRY=${RECEIVER_ENTRY:-$DEPLOY/receiver.ts}
@@ -44,6 +45,9 @@ LOCK_SLEEP=${LOCK_SLEEP:-1}
 
 # The lock of the deployment, held by the process that owns it.
 LOCKED=no
+
+# The lock of the launch, held by the process that owns it.
+LAUNCH_LOCKED=no
 
 # The pid of the receiver from the pid file, or nothing.
 #
@@ -278,6 +282,79 @@ lock_acquire() {
 	done
 	echo "another process holds the lock of the deployment: $LOCKDIR" >&2
 	return 1
+}
+
+# The lock of the launch.
+#
+# The lock of the deployment serializes the starts of the deployment, but a
+# receiver that is still binding its port is invisible to every answer of the
+# other start: it has no pid file, it does not answer yet, the port looks
+# free and the process table does not hold it yet. A second start that only
+# looks at those answers launches a second receiver, and the second receiver
+# fails with EADDRINUSE.
+#
+# The launch therefore takes a lock of its own, and it takes it BEFORE the
+# launch. The lock of the launch is held until the receiver is proven, so the
+# start that finds it waits for the receiver of its owner instead of starting
+# a second one.
+LAUNCH_LOCK_OWNER="$LAUNCH_LOCKDIR/owner"
+
+# The pid of the owner of the lock of the launch, or nothing.
+launch_lock_owner_pid() {
+	pid=$(cat "$LAUNCH_LOCK_OWNER" 2>/dev/null | tr -d '[:space:]' || true)
+	case "$pid" in
+		'' | *[!0-9]*) return 1 ;;
+	esac
+	[ "$pid" -gt 0 ] || return 1
+	echo "$pid"
+}
+
+# The lock of the launch, taken before the launch.
+#
+# The creation of the directory is atomic, so mkdir is the lock. The owner is
+# written atomically: a reader finds the file of the owner ABSENT or
+# COMPLETE, never empty and never half written. A lock whose owner lives is
+# never taken over, and a lock whose owner is gone is the residue of a crash.
+launch_lock_acquire() {
+	if mkdir "$LAUNCH_LOCKDIR" 2>/dev/null; then
+		owner_tmp="$LAUNCH_LOCK_OWNER.tmp.$$"
+		printf '%s\n' "$$" >"$owner_tmp" 2>/dev/null || true
+		mv -f "$owner_tmp" "$LAUNCH_LOCK_OWNER" 2>/dev/null || true
+		LAUNCH_LOCKED=yes
+		return 0
+	fi
+	owner=$(launch_lock_owner_pid || true)
+	if [ -n "$owner" ] && kill -0 "$owner" 2>/dev/null; then
+		# The owner of the lock of the launch is alive: it is launching a
+		# receiver of this deployment right now.
+		return 1
+	fi
+	now=$(date +%s)
+	created=$(stat -c %Y "$LAUNCH_LOCKDIR" 2>/dev/null || echo "$now")
+	if [ -z "$owner" ] && [ "$((now - created))" -le 60 ]; then
+		# A lock without an owner is only a residue when it is old: a young
+		# one may still be written by its owner.
+		return 1
+	fi
+	# The owner is gone: the lock is the residue of a crash.
+	rm -rf "$LAUNCH_LOCKDIR" 2>/dev/null || true
+	if mkdir "$LAUNCH_LOCKDIR" 2>/dev/null; then
+		owner_tmp="$LAUNCH_LOCK_OWNER.tmp.$$"
+		printf '%s\n' "$$" >"$owner_tmp" 2>/dev/null || true
+		mv -f "$owner_tmp" "$LAUNCH_LOCK_OWNER" 2>/dev/null || true
+		LAUNCH_LOCKED=yes
+		return 0
+	fi
+	return 1
+}
+
+# The release of the lock of the launch.
+launch_lock_release() {
+	if [ "$LAUNCH_LOCKED" = yes ]; then
+		rm -f "$LAUNCH_LOCK_OWNER" 2>/dev/null || true
+		rmdir "$LAUNCH_LOCKDIR" 2>/dev/null || true
+		LAUNCH_LOCKED=no
+	fi
 }
 
 # The release of the lock of the deployment.

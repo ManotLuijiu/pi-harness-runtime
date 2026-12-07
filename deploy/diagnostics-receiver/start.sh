@@ -32,7 +32,7 @@ if [ -z "$TOKEN" ]; then
 fi
 
 lock_acquire
-trap 'lock_release' EXIT INT TERM
+trap 'launch_lock_release; lock_release' EXIT INT TERM
 
 # Adopt the receiver that answers, or fail visibly.
 #
@@ -124,6 +124,31 @@ if [ -n "$RUNNING" ]; then
 fi
 
 cd "$DEPLOY"
+
+# The lock of the launch is taken BEFORE the launch.
+#
+# A receiver that is still binding its port is invisible to every check
+# above: it has no pid file, it does not answer yet, the port looks free and
+# the process table does not hold it yet. A second start that only looks at
+# those answers launches a second receiver, and the second receiver fails
+# with EADDRINUSE.
+#
+# The lock of the launch closes that window: a start that finds it held by a
+# living owner waits for the receiver of that owner instead of launching a
+# second one. The lock is held until the receiver is proven.
+if ! launch_lock_acquire; then
+	deadline=$(( $(date +%s) + START_TIMEOUT ))
+	while [ "$(date +%s)" -lt "$deadline" ]; do
+		if readiness; then
+			adopt_the_running_receiver
+		fi
+		sleep 1
+	done
+	echo "another start of this deployment is launching a receiver - no second receiver was started and no process was signalled" >&2
+	lock_release
+	exit 1
+fi
+
 PORT="$PORT" HOST="$HOST" LOG_INGEST_TENANT="$LOG_INGEST_TENANT" \
 	setsid nohup "$BUN" run "$RECEIVER_ENTRY" >>"$LOGFILE" 2>&1 &
 LAUNCHED=$!
@@ -150,6 +175,7 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
 		write_pid "$PID"
 		write_state "$PID"
 		echo "the receiver listens on $HOST:$PORT with the pid $PID"
+		launch_lock_release
 		lock_release
 		exit 0
 	fi
@@ -173,5 +199,6 @@ rm -f "$PIDFILE"
 clear_state
 echo "the receiver did not answer on $HOST:$PORT within ${START_TIMEOUT}s - the log holds the reason" >&2
 tail -5 "$LOGFILE" 2>/dev/null || true
+launch_lock_release
 lock_release
 exit 1
