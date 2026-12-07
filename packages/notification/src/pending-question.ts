@@ -5,7 +5,11 @@
  * Supports multiple channels (Telegram, LINE) and Jev evaluation.
  */
 
+import { extractAlternatives, isSpace } from "./alternatives.js";
+import { extractDecisionUnits, type DecisionUnit } from "./decision-units.js";
 import { logWarn } from "./file-logger.js";
+
+export { extractAlternatives } from "./alternatives.js";
 
 /**
  * Question kinds
@@ -162,16 +166,31 @@ export interface PendingQuestion {
  * Question detection result
  */
 export interface DetectionResult {
-  detected: boolean;
-  questionText?: string;
-  kind?: QuestionKind;
-  isRoutine?: boolean;
-  /** The typed ask of the detected question. */
-  askType?: AskType;
-  /** The concrete alternatives of a choice question. */
-  alternatives?: string[];
-  /** The complete assistant message the question was detected in. */
-  contextText?: string;
+	detected: boolean;
+	questionText?: string;
+	kind?: QuestionKind;
+	isRoutine?: boolean;
+	/** The typed ask of the detected question. */
+	askType?: AskType;
+	/** The concrete alternatives of a choice question. */
+	alternatives?: string[];
+	/** The complete assistant message the question was detected in. */
+	contextText?: string;
+}
+
+/**
+ * The decisions of a message.
+ *
+ * A message may hold more than one decision: an ask without a question
+ * mark, a choice between two concrete actions and a blocker that waits for
+ * the owner. The decisions come back one by one, so that a blocked one
+ * never hides an eligible one.
+ */
+export interface DetectedDecisions {
+	/** The units of the message. */
+	units: DecisionUnit[];
+	/** The complete assistant message the decisions were detected in. */
+	contextText: string;
 }
 
 /**
@@ -461,114 +480,6 @@ const APPROVAL_STEMS: RegExp[] = [
 ];
 
 /**
- * The stem of a question: the part that carries no alternative.
- */
-const QUESTION_STEM =
-	/^(?:want me to|do you want(?: me to)?|do you prefer|would you like me to|should i|should we|shall i|shall we|may i|can i|could i|is it|are you|which|what|do)\s+/i;
-
-/** The auxiliary verb of the second alternative. */
-const ALTERNATIVE_AUXILIARY =
-	/^(?:is|are|was|were|should|would|do|does|did|can|could|shall|will|to)\s+/i;
-
-/** The intent tail of an alternative ("... is intended"). */
-const ALTERNATIVE_INTENT =
-	/\s+(intended|expected|needed|required|desired|meant|correct|right|preferred)$/i;
-
-/**
- * The longest question text that is parsed.
- *
- * A question is a sentence. The cap keeps the work of the parser
- * bounded: the alternatives of a question are not longer than a line,
- * and a bounded input cannot make a slow pattern slow.
- */
-const MAX_QUESTION_LENGTH = 500;
-
-/** Is the character whitespace? */
-function isSpace(character: string | undefined): boolean {
-	return typeof character === "string" && /\s/.test(character);
-}
-
-/** Is the character the end of a sentence? */
-function isSentenceEnd(character: string | undefined): boolean {
-	return character === "?" || character === "!" || character === ".";
-}
-
-/**
- * The question without the punctuation that ends the sentence.
- *
- * The punctuation is removed by a scan and not by a pattern: a pattern
- * with two unbounded repetitions next to each other takes quadratic time
- * on a long run of the same character.
- */
-function withoutSentenceEnd(text: string): string {
-	let end = text.length;
-	while (end > 0 && isSentenceEnd(text[end - 1])) end -= 1;
-	return text.slice(0, end).trimEnd();
-}
-
-/**
- * The index where the "or" of two alternatives starts.
- *
- * The separator is the word "or" with whitespace around it. A comma in
- * front of it belongs to the separator. The search is a scan over the
- * string: a pattern with two unbounded repetitions can take quadratic
- * time, and a question is not a fixed length.
- *
- * @returns the boundaries of the separator, or null when there is none.
- */
-function findOrSeparator(text: string): { leftEnd: number; orIndex: number } | null {
-	const lower = text.toLowerCase();
-	for (let index = 0; index + 1 < text.length; index += 1) {
-		if (lower[index] !== "o" || lower[index + 1] !== "r") continue;
-		if (!isSpace(text[index - 1]) || !isSpace(text[index + 2])) continue;
-		// The whitespace in front of the word, and the comma that may
-		// come with it.
-		let start = index;
-		while (start > 0 && isSpace(text[start - 1])) start -= 1;
-		const leftEnd = text[start - 1] === "," ? start - 1 : start;
-		return { leftEnd, orIndex: index };
-	}
-	return null;
-}
-
-/**
- * Extract the alternatives of a choice question.
- *
- * The result is what the decision has to choose between, so it must be
- * concrete: "the current staging state is intended" is an alternative,
- * "is the current staging state intended?" is not. An empty or unusable
- * half means the question is not a choice after all.
- */
-export function extractAlternatives(question: string): string[] {
-	const text = withoutSentenceEnd(
-		question.trim().slice(0, MAX_QUESTION_LENGTH),
-	);
-
-	const separator = findOrSeparator(text);
-	if (!separator) return [];
-
-	// The left half ends before the separator, the right half after the
-	// word "or".
-	const left = text
-		.slice(0, separator.leftEnd)
-		.replace(QUESTION_STEM, "")
-		.replace(/[\s,]+$/, "")
-		.trim();
-	const rightRaw = text.slice(separator.orIndex + 2).trim();
-	const right = rightRaw.replace(ALTERNATIVE_AUXILIARY, "").trim();
-
-	if (!left || !right) return [];
-
-	// "the current staging state intended" -> "the current staging state is intended"
-	const intent = right.match(ALTERNATIVE_INTENT);
-	const normalizedRight = intent
-		? `${right.slice(0, intent.index).trimEnd()} is ${intent[1]}`
-		: right;
-
-	return [left, normalizedRight];
-}
-
-/**
  * Jev evaluation result
  */
 export interface JevDecision {
@@ -584,6 +495,14 @@ export interface JevDecision {
 export class PendingQuestionController {
   private questions: Map<string, PendingQuestion> = new Map();
   private currentQuestion: PendingQuestion | null = null;
+  /**
+   * The decision units of the last message that was read.
+   *
+   * The units are the decisions of a message beside the single question
+   * that the controller keeps: a mixed handoff holds several decisions and
+   * the first one of them is not the whole message.
+   */
+  private decisionUnits: DecisionUnit[] = [];
   private jevDecisionCallback?: (question: PendingQuestion, decision: JevDecision) => void;
   private userAnswerCallback?: (question: PendingQuestion, answer: string) => void;
   private config: {
@@ -621,6 +540,42 @@ export class PendingQuestionController {
   private generateRequestId(): string {
       return `q-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   }
+
+	/**
+	 * The decisions of a message, one by one.
+	 *
+	 * The single question of the controller is the first decision of the
+	 * message. This method returns every decision of the message, so that
+	 * a mixed handoff is not lost: an ask without a question mark, a choice
+	 * between two concrete actions and a blocker of the owner are three
+	 * decisions, and the third one must not hide the first two.
+	 *
+	 * The units are kept for the caller: they are the bundle that the
+	 * scheduling of the decisions works on.
+	 */
+	detectDecisions(text: string, options?: {
+		sessionId?: string;
+		workspacePath?: string;
+		jobId?: string;
+		/** The complete assistant message the decisions were detected in. */
+		contextText?: string;
+	}): DetectedDecisions {
+		const contextText = options?.contextText ?? text;
+		const units = extractDecisionUnits(text);
+		this.decisionUnits = units;
+		return { units, contextText };
+	}
+
+	/**
+	 * The decision units of the last message that was read.
+	 *
+	 * The list is empty when no message was read yet, and it is empty when
+	 * the last message asked nothing: a message without a decision is a
+	 * real outcome and not a failure.
+	 */
+	getDecisionUnits(): readonly DecisionUnit[] {
+		return this.decisionUnits;
+	}
 
 	/**
 	 * Detect if text contains a question requiring response

@@ -4,6 +4,8 @@
  * Manages pending questions that require human response.
  * Supports multiple channels (Telegram, LINE) and Jev evaluation.
  */
+import { type DecisionUnit } from "./decision-units.js";
+export { extractAlternatives } from "./alternatives.js";
 /**
  * Question kinds
  */
@@ -144,6 +146,20 @@ export interface DetectionResult {
     contextText?: string;
 }
 /**
+ * The decisions of a message.
+ *
+ * A message may hold more than one decision: an ask without a question
+ * mark, a choice between two concrete actions and a blocker that waits for
+ * the owner. The decisions come back one by one, so that a blocked one
+ * never hides an eligible one.
+ */
+export interface DetectedDecisions {
+    /** The units of the message. */
+    units: DecisionUnit[];
+    /** The complete assistant message the decisions were detected in. */
+    contextText: string;
+}
+/**
  * The scope of an autonomous decision.
  *
  * A large or expensive job is not done in one step: the decision may
@@ -231,15 +247,6 @@ export declare function askTypeForKind(kind: QuestionKind): AskType;
  */
 export declare function computeAskType(kind: QuestionKind, explicitAuthorization: boolean): AskType;
 /**
- * Extract the alternatives of a choice question.
- *
- * The result is what the decision has to choose between, so it must be
- * concrete: "the current staging state is intended" is an alternative,
- * "is the current staging state intended?" is not. An empty or unusable
- * half means the question is not a choice after all.
- */
-export declare function extractAlternatives(question: string): string[];
-/**
  * Jev evaluation result
  */
 export interface JevDecision {
@@ -254,6 +261,14 @@ export interface JevDecision {
 export declare class PendingQuestionController {
     private questions;
     private currentQuestion;
+    /**
+     * The decision units of the last message that was read.
+     *
+     * The units are the decisions of a message beside the single question
+     * that the controller keeps: a mixed handoff holds several decisions and
+     * the first one of them is not the whole message.
+     */
+    private decisionUnits;
     private jevDecisionCallback?;
     private userAnswerCallback?;
     private config;
@@ -273,6 +288,33 @@ export declare class PendingQuestionController {
      * Generate unique request ID
      */
     private generateRequestId;
+    /**
+     * The decisions of a message, one by one.
+     *
+     * The single question of the controller is the first decision of the
+     * message. This method returns every decision of the message, so that
+     * a mixed handoff is not lost: an ask without a question mark, a choice
+     * between two concrete actions and a blocker of the owner are three
+     * decisions, and the third one must not hide the first two.
+     *
+     * The units are kept for the caller: they are the bundle that the
+     * scheduling of the decisions works on.
+     */
+    detectDecisions(text: string, options?: {
+        sessionId?: string;
+        workspacePath?: string;
+        jobId?: string;
+        /** The complete assistant message the decisions were detected in. */
+        contextText?: string;
+    }): DetectedDecisions;
+    /**
+     * The decision units of the last message that was read.
+     *
+     * The list is empty when no message was read yet, and it is empty when
+     * the last message asked nothing: a message without a decision is a
+     * real outcome and not a failure.
+     */
+    getDecisionUnits(): readonly DecisionUnit[];
     /**
      * Detect if text contains a question requiring response
      *
