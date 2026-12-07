@@ -1,4 +1,4 @@
-## [1.1.544](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.544) (2026-12-07)
+## [1.1.545](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.545) (2026-12-07)
 
 
 ### Features
@@ -28,6 +28,7 @@
 * **jev:** the evaluation of a choice sees what the options mean ([f0c207e](https://github.com/ManotLuijiu/pi-harness-runtime/commit/f0c207e074701e6b7dab0965170ec39453d9d502))
 * **jev:** the pending question carries the ask and the answer ([a792133](https://github.com/ManotLuijiu/pi-harness-runtime/commit/a792133e517fb8c12d3363e98942f3af30270f27))
 * **jev:** the pending question counts down to the decision ([d0cc171](https://github.com/ManotLuijiu/pi-harness-runtime/commit/d0cc171223986b2d32c670b6c1c74712fe0a4ad8))
+* **keys:** offer the replacement of a key file of another account ([7ff7471](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7ff7471cffc803ed52f3e67c19a10fe8c4e96423))
 * **keys:** tell the user what to do about an exposed key file ([7031003](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7031003574307351b7a8f28ee14159b58e17b793))
 * **keys:** the key files are repaired when their permissions are unsafe ([e9c2c26](https://github.com/ManotLuijiu/pi-harness-runtime/commit/e9c2c26b287665b56ed749de269737e8403bb8af))
 * **learning:** review the drafts before the graph publishes them ([2039bd5](https://github.com/ManotLuijiu/pi-harness-runtime/commit/2039bd563cb1bd270c80b445dc7e8b4cb738499e))
@@ -68,6 +69,7 @@
 * **context:** show the percentage of the context once in the notice ([b7053e7](https://github.com/ManotLuijiu/pi-harness-runtime/commit/b7053e769d1c9e7b38a659e6a246dd48ad3eb5ed))
 * **contracts:** name the key of the case and not the key of the machine ([3b36a2b](https://github.com/ManotLuijiu/pi-harness-runtime/commit/3b36a2bbaa7e92120d7cf4b3bbbbb107e34e5449))
 * **deploy:** prove the process of the receiver before the scripts signal it ([568947a](https://github.com/ManotLuijiu/pi-harness-runtime/commit/568947a5b95b43cf09faa42d5bb6a789768488fd))
+* **deps:** give the tree one copy of the type packages of the AWS SDK ([bee6aac](https://github.com/ManotLuijiu/pi-harness-runtime/commit/bee6aac8ae61f215d88f79ae3dcd6fa683a647f7))
 * **deps:** migrate Pi documents and gate compatible dependency merges ([78fadb8](https://github.com/ManotLuijiu/pi-harness-runtime/commit/78fadb80f3f4b3a5f9457450efe26c159e28cc18))
 * **deps:** use the native Bun Dependabot ecosystem ([9d6057f](https://github.com/ManotLuijiu/pi-harness-runtime/commit/9d6057ff4a5a66de04a6a7698f23e0c5308cd783))
 * **diagnostics:** offer the optional server setup in the row of a local machine ([afecba0](https://github.com/ManotLuijiu/pi-harness-runtime/commit/afecba017cdb612294fe80f2f5bc3c92e5f340b5))
@@ -159,6 +161,8 @@
 * **providers:** the pause wins over a retry, and the retry starts when the run settles ([e016dd2](https://github.com/ManotLuijiu/pi-harness-runtime/commit/e016dd2a5add5b0f3c848a225a28a59e0f5fc7f3))
 * **receiver:** adopt a running receiver instead of starting a second one ([0776965](https://github.com/ManotLuijiu/pi-harness-runtime/commit/077696515a00e07ac428e8cc505fb48c3d8d4945))
 * **receiver:** never launch a second receiver on a busy port ([52ace91](https://github.com/ManotLuijiu/pi-harness-runtime/commit/52ace910cff281eb742af41ba335ba7caf4c4ed0))
+* **receiver:** never take the lock of a living owner over ([3ae81e6](https://github.com/ManotLuijiu/pi-harness-runtime/commit/3ae81e692346e475e5daeca27fe7fbb86d86b46d))
+* **receiver:** wait for a receiver that is still starting before a launch ([4c4d548](https://github.com/ManotLuijiu/pi-harness-runtime/commit/4c4d5482a33ab2093a41741516d7e66e337a6d18))
 * **recovery:** a cancelled countdown does not own the next attempt ([7b79f30](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7b79f301389fae48201e696d3086d257ed722fb9))
 * **recovery:** a cancelled retry of Pi is a cancelled decision, a spent budget is not ([7e13f15](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7e13f156a279cded2b2d4b0c99358100b3d5e038))
 * **recovery:** a manual request takes the work back from the countdown ([fa81d8f](https://github.com/ManotLuijiu/pi-harness-runtime/commit/fa81d8fd9d6160166a095e07bdf17049bbafa32d))
