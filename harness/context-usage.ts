@@ -62,3 +62,42 @@ export function contextAtLeast(
 	if (fill === undefined) return false;
 	return fill >= percent;
 }
+
+/**
+ * The tier of the fill of the window.
+ *
+ * The tiers are percentage points, like the fill: 75 percent is an amber
+ * row, 85 percent is a red row and 90 percent is the point where the
+ * proactive compaction takes over.
+ */
+export const CONTEXT_TIER_WARNING = 75;
+export const CONTEXT_TIER_ERROR = 85;
+export const CONTEXT_TIER_COMPACT = 90;
+
+/**
+ * The tier that a fill belongs to.
+ */
+export type ContextTier = "none" | "warning" | "error";
+
+export function contextTierOf(pct: number | undefined): ContextTier {
+	if (pct === undefined) return "none";
+	if (pct >= CONTEXT_TIER_ERROR) return "error";
+	if (pct >= CONTEXT_TIER_WARNING) return "warning";
+	return "none";
+}
+
+/**
+ * The notice that the owner reads when the window fills up.
+ *
+ * The fill is a percentage and not a fraction, so the number of the
+ * notice is the number of the percentage. A notice that multiplies it
+ * again shows a hundred times too much: a fill of 75.03 percent would be
+ * read as 7503 percent, and the owner would compact a window that is at
+ * three quarters of its size.
+ */
+export function contextFillNotice(pct: number, tier: "warning" | "error"): string {
+	const shown = `${Math.round(pct)}%`;
+	return tier === "error"
+		? `Context at ${shown} — approaching limit`
+		: `Context at ${shown} — consider condensing`;
+}
