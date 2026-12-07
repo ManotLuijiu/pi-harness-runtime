@@ -69,6 +69,7 @@ import { DelegatedApprovalRuntime } from "./harness/delegated-approval-runtime.t
 import { coveredBuildForm } from "./harness/build-authorization.ts";
 import { DelegationStore } from "./harness/delegation-store.ts";
 import { DecisionRuntime } from "./harness/decision-runtime.ts";
+import { DecisionBundleStore } from "./harness/decision-bundle-store.ts";
 import {
 	decisionStatusLine,
 	decisionStatusOf,
@@ -4592,6 +4593,12 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			workspace: delegationWorkspace(),
 			delegations: () => delegationStore.list(delegationWorkspace()),
 			now: () => Date.now(),
+			// The state of the decisions is kept between two runs: a
+			// decision that was dispatched is never dispatched again and
+			// the window of the owner does not start again after a reload.
+			persistence: new DecisionBundleStore(
+				join(homedir(), ".pi-harness-runtime"),
+			),
 		});
 		sharedState.delegatedApproval = new DelegatedApprovalRuntime({
 			now: () => Date.now(),

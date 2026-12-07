@@ -124,6 +124,14 @@ export interface DecisionBundleFacts {
 	acknowledged?: string[];
 	/** The decisions whose dispatch failed and may be tried again. */
 	failed?: string[];
+	/**
+	 * The deadline of every decision that counts down, by the id of the
+	 * unit.
+	 *
+	 * A deadline that is already known keeps its value: the window of the
+	 * owner does not start again when the session is reloaded.
+	 */
+	deadlines?: Record<string, number>;
 }
 
 /** The canonical window of the answer of the owner. */
@@ -182,6 +190,37 @@ function dispositionOf(
 }
 
 /**
+ * The deadline of a decision that is already known.
+ *
+ * A deadline that is already known keeps its value: the window of the
+ * owner does not start again when the session is reloaded.
+ */
+function knownDeadlineOf(
+	unit: BundleUnit,
+	facts: DecisionBundleFacts,
+): number | undefined {
+	return facts.deadlines?.[unit.id];
+}
+
+/**
+ * The deadline of a decision.
+ *
+ * A decision that counts down and whose deadline is not known yet gets the
+ * window of the owner from now. A decision that does not count down keeps
+ * the deadline it has, when it has one.
+ */
+function deadlineFor(
+	unit: BundleUnit,
+	disposition: string,
+	facts: DecisionBundleFacts,
+	window: number,
+): number | undefined {
+	const known = knownDeadlineOf(unit, facts);
+	if (known !== undefined) return known;
+	return disposition === "countdown" ? facts.now + window : undefined;
+}
+
+/**
  * The plan of the decisions of a message.
  *
  * The plan is a pure function of the facts: the same facts always give the
@@ -221,6 +260,7 @@ export function planDecisionBundle(
 				disposition: "acknowledged",
 				answer: "none",
 				authorization,
+				deadlineAt: knownDeadlineOf(unit, facts),
 				reason: "the work acknowledged the dispatch of the decision",
 				generation: facts.generation,
 			});
@@ -234,6 +274,7 @@ export function planDecisionBundle(
 				disposition: "dispatched",
 				answer: "none",
 				authorization,
+				deadlineAt: knownDeadlineOf(unit, facts),
 				reason: "the decision was dispatched and waits for its acknowledgement",
 				generation: facts.generation,
 			});
@@ -259,8 +300,7 @@ export function planDecisionBundle(
 			disposition,
 			answer,
 			authorization,
-			deadlineAt:
-				disposition === "countdown" ? facts.now + window : undefined,
+			deadlineAt: deadlineFor(unit, disposition, facts, window),
 			reason,
 			generation: facts.generation,
 		});
@@ -288,6 +328,40 @@ export function planDecisionBundle(
 }
 
 /**
+ * The state of a bundle that survives a reload of the session.
+ *
+ * The state holds what the plan cannot know: which decision was dispatched,
+ * which one was acknowledged, which dispatch failed and when the window of
+ * the owner ends. It is the guard against a duplicate dispatch and against
+ * the replay of a stale decision, also when the session is reloaded.
+ */
+export interface DecisionBundlePersistedState {
+	/** The generation of the request the state belongs to. */
+	generation: number;
+	/** The decisions that were dispatched already in this generation. */
+	dispatched: string[];
+	/** The decisions whose dispatch was acknowledged already. */
+	acknowledged: string[];
+	/** The decisions whose dispatch failed and may be tried again. */
+	failed: string[];
+	/** The deadline of every decision that counts down, by the id of the unit. */
+	deadlines: Record<string, number>;
+}
+
+/**
+ * The place where the state of a bundle is kept between two runs.
+ *
+ * The store is optional: a session without a store keeps its state in the
+ * memory, and a session with one survives a reload.
+ */
+export interface DecisionBundlePersistence {
+	/** The state of the session, when it is known. */
+	load(sessionId: string): DecisionBundlePersistedState | undefined;
+	/** The state of the session is kept. */
+	save(sessionId: string, state: DecisionBundlePersistedState): void;
+}
+
+/**
  * The state of the bundle of a session.
  *
  * The state holds what the plan cannot know: which decision was dispatched,
@@ -295,31 +369,94 @@ export function planDecisionBundle(
  * guard against a duplicate dispatch and against the replay of a stale
  * decision.
  */
+/**
+ * The state of the bundle of one session.
+ *
+ * The state holds what the plan cannot know: which decision was dispatched,
+ * which one was acknowledged, which dispatch failed and when the window of
+ * the owner ends.
+ */
+class DecisionBundleSessionState {
+	/** The generation of the request the state belongs to. */
+	generation: number;
+	/** The decisions that were dispatched already in this generation. */
+	readonly dispatched = new Set<string>();
+	/** The decisions whose dispatch was acknowledged already. */
+	readonly acknowledged = new Set<string>();
+	/** The decisions whose dispatch failed and may be tried again. */
+	readonly failed = new Set<string>();
+	/** The deadline of every decision that counts down, by the id of the unit. */
+	readonly deadlines = new Map<string, number>();
+
+	constructor(generation: number) {
+		this.generation = generation;
+	}
+
+	/** The state of a session that is kept between two runs. */
+	static fromStored(
+		stored: DecisionBundlePersistedState | undefined,
+		generation: number,
+	): DecisionBundleSessionState {
+		const state = new DecisionBundleSessionState(
+			stored?.generation ?? generation,
+		);
+		for (const id of stored?.dispatched ?? []) state.dispatched.add(id);
+		for (const id of stored?.acknowledged ?? []) state.acknowledged.add(id);
+		for (const id of stored?.failed ?? []) state.failed.add(id);
+		for (const [id, deadline] of Object.entries(stored?.deadlines ?? {})) {
+			state.deadlines.set(id, deadline);
+		}
+		return state;
+	}
+
+	/** The state of the session, for the place that keeps it. */
+	toStored(): DecisionBundlePersistedState {
+		return {
+			generation: this.generation,
+			dispatched: [...this.dispatched],
+			acknowledged: [...this.acknowledged],
+			failed: [...this.failed],
+			deadlines: Object.fromEntries(this.deadlines),
+		};
+	}
+
+	/** The state of a generation that was replaced: it starts over. */
+	resetTo(generation: number): void {
+		this.generation = generation;
+		this.dispatched.clear();
+		this.acknowledged.clear();
+		this.failed.clear();
+		this.deadlines.clear();
+	}
+}
+
 export class DecisionBundleScheduler {
 	/** The state of every session, by the session id. */
-	private readonly states = new Map<
-		string,
-		{
-			generation: number;
-			dispatched: Set<string>;
-			acknowledged: Set<string>;
-			failed: Set<string>;
-		}
-	>();
+	private readonly states = new Map<string, DecisionBundleSessionState>();
+	/** The place where the state of a session is kept between two runs. */
+	private readonly persistence?: DecisionBundlePersistence;
+
+	constructor(persistence?: DecisionBundlePersistence) {
+		this.persistence = persistence;
+	}
 
 	/** The state of the session, created when it is not there yet. */
 	private stateOf(sessionId: string, generation: number) {
 		let state = this.states.get(sessionId);
 		if (!state) {
-			state = {
+			state = DecisionBundleSessionState.fromStored(
+				this.persistence?.load(sessionId),
 				generation,
-				dispatched: new Set(),
-				acknowledged: new Set(),
-				failed: new Set(),
-			};
+			);
 			this.states.set(sessionId, state);
 		}
 		return state;
+	}
+
+	/** The state of the session is kept, when there is a place to keep it. */
+	private persist(sessionId: string, state: DecisionBundleSessionState) {
+		if (!this.persistence) return;
+		this.persistence.save(sessionId, state.toStored());
 	}
 
 	/**
@@ -334,17 +471,23 @@ export class DecisionBundleScheduler {
 		if (facts.generation > state.generation) {
 			// The request was replaced: the decisions of the older
 			// generation are stale.
-			state.generation = facts.generation;
-			state.dispatched.clear();
-			state.acknowledged.clear();
-			state.failed.clear();
+			state.resetTo(facts.generation);
 		}
-		return planDecisionBundle({
+		const plan = planDecisionBundle({
 			...facts,
 			dispatched: [...state.dispatched],
 			acknowledged: [...state.acknowledged],
 			failed: [...state.failed],
+			deadlines: Object.fromEntries(state.deadlines),
 		});
+		// The deadlines of the decisions that count down are kept: the
+		// window of the owner does not start again after a reload.
+		for (const entry of plan.entries) {
+			if (entry.deadlineAt === undefined) continue;
+			state.deadlines.set(entry.unitId, entry.deadlineAt);
+		}
+		this.persist(facts.sessionId, state);
+		return plan;
 	}
 
 	/**
@@ -361,6 +504,7 @@ export class DecisionBundleScheduler {
 		state.dispatched.add(unitId);
 		state.failed.delete(unitId);
 		state.acknowledged.delete(unitId);
+		this.persist(sessionId, state);
 		return true;
 	}
 
@@ -375,6 +519,7 @@ export class DecisionBundleScheduler {
 		if (state.generation !== generation) return false;
 		if (!state.dispatched.has(unitId)) return false;
 		state.acknowledged.add(unitId);
+		this.persist(sessionId, state);
 		return true;
 	}
 
@@ -388,6 +533,7 @@ export class DecisionBundleScheduler {
 		if (state.generation !== generation) return false;
 		state.failed.add(unitId);
 		state.dispatched.delete(unitId);
+		this.persist(sessionId, state);
 		return true;
 	}
 

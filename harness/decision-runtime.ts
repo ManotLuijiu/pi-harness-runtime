@@ -7,7 +7,12 @@
  * the decisions and it keeps the state of their dispatch.
  */
 
-import { DecisionBundleScheduler, type BundleEntry, type DecisionBundlePlan } from "./decision-bundle.ts";
+import {
+	DecisionBundleScheduler,
+	type BundleEntry,
+	type DecisionBundlePersistence,
+	type DecisionBundlePlan,
+} from "./decision-bundle.ts";
 import {
 	planSessionDecisions,
 	authorizedOperationsOfRequest,
@@ -24,6 +29,14 @@ export interface DecisionRuntimeOptions {
 	delegations?: () => Delegation[];
 	/** The clock. */
 	now?: () => number;
+	/**
+	 * The place where the state of the bundle is kept between two runs.
+	 *
+	 * A session without a place keeps its state in the memory: the
+	 * decisions still run, but a reload of the harness forgets which
+	 * decision was dispatched already.
+	 */
+	persistence?: DecisionBundlePersistence;
 }
 
 /** A message that may carry decisions. */
@@ -49,7 +62,7 @@ export interface DecisionMessage {
  */
 export class DecisionRuntime {
 	/** The scheduler that holds the state of the dispatch. */
-	private readonly scheduler = new DecisionBundleScheduler();
+	private readonly scheduler: DecisionBundleScheduler;
 	/** The plan of the last message of the session. */
 	private plan?: DecisionBundlePlan;
 	/** The session of the last message of the session. */
@@ -59,6 +72,7 @@ export class DecisionRuntime {
 
 	constructor(options: DecisionRuntimeOptions) {
 		this.options = options;
+		this.scheduler = new DecisionBundleScheduler(options.persistence);
 	}
 
 	/**

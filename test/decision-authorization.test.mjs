@@ -210,3 +210,52 @@ test("a bounded decision that nobody authorized is routine", () => {
 	assert.equal(authorization.outcome, "routine");
 	assert.equal(authorization.authority, "owner");
 });
+
+test("a conditional recommendation never becomes an unconditional authorization", () => {
+	// The recommendation of a decision is a suggestion, not a permission:
+	// the authorization is decided on the action and on the rules that
+	// cover it, never on the recommendation.
+	const authorization = resolveDecisionAuthorization(
+		facts({
+			unit: {
+				action: "commit the Logging changes",
+				recommendation: "commit it now",
+				conditions: ["the tests are green"],
+			},
+		}),
+	);
+	assert.equal(authorization.outcome, "routine");
+	assert.equal(authorization.authority, "owner");
+});
+
+test("a delegation of a deployment never covers a commit", () => {
+	const authorization = resolveDecisionAuthorization(
+		facts({
+			unit: { action: "commit the Logging changes" },
+			delegations: [delegation({ kinds: ["deploy"] })],
+		}),
+	);
+	assert.equal(authorization.outcome, "routine");
+});
+
+test("a delegation of an external write never covers a deployment", () => {
+	const authorization = resolveDecisionAuthorization(
+		facts({
+			unit: { action: "deploy the receiver to the target" },
+			delegations: [delegation({ kinds: ["external-write"] })],
+		}),
+	);
+	assert.equal(authorization.outcome, "routine");
+});
+
+test("a delegation of a deployment covers the deployment it names", () => {
+	const authorization = resolveDecisionAuthorization(
+		facts({
+			unit: { action: "deploy the receiver to the target" },
+			delegations: [delegation({ kinds: ["deploy"] })],
+		}),
+	);
+	assert.equal(authorization.outcome, "delegated");
+	assert.equal(authorization.delegationId, "d-1");
+	assert.deepEqual(authorization.kinds, ["deploy"]);
+});
