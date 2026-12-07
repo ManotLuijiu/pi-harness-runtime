@@ -242,27 +242,39 @@ lock_acquire() {
 	i=0
 	while [ "$i" -lt "$LOCK_ATTEMPTS" ]; do
 		if mkdir "$LOCKDIR" 2>/dev/null; then
-			printf '%s\n' "$$" >"$LOCK_OWNER" 2>/dev/null || true
+			# The owner is written atomically: a reader can find the file
+			# of the owner ABSENT or COMPLETE, never empty and never half
+			# written. A pid that was read half way names a stranger, and a
+			# stranger is taken for a dead owner.
+			owner_tmp="$LOCK_OWNER.tmp.$$"
+			printf '%s\n' "$$" >"$owner_tmp" 2>/dev/null || true
+			mv -f "$owner_tmp" "$LOCK_OWNER" 2>/dev/null || true
 			LOCKED=yes
 			return 0
 		fi
-		if ! lock_owner_is_alive; then
-			# The owner is gone (or the lock has no owner and is old):
-			# the residue is taken over.
-			now=$(date +%s)
-			created=$(stat -c %Y "$LOCKDIR" 2>/dev/null || echo "$now")
-			if [ -z "$(lock_owner_pid || true)" ] && [ "$((now - created))" -le 60 ]; then
-				# A lock without an owner is only a residue when it is
-				# old: a young one may still be written.
-				i=$((i + 1))
-				sleep "$LOCK_SLEEP"
-				continue
-			fi
-			rm -rf "$LOCKDIR" 2>/dev/null || true
+		# ONE reading of the owner decides. Two readings can disagree: the
+		# owner writes its pid right after its mkdir, so a lock whose owner
+		# file was empty a moment ago can hold a LIVE owner now. A lock
+		# whose owner lives is never taken over, and a lock whose owner is
+		# gone is the residue of a crash.
+		owner=$(lock_owner_pid || true)
+		if [ -n "$owner" ] && kill -0 "$owner" 2>/dev/null; then
+			i=$((i + 1))
+			sleep "$LOCK_SLEEP"
 			continue
 		fi
-		i=$((i + 1))
-		sleep "$LOCK_SLEEP"
+		now=$(date +%s)
+		created=$(stat -c %Y "$LOCKDIR" 2>/dev/null || echo "$now")
+		if [ -z "$owner" ] && [ "$((now - created))" -le 60 ]; then
+			# A lock without an owner is only a residue when it is old:
+			# a young one may still be written by its owner.
+			i=$((i + 1))
+			sleep "$LOCK_SLEEP"
+			continue
+		fi
+		# The owner is gone: the lock is the residue of a crash.
+		rm -rf "$LOCKDIR" 2>/dev/null || true
+		continue
 	done
 	echo "another process holds the lock of the deployment: $LOCKDIR" >&2
 	return 1

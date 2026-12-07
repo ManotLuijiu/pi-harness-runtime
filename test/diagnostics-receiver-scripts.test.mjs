@@ -10,6 +10,7 @@
  * 1. an unrelated process survives a stale pid file,
  * 2. a malformed pid is refused without any signal,
  * 3. two concurrent starts leave exactly one receiver,
+ * 3b. the lock of a live owner survives a reader that finds it a moment later,
  * 3a. a busy port never gets a second receiver,
  * 4. a genuine receiver is stopped and its files are removed,
  * 5. a listener that answers 404 is not the receiver,
@@ -507,6 +508,65 @@ test("the lock of a live owner is never taken over and the residue of a dead own
 			encoding: "utf8",
 		});
 		assert.match(taken.stdout, /acquired=0/, `the residue of a dead owner was not taken over: ${taken.stdout}${taken.stderr}`);
+	} finally {
+		cleanup(home);
+	}
+});
+
+test("the lock of a live owner survives a reader that finds it a moment later", { timeout: TIMEOUT_MS }, async () => {
+	requireBun();
+	const home = makeHome();
+	try {
+		const deploy = join(home, ".pi-harness-runtime", "diagnostics-receiver");
+		const lock = join(deploy, ".receiver.lock");
+		mkdirSync(lock, { recursive: true });
+		// The owner of the lock lives: its pid is in the file of the owner.
+		writeFileSync(join(lock, "owner"), `${process.pid}\n`);
+		// The owner of the lock writes its pid right after it creates the
+		// directory, so a reader can find the file of the owner EMPTY and
+		// find the owner ALIVE a moment later. The shim of "cat" reproduces
+		// that window: the first read of the owner file is empty and every
+		// later read holds a live pid. A reader that decides from two
+		// readings takes the lock of a living owner over.
+		const bin = join(home, "bin");
+		mkdirSync(bin, { recursive: true });
+		writeFileSync(
+			join(bin, "cat"),
+			`#!/bin/sh
+for arg in "$@"; do
+	case "$arg" in
+		*.receiver.lock/owner)
+			if [ ! -f "$HOME/.owner-was-read" ]; then
+				: >"$HOME/.owner-was-read"
+				exit 0
+			fi
+			echo ${process.pid}
+			exit 0
+			;;
+	esac
+done
+exec /bin/cat "$@"
+`,
+		);
+		chmodSync(join(bin, "cat"), 0o755);
+		const held = spawnSync(
+			"sh",
+			["-c", `. "${join(deploy, "lib.sh")}"; lock_acquire; status=$?; echo "acquired=$status"`],
+			{
+				env: scriptEnv(home, 12345, {
+					LOCK_ATTEMPTS: "2",
+					LOCK_SLEEP: "0",
+					PATH: `${bin}:${process.env.PATH ?? ""}`,
+				}),
+				encoding: "utf8",
+			},
+		);
+		assert.match(
+			held.stdout,
+			/acquired=1/,
+			`the lock of a live owner was taken over: ${held.stdout}${held.stderr}`,
+		);
+		assert.ok(existsSync(join(lock, "owner")), "the lock of the live owner was removed");
 	} finally {
 		cleanup(home);
 	}
