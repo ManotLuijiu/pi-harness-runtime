@@ -55,7 +55,7 @@ const TIMEOUT_MS = 45_000;
  * The rounds of the concurrent start: the race lives in the timing of the
  * two starts, so one round can pass by luck.
  */
-const CONCURRENT_ROUNDS = 6;
+const CONCURRENT_ROUNDS = Number(process.env.PI_RECEIVER_ROUNDS ?? 6);
 
 /** The fake receiver of the tests: it answers the health route of the real one. */
 const FAKE_RECEIVER = `
@@ -146,13 +146,41 @@ function scriptEnv(home, port, extra = {}) {
 	};
 }
 
-/** Run a script of the deployment in a process group of its own. */
-function run(script, home, port, extra = {}, timeoutMs = 60_000) {
+/**
+ * The trace of the shell, marked.
+ *
+ * The scripts of the deployment run under the tracer of the shell, so a
+ * failing race names the line that every start took. The tracer writes on the
+ * error stream, so every trace line carries a marker of its own: the
+ * assertions of the case then read the output of the scripts and never the
+ * trace, and the evidence of a failure reads both.
+ */
+const TRACE_MARK = "@@T@@ ";
+
+/** Is this line of the error stream a line of the trace? */
+function isTraceLine(line) {
+	return line.startsWith(TRACE_MARK);
+}
+
+/**
+ * Run a script of the deployment in a process group of its own.
+ *
+ * The tracer is used when the case asks for it: it changes the timing of the
+ * scripts, so it is a property of the case and not of the runner.
+ */
+function run(script, home, port, extra = {}, timeoutMs = 60_000, trace = false) {
 	return new Promise((resolve) => {
+		const scriptPath = join(home, ".pi-harness-runtime", "diagnostics-receiver", script);
 		const child = spawn(
 			"sh",
-			[join(home, ".pi-harness-runtime", "diagnostics-receiver", script)],
-			{ env: scriptEnv(home, port, extra), detached: true, stdio: ["ignore", "pipe", "pipe"] },
+			trace ? ["-x", scriptPath] : [scriptPath],
+			{
+				env: trace
+					? { ...scriptEnv(home, port, extra), PS4: TRACE_MARK }
+					: scriptEnv(home, port, extra),
+				detached: true,
+				stdio: ["ignore", "pipe", "pipe"],
+			},
 		);
 		let out = "";
 		let err = "";
@@ -267,6 +295,54 @@ function runningReceivers(home) {
 	return pids;
 }
 
+/**
+ * The last lines of a text.
+ *
+ * The trace of the scripts is long: the evidence of a failing race keeps the
+ * end of it, which is the part that names the line.
+ */
+function tail(text, lines = 120) {
+	const all = String(text ?? "").split("\n");
+	return all.length <= lines ? all.join("\n") : all.slice(-lines).join("\n");
+}
+
+/**
+ * The text of a file of the deployment, or a marker when it is absent.
+ *
+ * A failure of a race is only readable when the state of the deployment is
+ * named with it: the pid that the deployment recorded, the birth identity it
+ * recorded with it and the log of the receiver say what the two starts did.
+ */
+function textOf(path) {
+	try {
+		return readFileSync(path, "utf8").trim() || "(empty)";
+	} catch {
+		return "(absent)";
+	}
+}
+
+/** The state of a deployment, as the evidence of a failing race. */
+function evidenceOf(home, results) {
+	const deploy = join(home, ".pi-harness-runtime", "diagnostics-receiver");
+	const lines = results.map(
+		(result, index) =>
+			`start ${index + 1}: code=${result.code} signal=${result.signal}\n${tail(result.err, 80)}`,
+	);
+	lines.push(`pid file: ${textOf(join(deploy, "receiver.pid"))}`);
+	lines.push(`state file: ${textOf(join(deploy, "receiver.state"))}`);
+	lines.push(`receiver log: ${tail(textOf(join(deploy, "receiver.log")), 40)}`);
+	return lines.join("\n");
+}
+
+/** The output of the scripts, without the trace of the shell. */
+function outputOf(result) {
+	const errors = String(result.err ?? "")
+		.split("\n")
+		.filter((line) => !isTraceLine(line))
+		.join("\n");
+	return `${result.out}${errors ? `\n${errors}` : ""}`;
+}
+
 /** Stop everything the test left behind. */
 function cleanup(home) {
 	for (const pid of runningReceivers(home)) {
@@ -348,19 +424,23 @@ test("two concurrent starts leave exactly one receiver", { timeout: 150_000 }, a
 						: {};
 
 			const [first, second] = await Promise.all([
-				run("start.sh", home, port, extra),
-				run("start.sh", home, port, extra),
+				run("start.sh", home, port, extra, 60_000, true),
+				run("start.sh", home, port, extra, 60_000, true),
 			]);
-			const messages = `${first.out}${first.err}${second.out}${second.err}`;
+			const messages = tail(
+				`${outputOf(first)}${outputOf(second)}`,
+				200,
+			);
+			const evidence = evidenceOf(home, [first, second]);
 			assert.match(
 				messages,
 				/the receiver listens on/,
-				`round ${round}: no receiver was started: ${messages}`,
+				`round ${round}: no receiver was started: ${messages}\n${evidence}`,
 			);
 			assert.match(
 				messages,
 				/the receiver already runs/,
-				`round ${round}: the second start did not see the first: ${messages}`,
+				`round ${round}: the second start did not see the first: ${messages}\n${evidence}`,
 			);
 			const running = runningReceivers(home);
 			assert.equal(
