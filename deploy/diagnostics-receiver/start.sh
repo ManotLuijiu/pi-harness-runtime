@@ -46,23 +46,49 @@ if [ -f "$PIDFILE" ]; then
 	clear_state
 fi
 
+# A receiver that ANSWERS is running, even when its pid cannot be read from
+# the pid file. A second start never launches a second receiver on a busy
+# port, and it never signals a process that it cannot prove: the port owner
+# of a socket is not a proof of the identity of the process.
+#
+# The readiness above is the same question that the startup asks later: a
+# listener that answers something else (a 404, a 401) is not the receiver of
+# this deployment, so the launch continues and fails visibly.
+if readiness; then
+	ADOPTED=$(adopt_receiver || true)
+	if [ -n "$ADOPTED" ]; then
+		write_pid "$ADOPTED"
+		write_state "$ADOPTED"
+		echo "the receiver already runs with the pid $ADOPTED"
+		lock_release
+		exit 0
+	fi
+	echo "the receiver answers on $HOST:$PORT but its process could not be proven - no second receiver was started and no process was signalled" >&2
+	lock_release
+	exit 1
+fi
+
 cd "$DEPLOY"
 PORT="$PORT" HOST="$HOST" LOG_INGEST_TENANT="$LOG_INGEST_TENANT" \
 	setsid nohup "$BUN" run "$RECEIVER_ENTRY" >>"$LOGFILE" 2>&1 &
-PID=$!
-write_pid "$PID"
-write_state "$PID"
+LAUNCHED=$!
 
 # The receiver has to be listening before the caller believes it is up.
 deadline=$(( $(date +%s) + START_TIMEOUT ))
 while [ "$(date +%s)" -lt "$deadline" ]; do
 	if readiness; then
-		# The answer is the proof of the service; the pid of the file has
-		# to be the pid of the process that answered.
-		if ! pid_is_the_receiver "$PID"; then
-			PID=$(find_receiver_pid)
+		# The answer is the proof of the service. The pid of the launch is
+		# not the pid of the receiver: setsid forks when it is a process
+		# group leader, so the launched pid can be an intermediate that is
+		# already gone. The pid of the receiver is therefore resolved from
+		# the process itself, and it is the receiver of THIS deployment.
+		PID=""
+		if pid_is_the_receiver_process "$LAUNCHED"; then
+			PID=$LAUNCHED
+		else
+			PID=$(adopt_receiver || true)
 		fi
-		if [ -z "$PID" ] || ! pid_is_the_receiver "$PID"; then
+		if [ -z "$PID" ] || ! pid_is_the_receiver_process "$PID"; then
 			echo "the receiver answered on $HOST:$PORT but its process could not be proven" >&2
 			break
 		fi
@@ -75,10 +101,18 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
 	sleep 1
 done
 
-# The startup failed: only the process that this script started and that is
-# proven to be ours is stopped.
-if pid_is_the_receiver "$PID"; then
-	kill "$PID" 2>/dev/null || true
+# The startup failed. The receiver that this start launched is stopped, but
+# only when its process is proven: the pre-launch readiness proved that no
+# receiver answered before the launch, so a receiver of this deployment that
+# runs now is the one of this start. An unproven process is never signalled.
+STOPPED=""
+if pid_is_the_receiver_process "$LAUNCHED"; then
+	STOPPED=$LAUNCHED
+else
+	STOPPED=$(find_receiver_pid || true)
+fi
+if [ -n "$STOPPED" ] && pid_is_the_receiver_process "$STOPPED"; then
+	kill "$STOPPED" 2>/dev/null || true
 fi
 rm -f "$PIDFILE"
 clear_state

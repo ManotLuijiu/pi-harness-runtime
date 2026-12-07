@@ -29,6 +29,7 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	rmSync,
 	writeFileSync,
@@ -47,6 +48,12 @@ const TOKEN = "test-credential-of-the-suite";
  * fails waits for its own deadline (eight seconds in these tests).
  */
 const TIMEOUT_MS = 45_000;
+
+/**
+ * The rounds of the concurrent start: the race lives in the timing of the
+ * two starts, so one round can pass by luck.
+ */
+const CONCURRENT_ROUNDS = 6;
 
 /** The fake receiver of the tests: it answers the health route of the real one. */
 const FAKE_RECEIVER = `
@@ -164,6 +171,38 @@ function run(script, home, port, extra = {}, timeoutMs = 60_000) {
 	});
 }
 
+/**
+ * A PATH in which the launch of the receiver forks.
+ *
+ * The deployment launches the receiver with setsid, and setsid forks when it
+ * is a process group leader: the launched pid is then an intermediate that
+ * leaves at once, and the receiver is a grandchild. The CI runner produced
+ * that shape, and a pid file that names the intermediate is the root of the
+ * duplicate. The stub reproduces it on every machine.
+ */
+function forkingSetsid(home) {
+	const dir = join(home, "bin");
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(join(dir, "setsid"), '#!/bin/sh\n"$@" &\nexit 0\n');
+	chmodSync(join(dir, "setsid"), 0o755);
+	return `${dir}:${process.env.PATH ?? ""}`;
+}
+
+/**
+ * A PATH in which the lookup of the owner of the port finds nothing.
+ *
+ * The lookup of the port owner is the first proof of the receiver, but it is
+ * not the only one: a machine without the tool has to work as well, so the
+ * shadow lets the suite drive the search of the process table.
+ */
+function shadowSs(home) {
+	const dir = join(home, "bin");
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(join(dir, "ss"), "#!/bin/sh\nexit 0\n");
+	chmodSync(join(dir, "ss"), 0o755);
+	return `${dir}:${process.env.PATH ?? ""}`;
+}
+
 /** Is a process alive? */
 function isAlive(pid) {
 	try {
@@ -174,12 +213,27 @@ function isAlive(pid) {
 	}
 }
 
-/** The receivers of a deployment that run right now. */
+/** The receivers of a deployment that run right now.
+ *
+ * The rule is the rule of the deployment: the entry of the receiver must be
+ * one of the OWN arguments of the process. A process that only mentions the
+ * path - the command line of this harness names the scripts of the
+ * deployment - is not a receiver, and counting it would hide a duplicate.
+ */
 function runningReceivers(home) {
 	const entry = join(home, ".pi-harness-runtime", "diagnostics-receiver", "receiver.ts");
-	const result = spawnSync("pgrep", ["-f", entry], { encoding: "utf8" });
-	if (result.status !== 0) return [];
-	return result.stdout.split("\n").filter((line) => line.trim().length > 0);
+	const pids = [];
+	for (const dir of readdirSync("/proc")) {
+		if (!/^\d+$/.test(dir)) continue;
+		let raw;
+		try {
+			raw = readFileSync(join("/proc", dir, "cmdline"));
+		} catch {
+			continue;
+		}
+		if (raw.toString("utf8").split("\0").includes(entry)) pids.push(Number(dir));
+	}
+	return pids;
 }
 
 /** Stop everything the test left behind. */
@@ -239,20 +293,128 @@ test("a malformed pid is refused without any signal", { timeout: TIMEOUT_MS }, a
 	}
 });
 
-test("two concurrent starts leave exactly one receiver", { timeout: TIMEOUT_MS }, async () => {
+test("two concurrent starts leave exactly one receiver", { timeout: 150_000 }, async () => {
+	requireBun();
+	// The race lives in the timing of the two starts, so the case runs it
+	// several times: one round can pass by luck.
+	for (let round = 0; round < CONCURRENT_ROUNDS; round++) {
+		const home = makeHome();
+		try {
+			const port = await freePort();
+			// An unrelated process: no signal of the deployment may ever
+			// reach a process that it could not prove.
+			const unrelated = spawn("sleep", ["300"], { detached: true, stdio: "ignore" });
+			await new Promise((resolve) => setTimeout(resolve, 150));
+			// Every round drives a different proof of the receiver: the
+			// owner of the port and the search of the process table, and
+			// every other round a launch that forks, which is the shape
+			// of the CI runner that produced the duplicate.
+			const extra =
+				round % 3 === 0
+					? { PATH: forkingSetsid(home) }
+					: round % 3 === 1
+						? { PATH: shadowSs(home) }
+						: {};
+
+			const [first, second] = await Promise.all([
+				run("start.sh", home, port, extra),
+				run("start.sh", home, port, extra),
+			]);
+			const messages = `${first.out}${first.err}${second.out}${second.err}`;
+			assert.match(
+				messages,
+				/the receiver listens on/,
+				`round ${round}: no receiver was started: ${messages}`,
+			);
+			assert.match(
+				messages,
+				/the receiver already runs/,
+				`round ${round}: the second start did not see the first: ${messages}`,
+			);
+			const running = runningReceivers(home);
+			assert.equal(
+				running.length,
+				1,
+				`round ${round}: expected one receiver, found ${running.join(",")}`,
+			);
+			const log = readFileSync(
+				join(home, ".pi-harness-runtime", "diagnostics-receiver", "receiver.log"),
+				"utf8",
+			);
+			assert.ok(
+				!log.includes("EADDRINUSE"),
+				`round ${round}: a second receiver was launched on a busy port: ${log}`,
+			);
+			assert.ok(isAlive(unrelated.pid), `round ${round}: an unrelated process was signalled`);
+
+			try {
+				process.kill(unrelated.pid, "SIGKILL");
+			} catch {
+				/* the process is already gone */
+			}
+		} finally {
+			cleanup(home);
+		}
+	}
+});
+
+test("a receiver without a pid file is adopted instead of started twice", { timeout: TIMEOUT_MS }, async () => {
 	requireBun();
 	const home = makeHome();
 	try {
 		const port = await freePort();
-		const [first, second] = await Promise.all([
-			run("start.sh", home, port),
-			run("start.sh", home, port),
-		]);
-		const messages = `${first.out}${first.err}${second.out}${second.err}`;
-		assert.match(messages, /the receiver listens on/);
-		assert.match(messages, /the receiver already runs/);
+		const deploy = join(home, ".pi-harness-runtime", "diagnostics-receiver");
+		const started = await run("start.sh", home, port);
+		assert.equal(started.code, 0, `the receiver did not start: ${started.err}`);
 		const running = runningReceivers(home);
 		assert.equal(running.length, 1, `expected one receiver, found ${running.join(",")}`);
+
+		// The state of the deployment is lost: the receiver runs and answers,
+		// but nothing on the disk names it.
+		rmSync(join(deploy, "receiver.pid"), { force: true });
+		rmSync(join(deploy, "receiver.state"), { force: true });
+
+		const second = await run("start.sh", home, port, { PATH: shadowSs(home) });
+		assert.equal(second.code, 0, `the second start refused the running receiver: ${second.err}`);
+		assert.match(second.out, /the receiver already runs/);
+		const after = runningReceivers(home);
+		assert.equal(
+			after.length,
+			1,
+			`the second start launched a second receiver: ${after.join(",")}`,
+		);
+		assert.deepEqual(after, running, "the receiver was replaced instead of adopted");
+	} finally {
+		cleanup(home);
+	}
+});
+
+test("the lock of a live owner is never taken over and the residue of a dead owner is", { timeout: TIMEOUT_MS }, async () => {
+	requireBun();
+	const home = makeHome();
+	try {
+		const deploy = join(home, ".pi-harness-runtime", "diagnostics-receiver");
+		const lock = join(deploy, ".receiver.lock");
+		mkdirSync(lock, { recursive: true });
+		// The owner of the lock lives: the lock is never taken over, not
+		// even when it is old, because an owner may hold a lock longer than
+		// any age.
+		writeFileSync(join(lock, "owner"), `${process.pid}\n`);
+		const held = spawnSync("sh", ["-c", `. "${join(deploy, "lib.sh")}"; lock_acquire; status=$?; echo "acquired=$status"`], {
+			env: scriptEnv(home, 12345, { LOCK_ATTEMPTS: "2", LOCK_SLEEP: "0" }),
+			encoding: "utf8",
+		});
+		assert.match(held.stdout, /acquired=1/, `the lock of a live owner was taken over: ${held.stdout}${held.stderr}`);
+		assert.ok(existsSync(join(lock, "owner")), "the lock of the live owner was removed");
+
+		// The owner of the lock is gone: the residue is taken over.
+		const dead = Number(readFileSync("/proc/sys/kernel/pid_max", "utf8").trim()) + 1;
+		writeFileSync(join(lock, "owner"), `${dead}\n`);
+		const taken = spawnSync("sh", ["-c", `. "${join(deploy, "lib.sh")}"; lock_acquire; status=$?; echo "acquired=$status"`], {
+			env: scriptEnv(home, 12345, { LOCK_ATTEMPTS: "2", LOCK_SLEEP: "0" }),
+			encoding: "utf8",
+		});
+		assert.match(taken.stdout, /acquired=0/, `the residue of a dead owner was not taken over: ${taken.stdout}${taken.stderr}`);
 	} finally {
 		cleanup(home);
 	}
