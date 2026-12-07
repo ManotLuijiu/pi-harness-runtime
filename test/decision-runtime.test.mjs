@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DecisionRuntime } from "../harness/decision-runtime.ts";
+import { DecisionRuntime, judgeQuestionOf } from "../harness/decision-runtime.ts";
 
 /** The clock of the fixtures. */
 const NOW = 1_700_000_000_000;
@@ -199,4 +199,195 @@ test("the deadline of a decision is the deadline of the question", () => {
 	assert.equal(entry.disposition, "countdown");
 	// The canonical window of the owner: five minutes.
 	assert.equal(entry.deadlineAt, NOW + 5 * 60 * 1000);
+});
+
+test("the decision that may run now is the question of the judge", () => {
+	const runtime = new DecisionRuntime({
+		workspace: WORKSPACE,
+		now: () => NOW,
+	});
+	runtime.planOf({
+		sessionId: "s-1",
+		generation: 1,
+		units: [
+			{
+				id: "du-receiver",
+				action: "repair the receiver race",
+				text: "Say the word and I repair the receiver race.",
+				alternatives: [],
+				kind: "approval",
+				grounding: "grounded",
+			},
+			{
+				id: "du-reboot",
+				action: "reboot the target",
+				text: "The reboot of the target needs your approval.",
+				alternatives: [],
+				kind: "approval",
+				grounding: "grounded",
+			},
+		],
+		requestText: "",
+		policies: {
+			"du-reboot": {
+				humanApprovalRequired: true,
+				humanApprovalRule: "the reboot rule",
+			},
+		},
+	});
+	// The message carries no question of the controller: the judge is
+	// asked about the decision that may run now.
+	const judgeQuestion = judgeQuestionOf(undefined, runtime);
+	assert.ok(judgeQuestion, "the judge has no question");
+	assert.equal(judgeQuestion.decision.unitId, "du-receiver");
+	assert.equal(judgeQuestion.kind, "approval");
+	assert.equal(judgeQuestion.askType, "approval");
+	assert.equal(
+		judgeQuestion.text,
+		"Say the word and I repair the receiver race.",
+	);
+	assert.ok(
+		judgeQuestion.decision.deadlineAt !== undefined,
+		"the decision has no deadline",
+	);
+});
+
+test("a decision that waits for the human is never the question of the judge", () => {
+	const runtime = new DecisionRuntime({
+		workspace: WORKSPACE,
+		now: () => NOW,
+	});
+	runtime.planOf({
+		sessionId: "s-1",
+		generation: 1,
+		units: [
+			{
+				id: "du-receiver",
+				action: "repair the receiver race",
+				text: "Say the word and I repair the receiver race.",
+				alternatives: [],
+				kind: "approval",
+				grounding: "grounded",
+			},
+			{
+				id: "du-reboot",
+				action: "reboot the target",
+				text: "The reboot of the target needs your approval.",
+				alternatives: [],
+				kind: "approval",
+				grounding: "grounded",
+			},
+		],
+		requestText: "",
+		policies: {
+			"du-reboot": {
+				humanApprovalRequired: true,
+				humanApprovalRule: "the reboot rule",
+			},
+		},
+	});
+	// The question of the message is about the decision that waits for the
+	// human: the judge is asked about the decision that may run now.
+	const judgeQuestion = judgeQuestionOf(
+		"The reboot of the target needs your approval.",
+		runtime,
+	);
+	assert.ok(judgeQuestion, "the judge has no question");
+	assert.equal(judgeQuestion.decision.unitId, "du-receiver");
+	// The decision that waits for the human stays open.
+	const blocked = runtime.entryFor("The reboot of the target needs your approval.");
+	assert.equal(blocked.answer, "human");
+	assert.equal(blocked.deadlineAt, undefined);
+});
+
+test("a decision that was dispatched is not the question of the judge again", () => {
+	const runtime = new DecisionRuntime({
+		workspace: WORKSPACE,
+		now: () => NOW,
+	});
+	const message = {
+		sessionId: "s-1",
+		generation: 1,
+		units: [
+			{
+				id: "du-receiver",
+				action: "repair the receiver race",
+				text: "Say the word and I repair the receiver race.",
+				alternatives: [],
+				kind: "approval",
+				grounding: "grounded",
+			},
+			{
+				id: "du-logging",
+				action: "commit the Logging changes",
+				text: "Commit the Logging changes or leave them in the index?",
+				alternatives: ["Commit the Logging changes", "leave them in the index"],
+				kind: "choice",
+				grounding: "grounded",
+			},
+		],
+		requestText: "",
+	};
+	runtime.planOf(message);
+	assert.equal(runtime.claim("du-receiver"), true);
+	runtime.planOf(message);
+	// The first decision waits for its acknowledgement, so the judge is
+	// asked about the next one.
+	const judgeQuestion = judgeQuestionOf(undefined, runtime);
+	assert.ok(judgeQuestion, "the judge has no question");
+	assert.equal(judgeQuestion.decision.unitId, "du-logging");
+	// A decision that offers alternatives reaches the judge as a choice.
+	assert.equal(judgeQuestion.kind, "choice");
+	assert.equal(judgeQuestion.askType, "choice");
+	assert.deepEqual(judgeQuestion.alternatives, [
+		"Commit the Logging changes",
+		"leave them in the index",
+	]);
+});
+
+test("the question of the message about a decision the judge may answer is that decision", () => {
+	const runtime = new DecisionRuntime({
+		workspace: WORKSPACE,
+		now: () => NOW,
+	});
+	runtime.planOf({
+		sessionId: "s-1",
+		generation: 1,
+		units: [
+			{
+				id: "du-receiver",
+				action: "repair the receiver race",
+				text: "Say the word and I repair the receiver race.",
+				alternatives: [],
+				kind: "approval",
+				grounding: "grounded",
+			},
+		],
+		requestText: "",
+	});
+	const judgeQuestion = judgeQuestionOf(
+		"Say the word and I repair the receiver race.",
+		runtime,
+	);
+	assert.ok(judgeQuestion, "the judge has no question");
+	assert.equal(judgeQuestion.decision.unitId, "du-receiver");
+	assert.equal(
+		judgeQuestion.text,
+		"Say the word and I repair the receiver race.",
+	);
+});
+
+test("a message without a decision leaves the judge without a question", () => {
+	const runtime = new DecisionRuntime({
+		workspace: WORKSPACE,
+		now: () => NOW,
+	});
+	runtime.planOf({
+		sessionId: "s-1",
+		generation: 1,
+		units: [],
+		requestText: "",
+	});
+	assert.equal(judgeQuestionOf("Do you want tea?", runtime), undefined);
+	assert.equal(judgeQuestionOf(undefined, runtime), undefined);
 });

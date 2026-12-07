@@ -26,6 +26,8 @@ export interface BundleUnit {
 	text?: string;
 	/** The kind of the decision. */
 	kind?: string;
+	/** The alternatives the decision offers. */
+	alternatives?: string[];
 	/** The grounding of the action. */
 	grounding?: string;
 }
@@ -66,6 +68,17 @@ export interface BundleEntry {
 	action: string;
 	/** The sentence that carries the decision. */
 	text?: string;
+	/**
+	 * The kind of the decision.
+	 *
+	 * The question that the judge answers carries the kind of the decision
+	 * and not the kind of the question of the message: a decision that
+	 * offers alternatives is a choice, and the judge never approves a
+	 * clarification.
+	 */
+	kind?: string;
+	/** The alternatives the decision offers. */
+	alternatives?: string[];
 	/** What the bundle does with the decision. */
 	disposition: BundleDisposition;
 	/**
@@ -251,12 +264,19 @@ export function planDecisionBundle(
 			} satisfies DecisionAuthorization);
 		const { disposition, answer, reason } = dispositionOf(authorization);
 		const text = unit.text;
+		// The kind and the alternatives of the decision travel with it: the
+		// question that the judge answers is the question of the decision,
+		// and it has to know what kind of decision it is.
+		const kind = unit.kind;
+		const alternatives = unit.alternatives;
 
 		if (acknowledged.has(unit.id)) {
 			entries.push({
 				unitId: unit.id,
 				action: unit.action,
 				text,
+				kind,
+				alternatives,
 				disposition: "acknowledged",
 				answer: "none",
 				authorization,
@@ -271,6 +291,8 @@ export function planDecisionBundle(
 				unitId: unit.id,
 				action: unit.action,
 				text,
+				kind,
+				alternatives,
 				disposition: "dispatched",
 				answer: "none",
 				authorization,
@@ -285,6 +307,8 @@ export function planDecisionBundle(
 				unitId: unit.id,
 				action: unit.action,
 				text,
+				kind,
+				alternatives,
 				disposition,
 				answer: "human",
 				authorization,
@@ -297,6 +321,8 @@ export function planDecisionBundle(
 			unitId: unit.id,
 			action: unit.action,
 			text,
+			kind,
+			alternatives,
 			disposition,
 			answer,
 			authorization,

@@ -170,6 +170,7 @@ function bundleUnits(units: readonly MessageDecisionUnit[]): BundleUnit[] {
 		action: unit.action,
 		text: unit.text,
 		kind: unit.kind,
+		alternatives: unit.alternatives,
 		grounding: unit.grounding,
 	}));
 }

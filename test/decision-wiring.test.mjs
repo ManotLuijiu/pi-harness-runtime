@@ -103,15 +103,58 @@ test("a decision that waits for the human never reaches the judge", () => {
 	);
 });
 test("the question of the message carries the deadline of its decision", () => {
-	const source = around(indexSource, "decisionId: decisionEntry?.unitId", 900, 200);
+	const source = around(indexSource, "decisionId: judgeQuestion?.decision.unitId", 900, 200);
 	assert.ok(source, "the question does not carry the decision it is about");
 	// The window of the owner is the window of the decision: the deadline
 	// of the question comes from the bundle and not from the controller.
-	assert.match(source, /decisionEntry\?\.deadlineAt/);
-	assert.match(source, /new Date\(decisionEntry\.deadlineAt\)/);
+	assert.match(source, /judgeQuestion\?\.decision\.deadlineAt/);
+	assert.match(source, /new Date\(judgeQuestion\.decision\.deadlineAt\)/);
 });
 test("the decision of a question is found through the runtime", () => {
 	const source = around(indexSource, "const decisionEntry = decisionRuntime?.entryFor(");
 	assert.ok(source, "the decision of the question is not found");
 	assert.match(source, /decisionRuntime\?\.entryFor\(result\.questionText\)/);
+});
+
+test("the judge is asked about the decision that the bundle dispatched", () => {
+	const source = around(indexSource, "const judgeQuestion = judgeQuestionOf(");
+	assert.ok(source, "the question of the judge is not computed");
+	assert.match(source, /judgeQuestionOf\(\s*result\.questionText,\s*decisionRuntime/);
+	// The question that is asked is the question of the decision when the
+	// judge answers a decision, and the question of the message otherwise.
+	assert.match(source, /const questionText = judgeQuestion\?\.text \?\? result\.questionText/);
+	// The question is created with the kind, the ask type, the
+	// alternatives, the deadline and the id of the decision. The question
+	// is created in more than one place, so the search stays inside the
+	// handler of the message of the agent.
+	const handler = indexSource.slice(
+		indexSource.indexOf("const result = pqController.detectQuestion("),
+	);
+	const creationStart = handler.indexOf(
+		"const question = pqController.createQuestion({",
+	);
+	const creation = handler.slice(creationStart, creationStart + 900);
+	assert.ok(creation, "the question is not created in the handler");
+	assert.match(creation, /text:\s*questionText/);
+	assert.match(creation, /askType:\s*judgeQuestion\?\.askType \?\? result\.askType/);
+	assert.match(creation, /alternatives:\s*judgeQuestion\?\.alternatives \?\? result\.alternatives/);
+	assert.match(creation, /new Date\(judgeQuestion\.decision\.deadlineAt\)/);
+	assert.match(creation, /decisionId:\s*judgeQuestion\?\.decision\.unitId/);
+});
+
+test("a decision that waits for the human never becomes the question of the judge", () => {
+	const source = around(indexSource, 'decisionEntry.answer === "human"', 0, 700);
+	assert.ok(source, "the decision that waits for the human is not checked");
+	// The handler returns only when there is no decision that may run now:
+	// a decision that waits for the human never holds the other decisions.
+	assert.match(source, /if \(!judgeQuestion\) return;/);
+});
+
+test("a message without a decision keeps the ordinary path of the controller", () => {
+	const source = around(indexSource, "const questionText = judgeQuestion?.text", 0, 900);
+	assert.ok(source, "the question of the message is not computed");
+	// Without a decision the question of the message is asked exactly as
+	// before: the guard still needs a detected question.
+	assert.match(source, /\(result\.detected \|\| judgeQuestion !== undefined\)/);
+	assert.match(source, /questionText !== _lastNotifiedQuestion/);
 });

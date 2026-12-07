@@ -159,6 +159,22 @@ export class DecisionRuntime {
 		return entry && entry.answer === "none" ? entry : undefined;
 	}
 
+	/**
+	 * The decision of the message that the judge may answer now.
+	 *
+	 * One decision is dispatched at a time: the first decision of the
+	 * message that the judge may answer and that was not dispatched
+	 * already. A decision that waits for the human is never the one, and a
+	 * decision that was dispatched already waits for its acknowledgement.
+	 */
+	dispatchable(): BundleEntry | undefined {
+		if (!this.plan) return undefined;
+		const candidate = this.plan.dispatch;
+		if (!candidate) return undefined;
+		if (candidate.answer !== "judge") return undefined;
+		return candidate;
+	}
+
 	/** The dispatch of a decision was claimed. */
 	claim(unitId: string): boolean {
 		if (!this.plan) return false;
@@ -174,4 +190,93 @@ export class DecisionRuntime {
 			unitId,
 		);
 	}
+}
+
+/**
+ * The question that the judge answers for the decisions of a message.
+ */
+export interface JudgeQuestion {
+	/** The text of the question. */
+	text: string;
+	/** The decision the question is about. */
+	decision: BundleEntry;
+	/**
+	 * The kind of the question.
+	 *
+	 * It is the kind of the DECISION and not the kind of the question of
+	 * the message: a decision that offers alternatives is a choice, and
+	 * the judge never approves a clarification.
+	 */
+	kind: "approval" | "choice" | "clarification";
+	/**
+	 * The ask type of the question.
+	 *
+	 * It follows the kind of the decision: a decision that offers
+	 * alternatives is asked as a choice, and the judge never approves a
+	 * clarification.
+	 */
+	askType:
+		| "approval"
+		| "choice"
+		| "clarification"
+		| "explicit_authorization"
+		| "routine";
+	/** The alternatives of the decision. */
+	alternatives?: string[];
+}
+
+/**
+ * The question of the decision that the judge may answer.
+ *
+ * A message that mixes work and decisions carries more than one decision,
+ * and the single question of the controller is the question of one of them.
+ * The judge answers the decision that may run now: the decision of the
+ * question of the message when the judge may answer it, and the decision
+ * that the bundle dispatched otherwise. A decision that waits for the
+ * human never becomes the question of the judge.
+ */
+export function judgeQuestionOf(
+	questionText: string | undefined,
+	runtime: DecisionRuntime | undefined,
+): JudgeQuestion | undefined {
+	if (!runtime) return undefined;
+	const entry = runtime.entryFor(questionText ?? "");
+	if (entry?.answer === "judge") {
+		return judgeQuestionOfDecision(entry, questionText ?? "");
+	}
+	const dispatchable = runtime.dispatchable();
+	if (!dispatchable) return undefined;
+	return judgeQuestionOfDecision(
+		dispatchable,
+		dispatchable.text ?? dispatchable.action,
+	);
+}
+
+/** The kind of the question of a decision. */
+function judgeQuestionKind(
+	decision: BundleEntry,
+	alternatives: string[],
+): "approval" | "choice" | "clarification" {
+	// A decision that offers alternatives is a choice, whatever its own
+	// kind says: the judge has to pick one of them.
+	if (alternatives.length >= 2) return "choice";
+	if (decision.kind === "choice") return "choice";
+	if (decision.kind === "clarification") return "clarification";
+	return "approval";
+}
+
+/** The question of one decision. */
+function judgeQuestionOfDecision(
+	decision: BundleEntry,
+	text: string,
+): JudgeQuestion {
+	const alternatives = decision.alternatives ?? [];
+	const kind = judgeQuestionKind(decision, alternatives);
+	return {
+		text,
+		decision,
+		kind,
+		askType: kind,
+		alternatives: alternatives.length >= 2 ? alternatives : undefined,
+	};
 }
