@@ -34,6 +34,10 @@ REQUEST_TIMEOUT=${REQUEST_TIMEOUT:-3}
 START_TIMEOUT=${START_TIMEOUT:-60}
 # The bound of the polite stop of the receiver.
 STOP_TIMEOUT=${STOP_TIMEOUT:-15}
+# The bound of the wait for the lock of the deployment: the attempts and the
+# pause between them.
+LOCK_ATTEMPTS=${LOCK_ATTEMPTS:-30}
+LOCK_SLEEP=${LOCK_SLEEP:-1}
 
 # The lock of the deployment, held by the process that owns it.
 LOCKED=no
@@ -75,12 +79,30 @@ process_owner() {
 	stat -c %u "/proc/$1" 2>/dev/null || true
 }
 
+# Does the command line of a process hold the entry of the receiver as one of
+# its OWN arguments?
+#
+# The arguments are separated by the null bytes of the kernel, so a shell that
+# merely MENTIONS the path (the command line of a harness, of a crontab line,
+# of an editor) holds it inside one argument and not as the argument itself.
+# A substring match cannot tell the two apart, and the difference decides
+# whether a process is the receiver or only a process that talks about it.
+process_runs_entry() {
+	pid=${1:-}
+	[ -n "$pid" ] || return 1
+	tr '\000' '\n' <"/proc/$pid/cmdline" 2>/dev/null | awk -v entry="$RECEIVER_ENTRY" '
+		$0 == entry { found = 1 }
+		END { exit(found ? 0 : 1) }'
+}
+
 # The proof that a pid belongs to the receiver of THIS deployment.
 #
-# The process must be alive, belong to this user and name the receiver of
-# this deployment in its command line. When the state file holds the birth
-# identity, it must match as well: a reused pid has a different one.
-pid_is_the_receiver() {
+# The process must be alive, belong to this user and run the entry of this
+# deployment as one of its own arguments. The proof of the identity does not
+# look at the state file: the state records which receiver this deployment
+# started, and a receiver that answers the port is a receiver even when the
+# state names another process.
+pid_is_the_receiver_process() {
 	pid=${1:-}
 	case "$pid" in
 		'' | *[!0-9]*) return 1 ;;
@@ -90,11 +112,17 @@ pid_is_the_receiver() {
 	owner=$(process_owner "$pid")
 	[ -n "$owner" ] || return 1
 	[ "$owner" = "$(id -u)" ] || return 1
-	cmdline=$(process_cmdline "$pid")
-	case "$cmdline" in
-		*"$RECEIVER_ENTRY"*) ;;
-		*) return 1 ;;
-	esac
+	process_runs_entry "$pid" || return 1
+	return 0
+}
+
+# The proof that a pid is the receiver that THIS deployment recorded.
+#
+# The identity of the process is required and, when the state file holds the
+# birth identity, it must match as well: a reused pid has a different one.
+pid_is_the_receiver() {
+	pid=${1:-}
+	pid_is_the_receiver_process "$pid" || return 1
 	if [ -f "$STATEFILE" ]; then
 		recorded_pid=$(awk 'NR==1 {print $1}' "$STATEFILE" 2>/dev/null)
 		recorded_start=$(awk 'NR==1 {print $2}' "$STATEFILE" 2>/dev/null)
@@ -111,8 +139,44 @@ pid_is_the_receiver() {
 }
 
 # The pid of the running receiver, found by its entry, or nothing.
+#
+# The search of the process table is narrowed by the entry and decided by the
+# identity: the first match of a plain search can be a process that only
+# mentions the path, and such a process is never the receiver.
 find_receiver_pid() {
-	pgrep -f "$RECEIVER_ENTRY" 2>/dev/null | head -1 || true
+	for pid in $(pgrep -f "$RECEIVER_ENTRY" 2>/dev/null || true); do
+		if pid_is_the_receiver_process "$pid"; then
+			echo "$pid"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# The pid of the process that listens on the port, when the system can name
+# it. The listener is the process that answered the health route.
+port_owner_pid() {
+	ss -ltnp 2>/dev/null | grep -E "[:.]${PORT}[[:space:]]" | head -1 |
+		sed -n 's/.*pid=\([0-9]\+\).*/\1/p'
+}
+
+# The pid of the receiver that answers, when it can be proven.
+#
+# The owner of the port is the process that answers, so it is the first
+# candidate. The identity of the deployment is required in every case: the
+# port owner of a socket is not a proof of the identity of the process.
+adopt_receiver() {
+	pid=$(port_owner_pid || true)
+	if [ -n "$pid" ] && pid_is_the_receiver_process "$pid"; then
+		echo "$pid"
+		return 0
+	fi
+	pid=$(find_receiver_pid || true)
+	if [ -n "$pid" ] && pid_is_the_receiver_process "$pid"; then
+		echo "$pid"
+		return 0
+	fi
+	return 1
 }
 
 # The state of the receiver: the pid and the birth identity of the process,
@@ -141,24 +205,61 @@ write_pid() {
 
 # The lock of the deployment.
 #
-# The creation of a directory is atomic, so mkdir is the lock. A lock that is
-# older than a minute is the residue of a process that died and is taken
-# over.
+# The creation of a directory is atomic, so mkdir is the lock. The owner of the
+# lock writes its pid into it, and the lock is taken over only when that owner
+# is gone: a lock that is OLD is not a free lock, because the owner of a lock
+# can hold it longer than any age (a startup waits for its own deadline). A
+# takeover on the age alone lets a second start overtake a live first start,
+# and the second start then launches a second receiver on a busy port.
+#
+# A lock without an owner (the residue of a crash between the mkdir and the
+# write) is taken over when it is old, because nobody can prove that its owner
+# lives.
+LOCK_OWNER="$LOCKDIR/owner"
+
+# The pid of the owner of the lock, or nothing.
+lock_owner_pid() {
+	pid=$(cat "$LOCK_OWNER" 2>/dev/null | tr -d '[:space:]' || true)
+	case "$pid" in
+		'' | *[!0-9]*) return 1 ;;
+	esac
+	[ "$pid" -gt 0 ] || return 1
+	echo "$pid"
+}
+
+# Is the owner of the lock still alive?
+lock_owner_is_alive() {
+	pid=$(lock_owner_pid || true)
+	[ -n "$pid" ] || return 1
+	kill -0 "$pid" 2>/dev/null || return 1
+	return 0
+}
+
 lock_acquire() {
 	i=0
-	while [ "$i" -lt 15 ]; do
+	while [ "$i" -lt "$LOCK_ATTEMPTS" ]; do
 		if mkdir "$LOCKDIR" 2>/dev/null; then
+			printf '%s\n' "$$" >"$LOCK_OWNER" 2>/dev/null || true
 			LOCKED=yes
 			return 0
 		fi
-		now=$(date +%s)
-		created=$(stat -c %Y "$LOCKDIR" 2>/dev/null || echo "$now")
-		if [ "$((now - created))" -gt 60 ]; then
-			rmdir "$LOCKDIR" 2>/dev/null || true
+		if ! lock_owner_is_alive; then
+			# The owner is gone (or the lock has no owner and is old):
+			# the residue is taken over.
+			now=$(date +%s)
+			created=$(stat -c %Y "$LOCKDIR" 2>/dev/null || echo "$now")
+			if [ -z "$(lock_owner_pid || true)" ] && [ "$((now - created))" -le 60 ]; then
+				# A lock without an owner is only a residue when it is
+				# old: a young one may still be written.
+				i=$((i + 1))
+				sleep "$LOCK_SLEEP"
+				continue
+			fi
+			rm -rf "$LOCKDIR" 2>/dev/null || true
 			continue
 		fi
 		i=$((i + 1))
-		sleep 1
+		sleep "$LOCK_SLEEP"
 	done
 	echo "another process holds the lock of the deployment: $LOCKDIR" >&2
 	return 1
@@ -167,6 +268,7 @@ lock_acquire() {
 # The release of the lock of the deployment.
 lock_release() {
 	if [ "$LOCKED" = yes ]; then
+		rm -f "$LOCK_OWNER" 2>/dev/null || true
 		rmdir "$LOCKDIR" 2>/dev/null || true
 		LOCKED=no
 	fi

@@ -111,6 +111,14 @@ export function sessionDiagnosticsRow(
 	facts: SessionDiagnosticsRowFacts,
 ): SessionDiagnosticsRow {
 	if (facts.storage === "off") return offRow(facts);
+	if (
+		facts.storage === "both" && facts.archiveWritable &&
+		facts.deliveryVerified && !deliveryFailing(facts) &&
+		!facts.remoteUnavailableReason && facts.failed === 0 && facts.dropped === 0 &&
+		facts.pairing !== "pending" && facts.pairing !== "rejected"
+	) {
+		return { text: "Local & Global enabled", status: "ok", details: [] };
+	}
 	const details = rowDetails(facts);
 	if (facts.storage === "local") return localRow(facts, details);
 	if (facts.storage === "both") return bothRow(facts, details);
@@ -159,12 +167,15 @@ function rowDetails(facts: SessionDiagnosticsRowFacts): string[] {
 			"To upload to your global logs server, the environment that launches Pi needs:",
 			'export PI_SESSION_DIAGNOSTICS="both"',
 			'export PI_SESSION_DIAGNOSTICS_URL="{logs_server_url}"',
-			"An authenticated receiver also needs PI_LOG_WEBHOOK_TOKEN or the key file log-ingest-token.txt. Restart Pi after configuring its launch environment.",
+			"Authentication: set PI_LOG_WEBHOOK_TOKEN or store the token in ~/.pi-harness-runtime/keys/log-ingest-token.txt. Only one is needed.",
+			"Restart Pi after configuring its launch environment.",
 			"See README.md: Create your own logs server, or copy its setup prompt to your agent.",
 		);
-	} else {
+	} else if (facts.remoteUnavailableReason) {
 		details.push(...pairingDetailsOf(facts));
 		details.push(...configurationGuidance(facts));
+	} else if (facts.pairing === "pending" || facts.pairing === "rejected") {
+		details.push(...pairingDetailsOf(facts));
 	}
 
 	return details;

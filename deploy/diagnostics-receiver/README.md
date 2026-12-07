@@ -61,9 +61,9 @@ them. The three files share the paths of the machine: the deployment comes
 from `HOME` (`~/.pi-harness-runtime/diagnostics-receiver`), the credential
 from `~/.pi-harness-runtime/keys/log-ingest-token.txt`. Every path and every
 bound (`HOST`, `PORT`, `BUN`, `REQUEST_TIMEOUT`, `START_TIMEOUT`,
-`STOP_TIMEOUT`) can be overridden from the environment, which is what lets
-the scripts be exercised against a temporary home without touching the
-machine.
+`STOP_TIMEOUT`, `LOCK_ATTEMPTS`, `LOCK_SLEEP`) can be overridden from the
+environment, which is what lets the scripts be exercised against a temporary
+home without touching the machine.
 
 ## The process of the receiver
 
@@ -76,7 +76,9 @@ it:
 - the pid is a positive number (a zero is a process group, a negative number
   is every process),
 - the process belongs to this user,
-- the command line of the process names the receiver of **this** deployment,
+- the entry of the receiver is one of the **own arguments** of the process
+  (a shell that merely mentions the path in its command line is not the
+  receiver),
 - the birth identity of the process (the start time of `/proc/<pid>/stat`)
   matches the state file, when there is one.
 
@@ -88,6 +90,22 @@ file are written atomically, so a crash never leaves a half written state.
 The state file `receiver.state` holds the pid and the birth identity. The pid
 file `receiver.pid` holds the pid alone, so every other script of the
 deployment keeps reading it.
+
+**The pid of the launch is not the pid of the receiver.** `setsid` forks when
+it is a process group leader, so the pid of the launch can be an intermediate
+that leaves at once. The start therefore resolves the pid of the receiver
+from the process itself: the owner of the port when the system can name it,
+and otherwise the process whose own arguments hold the entry. The pid file
+and the state are written from the **resolved** pid, so the state never
+names a process that is already gone.
+
+**A second start never starts a second receiver.** The start asks the
+readiness before it launches anything: a receiver that answers is adopted
+(the pid is resolved and the state is written), and a receiver whose process
+cannot be proven is reported and left alone - it is never signalled and no
+second receiver is launched on its port. The lock of the deployment records
+its owner, and it is taken over only when that owner is dead: a lock that is
+old is not a free lock, because an owner may hold it longer than any age.
 
 ## The readiness of the receiver
 
