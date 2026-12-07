@@ -76,6 +76,8 @@ export class DecisionRuntime {
 	private readonly scheduler: DecisionBundleScheduler;
 	/** The plan of the last message of the session. */
 	private plan?: DecisionBundlePlan;
+	/** The message that was planned last. */
+	private last?: DecisionMessage;
 	/** The session of the last message of the session. */
 	private sessionId = "";
 	/** The options of the runtime. */
@@ -97,6 +99,7 @@ export class DecisionRuntime {
 		const now = this.options.now?.() ?? Date.now();
 		const authorizedKinds = authorizedOperationsOfRequest(message.requestText);
 		this.sessionId = message.sessionId;
+		this.last = message;
 		this.plan = planSessionDecisions(
 			this.scheduler,
 			message.units,
@@ -178,17 +181,73 @@ export class DecisionRuntime {
 	/** The dispatch of a decision was claimed. */
 	claim(unitId: string): boolean {
 		if (!this.plan) return false;
-		return this.scheduler.claim(this.sessionId, this.plan.generation, unitId);
+		const claimed = this.scheduler.claim(
+			this.sessionId,
+			this.plan.generation,
+			unitId,
+		);
+		// The plan is read again: the decision is dispatched now and the
+		// state of the session shows it.
+		if (claimed) this.replan();
+		return claimed;
+	}
+
+	/**
+	 * The dispatch of a decision failed.
+	 *
+	 * The decision stays visible and may be dispatched again: a dispatch
+	 * that failed is not a decision that was taken.
+	 */
+	failDispatch(unitId: string): boolean {
+		if (!this.plan) return false;
+		const failed = this.scheduler.failDispatch(
+			this.sessionId,
+			this.plan.generation,
+			unitId,
+		);
+		// The plan is read again: the decision is visible again and waits
+		// for its turn.
+		if (failed) this.replan();
+		return failed;
+	}
+
+	/**
+	 * The decision that waits for its acknowledgement.
+	 *
+	 * A dispatch that no work acknowledged is the one progress that is
+	 * missing: the decision was handed to the work, and the work has not
+	 * said that it took it.
+	 */
+	pendingDispatch(): BundleEntry | undefined {
+		if (!this.plan) return undefined;
+		return this.plan.entries.find(
+			(entry) => entry.disposition === "dispatched",
+		);
 	}
 
 	/** The work acknowledged the dispatch of a decision. */
 	acknowledge(unitId: string): boolean {
 		if (!this.plan) return false;
-		return this.scheduler.acknowledge(
+		const acknowledged = this.scheduler.acknowledge(
 			this.sessionId,
 			this.plan.generation,
 			unitId,
 		);
+		// The plan is read again: the decision is settled now.
+		if (acknowledged) this.replan();
+		return acknowledged;
+	}
+
+	/**
+	 * The plan of the last message, read again.
+	 *
+	 * The plan is a function of the facts and of the state of the session:
+	 * a claim or an acknowledgement changes the state, so the plan of the
+	 * last message is read again with the same facts.
+	 */
+	private replan(): void {
+		if (!this.last) return;
+		this.planOf(this.last);
 	}
 }
 

@@ -25,9 +25,13 @@
 
 import {
 	delegationCoversAll,
+	isDelegatedOperationKind,
 	operationKindsOfClause,
+	privilegedOperationKindsOf,
+	type DecisionOperationKind,
 	type DelegatedOperationKind,
 	type Delegation,
+	type PrivilegedOperationKind,
 } from "./delegated-approval-types.ts";
 
 /** The facts of a decision that the authorization reads. */
@@ -121,7 +125,7 @@ export interface DecisionAuthorizationFacts {
 	 * The list is the operations the human named in the request: a request
 	 * that asks for a commit authorizes a commit and not a push.
 	 */
-	authorizedKinds?: DelegatedOperationKind[];
+	authorizedKinds?: readonly DecisionOperationKind[];
 	/**
 	 * Does the request ask for this action?
 	 *
@@ -166,16 +170,22 @@ export interface DecisionAuthorizationFacts {
  * The action and the alternatives are read together: a choice between a
  * commit and a push proposes both, and a delegation that covers only the
  * commit must not cover the push.
+ *
+ * The privileged operations are read as well: they are the release and the
+ * deployment actions, and a delegation never covers them.
  */
 export function operationKindsOfDecision(
 	unit: DecisionFactsLike,
-): DelegatedOperationKind[] {
-	const kinds = new Set<DelegatedOperationKind>();
+): DecisionOperationKind[] {
+	const kinds = new Set<DecisionOperationKind>();
 	for (const text of [unit.action, ...(unit.alternatives ?? [])]) {
 		if (!text) continue;
 		// The words of the vocabulary are lower case, so the clause is read
 		// in lower case: "Commit" names the same operation as "commit".
 		for (const kind of operationKindsOfClause(text.toLowerCase()).kinds) {
+			kinds.add(kind);
+		}
+		for (const kind of privilegedOperationKindsOf(text)) {
 			kinds.add(kind);
 		}
 	}
@@ -193,6 +203,22 @@ export function operationKindsOfDecision(
  * scope of the request: the owner is notified and the judge decides after
  * the window.
  */
+/**
+ * The privileged operations of a decision that the request does not cover.
+ *
+ * The silence of the owner is not the permission to publish, to deploy or
+ * to reboot: a decision that proposes such an operation waits for the
+ * owner unless the request named the operation itself.
+ */
+function privilegedOutsideOfRequest(
+	action: string | undefined,
+	authorized: readonly DecisionOperationKind[],
+): PrivilegedOperationKind[] {
+	return privilegedOperationKindsOf(action).filter(
+		(kind) => !authorized.includes(kind),
+	);
+}
+
 export function resolveDecisionAuthorization(
 	facts: DecisionAuthorizationFacts,
 ): DecisionAuthorization {
@@ -265,8 +291,25 @@ export function resolveDecisionAuthorization(
 			outcome: "delegated",
 			authority: "delegation",
 			delegationId: delegation.id,
-			kinds,
+			// The delegation names the operations of its own vocabulary, so
+			// the kinds of the decision that it covers are the ones of that
+			// vocabulary.
+			kinds: kinds.filter((kind) => isDelegatedOperationKind(kind)),
 			reason: "a delegation of the workspace covers this operation",
+		};
+	}
+
+	// A release or a deployment action that neither the request nor a
+	// delegation covers is not a bounded decision inside the scope of the
+	// request: the silence of the owner is not the permission to publish,
+	// to deploy or to reboot. The decision waits for the owner.
+	const outside = privilegedOutsideOfRequest(facts.unit.action, authorized);
+	if (outside.length > 0) {
+		return {
+			outcome: "blocked",
+			authority: "human",
+			blocker: `the ${outside[0]} of the decision needs the approval of the owner`,
+			reason: "the operation of the decision is outside the request",
 		};
 	}
 

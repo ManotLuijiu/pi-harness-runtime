@@ -391,3 +391,55 @@ test("a message without a decision leaves the judge without a question", () => {
 	assert.equal(judgeQuestionOf("Do you want tea?", runtime), undefined);
 	assert.equal(judgeQuestionOf(undefined, runtime), undefined);
 });
+
+test("the dispatch of a decision waits for the acknowledgement of the work", () => {
+	const runtime = new DecisionRuntime({
+		workspace: WORKSPACE,
+		now: () => NOW,
+	});
+	runtime.planOf({
+		sessionId: "s-1",
+		generation: 1,
+		units: [units[0]],
+		requestText: "",
+	});
+	// The decision was dispatched to the work.
+	assert.equal(runtime.claim("du-receiver"), true);
+	const pending = runtime.pendingDispatch();
+	assert.ok(pending, "the dispatch of the decision is not visible");
+	assert.equal(pending.unitId, "du-receiver");
+	assert.equal(pending.disposition, "dispatched");
+	// The work acknowledged it: the decision is settled.
+	assert.equal(runtime.acknowledge("du-receiver"), true);
+	assert.equal(runtime.pendingDispatch(), undefined);
+	assert.equal(
+		runtime.current()?.entries[0].disposition,
+		"acknowledged",
+	);
+});
+
+test("a failed dispatch stays visible and may be dispatched again", () => {
+	const runtime = new DecisionRuntime({
+		workspace: WORKSPACE,
+		now: () => NOW,
+	});
+	runtime.planOf({
+		sessionId: "s-1",
+		generation: 1,
+		units: [units[0]],
+		requestText: "",
+	});
+	// The dispatch failed: the decision was not taken.
+	assert.equal(runtime.failDispatch("du-receiver"), true);
+	assert.equal(runtime.pendingDispatch(), undefined);
+	const entry = runtime.current()?.entries[0];
+	assert.equal(entry.disposition, "countdown");
+	assert.match(
+		entry.reason,
+		/the dispatch of the decision failed/,
+		"the failure is visible",
+	);
+	// The judge may answer the decision again.
+	assert.equal(runtime.claim("du-receiver"), true);
+	assert.equal(runtime.pendingDispatch()?.unitId, "du-receiver");
+});

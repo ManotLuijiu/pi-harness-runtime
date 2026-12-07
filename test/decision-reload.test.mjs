@@ -154,3 +154,139 @@ test("a decision that the request authorizes is never asked again", () => {
 	assert.equal(plan.entries[0].authorization.outcome, "already-authorized");
 	assert.equal(plan.entries[0].authorization.authority, "user");
 });
+
+test("the decision that waits for its turn owns no deadline in the state", () => {
+	const root = temporaryRoot();
+	const store = new DecisionBundleStore(root);
+	const runtime = new DecisionRuntime({
+		workspace: WORKSPACE,
+		now: () => NOW,
+		persistence: store,
+	});
+	const plan = runtime.planOf({
+		sessionId: "s-3",
+		generation: 1,
+		units: [
+			{
+				id: "du-receiver",
+				action: "repair the receiver race",
+				alternatives: [],
+				kind: "approval",
+				grounding: "grounded",
+			},
+			{
+				id: "du-logging",
+				action: "commit the Logging changes",
+				alternatives: [],
+				kind: "approval",
+				grounding: "grounded",
+			},
+		],
+		requestText: "",
+		policies: {},
+	});
+	const logging = plan.entries.find((entry) => entry.unitId === "du-logging");
+	assert.equal(logging.disposition, "queued");
+	assert.equal(logging.deadlineAt, undefined);
+
+	// The state that a reload reads holds the deadline of the decision
+	// that owns the window and nothing else.
+	const raw = JSON.parse(readFileSync(store.pathOf("s-3"), "utf8"));
+	assert.deepEqual(Object.keys(raw.deadlines), ["du-receiver"]);
+
+	// The reload does not give the decision that waits for its turn a
+	// window of its own: it still waits.
+	const second = new DecisionRuntime({
+		workspace: WORKSPACE,
+		now: () => NOW + 60_000,
+		persistence: store,
+	});
+	const reloaded = second.planOf({
+		sessionId: "s-3",
+		generation: 1,
+		units: [
+			{
+				id: "du-receiver",
+				action: "repair the receiver race",
+				alternatives: [],
+				kind: "approval",
+				grounding: "grounded",
+			},
+			{
+				id: "du-logging",
+				action: "commit the Logging changes",
+				alternatives: [],
+				kind: "approval",
+				grounding: "grounded",
+			},
+		],
+		requestText: "",
+		policies: {},
+	});
+	const still = reloaded.entries.find((entry) => entry.unitId === "du-logging");
+	assert.equal(still.disposition, "queued");
+	assert.equal(still.deadlineAt, undefined);
+});
+
+test("an acknowledged decision is not dispatched again after a reload", () => {
+	const root = temporaryRoot();
+	const store = new DecisionBundleStore(root);
+
+	const first = new DecisionRuntime({
+		workspace: WORKSPACE,
+		now: () => NOW,
+		persistence: store,
+	});
+	first.planOf(message);
+	// The decision was dispatched and the work acknowledged it.
+	assert.equal(first.claim("du-receiver"), true);
+	assert.equal(first.acknowledge("du-receiver"), true);
+
+	// The state of the session keeps the dispatch and the acknowledgement.
+	const raw = JSON.parse(readFileSync(store.pathOf("s-1"), "utf8"));
+	assert.deepEqual(raw.dispatched, ["du-receiver"]);
+	assert.deepEqual(raw.acknowledged, ["du-receiver"]);
+
+	// The harness is reloaded: the decision is settled and it is never
+	// dispatched again.
+	const second = new DecisionRuntime({
+		workspace: WORKSPACE,
+		now: () => NOW + 60_000,
+		persistence: store,
+	});
+	const reloaded = second.planOf(message);
+	const entry = reloaded.entries.find((item) => item.unitId === "du-receiver");
+	assert.equal(entry.disposition, "acknowledged");
+	assert.equal(reloaded.dispatch, undefined);
+	assert.equal(second.claim("du-receiver"), false);
+	assert.equal(second.pendingDispatch(), undefined);
+});
+
+test("a failed dispatch is kept in the state and may be tried again", () => {
+	const root = temporaryRoot();
+	const store = new DecisionBundleStore(root);
+
+	const first = new DecisionRuntime({
+		workspace: WORKSPACE,
+		now: () => NOW,
+		persistence: store,
+	});
+	first.planOf(message);
+	assert.equal(first.failDispatch("du-receiver"), true);
+
+	const raw = JSON.parse(readFileSync(store.pathOf("s-1"), "utf8"));
+	assert.deepEqual(raw.failed, ["du-receiver"]);
+	assert.deepEqual(raw.dispatched, []);
+
+	// The reload keeps the failure: the decision waits for its turn
+	// again and it is never dispatched twice.
+	const second = new DecisionRuntime({
+		workspace: WORKSPACE,
+		now: () => NOW + 60_000,
+		persistence: store,
+	});
+	const reloaded = second.planOf(message);
+	const entry = reloaded.entries.find((item) => item.unitId === "du-receiver");
+	assert.equal(entry.disposition, "countdown");
+	assert.match(entry.reason, /the dispatch of the decision failed/);
+});

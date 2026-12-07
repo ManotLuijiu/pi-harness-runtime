@@ -245,7 +245,15 @@ test("a delegation of an external write never covers a deployment", () => {
 			delegations: [delegation({ kinds: ["external-write"] })],
 		}),
 	);
-	assert.equal(authorization.outcome, "routine");
+	// The delegation does not cover the deployment, and a deployment that
+	// nobody authorized is not a decision the judge may answer after a
+	// window of silence: it waits for the owner.
+	assert.equal(authorization.outcome, "blocked");
+	assert.equal(authorization.authority, "human");
+	assert.equal(
+		authorization.blocker,
+		"the deploy of the decision needs the approval of the owner",
+	);
 });
 
 test("a delegation of a deployment covers the deployment it names", () => {
@@ -258,4 +266,87 @@ test("a delegation of a deployment covers the deployment it names", () => {
 	assert.equal(authorization.outcome, "delegated");
 	assert.equal(authorization.delegationId, "d-1");
 	assert.deepEqual(authorization.kinds, ["deploy"]);
+});
+
+test("a decision that proposes a reboot waits for the owner", () => {
+	// The request asks for a repair of the receiver, and the decision
+	// proposes a reboot of another machine: the silence of the owner is
+	// not the permission to reboot.
+	const authorization = resolveDecisionAuthorization(
+		facts({
+			unit: {
+				action: "reboot the target",
+				grounding: "grounded",
+			},
+			authorizedKinds: ["external-write"],
+		}),
+	);
+	assert.equal(authorization.outcome, "blocked");
+	assert.equal(authorization.authority, "human");
+	assert.equal(
+		authorization.blocker,
+		"the reboot of the decision needs the approval of the owner",
+	);
+});
+
+test("a request that names the operation authorizes it", () => {
+	// The owner asked for the reboot: the decision is bounded and inside
+	// the scope of the request.
+	const authorization = resolveDecisionAuthorization(
+		facts({
+			unit: { action: "reboot the target", grounding: "grounded" },
+			authorizedKinds: ["reboot"],
+		}),
+	);
+	assert.equal(authorization.outcome, "routine");
+	assert.equal(authorization.authority, "owner");
+});
+
+test("a delegation of the workspace never covers a reboot", () => {
+	// The vocabulary of a delegation does not name a reboot, so the
+	// delegation cannot answer a reboot of the target.
+	const authorization = resolveDecisionAuthorization(
+		facts({
+			unit: { action: "reboot the target", grounding: "grounded" },
+			delegations: [delegation({ kinds: ["commit", "deploy"] })],
+		}),
+	);
+	assert.equal(authorization.outcome, "blocked");
+	assert.equal(authorization.authority, "human");
+});
+
+test("a publish and a deploy are privileged too", () => {
+	const publish = resolveDecisionAuthorization(
+		facts({ unit: { action: "publish the package to npm", grounding: "grounded" } }),
+	);
+	assert.equal(publish.outcome, "blocked");
+	assert.equal(
+		publish.blocker,
+		"the publish of the decision needs the approval of the owner",
+	);
+	const deploy = resolveDecisionAuthorization(
+		facts({ unit: { action: "deploy the receiver", grounding: "grounded" } }),
+	);
+	assert.equal(deploy.outcome, "blocked");
+	assert.equal(
+		deploy.blocker,
+		"the deploy of the decision needs the approval of the owner",
+	);
+});
+
+test("the ordinary work of the harness is never privileged", () => {
+	// A notification, a report and a build are ordinary work: they must
+	// never be blocked because of a word that names the neighbourhood of a
+	// release action.
+	for (const action of [
+		"notify the owner about the decision",
+		"report the work and the decisions of the message",
+		"build the packages",
+		"repair the receiver race",
+	]) {
+		const authorization = resolveDecisionAuthorization(
+			facts({ unit: { action, grounding: "grounded" } }),
+		);
+		assert.equal(authorization.outcome, "routine", action);
+	}
 });

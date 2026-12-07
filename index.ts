@@ -4716,6 +4716,25 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 		}
 
 		/**
+		 * The decision of the bundle that the judge answered.
+		 *
+		 * The question of the judge carries the id of the decision it is
+		 * about, so the dispatch is recorded against the decision and not
+		 * against the text of the question. The plan of the session is the
+		 * fallback when the question is already gone.
+		 */
+		function decisionIdOfJudgeQuestion(
+			requestId: string | undefined,
+		): string | undefined {
+			if (!requestId) return undefined;
+			const question = sharedState.pqController?.getQuestion?.(requestId) as
+				| { decisionId?: string }
+				| undefined;
+			if (question?.decisionId) return question.decisionId;
+			return sharedState.decisionRuntime?.current()?.dispatch?.unitId;
+		}
+
+		/**
 		 * Record the decision of the judge and show it.
 		 *
 		 * The record keeps three things apart: what the judge decided, why,
@@ -5212,6 +5231,17 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			// and a blocked decision never holds the other decisions.
 			const decisionRuntime = sharedState.decisionRuntime;
 			if (decisionRuntime) {
+				// The work spoke after a dispatch of the judge: the decision
+				// was taken, and the next decision of the message may run.
+				// The acknowledgement is what makes a dispatch a progress.
+				const pending = decisionRuntime.pendingDispatch();
+				if (pending) {
+					decisionRuntime.acknowledge(pending.unitId);
+					logToFile(
+						"[jev-decision]",
+						`The work acknowledged the decision ${pending.unitId}`,
+					);
+				}
 				const decisions = pqController.detectDecisions(content, {
 					contextText: content,
 				});
@@ -6758,6 +6788,12 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					questionId: requestId,
 					fields: dispatchFacts("failed", undefined, detail),
 				});
+				// The decision of the bundle was not dispatched: it stays
+				// visible and may be dispatched again.
+				const failedDecision = decisionIdOfJudgeQuestion(requestId);
+				if (failedDecision) {
+					sharedState.decisionRuntime?.failDispatch(failedDecision);
+				}
 				throw error;
 			}
 			// The action reached the host. Only now may the row claim that
@@ -6769,6 +6805,13 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				questionId: requestId,
 				fields: dispatchFacts("dispatched"),
 			});
+			// The decision of the bundle is dispatched: it is claimed, so it
+			// is never dispatched again, and the state of the session keeps
+			// the claim across a reload.
+			const dispatchedDecision = decisionIdOfJudgeQuestion(requestId);
+			if (dispatchedDecision) {
+				sharedState.decisionRuntime?.claim(dispatchedDecision);
+			}
 			// The question is closed: the wait and the countdown of
 			// the wait are over with it.
 			clearWait();

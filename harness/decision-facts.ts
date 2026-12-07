@@ -25,7 +25,8 @@ import {
 } from "./decision-bundle.ts";
 import {
 	operationKindsOfClause,
-	type DelegatedOperationKind,
+	privilegedOperationKindsOf,
+	type DecisionOperationKind,
 	type Delegation,
 } from "./delegated-approval-types.ts";
 
@@ -88,7 +89,7 @@ export interface SessionDecisionFacts {
 	 *
 	 * A request that asks for a commit authorizes a commit and not a push.
 	 */
-	authorizedKinds?: DelegatedOperationKind[];
+	authorizedKinds?: readonly DecisionOperationKind[];
 	/** The delegations of the workspace. */
 	delegations?: Delegation[];
 	/** The window of the answer of the owner, in milliseconds. */
@@ -100,14 +101,19 @@ export interface SessionDecisionFacts {
  *
  * The text of the request is the fact: a request that asks for a commit
  * authorizes a commit and not a push.
+ *
+ * The privileged operations are read as well: a request that names a
+ * reboot authorizes a reboot, and the silence of the owner is not the
+ * permission for the decisions that propose one.
  */
 export function authorizedOperationsOfRequest(
 	requestText: string | undefined,
-): DelegatedOperationKind[] {
+): DecisionOperationKind[] {
 	if (!requestText) return [];
-	const kinds = new Set<DelegatedOperationKind>();
+	const kinds = new Set<DecisionOperationKind>();
 	for (const clause of requestText.toLowerCase().split(/[.!?\n]+/)) {
 		for (const kind of operationKindsOfClause(clause).kinds) kinds.add(kind);
+		for (const kind of privilegedOperationKindsOf(clause)) kinds.add(kind);
 	}
 	return [...kinds].sort((a, b) => a.localeCompare(b));
 }

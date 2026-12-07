@@ -38,6 +38,13 @@ export type BundleDisposition =
 	| "continue"
 	/** The owner is notified and the judge decides after the window. */
 	| "countdown"
+	/**
+	 * The decision is eligible and waits for its turn.
+	 *
+	 * The window of the owner belongs to one decision at a time: a decision
+	 * that waits owns no deadline and shows no countdown.
+	 */
+	| "queued"
 	/** The decision waits for a fact or for the approval of the human. */
 	| "blocked"
 	/** The decision proposes work that the request did not ask for. */
@@ -234,6 +241,26 @@ function deadlineFor(
 }
 
 /**
+ * The window of the owner belongs to one decision at a time.
+ *
+ * The decision that may run now owns the window; the other eligible
+ * decisions wait for their turn and own no deadline. Two countdowns at the
+ * same time would be two windows of the owner.
+ */
+function narrowTheWindow(
+	entries: BundleEntry[],
+	candidate: BundleEntry | undefined,
+): void {
+	for (const entry of entries) {
+		if (entry.disposition !== "countdown") continue;
+		if (entry === candidate) continue;
+		entry.disposition = "queued";
+		entry.deadlineAt = undefined;
+		entry.reason = `${entry.authorization.reason}; the decision waits for the window of the owner`;
+	}
+}
+
+/**
  * The plan of the decisions of a message.
  *
  * The plan is a pure function of the facts: the same facts always give the
@@ -327,21 +354,32 @@ export function planDecisionBundle(
 			answer,
 			authorization,
 			deadlineAt: deadlineFor(unit, disposition, facts, window),
-			reason,
+			// A dispatch that failed is visible: the decision was not taken
+			// and it waits for its turn again.
+			reason: failed.has(unit.id)
+				? "the dispatch of the decision failed and it waits for its turn again"
+				: reason,
 			generation: facts.generation,
 		});
 	}
 
-	const counting = entries.filter((entry) => entry.disposition === "countdown");
-	const blocked = entries.filter(
-		(entry) =>
-			entry.disposition === "blocked" || entry.disposition === "new-scope",
-	);
 	// One decision is dispatched at a time: the first one of the message
 	// that may run now. A blocked decision never holds it.
 	const candidate = entries.find(
 		(entry) =>
 			entry.disposition === "continue" || entry.disposition === "countdown",
+	);
+
+	// The window of the owner belongs to one decision at a time: the
+	// decision that may run now owns the window, the other eligible
+	// decisions wait for their turn and own no deadline. Two countdowns
+	// at the same time would be two windows of the owner.
+	narrowTheWindow(entries, candidate);
+
+	const counting = entries.filter((entry) => entry.disposition === "countdown");
+	const blocked = entries.filter(
+		(entry) =>
+			entry.disposition === "blocked" || entry.disposition === "new-scope",
 	);
 
 	return {

@@ -158,3 +158,53 @@ test("a message without a decision keeps the ordinary path of the controller", (
 	assert.match(source, /\(result\.detected \|\| judgeQuestion !== undefined\)/);
 	assert.match(source, /questionText !== _lastNotifiedQuestion/);
 });
+
+test("the dispatch of a decision is claimed when the work continues", () => {
+	const source = around(indexSource, "sharedState.decisionRuntime?.claim(", 0, 200);
+	assert.ok(source, "the claim of the dispatch is missing");
+	// The claim happens after the continuation reached the host: a
+	// decision that the work never received is not claimed.
+	const dispatch = indexSource.indexOf(
+		'sendHarnessMessage(pi, instruction, { deliverAs: "steer" })',
+	);
+	const claim = indexSource.indexOf("sharedState.decisionRuntime?.claim(");
+	assert.ok(dispatch !== -1, "the continuation dispatch is missing");
+	assert.ok(claim !== -1, "the claim of the dispatch is missing");
+	assert.ok(
+		claim > dispatch,
+		"the claim has to happen after the dispatch of the work",
+	);
+});
+
+test("a failed dispatch of a decision stays visible", () => {
+	const source = around(indexSource, "sharedState.decisionRuntime?.failDispatch(", 0, 200);
+	assert.ok(source, "the failed dispatch is not recorded");
+	// The failure is recorded before the error leaves the handler: the
+	// decision waits for its turn again.
+	const failure = indexSource.indexOf(
+		"sharedState.decisionRuntime?.failDispatch(",
+	);
+	const thrown = indexSource.indexOf("throw error;", failure);
+	assert.ok(thrown !== -1, "the error of the dispatch is missing");
+	assert.ok(
+		failure < thrown,
+		"the failed dispatch has to be recorded before the error",
+	);
+});
+
+test("the work acknowledges the dispatch of a decision", () => {
+	const handler = indexSource.slice(
+		indexSource.indexOf("const result = pqController.detectQuestion("),
+	);
+	const acknowledged = handler.indexOf("decisionRuntime.acknowledge(");
+	const planning = handler.indexOf("decisionRuntime.planOf({");
+	assert.ok(acknowledged !== -1, "the acknowledgement of the dispatch is missing");
+	assert.ok(planning !== -1, "the message is not planned");
+	assert.ok(
+		acknowledged < planning,
+		"the acknowledgement has to happen before the plan of the next message",
+	);
+	// The decision that waits for its acknowledgement is the one the
+	// runtime names.
+	assert.match(handler, /decisionRuntime\.pendingDispatch\(\)/);
+});

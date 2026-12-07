@@ -98,7 +98,7 @@ export function decisionStatusOf(
 	return {
 		rows,
 		active: plan.dispatch?.unitId,
-		counting: rows.filter((row) => row.answer === "judge").length,
+		counting: rows.filter((row) => row.state === "countdown").length,
 		blocked: rows.filter((row) => row.state === "blocked").length,
 		settled: rows.filter(
 			(row) => row.state === "continue" || row.state === "acknowledged",
@@ -130,6 +130,8 @@ export function decisionStateLabel(row: DecisionStatusRow): string {
 				? `countdown ${countdownLabel(row.remainingMs)}, answered by the delegation`
 				: `countdown ${countdownLabel(row.remainingMs)}`;
 		case "dispatched":
+			return "approved, dispatched";
+		case "queued":
 			return "approved, queued";
 		case "acknowledged":
 			return "approved, applied";

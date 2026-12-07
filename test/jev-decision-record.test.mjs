@@ -173,12 +173,14 @@ test("the runtime records the decision, the dispatch and the settlement", () => 
 	assert.ok(applyAt > 0, "the decision is recorded before it is applied");
 	const dispatchAt = source.indexOf('sendHarnessMessage(pi, instruction, { deliverAs: "steer" })', applyAt);
 	assert.ok(dispatchAt > applyAt, "the decision is recorded before the dispatch");
+	// The window holds the two marks of the dispatch: the record of the
+	// dispatch and the row that shows it.
 	assert.match(
-		source.slice(dispatchAt, dispatchAt + 900),
+		source.slice(dispatchAt, dispatchAt + 1200),
 		/jevDecisions\.mark\(decision, "dispatched"\)/,
 	);
 	assert.match(
-		source.slice(dispatchAt, dispatchAt + 900),
+		source.slice(dispatchAt, dispatchAt + 1200),
 		/showJevDecision\(evaluation, "dispatched"\)/,
 	);
 	// The settlement keeps the decision: the record says that the work

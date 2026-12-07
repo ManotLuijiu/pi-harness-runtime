@@ -134,8 +134,9 @@ test("the line of the status is one line for the row of the footer", () => {
 	assert.equal(
 		line,
 		"Jev: repair the receiver race - countdown 04:30 | " +
-			"Jev: commit the Logging changes - countdown 04:30 | " +
-			"Jev: reboot the target - countdown 04:30",
+			"Jev: commit the Logging changes - approved, queued | " +
+			"Jev: reboot the target - waiting for owner approval " +
+			"(the reboot of the decision needs the approval of the owner)",
 	);
 });
 
@@ -148,4 +149,44 @@ test("the window that is left is shown as minutes and seconds", () => {
 
 test("the line of a session without a decision is empty", () => {
 	assert.equal(decisionStatusLine(decisionStatusOf(undefined, NOW)), "");
+});
+
+test("the status shows one countdown at a time", () => {
+	// Two decisions of the message are eligible: the window of the owner
+	// belongs to one of them, and the other one waits for its turn.
+	const scheduler = new DecisionBundleScheduler();
+	const plan = planSessionDecisions(
+		scheduler,
+		[
+			units[0],
+			{
+				id: "du-logging",
+				action: "commit the Logging changes",
+				alternatives: [],
+				kind: "approval",
+				grounding: "grounded",
+			},
+		],
+		{
+			sessionId: SESSION,
+			generation: 1,
+			workspace: "/home/frappe/pi-harness-runtime",
+			now: NOW,
+			authorizedKinds: [],
+		},
+		{},
+	);
+	const status = decisionStatusOf(plan, NOW);
+	assert.equal(status.counting, 1, "one decision counts down");
+	assert.equal(status.rows.length, 2);
+
+	const lines = decisionStatusLines(status);
+	const countdowns = lines.filter((line) => /countdown \d{2}:\d{2}/.test(line));
+	assert.equal(countdowns.length, 1, "one countdown at a time");
+	assert.match(countdowns[0], /^Jev: repair the receiver race - countdown 05:00/);
+	assert.match(
+		lines[1],
+		/^Jev: commit the Logging changes - approved, queued$/,
+		"the decision that waits for its turn is queued",
+	);
 });

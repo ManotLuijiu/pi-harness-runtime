@@ -35,6 +35,41 @@ export const DELEGATED_OPERATION_KINDS = [
 export type DelegatedOperationKind = (typeof DELEGATED_OPERATION_KINDS)[number];
 
 /**
+ * The operations whose silence must not become permission.
+ *
+ * The vocabulary of a delegation stays closed and small: it names the
+ * operations a delegation may cover. The operations below are different:
+ * they are the release and the deployment actions of a decision, and a
+ * decision that proposes one of them does not become a bounded decision
+ * that the judge may answer after a window of silence.
+ *
+ * A delegation covers a deployment, because its vocabulary names a
+ * deployment. It never covers a publish, a reboot or a shutdown: those
+ * words are not in the vocabulary of a delegation, so no delegation names
+ * them and their silence stays with the owner.
+ */
+export const PRIVILEGED_OPERATION_KINDS = [
+	"publish",
+	"deploy",
+	"reboot",
+	"shutdown",
+] as const;
+
+/** A kind of operation whose silence must not become permission. */
+export type PrivilegedOperationKind =
+	(typeof PRIVILEGED_OPERATION_KINDS)[number];
+
+/**
+ * Every kind of operation a decision may propose.
+ *
+ * A decision proposes the operations of the vocabulary of a delegation and
+ * the privileged operations above.
+ */
+export type DecisionOperationKind =
+	| DelegatedOperationKind
+	| PrivilegedOperationKind;
+
+/**
  * Is this a kind of operation a delegation can cover?
  *
  * A kind that is not in the vocabulary authorizes nothing: an unknown
@@ -543,6 +578,48 @@ export function operationKindsOfClause(clause: string): {
 }
 
 /**
+ * The words that name a privileged operation.
+ *
+ * The reading is narrow on purpose: the verbs of the release and of the
+ * deployment actions. A word that only names the neighbourhood of such an
+ * action ("notification", "message", "report") is not privileged, and the
+ * ordinary work of the harness must never be blocked by it.
+ */
+const PRIVILEGED_OPERATION_WORDS: {
+	kind: PrivilegedOperationKind;
+	words: string[];
+}[] = [
+	{ kind: "publish", words: ["publish", "publishes", "publishing"] },
+	{ kind: "deploy", words: ["deploy", "deploys", "deploying"] },
+	{ kind: "reboot", words: ["reboot", "reboots", "rebooting"] },
+	{ kind: "shutdown", words: ["shutdown", "poweroff"] },
+];
+
+/**
+ * The privileged operations a text names.
+ *
+ * The text is the action of a decision or the text of a request, and the
+ * reading is the same for both: a request that names a reboot authorizes
+ * it, and a decision that names one proposes it.
+ */
+export function privilegedOperationKindsOf(
+	text: string | undefined,
+): PrivilegedOperationKind[] {
+	if (!text) return [];
+	const words = text
+		.toLowerCase()
+		.split(/[^a-z0-9-]+/)
+		.filter((word) => word.length > 0);
+	const kinds: PrivilegedOperationKind[] = [];
+	for (const entry of PRIVILEGED_OPERATION_WORDS) {
+		if (entry.words.some((word) => words.includes(word))) {
+			if (!kinds.includes(entry.kind)) kinds.push(entry.kind);
+		}
+	}
+	return kinds;
+}
+
+/**
  * The operations the ask names, in the order they appear.
  *
  * Every clause of the ask counts: "May I commit the change? Then push to
@@ -637,9 +714,9 @@ export function operationKindFor(
  * stands for the two of them.
  */
 function primitiveKinds(
-	kinds: DelegatedOperationKind[],
-): Set<DelegatedOperationKind> {
-	const primitives = new Set<DelegatedOperationKind>();
+	kinds: readonly DecisionOperationKind[],
+): Set<DecisionOperationKind> {
+	const primitives = new Set<DecisionOperationKind>();
 	for (const kind of kinds) {
 		if (kind === "commit-and-push") {
 			primitives.add("commit");
@@ -669,10 +746,14 @@ export function requiredOperations(
 ): DelegatedOperationKind[] {
 	const required = new Set<DelegatedOperationKind>();
 	if (kind) {
-		for (const primitive of primitiveKinds([kind])) required.add(primitive);
+		for (const primitive of primitiveKinds([kind])) {
+			if (isDelegatedOperationKind(primitive)) required.add(primitive);
+		}
 	}
 	for (const entry of kinds ?? []) {
-		for (const primitive of primitiveKinds([entry])) required.add(primitive);
+		for (const primitive of primitiveKinds([entry])) {
+			if (isDelegatedOperationKind(primitive)) required.add(primitive);
+		}
 	}
 	// The order is stable, so a caller can compare the list.
 	return [...required].sort((a, b) => a.localeCompare(b));
@@ -692,7 +773,7 @@ export function requiredOperations(
  */
 export function delegationCoversAll(
 	delegation: Delegation,
-	kinds: DelegatedOperationKind[],
+	kinds: readonly DecisionOperationKind[],
 	workspace: string,
 	now: number,
 ): boolean {

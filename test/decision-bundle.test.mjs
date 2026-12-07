@@ -258,3 +258,86 @@ test("the decisions of two sessions never mix", () => {
 	const other = scheduler.plan({ ...facts, sessionId: "s-2" });
 	assert.equal(other.dispatch.unitId, "du-receiver");
 });
+
+test("the window of the owner belongs to one decision at a time", () => {
+	// Two decisions of the message are eligible: only the one that may
+	// run now owns the window. The other one waits for its turn and owns
+	// no deadline, so the owner never sees two countdowns at once.
+	const plan = planDecisionBundle({
+		sessionId: SESSION,
+		generation: 1,
+		units: [units[0], units[1]],
+		authorizations: {
+			"du-receiver": routine,
+			"du-logging": routine,
+		},
+		now: NOW,
+	});
+	assert.equal(plan.entries[0].disposition, "countdown");
+	assert.equal(plan.entries[0].deadlineAt, NOW + DEFAULT_RESPONSE_WINDOW_MS);
+
+	const logging = plan.entries[1];
+	assert.equal(logging.disposition, "queued");
+	assert.equal(logging.deadlineAt, undefined);
+	assert.equal(logging.answer, "judge");
+	assert.equal(logging.authorization.outcome, "routine");
+
+	// One decision counts down, and only that one.
+	assert.equal(plan.counting.length, 1);
+	assert.equal(plan.counting[0].unitId, "du-receiver");
+	assert.equal(plan.dispatch.unitId, "du-receiver");
+});
+
+test("the decision that waits for its turn gets its window when its turn comes", () => {
+	const scheduler = new DecisionBundleScheduler();
+	const facts = {
+		sessionId: SESSION,
+		generation: 1,
+		units: [units[0], units[1]],
+		authorizations: {
+			"du-receiver": routine,
+			"du-logging": routine,
+		},
+		now: NOW,
+	};
+	const first = scheduler.plan(facts);
+	assert.equal(first.entries[1].disposition, "queued");
+	assert.equal(first.entries[1].deadlineAt, undefined);
+
+	// The first decision was dispatched and the work acknowledged it: the
+	// second decision takes the window now.
+	assert.equal(scheduler.claim(SESSION, 1, "du-receiver"), true);
+	assert.equal(scheduler.acknowledge(SESSION, 1, "du-receiver"), true);
+	const second = scheduler.plan({ ...facts, now: NOW + 1000 });
+	assert.equal(second.entries[0].disposition, "acknowledged");
+	assert.equal(second.entries[1].disposition, "countdown");
+	assert.equal(
+		second.entries[1].deadlineAt,
+		NOW + 1000 + DEFAULT_RESPONSE_WINDOW_MS,
+		"the window of the owner starts when the decision takes its turn",
+	);
+	assert.equal(second.counting.length, 1);
+	assert.equal(second.dispatch.unitId, "du-logging");
+});
+
+test("a decision that waits for its turn owns no deadline in the state", () => {
+	const scheduler = new DecisionBundleScheduler();
+	const facts = {
+		sessionId: SESSION,
+		generation: 1,
+		units: [units[0], units[1]],
+		authorizations: {
+			"du-receiver": routine,
+			"du-logging": routine,
+		},
+		now: NOW,
+	};
+	scheduler.plan(facts);
+	// The state of the session is what a reload reads: the deadline of the
+	// decision that waits for its turn is not in it.
+	const plan = scheduler.plan(facts);
+	const deadlines = plan.entries
+		.filter((entry) => entry.deadlineAt !== undefined)
+		.map((entry) => entry.unitId);
+	assert.deepEqual(deadlines, ["du-receiver"]);
+});
