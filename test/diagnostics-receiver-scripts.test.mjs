@@ -10,6 +10,7 @@
  * 1. an unrelated process survives a stale pid file,
  * 2. a malformed pid is refused without any signal,
  * 3. two concurrent starts leave exactly one receiver,
+ * 3a. a busy port never gets a second receiver,
  * 4. a genuine receiver is stopped and its files are removed,
  * 5. a listener that answers 404 is not the receiver,
  * 6. a listener that answers 401 is not the receiver,
@@ -203,6 +204,35 @@ function shadowSs(home) {
 	return `${dir}:${process.env.PATH ?? ""}`;
 }
 
+/** Does the port accept a connection? */
+function waitForThePort(port, timeoutMs = 15_000) {
+	return new Promise((resolve) => {
+		const deadline = Date.now() + timeoutMs;
+		const attempt = () => {
+			const socket = net.connect(port, "127.0.0.1");
+			let settled = false;
+			const done = (busy) => {
+				if (settled) return;
+				settled = true;
+				socket.destroy();
+				if (busy) {
+					resolve(true);
+					return;
+				}
+				if (Date.now() >= deadline) {
+					resolve(false);
+					return;
+				}
+				setTimeout(attempt, 100);
+			};
+			socket.on("connect", () => done(true));
+			socket.on("error", () => done(false));
+			socket.setTimeout(500, () => done(false));
+		};
+		attempt();
+	});
+}
+
 /** Is a process alive? */
 function isAlive(pid) {
 	try {
@@ -355,6 +385,68 @@ test("two concurrent starts leave exactly one receiver", { timeout: 150_000 }, a
 		} finally {
 			cleanup(home);
 		}
+	}
+});
+
+test("a busy port never gets a second receiver and the running receiver survives", { timeout: TIMEOUT_MS }, async () => {
+	requireBun();
+	const home = makeHome();
+	try {
+		const port = await freePort();
+		const deploy = join(home, ".pi-harness-runtime", "diagnostics-receiver");
+		// A receiver that holds the port and never answers the health
+		// route: the port is busy and the answer of the route does not
+		// arrive in time. This is the shape of a slow machine, and it is
+		// the shape that let a second start launch a second receiver on a
+		// busy port.
+		const running = spawn(process.execPath, ["run", join(deploy, "receiver.ts")], {
+			env: { ...scriptEnv(home, port), FAKE_MODE: "stall" },
+			detached: true,
+			stdio: "ignore",
+		});
+		try {
+			assert.ok(
+				await waitForThePort(port),
+				"the receiver of the fixture never took the port",
+			);
+			const before = runningReceivers(home);
+			assert.equal(before.length, 1, `expected one receiver, found ${before.join(",")}`);
+
+			const result = await run("start.sh", home, port);
+			assert.notEqual(result.code, 0, "the start accepted a busy port");
+			assert.match(`${result.out}${result.err}`, /did not answer/);
+			// No second receiver was launched: the log of the deployment
+			// holds no EADDRINUSE. A launch that never happened leaves no
+			// log at all, and that is the proof of the strongest kind.
+			const logFile = join(
+				home,
+				".pi-harness-runtime",
+				"diagnostics-receiver",
+				"receiver.log",
+			);
+			const log = existsSync(logFile) ? readFileSync(logFile, "utf8") : "";
+			assert.ok(
+				!log.includes("EADDRINUSE"),
+				`a second receiver was launched on a busy port: ${log}`,
+			);
+			// The receiver that was already running survived the start.
+			const after = runningReceivers(home);
+			assert.equal(
+				after.length,
+				1,
+				`the start left ${after.length} receivers behind: ${after.join(",")}`,
+			);
+			assert.deepEqual(after, before, "the receiver was replaced instead of kept");
+			assert.ok(isAlive(running.pid), "the receiver that was already running was stopped");
+		} finally {
+			try {
+				process.kill(running.pid, "SIGKILL");
+			} catch {
+				/* the process is already gone */
+			}
+		}
+	} finally {
+		cleanup(home);
 	}
 });
 

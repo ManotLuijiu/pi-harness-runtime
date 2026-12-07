@@ -107,6 +107,16 @@ second receiver is launched on its port. The lock of the deployment records
 its owner, and it is taken over only when that owner is dead: a lock that is
 old is not a free lock, because an owner may hold it longer than any age.
 
+**A busy port never gets a launch.** The readiness is one question to one
+listener, and a listener that answers late, answers something else or never
+answers still holds the port. So a launch is guarded by a proof that the
+port is free, and the only proof of a free port is the refusal of the
+kernel: a refused connection means that nobody listens. When the port is
+busy the start waits inside its own deadline for the listener to prove
+itself as the receiver and adopts it, and when the listener never does the
+start fails visibly - no second receiver is launched, and the receiver that
+was already running is left alone.
+
 ## The readiness of the receiver
 
 `start.sh` does not believe that the receiver is up because a socket

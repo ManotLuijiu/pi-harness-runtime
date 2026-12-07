@@ -34,6 +34,25 @@ fi
 lock_acquire
 trap 'lock_release' EXIT INT TERM
 
+# Adopt the receiver that answers, or fail visibly.
+#
+# The receiver that answers is the receiver of this deployment only when its
+# process can be proven: a listener whose process cannot be proven is never
+# adopted, and it is never signalled either.
+adopt_the_running_receiver() {
+	ADOPTED=$(adopt_receiver || true)
+	if [ -z "$ADOPTED" ]; then
+		echo "the receiver answers on $HOST:$PORT but its process could not be proven - no second receiver was started and no process was signalled" >&2
+		lock_release
+		exit 1
+	fi
+	write_pid "$ADOPTED"
+	write_state "$ADOPTED"
+	echo "the receiver already runs with the pid $ADOPTED"
+	lock_release
+	exit 0
+}
+
 # A pid that is not proven to be the receiver is not the receiver.
 if [ -f "$PIDFILE" ]; then
 	PID=$(receiver_pid || true)
@@ -55,15 +74,27 @@ fi
 # listener that answers something else (a 404, a 401) is not the receiver of
 # this deployment, so the launch continues and fails visibly.
 if readiness; then
-	ADOPTED=$(adopt_receiver || true)
-	if [ -n "$ADOPTED" ]; then
-		write_pid "$ADOPTED"
-		write_state "$ADOPTED"
-		echo "the receiver already runs with the pid $ADOPTED"
-		lock_release
-		exit 0
-	fi
-	echo "the receiver answers on $HOST:$PORT but its process could not be proven - no second receiver was started and no process was signalled" >&2
+	adopt_the_running_receiver
+fi
+
+# The port is BUSY: a listener holds it. The readiness above did not prove
+# that the port is free, only that the listener did not answer in time (or
+# answered something else), and a second receiver must never be launched on
+# a busy port: it would fail with EADDRINUSE, and the failure of the start
+# would stop the receiver that was already running.
+#
+# The start waits inside its own deadline for the listener to prove itself as
+# the receiver, and it fails visibly when it never does. The receiver that
+# answers in the meantime is adopted, never replaced.
+if port_busy; then
+	deadline=$(( $(date +%s) + START_TIMEOUT ))
+	while [ "$(date +%s)" -lt "$deadline" ]; do
+		if readiness; then
+			adopt_the_running_receiver
+		fi
+		sleep 1
+	done
+	echo "the receiver did not answer on $HOST:$PORT within ${START_TIMEOUT}s and the port is busy - no second receiver was started and no process was signalled" >&2
 	lock_release
 	exit 1
 fi
@@ -102,9 +133,9 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
 done
 
 # The startup failed. The receiver that this start launched is stopped, but
-# only when its process is proven: the pre-launch readiness proved that no
-# receiver answered before the launch, so a receiver of this deployment that
-# runs now is the one of this start. An unproven process is never signalled.
+# only when its process is proven: the busy check above proved that the port
+# was free before the launch, so a receiver of this deployment that runs now
+# is the one of this start. An unproven process is never signalled.
 STOPPED=""
 if pid_is_the_receiver_process "$LAUNCHED"; then
 	STOPPED=$LAUNCHED

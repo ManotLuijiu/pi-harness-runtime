@@ -31,6 +31,9 @@ TOKENFILE=${TOKENFILE:-$KEYS/log-ingest-token.txt}
 # The bounds of the startup: every attempt has a deadline of its own and the
 # whole startup has a deadline of its own.
 REQUEST_TIMEOUT=${REQUEST_TIMEOUT:-3}
+# The timeout of the probe that proves a port free. It is the timeout of the
+# readiness probe, because both ask the same listener the same question.
+PORT_PROBE_TIMEOUT=${PORT_PROBE_TIMEOUT:-$REQUEST_TIMEOUT}
 START_TIMEOUT=${START_TIMEOUT:-60}
 # The bound of the polite stop of the receiver.
 STOP_TIMEOUT=${STOP_TIMEOUT:-15}
@@ -291,4 +294,26 @@ readiness() {
 		*'"configured":true'*) return 0 ;;
 	esac
 	return 1
+}
+
+# Is the port of the receiver busy?
+#
+# The answer of the health route is not the only evidence of a running
+# receiver: a listener that answers late, answers something else or never
+# answers is still a listener, and a second receiver must never be launched
+# on a busy port. The kernel refuses a connection to a port that nobody
+# listens on, and that refusal is the only proof that the port is free.
+#
+# The status of curl is the evidence: 7 is the refused connection, every
+# other status belongs to a listener that answered or that did not answer in
+# time. The safe answer is the busy one, because a port that cannot be
+# proven free is never launched on.
+port_busy() {
+	status=0
+	curl -s -o /dev/null --max-time "$PORT_PROBE_TIMEOUT" \
+		"http://$HOST:$PORT/" >/dev/null 2>&1 || status=$?
+	if [ "$status" -eq 7 ]; then
+		return 1
+	fi
+	return 0
 }
