@@ -110,7 +110,12 @@ import {
 	writeIntakeOwner,
 } from "./harness/intake-ownership.ts";
 import type { TaskIntakeCoverage } from "./packages/jev-judge/dist/task-intake.js";
-import { contextFillPercent } from "./harness/context-usage.ts";
+import {
+	CONTEXT_TIER_COMPACT,
+	contextFillNotice,
+	contextFillPercent,
+	contextTierOf,
+} from "./harness/context-usage.ts";
 import {
 	describeCandidates,
 	type AgentRegistration,
@@ -12987,20 +12992,21 @@ issue is not authorized work of the current request).
 	// --- Context-usage escalating warning tiers -----------------------------
 	// Amber at 75%, red at 85%. No notify above 90% (proactive compact handles it).
 	// The usage of the pi reports a percentage and not a fraction, so the
-	// thresholds are percentage points.
-	const TIER_WARNING = 75; // amber
-	const TIER_ERROR = 85; // red
-	const TIER_COMPACT = 90; // the proactive compaction takes over here
+	// thresholds are percentage points, and they come from the module that
+	// owns the fill: the tier of a fill and the notice of that tier can never
+	// drift apart. The number of the notice is the number of the percentage:
+	// a fill of 75.03% reads as 75%, and a notice that multiplied it again
+	// would read as 7503%.
 	let lastNotifiedTier: "none" | "warning" | "error" = "none";
 
 	function maybeNotifyContextUsage(ctx: ExtensionContext): void {
 		const usage = ctx.getContextUsage();
 		const pct = contextFillPercent(usage);
 		if (pct === undefined) return;
-		if (pct >= TIER_COMPACT) return; // proactive compact handles 90%+
+		// The proactive compaction takes over at 90% and above.
+		if (pct >= CONTEXT_TIER_COMPACT) return;
 
-		const tier: "none" | "warning" | "error" =
-			pct >= TIER_ERROR ? "error" : pct >= TIER_WARNING ? "warning" : "none";
+		const tier = contextTierOf(pct);
 
 		// Only notify when crossing into a strictly higher tier
 		if (tier === "none") {
@@ -13013,18 +13019,12 @@ issue is not authorized work of the current request).
 			lastNotifiedTier !== "error"
 		) {
 			lastNotifiedTier = "warning";
-			ctx.ui.notify(
-				`Context at ${Math.round(pct * 100)}% — consider condensing`,
-				"info",
-			);
+			ctx.ui.notify(contextFillNotice(pct, "warning"), "info");
 			return;
 		}
 		if (tier === "error" && lastNotifiedTier !== "error") {
 			lastNotifiedTier = "error";
-			ctx.ui.notify(
-				`Context at ${Math.round(pct * 100)}% — approaching limit`,
-				"warning",
-			);
+			ctx.ui.notify(contextFillNotice(pct, "error"), "warning");
 			return;
 		}
 	}
