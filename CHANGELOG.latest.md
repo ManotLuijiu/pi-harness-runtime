@@ -1,4 +1,4 @@
-## [1.1.540](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.540) (2026-12-06)
+## [1.1.541](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.541) (2026-12-07)
 
 
 ### Features
@@ -69,6 +69,7 @@
 * **deploy:** prove the process of the receiver before the scripts signal it ([568947a](https://github.com/ManotLuijiu/pi-harness-runtime/commit/568947a5b95b43cf09faa42d5bb6a789768488fd))
 * **deps:** migrate Pi documents and gate compatible dependency merges ([78fadb8](https://github.com/ManotLuijiu/pi-harness-runtime/commit/78fadb80f3f4b3a5f9457450efe26c159e28cc18))
 * **deps:** use the native Bun Dependabot ecosystem ([9d6057f](https://github.com/ManotLuijiu/pi-harness-runtime/commit/9d6057ff4a5a66de04a6a7698f23e0c5308cd783))
+* **diagnostics:** offer the optional server setup in the row of a local machine ([afecba0](https://github.com/ManotLuijiu/pi-harness-runtime/commit/afecba017cdb612294fe80f2f5bc3c92e5f340b5))
 * **diagnostics:** retry the delivery by itself and keep the identity of the slice ([388c1d6](https://github.com/ManotLuijiu/pi-harness-runtime/commit/388c1d6d9e738239110967cbc830ef482f83124f))
 * **diagnostics:** retry the delivery from a durable queue and report its health ([3d55a6e](https://github.com/ManotLuijiu/pi-harness-runtime/commit/3d55a6eeee74b5ea737ce51271a7d7bbec363570))
 * **diagnostics:** send the installation id of the machine with the trace of the session ([5499fdc](https://github.com/ManotLuijiu/pi-harness-runtime/commit/5499fdc2bb12ea57475eaf88e70952dff9bb81ab))
