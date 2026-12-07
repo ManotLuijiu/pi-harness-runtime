@@ -41,8 +41,7 @@ test("the message of the agent is planned beside the question", () => {
 	assert.match(source, /requestText:\s*currentRequestText/);
 });
 
-test("a question that carries a decision nobody has to answer never reaches the judge", () => {
-	const source = around(indexSource, "decisionRuntime?.suppressedBy(");
+test("a question that carries a decision nobody has to answer never reaches the judge", () => {	const source = around(indexSource, "decisionRuntime?.suppressedBy(");
 	assert.ok(source, "the suppression of an already authorized decision is missing");
 	// The handler returns before the question is created. The question is
 	// created in more than one place, so the comparison stays inside the
@@ -57,5 +56,31 @@ test("a question that carries a decision nobody has to answer never reaches the 
 	assert.ok(
 		suppression < registration,
 		"the suppression has to happen before the question is created",
+	);
+});
+
+test("the state of the decisions reaches the existing row of the judge", () => {
+	const source = around(indexSource, "function showDecisionStatus(");
+	assert.ok(source, "the status of the decisions is not shown");
+	// The line of the decisions is added to the row of the judge: the row
+	// stays the row of the judge.
+	assert.match(source, /_currentAutoContinueState\s*\?\s*`\$\{_currentAutoContinueState\} \| `/);
+	assert.match(source, /_setAutoContinueStatus\?\.\(statusText\)/);
+	// The plan of the bundle is the source of the line.
+	assert.match(source, /sharedState\.decisionRuntime/);
+	assert.match(source, /decisionStatusOf\(runtime\.current\(\), Date\.now\(\)\)/);
+});
+
+test("the status of the decisions is shown when the message is planned", () => {
+	const handler = indexSource.slice(
+		indexSource.indexOf("const result = pqController.detectQuestion("),
+	);
+	const planning = handler.indexOf("decisionRuntime.planOf({");
+	const shown = handler.indexOf("showDecisionStatus();");
+	assert.ok(planning !== -1, "the message is not planned");
+	assert.ok(shown !== -1, "the status of the decisions is not shown");
+	assert.ok(
+		shown > planning,
+		"the status is shown after the plan of the message exists",
 	);
 });

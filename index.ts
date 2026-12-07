@@ -70,6 +70,10 @@ import { coveredBuildForm } from "./harness/build-authorization.ts";
 import { DelegationStore } from "./harness/delegation-store.ts";
 import { DecisionRuntime } from "./harness/decision-runtime.ts";
 import {
+	decisionStatusLine,
+	decisionStatusOf,
+} from "./harness/decision-status.ts";
+import {
 	applyDelegationCommand,
 	parseDelegationCommand,
 } from "./harness/delegation-command.ts";
@@ -4675,6 +4679,33 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			_countdownStatusOwned = false;
 			_currentAutoContinueState = jevDecisionStatus(evaluation, application);
 			_setAutoContinueStatus?.(_currentAutoContinueState);
+			// The decisions of the message have their own line beside the
+			// row of the judge: the row belongs to the judge, and the line
+			// says what happened with every decision.
+			showDecisionStatus();
+		}
+
+		/**
+		 * Show the state of the decisions of the message.
+		 *
+		 * The line of the decisions is added to the row of the judge and
+		 * never takes it away: the judge owns the row, and the decisions
+		 * are told beside it.
+		 */
+		function showDecisionStatus(): void {
+			const runtime = sharedState.decisionRuntime;
+			if (!runtime) return;
+			const line = decisionStatusLine(
+				decisionStatusOf(runtime.current(), Date.now()),
+			);
+			if (!line) return;
+			const base = _currentAutoContinueState
+				? `${_currentAutoContinueState} | `
+				: "";
+			const statusText = `${base}${line}`;
+			if (statusText === _currentAutoContinueState) return;
+			_currentAutoContinueState = statusText;
+			_setAutoContinueStatus?.(statusText);
 		}
 
 		/**
@@ -5183,6 +5214,9 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					units: decisions.units,
 					requestText: currentRequestText,
 				});
+				// The state of the decisions is visible beside the row of
+				// the judge.
+				showDecisionStatus();
 			}
 
 			// Only trigger if: we found a question AND it's different from last notification
