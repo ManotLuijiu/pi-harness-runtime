@@ -480,7 +480,14 @@ const CONJUNCTIONS = new Set([
 /**
  * The operations of one clause of an ask.
  */
-function operationKindsOfClause(clause: string): {
+/**
+ * The operations that a clause names.
+ *
+ * The clause is a piece of prose, and the words of the clause are the
+ * evidence: the module exports the helper because the authorization of a
+ * decision reads the operations of a decision in the same way.
+ */
+export function operationKindsOfClause(clause: string): {
 	kinds: DelegatedOperationKind[];
 	denied: boolean;
 } {
