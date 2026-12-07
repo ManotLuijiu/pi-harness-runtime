@@ -149,6 +149,32 @@ if ! launch_lock_acquire; then
 	exit 1
 fi
 
+# The lock of the launch is held, but the answer of the checks above is old:
+# they ran BEFORE the lock was taken, and a start that finished its own launch
+# in the meantime has already released that lock while its receiver is
+# holding the port. A start that launches on that old answer starts a second
+# receiver on a busy port, and the second receiver fails with EADDRINUSE.
+#
+# So the receiver and the port are asked again, INSIDE the lock, right before
+# the launch: a receiver that answers now is the receiver of the other start,
+# and a busy port never gets a launch.
+if readiness; then
+	adopt_the_running_receiver
+fi
+if port_busy; then
+	deadline=$(( $(date +%s) + START_TIMEOUT ))
+	while [ "$(date +%s)" -lt "$deadline" ]; do
+		if readiness; then
+			adopt_the_running_receiver
+		fi
+		sleep 1
+	done
+	echo "the port of $HOST:$PORT is busy and no receiver of this deployment answers on it - no second receiver was started and no process was signalled" >&2
+	launch_lock_release
+	lock_release
+	exit 1
+fi
+
 PORT="$PORT" HOST="$HOST" LOG_INGEST_TENANT="$LOG_INGEST_TENANT" \
 	setsid nohup "$BUN" run "$RECEIVER_ENTRY" >>"$LOGFILE" 2>&1 &
 LAUNCHED=$!

@@ -244,6 +244,100 @@ function shadowSs(home) {
 	return `${dir}:${process.env.PATH ?? ""}`;
 }
 
+/**
+ * A PATH whose answers about the port and the process table are the answers
+ * of an earlier moment.
+ *
+ * The CI runner asked the port and the process table slowly: the answers it
+ * got were the answers of the moment it asked, and the start that asked
+ * decided on them long after the receiver of the other start was up and
+ * holding the port. A stub that waits for a moment cannot reproduce that
+ * shape, because the moment it waits for is the moment the race decides.
+ *
+ * The stubs below reproduce the shape without a race:
+ *
+ * - the launcher delays its first probe, so it cannot launch before the
+ *   decider has taken the answers of that moment;
+ * - the decider takes its answers at that moment, waits for the launcher to
+ *   take and to release the lock of the launch, and only then delivers them:
+ *   the answers are old, and the launch of the decider happens when the lock
+ *   is free;
+ * - the search of the process table never finds a receiver of this
+ *   deployment, and every start of the case uses that stub, so no stub of
+ *   the suite is ever visible to a real search of the process table.
+ */
+function staleProbes(home, role) {
+	const dir = join(home, `bin-${role}`);
+	mkdirSync(dir, { recursive: true });
+	const state = join(home, `stale-${role}`);
+	mkdirSync(state, { recursive: true });
+	const curl = ["/usr/bin/curl", "/bin/curl", "/usr/local/bin/curl"].find((candidate) =>
+		existsSync(candidate),
+	);
+	assert.ok(curl, "the case needs a real curl");
+	// The table of the processes of the moment before the receiver was
+	// launched: it holds no receiver of this deployment.
+	writeFileSync(join(dir, "pgrep"), "#!/bin/sh\nexit 1\n");
+	chmodSync(join(dir, "pgrep"), 0o755);
+	const script =
+		role === "decider"
+			? `#!/bin/sh
+DIR="$PI_STALE_DIR"
+count=0
+if [ -f "$DIR/count" ]; then count=$(cat "$DIR/count"); fi
+count=$((count+1))
+printf '%s' "$count" > "$DIR/count"
+case "$*" in
+*api/logs/health*)
+	if [ "$count" -eq 1 ]; then
+		out=$(${curl} "$@" 2>/dev/null); status=$?
+		${curl} -s -o /dev/null --max-time 2 "http://127.0.0.1:$PORT/" >/dev/null 2>&1
+		printf '%s' "$status" > "$DIR/port.status"
+		i=0
+		while [ $i -lt 600 ]; do
+			if [ -d "$PI_STALE_LOCKDIR" ]; then break; fi
+			i=$((i+1)); sleep 0.1
+		done
+		i=0
+		while [ $i -lt 600 ]; do
+			if [ ! -d "$PI_STALE_LOCKDIR" ]; then break; fi
+			i=$((i+1)); sleep 0.1
+		done
+		printf '%s' "$out"
+		exit $status
+	fi
+	;;
+*)
+	if [ "$count" -eq 2 ]; then
+		status=0
+		if [ -f "$DIR/port.status" ]; then status=$(cat "$DIR/port.status"); fi
+		exit $status
+	fi
+	;;
+esac
+exec ${curl} "$@"
+`
+			: `#!/bin/sh
+if [ ! -f "$PI_STALE_DIR/delayed" ]; then
+	: > "$PI_STALE_DIR/delayed"
+	sleep 4
+fi
+exec ${curl} "$@"
+`;
+	writeFileSync(join(dir, "curl"), script);
+	chmodSync(join(dir, "curl"), 0o755);
+	return {
+		PATH: `${dir}:${process.env.PATH ?? ""}`,
+		PI_STALE_DIR: state,
+		PI_STALE_LOCKDIR: join(
+			home,
+			".pi-harness-runtime",
+			"diagnostics-receiver",
+			".receiver.launch.lock",
+		),
+	};
+}
+
 /** Does the port accept a connection? */
 function waitForThePort(port, timeoutMs = 15_000) {
 	return new Promise((resolve) => {
@@ -493,6 +587,62 @@ test("two concurrent starts leave exactly one receiver", { timeout: 150_000 }, a
 	}
 });
 
+test("a start that asks the port and the process table late never launches a second receiver", { timeout: 120_000 }, async () => {
+	requireBun();
+	const home = makeHome();
+	try {
+		const port = await freePort();
+		const deploy = join(home, ".pi-harness-runtime", "diagnostics-receiver");
+		// The CI runner asked the port and the process table slowly: the
+		// answers it got were the answers of the moment it asked. The start
+		// that asked therefore decided that no receiver of this deployment
+		// runs and that the port is free - and it decided that when the
+		// receiver of the other start was long up and long holding the port.
+		//
+		// The start that decides has to ask the port and the receiver again
+		// before it launches, because the state of the port can change
+		// between the question and the launch.
+		const [first, second] = await Promise.all([
+			run("start.sh", home, port, {
+				LOCKDIR: join(home, "lock-first"),
+				...staleProbes(home, "launcher"),
+			}, 60_000, true),
+			run("start.sh", home, port, {
+				LOCKDIR: join(home, "lock-second"),
+				...staleProbes(home, "decider"),
+			}, 60_000, true),
+		]);
+		const messages = tail(`${outputOf(first)}${outputOf(second)}`, 200);
+		const evidence = evidenceOf(home, [first, second]);
+		assert.equal(first.code, 0, `the first start failed: ${messages}\n${evidence}`);
+		assert.equal(second.code, 0, `the second start failed: ${messages}\n${evidence}`);
+		const launches = messages.match(/the receiver listens on/g) ?? [];
+		assert.equal(
+			launches.length,
+			1,
+			`expected one launch, found ${launches.length}: ${messages}\n${evidence}`,
+		);
+		assert.match(
+			messages,
+			/the receiver already runs/,
+			`the second start did not see the first: ${messages}\n${evidence}`,
+		);
+		const running = runningReceivers(home);
+		assert.equal(
+			running.length,
+			1,
+			`expected one receiver, found ${running.join(",")}`,
+		);
+		const logFile = join(deploy, "receiver.log");
+		const log = existsSync(logFile) ? readFileSync(logFile, "utf8") : "";
+		assert.ok(
+			!log.includes("EADDRINUSE"),
+			`a second receiver was launched on a busy port: ${log}`,
+		);
+	} finally {
+		cleanup(home);
+	}
+});
 test("two starts that do not share the lock of the deployment still leave exactly one receiver", { timeout: 120_000 }, async () => {
 	requireBun();
 	const home = makeHome();
