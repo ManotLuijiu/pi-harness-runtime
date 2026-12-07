@@ -22,6 +22,8 @@ export interface BundleUnit {
 	id: string;
 	/** The concrete action of the decision. */
 	action: string;
+	/** The sentence that carries the decision. */
+	text?: string;
 	/** The kind of the decision. */
 	kind?: string;
 	/** The grounding of the action. */
@@ -45,14 +47,34 @@ export type BundleDisposition =
 	/** The dispatch of the decision failed and may be tried again. */
 	| "dispatch-failed";
 
+/** Who answers a decision when the window of the owner is over. */
+export type BundleAnswer =
+	/** The judge decides after the window. */
+	| "judge"
+	/** A delegation of the workspace decides after the window. */
+	| "delegation"
+	/** The human has to answer. */
+	| "human"
+	/** Nobody has to answer: the work continues. */
+	| "none";
+
 /** One decision of the bundle. */
 export interface BundleEntry {
 	/** The id of the unit. */
 	unitId: string;
 	/** The action of the decision. */
 	action: string;
+	/** The sentence that carries the decision. */
+	text?: string;
 	/** What the bundle does with the decision. */
 	disposition: BundleDisposition;
+	/**
+	 * Who answers the decision when the window of the owner is over.
+	 *
+	 * A delegation of the workspace answers instead of the judge, so the
+	 * decision never reaches the model.
+	 */
+	answer: BundleAnswer;
 	/** The authorization of the decision. */
 	authorization: DecisionAuthorization;
 	/** The deadline of the answer of the owner. */
@@ -117,21 +139,38 @@ export const DEFAULT_RESPONSE_WINDOW_MS = 5 * 60 * 1000;
  */
 function dispositionOf(
 	authorization: DecisionAuthorization,
-): { disposition: BundleDisposition; reason: string } {
+): { disposition: BundleDisposition; answer: BundleAnswer; reason: string } {
 	switch (authorization.outcome) {
 		case "already-authorized":
 			return {
 				disposition: "continue",
+				answer: "none",
 				reason: authorization.reason,
 			};
 		case "routine":
-			return { disposition: "countdown", reason: authorization.reason };
+			return {
+				disposition: "countdown",
+				answer: "judge",
+				reason: authorization.reason,
+			};
 		case "delegated":
-			return { disposition: "countdown", reason: authorization.reason };
+			return {
+				disposition: "countdown",
+				answer: "delegation",
+				reason: authorization.reason,
+			};
 		case "blocked":
-			return { disposition: "blocked", reason: authorization.reason };
+			return {
+				disposition: "blocked",
+				answer: "human",
+				reason: authorization.reason,
+			};
 		case "new-scope":
-			return { disposition: "new-scope", reason: authorization.reason };
+			return {
+				disposition: "new-scope",
+				answer: "human",
+				reason: authorization.reason,
+			};
 		default: {
 			// The outcomes of the authorization are a closed set. The
 			// default exists so that a new outcome is a loud failure and
@@ -171,13 +210,16 @@ export function planDecisionBundle(
 				blocker: "the authorization of the decision is unknown",
 				reason: "no authorization was resolved for the decision",
 			} satisfies DecisionAuthorization);
-		const { disposition, reason } = dispositionOf(authorization);
+		const { disposition, answer, reason } = dispositionOf(authorization);
+		const text = unit.text;
 
 		if (acknowledged.has(unit.id)) {
 			entries.push({
 				unitId: unit.id,
 				action: unit.action,
+				text,
 				disposition: "acknowledged",
+				answer: "none",
 				authorization,
 				reason: "the work acknowledged the dispatch of the decision",
 				generation: facts.generation,
@@ -188,7 +230,9 @@ export function planDecisionBundle(
 			entries.push({
 				unitId: unit.id,
 				action: unit.action,
+				text,
 				disposition: "dispatched",
+				answer: "none",
 				authorization,
 				reason: "the decision was dispatched and waits for its acknowledgement",
 				generation: facts.generation,
@@ -199,7 +243,9 @@ export function planDecisionBundle(
 			entries.push({
 				unitId: unit.id,
 				action: unit.action,
+				text,
 				disposition,
+				answer: "human",
 				authorization,
 				reason,
 				generation: facts.generation,
@@ -209,7 +255,9 @@ export function planDecisionBundle(
 		entries.push({
 			unitId: unit.id,
 			action: unit.action,
+			text,
 			disposition,
+			answer,
 			authorization,
 			deadlineAt:
 				disposition === "countdown" ? facts.now + window : undefined,

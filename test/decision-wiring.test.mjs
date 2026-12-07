@@ -1,0 +1,61 @@
+/**
+ * The wiring of the decisions of a message.
+ *
+ * The bundle of the decisions is only useful when the harness reaches it:
+ * the message of the agent is planned beside the question, the delegations
+ * of the workspace are read, and a question that carries a decision nobody
+ * has to answer never reaches the judge.
+ */
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const indexSource = readFileSync(join(here, "..", "index.ts"), "utf8");
+
+/** The source around a place, with a window before and after it. */
+function around(source, needle, before = 0, after = 1400) {
+	const at = source.indexOf(needle);
+	if (at === -1) return "";
+	return source.slice(Math.max(0, at - before), at + after);
+}
+
+test("the runtime of the decisions is created with the delegations of the workspace", () => {
+	const source = around(indexSource, "sharedState.decisionRuntime = new DecisionRuntime(");
+	assert.ok(source, "the runtime of the decisions is not created");
+	assert.match(source, /delegations:\s*\(\)\s*=>\s*delegationStore\.list\(/);
+	assert.match(source, /workspace:\s*delegationWorkspace\(\)/);
+});
+
+test("the message of the agent is planned beside the question", () => {
+	const source = around(indexSource, "const result = pqController.detectQuestion(");
+	assert.ok(source, "the question is not detected");
+	assert.match(source, /pqController\.detectDecisions\(/);
+	assert.match(source, /decisionRuntime\.planOf\(/);
+	// The plan reads the units, the generation of the request and the text
+	// of the request: the facts the authorization is decided on.
+	assert.match(source, /units:\s*decisions\.units/);
+	assert.match(source, /generation:\s*requestScopeTracker\.generation/);
+	assert.match(source, /requestText:\s*currentRequestText/);
+});
+
+test("a question that carries a decision nobody has to answer never reaches the judge", () => {
+	const source = around(indexSource, "decisionRuntime?.suppressedBy(");
+	assert.ok(source, "the suppression of an already authorized decision is missing");
+	// The handler returns before the question is created. The question is
+	// created in more than one place, so the comparison stays inside the
+	// handler of the message of the agent.
+	const handler = indexSource.slice(
+		indexSource.indexOf("const result = pqController.detectQuestion("),
+	);
+	const suppression = handler.indexOf("decisionRuntime?.suppressedBy(");
+	const registration = handler.indexOf("pqController.createQuestion({");
+	assert.ok(suppression !== -1, "the suppression is missing in the handler");
+	assert.ok(registration !== -1, "the question is not created in the handler");
+	assert.ok(
+		suppression < registration,
+		"the suppression has to happen before the question is created",
+	);
+});

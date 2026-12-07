@@ -68,6 +68,7 @@ import {
 import { DelegatedApprovalRuntime } from "./harness/delegated-approval-runtime.ts";
 import { coveredBuildForm } from "./harness/build-authorization.ts";
 import { DelegationStore } from "./harness/delegation-store.ts";
+import { DecisionRuntime } from "./harness/decision-runtime.ts";
 import {
 	applyDelegationCommand,
 	parseDelegationCommand,
@@ -1825,6 +1826,15 @@ const sharedState = {
 	pendingCountdown: null as PendingQuestionCountdown | null,
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	pqController: null as any,
+	/**
+	 * The runtime of the decisions of the session.
+	 *
+	 * A message that mixes work and decisions carries more than one
+	 * decision, and every one of them is authorized on its own. The runtime
+	 * holds the plan of the decisions, so that the countdown, the dispatch
+	 * and the status read the same state.
+	 */
+	decisionRuntime: null as DecisionRuntime | null,
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	delegationHarness: null as any,
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -4566,11 +4576,22 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 		// answer. The work continues at the deadline only when the user
 		// delegated that outcome in advance, and only for the kinds of
 		// operation the delegation names.
+		const delegationStore = new DelegationStore(
+			join(homedir(), ".pi-harness-runtime"),
+		);
+		// The runtime of the decisions of the session: a message that mixes
+		// work and decisions carries more than one decision, and every one
+		// of them is authorized on its own. The delegations of the user are
+		// read here, so a delegation of the workspace covers the decision
+		// it names.
+		sharedState.decisionRuntime = new DecisionRuntime({
+			workspace: delegationWorkspace(),
+			delegations: () => delegationStore.list(delegationWorkspace()),
+			now: () => Date.now(),
+		});
 		sharedState.delegatedApproval = new DelegatedApprovalRuntime({
 			now: () => Date.now(),
-			delegations: new DelegationStore(
-				join(homedir(), ".pi-harness-runtime"),
-			),
+			delegations: delegationStore,
 			decisions: new ApprovalDecisionStore(
 				join(homedir(), ".pi-harness-runtime"),
 			),
@@ -5145,6 +5166,25 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			// agent is really waiting for ("I need your OK before ...").
 			const result = pqController.detectQuestion(content, { contextText: content });
 
+			// The decisions of the message are planned beside the question:
+			// a message that mixes work and decisions carries more than one
+			// decision, and every one of them is authorized on its own. The
+			// plan decides what happens with every decision, so a decision
+			// that the request already authorizes never reaches the judge
+			// and a blocked decision never holds the other decisions.
+			const decisionRuntime = sharedState.decisionRuntime;
+			if (decisionRuntime) {
+				const decisions = pqController.detectDecisions(content, {
+					contextText: content,
+				});
+				decisionRuntime.planOf({
+					sessionId: _sessionId,
+					generation: requestScopeTracker.generation,
+					units: decisions.units,
+					requestText: currentRequestText,
+				});
+			}
+
 			// Only trigger if: we found a question AND it's different from last notification
 			// Skip routine continuation questions - let Jev/todo controller decide
 			if (result.detected && result.questionText && result.questionText !== _lastNotifiedQuestion && !isWaitingForUser()) {
@@ -5170,6 +5210,18 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 						"The question asks for the deletion of a temporary path: it is refused locally",
 					);
 					refuseTemporaryDeletion(result, questionKind);
+					return;
+				}
+				// A decision that nobody has to answer never reaches the
+				// judge: when the question of the message carries a decision
+				// that the request already authorizes, the work continues
+				// through the ordinary path and nobody is asked.
+				const suppressed = decisionRuntime?.suppressedBy(result.questionText);
+				if (suppressed) {
+					logToFile(
+						"[PendingQuestion]",
+						`The question carries a decision that nobody has to answer: ${suppressed.unitId}`,
+					);
 					return;
 				}
 				// The risk is about the action that is proposed, not about the
