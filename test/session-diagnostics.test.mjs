@@ -1088,11 +1088,11 @@ test("the row names the state of the pairing of the machine", () => {
 		localFacts({ storage: "server", pairing: "paired" }),
 	);
 	const pairedText = paired.details.join(" ");
-	assert.match(pairedText, /paired with a receiver/);
+	assert.doesNotMatch(pairedText, /paired with a receiver|PI_LOG_WEBHOOK_TOKEN/);
 	assert.equal(/harness-logs pair/.test(pairedText), false, "a paired machine needs no command");
 
 	const unconfigured = sessionDiagnosticsRow(
-		localFacts({ storage: "server", pairing: "unconfigured" }),
+		localFacts({ storage: "server", pairing: "unconfigured", remoteUnavailableReason: "no ingest credential is configured" }),
 	);
 	const unconfiguredText = unconfigured.details.join(" ");
 	assert.match(unconfiguredText, /not paired with a receiver yet/);
@@ -1497,4 +1497,20 @@ test("the row never shows a credential or a private address", () => {
 	assert.equal(/Bearer\s/.test(text), false);
 	assert.equal(/TOKEN\s*[=:]\s*\S/.test(text), false);
 	assert.equal(/log-ingest-token\.txt\s*[=:]\s*\S/.test(text), false);
+});
+
+
+test("healthy local and global logging is a single quiet startup row", () => {
+	for (const pairing of [undefined, "paired", "unconfigured"]) {
+		const row = sessionDiagnosticsRow(localFacts({ storage: "both", deliveryVerified: true, pairing }));
+		assert.equal(row.status, "ok");
+		assert.equal(row.text, "Local & Global enabled");
+		assert.deepEqual(row.details, []);
+	}
+});
+
+test("configured logging awaiting delivery omits setup instructions", () => {
+	const row = sessionDiagnosticsRow(localFacts({ storage: "both", deliveryVerified: false }));
+	assert.equal(row.status, "wait");
+	assert.doesNotMatch(row.details.join(" "), /export |PI_LOG_WEBHOOK_TOKEN|harness-logs pair/);
 });
