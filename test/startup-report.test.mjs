@@ -705,3 +705,74 @@ test("the missing tracker is named as a dependency of the harness", () => {
 		"the notice says why the tracker matters",
 	);
 });
+
+// The offer of the replacement.
+//
+// A file of another account cannot get a new mode from the harness, so the
+// row offers the sudo command. The replacement is the cheaper way - the key
+// directory belongs to the user, so the copy needs no root - and it stands
+// next to the sudo command. The harness never runs it: a file of another
+// account may be written by a process of that account.
+
+const OTHER_ACCOUNT_PATH = "~/.pi-harness-runtime/keys/telegram-webhook-url.txt";
+
+test("the keys row offers the replacement next to the sudo command", () => {
+	const report = exposedKeyFilesReport({
+		exposed: [{ file: "telegram-webhook-url.txt", mode: "644", readableBy: "others" }],
+		fixes: ["chmod 700 ~/.pi-harness-runtime/keys"],
+		fileFixes: ["chmod 600 ~/.pi-harness-runtime/keys/telegram-webhook-url.txt"],
+		unrepairable: [
+			{
+				path: OTHER_ACCOUNT_PATH,
+				command: "sudo chmod 600 ~/.pi-harness-runtime/keys/telegram-webhook-url.txt",
+				reason: "owned by another account",
+			},
+		],
+		replacements: [
+			{
+				path: OTHER_ACCOUNT_PATH,
+				command:
+					'tmp=~/.pi-harness-runtime/keys/.key-replacement.$$.tmp; [ ! -L ~/.pi-harness-runtime/keys/telegram-webhook-url.txt ] && (umask 077; cat ~/.pi-harness-runtime/keys/telegram-webhook-url.txt >"$tmp") && chmod 600 "$tmp" && mv -f "$tmp" ~/.pi-harness-runtime/keys/telegram-webhook-url.txt || rm -f "$tmp"',
+			},
+		],
+	});
+	assert.ok(report, "the row is reported");
+	const details = report.details.join("\n");
+	// The offer names the cheaper way and the command itself.
+	assert.match(details, /replaced without root/);
+	assert.match(details, /umask 077/);
+	// The sudo command is still there: the offer is next to it, not instead
+	// of it.
+	assert.match(details, /sudo chmod 600/);
+	assert.ok(
+		details.indexOf("replaced without root") < details.indexOf("sudo chmod 600"),
+		"the offer stands next to the sudo command",
+	);
+	// The harness does not do it silently, and it says why.
+	assert.match(details, /does not do it silently/);
+	// The row names no value.
+	assert.equal(details.includes("sk-"), false);
+});
+
+test("a file of another account without a replacement keeps the sudo command alone", () => {
+	const report = exposedKeyFilesReport({
+		exposed: [{ file: "telegram-webhook-url.txt", mode: "644", readableBy: "others" }],
+		fixes: ["chmod 700 ~/.pi-harness-runtime/keys"],
+		fileFixes: ["chmod 600 ~/.pi-harness-runtime/keys/telegram-webhook-url.txt"],
+		unrepairable: [
+			{
+				path: OTHER_ACCOUNT_PATH,
+				command: "sudo chmod 600 ~/.pi-harness-runtime/keys/telegram-webhook-url.txt",
+				reason: "owned by another account",
+			},
+		],
+	});
+	assert.ok(report);
+	const details = report.details.join("\n");
+	assert.match(details, /sudo chmod 600/);
+	assert.equal(
+		details.includes("replaced without root"),
+		false,
+		"an offer that cannot be made is not shown",
+	);
+});

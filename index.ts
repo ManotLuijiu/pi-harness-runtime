@@ -28,9 +28,11 @@ import {
 	formatKeyFileFixes,
 	formatKeyPermissionFixes,
 	formatUnrepairableKeyFix,
+	keyFileReplacementOffer,
 	selectKeyFileFixes,
 	secureKeyTree,
 	type KeyFileAuditResult,
+	type KeyFileReplacementOffer,
 } from "./harness/key-file-audit.ts";
 import { renderDetailLines } from "./harness/startup-lines.ts";
 import {
@@ -719,12 +721,25 @@ function reportExposedKeyFiles(): void {
 			reason: failure.reason,
 		}));
 
+	// A file of another account can be replaced with a private copy of
+	// itself when the key directory belongs to the user: the rename needs
+	// no root. The offer is shown next to the sudo command, never run.
+	const replacements: KeyFileReplacementOffer[] = [];
+	for (const failure of repair.failures) {
+		const offer = keyFileReplacementOffer({
+			failure,
+			keysDir: harnessKeysDir(),
+		});
+		if (offer) replacements.push(offer);
+	}
+
 	const report = exposedKeyFilesReport({
 		exposed,
 		exposedDirectories,
 		fixes: formatKeyPermissionFixes({ keysDir: harnessKeysDir() }),
 		fileFixes: formatExposedKeyFileFixes(exposed, harnessKeysDir()),
 		unrepairable,
+		replacements,
 	});
 	if (!report) return;
 	addHarnessMessage(report.label, report.text, report.status, report.details);

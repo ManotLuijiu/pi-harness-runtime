@@ -115,6 +115,30 @@ test("every fix-helper spread names a known feature", () => {
 	}
 });
 
+test("the keys row carries the offer of the replacement", () => {
+	// The offer of a private copy is only shown when the startup asks for
+	// it: the call of the keys row has to carry the offers, and the offers
+	// have to come from the helper that checks the preconditions.
+	const start = indexSource.indexOf("exposedKeyFilesReport({");
+	assert.ok(start !== -1, "the keys row is called");
+	const window = indexSource.slice(start, start + 1200);
+	assert.match(
+		window,
+		/replacements,/,
+		"the keys row carries the offers of the replacement",
+	);
+	assert.match(
+		indexSource,
+		/keyFileReplacementOffer\(/,
+		"the offers come from the helper that checks the preconditions",
+	);
+	assert.match(
+		indexSource,
+		/const replacements: KeyFileReplacementOffer\[\]/,
+		"the offers are collected before the row is built",
+	);
+});
+
 test("the channel health is asked per channel, not for the whole centre", () => {
 	// `hasHealthyChannels()` is green as soon as ONE channel works - a
 	// broken Telegram channel would hide behind a working LINE channel and

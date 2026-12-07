@@ -803,6 +803,130 @@ export function formatExposedKeyFileFix(
 }
 
 /**
+ * The command that replaces a key file of another account with a private
+ * copy of itself.
+ *
+ * The file belongs to another account, so the harness cannot change its
+ * mode. It does not need root for that either: the directory of the key
+ * tree belongs to the user, so the same bytes can be written into a
+ * temporary file with the mode 600 and renamed over the file.
+ *
+ * The command is offered, never run. A file of another account may be
+ * written by a process of that account, so the harness does not replace it
+ * silently.
+ *
+ * The chain keeps the original untouched when a step fails: the bytes are
+ * copied into the temporary file first - with the umask 077, so the copy is
+ * private from its first byte - the mode is set before the rename, and the
+ * temporary file is removed when the chain fails. The link check runs
+ * first, so the copy never follows a link.
+ */
+export function formatKeyFileReplacement(options: {
+	/** The absolute path of the file. */
+	path: string;
+	/** The absolute path of the key directory. */
+	keysDir: string;
+}): string {
+	const file = shellPath(options.path);
+	const temporary = shellPath(
+		join(options.keysDir, ".key-replacement.$$.tmp"),
+	);
+	return [
+		`tmp=${temporary}`,
+		`[ ! -L ${file} ]`,
+		`&& (umask 077; cat ${file} >"$tmp")`,
+		`&& chmod 600 "$tmp"`,
+		`&& mv -f "$tmp" ${file}`,
+		`|| rm -f "$tmp"`,
+	].join(" ");
+}
+
+/**
+ * A path for the shell.
+ *
+ * The home directory reads as "~", and a path that needs quotes falls back
+ * to the absolute path: a tilde inside quotes is not expanded by the shell,
+ * so a quoted "~" would name a directory that does not exist.
+ */
+function shellPath(path: string): string {
+	const display = displayKeysDir(path);
+	return /^[A-Za-z0-9_@%+=:,./~-]+$/.test(display)
+		? display
+		: shellQuote(path);
+}
+
+/**
+ * The offer to replace a key file of another account with a private copy.
+ */
+export interface KeyFileReplacementOffer {
+	/** The path of the file, as the user reads it. */
+	path: string;
+	/** The command that replaces the file with a private copy of itself. */
+	command: string;
+}
+
+/**
+ * The offer to replace a key file of another account, when it is possible.
+ *
+ * Three facts decide it: the file belongs to another account (so the
+ * harness cannot change its mode), the directory of the key tree belongs to
+ * the user (so the rename needs no root), and the file is a regular file
+ * whose bytes the user can read.
+ *
+ * A link is never followed and a file the user cannot read is never
+ * copied, so the offer is only made where the copy is the same bytes.
+ */
+export function keyFileReplacementOffer(options: {
+	/** The entry the harness could not repair. */
+	failure: SecureKeyTreeFailure;
+	/** The absolute path of the key directory. */
+	keysDir: string;
+	/** The uid of the user (defaults to the process). */
+	uid?: number;
+	/** The entry reader (defaults to `lstat`). */
+	stat?: (path: string) => KeyEntryInfo | undefined;
+}): KeyFileReplacementOffer | undefined {
+	const failure = options.failure;
+	// Only a file of another account can be replaced this way: every other
+	// entry is repaired by the harness itself or needs its owner.
+	if (failure.kind !== "file") return undefined;
+	if (failure.reason !== "owned by another account") return undefined;
+
+	const stat = options.stat ?? defaultStat;
+	const uid = options.uid ?? currentUid();
+	if (uid === undefined) return undefined;
+
+	// The directory of the key tree belongs to the user: the rename needs
+	// the permission to write in it, and no root.
+	const directory = stat(options.keysDir);
+	if (!directory?.isDirectory || directory.isSymbolicLink) return undefined;
+	if (directory.uid !== uid) return undefined;
+
+	// The file is a regular file and not a link.
+	const file = stat(failure.path);
+	if (!file?.isFile || file.isSymbolicLink) return undefined;
+
+	// The bytes can be read: the file is readable by the others, which is
+	// why it is exposed in the first place.
+	if ((file.mode & 0o004) === 0) return undefined;
+
+	return {
+		path: displayKeysDir(failure.path),
+		command: formatKeyFileReplacement({
+			path: failure.path,
+			keysDir: options.keysDir,
+		}),
+	};
+}
+
+/**
+ * The uid of the user, when the platform names one.
+ */
+function currentUid(): number | undefined {
+	return typeof process.getuid === "function" ? process.getuid() : undefined;
+}
+
+/**
  * Quote a path for a POSIX shell.
  *
  * The key directory can hold a file name with a space, a quote or a dollar
