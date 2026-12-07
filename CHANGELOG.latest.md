@@ -1,4 +1,4 @@
-## [1.1.541](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.541) (2026-12-07)
+## [1.1.542](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.542) (2026-12-07)
 
 
 ### Features
@@ -65,6 +65,7 @@
 * **ci:** open release pull requests with the GitHub App token ([7c127a4](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7c127a423017a58c2a20b4d7c1ac703d5b0d7cd5))
 * **ci:** restrict automatic releases to trusted repository bots ([841d480](https://github.com/ManotLuijiu/pi-harness-runtime/commit/841d4800c117924066daea910d74ba6f575c6c74))
 * **ci:** the newest attempt of a run decides, not the attempt that failed ([9d7adcc](https://github.com/ManotLuijiu/pi-harness-runtime/commit/9d7adcc31cbacc517c3c1a9bcd3956be94c908ef))
+* **context:** show the percentage of the context once in the notice ([b7053e7](https://github.com/ManotLuijiu/pi-harness-runtime/commit/b7053e769d1c9e7b38a659e6a246dd48ad3eb5ed))
 * **contracts:** name the key of the case and not the key of the machine ([3b36a2b](https://github.com/ManotLuijiu/pi-harness-runtime/commit/3b36a2bbaa7e92120d7cf4b3bbbbb107e34e5449))
 * **deploy:** prove the process of the receiver before the scripts signal it ([568947a](https://github.com/ManotLuijiu/pi-harness-runtime/commit/568947a5b95b43cf09faa42d5bb6a789768488fd))
 * **deps:** migrate Pi documents and gate compatible dependency merges ([78fadb8](https://github.com/ManotLuijiu/pi-harness-runtime/commit/78fadb80f3f4b3a5f9457450efe26c159e28cc18))
