@@ -5265,6 +5265,17 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					);
 					return;
 				}
+				// A decision that waits for the human never reaches the judge
+				// either: it stays open and visible in the status of the
+				// decisions, and it never holds the decisions that may run.
+				const decisionEntry = decisionRuntime?.entryFor(result.questionText);
+				if (decisionEntry && decisionEntry.answer === "human") {
+					logToFile(
+						"[PendingQuestion]",
+						`The question carries a decision that waits for the human: ${decisionEntry.unitId}`,
+					);
+					return;
+				}
 				// The risk is about the action that is proposed, not about the
 				// whole message: a message that talks about many things
 				// carries words that have nothing to do with the action that
@@ -5330,6 +5341,14 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					alternatives: result.alternatives,
 					contextText: result.contextText,
 					relevance,
+					// The countdown of the question is the countdown of the
+					// decision it carries: the window of the owner ends
+					// when the deadline of the decision ends.
+					dueAt:
+						decisionEntry?.deadlineAt === undefined
+							? undefined
+							: new Date(decisionEntry.deadlineAt),
+					decisionId: decisionEntry?.unitId,
 					risk: {
 						requiresExplicitAuthorization: riskFacts.requiresExplicitAuthorization,
 						destructive: riskFacts.destructive,

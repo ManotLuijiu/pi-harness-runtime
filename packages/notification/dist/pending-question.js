@@ -597,9 +597,11 @@ export class PendingQuestionController {
             external: params.risk?.external,
             riskSignals: params.risk?.signals,
             relevance: params.relevance,
+            decisionId: params.decisionId,
             state: "pending",
             createdAt: new Date(),
-            dueAt: new Date(Date.now() + this.config.evaluationDelayMs),
+            dueAt: params.dueAt ??
+                new Date(Date.now() + this.config.evaluationDelayMs),
             deliveryState: {},
             userNotified: false,
             revision: 1,

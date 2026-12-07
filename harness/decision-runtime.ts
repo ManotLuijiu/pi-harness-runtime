@@ -60,6 +60,17 @@ export interface DecisionMessage {
  * that a decision is never dispatched twice and a decision of an older
  * generation is never dispatched at all.
  */
+/**
+ * The matching of a question and a decision.
+ *
+ * The text of the question and the action of the decision are the two facts
+ * that match them: the question is a part of the text, the question carries
+ * the action, the action carries the question, or the question is a short
+ * form of the action ("commit them" is the question of "commit them (with
+ * the wiring test)").
+ */
+import { questionIsAbout } from "./decision-matching.ts";
+
 export class DecisionRuntime {
 	/** The scheduler that holds the state of the dispatch. */
 	private readonly scheduler: DecisionBundleScheduler;
@@ -120,6 +131,22 @@ export class DecisionRuntime {
 	}
 
 	/**
+	 * The decision of the message that a question is about.
+	 *
+	 * A question of a message carries one decision: the text of the
+	 * question and the action of the decision are the two facts that
+	 * match them.
+	 */
+	entryFor(questionText: string): BundleEntry | undefined {
+		if (!this.plan) return undefined;
+		const question = questionText.trim();
+		if (!question) return undefined;
+		return this.plan.entries.find((entry) =>
+			questionIsAbout(question, entry.text ?? "", entry.action),
+		);
+	}
+
+	/**
 	 * The decision that carries the question, when nobody has to answer it.
 	 *
 	 * A decision that the request already authorizes is a decision that
@@ -128,20 +155,8 @@ export class DecisionRuntime {
 	 * the ordinary path.
 	 */
 	suppressedBy(questionText: string): BundleEntry | undefined {
-		if (!this.plan) return undefined;
-		const question = questionText.trim().toLowerCase();
-		if (!question) return undefined;
-		return this.plan.entries.find((entry) => {
-			if (entry.answer !== "none") return false;
-			const text = entry.text?.toLowerCase() ?? "";
-			const action = entry.action.toLowerCase();
-			if (!action) return false;
-			return (
-				text.includes(question) ||
-				question.includes(action) ||
-				(action.length > 8 && text.includes(action))
-			);
-		});
+		const entry = this.entryFor(questionText);
+		return entry && entry.answer === "none" ? entry : undefined;
 	}
 
 	/** The dispatch of a decision was claimed. */

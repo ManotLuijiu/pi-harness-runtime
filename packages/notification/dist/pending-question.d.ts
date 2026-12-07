@@ -92,6 +92,14 @@ export interface PendingQuestion {
      * an offer of work that was not asked for waits for an explicit request.
      */
     relevance?: string;
+    /**
+     * The decision of the bundle that the question is about.
+     *
+     * A question that carries a decision belongs to that decision: the
+     * deadline of the question is the deadline of the decision, and the
+     * status of the decisions names it.
+     */
+    decisionId?: string;
     /** Current state */
     state: QuestionState;
     /** When created */
@@ -373,6 +381,16 @@ export declare class PendingQuestionController {
         };
         /** What the question is about. */
         relevance?: string;
+        /**
+         * The deadline of the question.
+         *
+         * A question that carries a decision waits for the deadline of that
+         * decision: the window of the owner is the window of the decision and
+         * not a new one.
+         */
+        dueAt?: Date;
+        /** The decision of the bundle that the question is about. */
+        decisionId?: string;
     }): PendingQuestion;
     /**
      * Get current pending question

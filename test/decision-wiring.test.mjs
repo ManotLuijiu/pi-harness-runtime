@@ -84,3 +84,34 @@ test("the status of the decisions is shown when the message is planned", () => {
 		"the status is shown after the plan of the message exists",
 	);
 });
+test("a decision that waits for the human never reaches the judge", () => {
+	const handler = indexSource.slice(
+		indexSource.indexOf("const result = pqController.detectQuestion("),
+	);
+	const blocked = handler.indexOf('decisionEntry.answer === "human"');
+	const registration = handler.indexOf("pqController.createQuestion({");
+	assert.ok(blocked !== -1, "the decision that waits for the human is not checked");
+	assert.ok(registration !== -1, "the question is not created in the handler");
+	assert.ok(
+		blocked < registration,
+		"the decision that waits for the human has to be checked before the question is created",
+	);
+	// The decision stays open instead of being closed by the judge.
+	assert.match(
+		around(indexSource, 'decisionEntry.answer === "human"', 0, 700),
+		/return;/,
+	);
+});
+test("the question of the message carries the deadline of its decision", () => {
+	const source = around(indexSource, "decisionId: decisionEntry?.unitId", 900, 200);
+	assert.ok(source, "the question does not carry the decision it is about");
+	// The window of the owner is the window of the decision: the deadline
+	// of the question comes from the bundle and not from the controller.
+	assert.match(source, /decisionEntry\?\.deadlineAt/);
+	assert.match(source, /new Date\(decisionEntry\.deadlineAt\)/);
+});
+test("the decision of a question is found through the runtime", () => {
+	const source = around(indexSource, "const decisionEntry = decisionRuntime?.entryFor(");
+	assert.ok(source, "the decision of the question is not found");
+	assert.match(source, /decisionRuntime\?\.entryFor\(result\.questionText\)/);
+});

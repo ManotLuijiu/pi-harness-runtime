@@ -130,3 +130,73 @@ test("the delegations of the workspace are read when the message is planned", ()
 	// A delegation covers the operation: nobody has to answer it.
 	assert.deepEqual(runtime.forTheJudge(), []);
 });
+
+test("the runtime finds the decision that a question is about", () => {
+	const runtime = new DecisionRuntime({
+		workspace: WORKSPACE,
+		now: () => NOW,
+	});
+	runtime.planOf({
+		sessionId: "s-1",
+		generation: 1,
+		units: [
+			{
+				id: "du-receiver",
+				action: "repair the receiver race",
+				text: "Say the word and I repair the receiver race.",
+				alternatives: [],
+				kind: "approval",
+				grounding: "grounded",
+			},
+			{
+				id: "du-reboot",
+				action: "reboot the target",
+				text: "The reboot of the target needs your approval.",
+				alternatives: [],
+				kind: "approval",
+				grounding: "grounded",
+			},
+		],
+		requestText: "",
+		policies: {
+			"du-reboot": { humanApprovalRequired: true, humanApprovalRule: "the reboot rule" },
+		},
+	});
+	// The question of the message is about one decision.
+	const entry = runtime.entryFor("Say the word and I repair the receiver race.");
+	assert.equal(entry.unitId, "du-receiver");
+	assert.equal(entry.answer, "judge");
+	// The decision that waits for the human is never the question of the
+	// judge.
+	const blocked = runtime.entryFor("The reboot of the target needs your approval.");
+	assert.equal(blocked.unitId, "du-reboot");
+	assert.equal(blocked.answer, "human");
+	// A question that is about no decision at all finds nothing.
+	assert.equal(runtime.entryFor("Do you want tea?"), undefined);
+});
+
+test("the deadline of a decision is the deadline of the question", () => {
+	const runtime = new DecisionRuntime({
+		workspace: WORKSPACE,
+		now: () => NOW,
+	});
+	const plan = runtime.planOf({
+		sessionId: "s-1",
+		generation: 1,
+		units: [
+			{
+				id: "du-receiver",
+				action: "repair the receiver race",
+				text: "Say the word and I repair the receiver race.",
+				alternatives: [],
+				kind: "approval",
+				grounding: "grounded",
+			},
+		],
+		requestText: "",
+	});
+	const entry = plan.entries[0];
+	assert.equal(entry.disposition, "countdown");
+	// The canonical window of the owner: five minutes.
+	assert.equal(entry.deadlineAt, NOW + 5 * 60 * 1000);
+});
