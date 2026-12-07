@@ -815,3 +815,50 @@ test("text in other scripts is not a repetition", () => {
 	const text = "äöü 中文 🌍 مرحبا Привет ✓ — the answer is fine\n".repeat(20);
 	assert.equal(detector.push(text), undefined);
 });
+
+
+test("recovery preserves typed thinking, text, tool and image blocks", () => {
+	const tail = "×".repeat(200);
+	const thinking = { type: "thinking", thinking: "Retain reasoning", thinkingSignature: "signature" };
+	const tool = { type: "toolCall", id: "call-1", name: "read", arguments: { path: "fixture.ts" } };
+	const image = { type: "image", mimeType: "image/png", data: "fixture" };
+	const text = { type: "text", text: `Keep the prefix ${tail}`, textSignature: "text-signature" };
+	const message = { role: "assistant", content: [thinking, text, tool, image], stopReason: "aborted" };
+	const cleaned = withoutRepetitiveTail(message, { motif: "×", repeats: 200, tail });
+	assert.deepEqual(cleaned.content.map((block) => block.type), ["thinking", "text", "toolCall", "image"]);
+	assert.equal(cleaned.content[0], thinking);
+	assert.equal(cleaned.content[2], tool);
+	assert.equal(cleaned.content[3], image);
+	assert.equal(cleaned.content[1].textSignature, "text-signature");
+	assert.match(cleaned.content[1].text, /Keep the prefix/);
+	assert.doesNotMatch(cleaned.content[1].text, /×{10}/);
+	assert.equal(message.content[1], text);
+	assert.ok(text.text.includes(tail));
+});
+
+test("recovery leaves user and tool evidence quoting the repetition intact", () => {
+	const tail = "×".repeat(200);
+	const finding = { motif: "×", repeats: 200, tail };
+	const assistant = { role: "assistant", content: [{ type: "text", text: tail }] };
+	const user = { role: "user", content: [{ type: "text", text: tail }] };
+	const result = { role: "toolResult", content: [{ type: "text", text: tail }] };
+	const cleaned = contextWithoutRepetitiveTail([assistant, user, result], finding);
+	assert.notEqual(cleaned[0], assistant);
+	assert.equal(cleaned[1], user);
+	assert.equal(cleaned[2], result);
+	assert.equal(withoutRepetitiveTail(user, finding), user);
+});
+
+test("split-block cleanup retains each protocol discriminant and metadata", () => {
+	const tail = "×".repeat(200);
+	const message = { role: "assistant", content: [
+		{ type: "thinking", thinking: "Retain", thinkingSignature: "signed" },
+		{ type: "text", text: tail.slice(0, 100), extra: "first" },
+		{ type: "text", text: tail.slice(100), extra: "last" },
+	] };
+	const cleaned = withoutRepetitiveTail(message, { motif: "×", repeats: 200, tail });
+	assert.deepEqual(cleaned.content.map((b) => b.type), ["thinking", "text", "text"]);
+	assert.equal(cleaned.content[0], message.content[0]);
+	assert.equal(cleaned.content[1].extra, "first");
+	assert.equal(cleaned.content[2].extra, "last");
+});

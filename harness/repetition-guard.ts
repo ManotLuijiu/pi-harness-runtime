@@ -465,7 +465,13 @@ export class GenerationLoopGuard {
  * The text of a block of the content of a message.
  */
 interface ContentBlock {
-	text?: string;
+	[key: string]: unknown;
+}
+
+/** Read answer text without interpreting thinking, images or tool calls as text. */
+function blockText(block: ContentBlock): string | undefined {
+	if (block.type !== undefined && block.type !== "text") return undefined;
+	return typeof block.text === "string" ? block.text : undefined;
 }
 
 /**
@@ -485,9 +491,10 @@ function decodeContent(content: unknown): DecodedContent {
 	if (!Array.isArray(content)) return { kind: "none" };
 	const blocks: ContentBlock[] = [];
 	for (const block of content) {
-		if (typeof block !== "object" || block === null) continue;
-		const text = (block as { text?: unknown }).text;
-		blocks.push(typeof text === "string" ? { text } : {});
+		// Retain the protocol blocks themselves. Projecting them to { text }
+		// removes their discriminant and makes Pi treat them as tool calls.
+		if (typeof block !== "object" || block === null) return { kind: "none" };
+		blocks.push(block as ContentBlock);
 	}
 	return { kind: "blocks", blocks };
 }
@@ -500,7 +507,7 @@ function textOf(message: ContextMessage): string {
 	if (content.kind === "text") return content.text;
 	if (content.kind === "none") return "";
 	return content.blocks
-		.map((block) => block.text ?? "")
+		.map((block) => blockText(block) ?? "")
 		.join("");
 }
 
@@ -527,6 +534,7 @@ export function withoutRepetitiveTail(
 	message: ContextMessage,
 	finding: RepetitionFinding,
 ): ContextMessage {
+	if (message.role !== "assistant") return message;
 	const content = decodeContent(message.content);
 	const note = `[the output of the model repeated ${finding.motif} ${finding.repeats} times and was stopped by the guard]`;
 	if (content.kind === "text") {
@@ -561,14 +569,14 @@ function blocksWithoutTail(
 	// the rule is the rule of the text.
 	let lastMatch = -1;
 	blocks.forEach((block, index) => {
-		const text = block.text;
+		const text = blockText(block);
 		if (text === undefined) return;
 		if (text.lastIndexOf(tail) >= 0) lastMatch = index;
 	});
 	if (lastMatch >= 0) {
 		const simple = blocks.map((block, index) => {
 			if (index !== lastMatch) return block;
-			const text = block.text ?? "";
+			const text = blockText(block) ?? "";
 			const at = text.lastIndexOf(tail);
 			return {
 				...block,
@@ -584,10 +592,10 @@ function blocksWithoutTail(
 	const bounds: number[] = [];
 	let offset = 0;
 	for (const block of blocks) {
-		offset += (block.text ?? "").length;
+		offset += (blockText(block) ?? "").length;
 		bounds.push(offset);
 	}
-	const joined = blocks.map((block) => block.text ?? "").join("");
+	const joined = blocks.map((block) => blockText(block) ?? "").join("");
 	const at = joined.lastIndexOf(tail);
 	if (at < 0) return { blocks, changed: false };
 	const start = at;
@@ -597,7 +605,7 @@ function blocksWithoutTail(
 	let last = bounds.findIndex((bound) => end <= bound);
 	if (last < 0) last = blocks.length - 1;
 	const across = blocks.map((block, index) => {
-		const text = block.text;
+		const text = blockText(block);
 		if (text === undefined) return block;
 		if (index < first || index > last) return block;
 		const blockStart = index === 0 ? 0 : bounds[index - 1];
@@ -623,6 +631,7 @@ export function contextWithoutRepetitiveTail(
 	const result = [...messages];
 	for (let index = result.length - 1; index >= 0; index -= 1) {
 		const message = result[index];
+		if (message.role !== "assistant") continue;
 		if (!textOf(message).includes(finding.tail)) continue;
 		result[index] = withoutRepetitiveTail(message, finding);
 		break;
