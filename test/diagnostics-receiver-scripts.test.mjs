@@ -69,6 +69,12 @@ const token = process.env.FAKE_TOKEN ?? "";
 if (mode === "delayed") {
 	await new Promise((resolve) => setTimeout(resolve, 3000));
 }
+if (mode === "late") {
+	// A receiver that takes its port very late: every start that asks the
+	// port before that moment sees a free port, so two starts that are
+	// inside the lock of the launch at the same time both launch.
+	await new Promise((resolve) => setTimeout(resolve, 5000));
+}
 if (mode === "hang") {
 	await new Promise(() => {});
 }
@@ -543,8 +549,8 @@ function textOf(path) {
  * wrapper has to call the real program: a wrapper that called itself would
  * loop.
  */
-function which(name, excludeDir) {
-	for (const dir of (process.env.PATH ?? "").split(":")) {
+function which(name, excludeDir, path = process.env.PATH ?? "") {
+	for (const dir of path.split(":")) {
 		if (!dir || dir === excludeDir) continue;
 		const candidate = join(dir, name);
 		if (existsSync(candidate)) return candidate;
@@ -552,6 +558,44 @@ function which(name, excludeDir) {
 	return null;
 }
 
+/**
+ * A mkdir that is not exclusive.
+ *
+ * The lock of the launch is a lock only when the creation of its directory
+ * is exclusive. A machine whose mkdir succeeds on a directory that is
+ * already there hands the same lock to two starts at once, and the runner
+ * of the CI had exactly that mkdir. The shim reproduces that machine, so
+ * the case can prove that the lock of the launch survives a mkdir that is
+ * not exclusive.
+ */
+function looseMkdir(home) {
+	const dir = join(home, "loose-mkdir");
+	mkdirSync(dir, { recursive: true });
+	const real = which("mkdir", dir);
+	assert.ok(real, "the case needs a real mkdir");
+	writeFileSync(
+		join(dir, "mkdir"),
+		`#!/bin/sh
+# A mkdir that is not exclusive: it succeeds on a directory that is already
+# there, whatever the order of the two starts that create it.
+target=""
+for a in "$@"; do
+	case "$a" in
+		-*) continue ;;
+	esac
+	target="$a"
+	break
+done
+${real} "$@" 2>/dev/null
+status=$?
+if [ "$status" -eq 0 ]; then exit 0; fi
+if [ -n "$target" ] && [ -d "$target" ]; then exit 0; fi
+exit $status
+`,
+	);
+	chmodSync(join(dir, "mkdir"), 0o755);
+	return dir;
+}
 /**
  * An observer of the operations of the filesystem that the starts use.
  *
@@ -566,13 +610,21 @@ function which(name, excludeDir) {
  * instrument: the scripts of the deployment are not changed by it, and the
  * log is a temporary file of the case.
  */
-function orderObserver(home) {
+function orderObserver(home, path = process.env.PATH ?? "") {
 	const dir = join(home, "observer");
 	const log = join(home, "observer.log");
 	mkdirSync(dir, { recursive: true });
 	writeFileSync(log, "");
+	const real = {};
 	for (const op of ["mkdir", "rmdir", "rm", "mv"]) {
-		const real = which(op, dir);
+		// The binary of the operation is the one the child of the case
+		// would use: the observer replaces the binary of the PATH of the
+		// child, so it has to call the binary that the child would have
+		// called without it. An observer that calls another binary would
+		// measure a machine that the case does not run on.
+		real[op] = which(op, dir, `${dir}:${path}`);
+		const binary = real[op];
+		assert.ok(binary, `the case needs a real ${op}`);
 		assert.ok(real, `the case needs a real ${op}`);
 		writeFileSync(
 			join(dir, op),
@@ -596,7 +648,7 @@ ancestors() {
 	done
 }
 LOG="${log}"
-REAL="${real}"
+REAL="${binary}"
 OP="${op}"
 ancestors
 # The target of the operation is its LAST argument: "mkdir DIR", "rmdir DIR",
@@ -636,7 +688,7 @@ exit $status
 		);
 		chmodSync(join(dir, op), 0o755);
 	}
-	return { dir, log };
+	return { dir, log, real };
 }
 
 /**
@@ -753,7 +805,7 @@ function rawOrder(log, home = "") {
 		});
 }
 
-function evidenceOf(home, results, order = [], raw = []) {
+function evidenceOf(home, results, order = [], raw = [], observer = null) {
 	const deploy = join(home, ".pi-harness-runtime", "diagnostics-receiver");
 	const lines = results.map(
 		(result, index) =>
@@ -762,6 +814,15 @@ function evidenceOf(home, results, order = [], raw = []) {
 	lines.push(`pid file: ${textOf(join(deploy, "receiver.pid"))}`);
 	lines.push(`state file: ${textOf(join(deploy, "receiver.state"))}`);
 	lines.push(`receiver log: ${tail(textOf(join(deploy, "receiver.log")), 4)}`);
+	// The binary of every observed operation: the observer replaces the
+	// binary of the PATH of the child, so the evidence has to name the
+	// binary that it really called.
+	if (observer?.real) {
+		const binaries = Object.entries(observer.real)
+			.map(([op, binary]) => `${op}=${binary}`)
+			.join(" ");
+		lines.push(`binaries: ${binaries}`);
+	}
 	// The merged order comes last: the runner of the CI keeps the last lines
 	// of a failing file, so the order has to be the part of the evidence that
 	// survives the cut.
@@ -1051,6 +1112,68 @@ test("two starts that do not share the lock of the deployment still leave exactl
 	}
 });
 
+test("a mkdir that is not exclusive never lets two starts launch a second receiver", { timeout: 120_000 }, async () => {
+	requireBun();
+	const home = makeHome();
+	try {
+		const port = await freePort();
+		// The lock of the launch is a lock only when the creation of its
+		// directory is exclusive. The runner of the CI had a mkdir that
+		// succeeded on a directory that was already there, so both starts
+		// took the same lock, both found the port free and both launched a
+		// receiver. The case runs on such a mkdir, with a receiver that
+		// takes its port late, so the lock of the launch has to hold anyway.
+		const loose = looseMkdir(home);
+		const observer = orderObserver(home, `${loose}:${process.env.PATH ?? ""}`);
+		const first_probes = staleProbes(home, "one");
+		const second_probes = staleProbes(home, "two");
+		const watched = (lockdir, probes) => ({
+			LOCKDIR: lockdir,
+			FAKE_MODE: "late",
+			...probes,
+			PATH: `${observer.dir}:${loose}:${probes.PATH}`,
+		});
+		const [first, second] = await Promise.all([
+			run("start.sh", home, port, watched(join(home, "lock-first"), first_probes), 60_000, true),
+			run("start.sh", home, port, watched(join(home, "lock-second"), second_probes), 60_000, true),
+		]);
+		const messages = tail(`${outputOf(first)}${outputOf(second)}`, 200);
+		const order = globalOrder(observer.log, [first.pid, second.pid], ["lock"], home);
+		const raw = rawOrder(observer.log, home);
+		const evidence = evidenceOf(home, [first, second], order, raw, observer);
+		if (process.env.PI_RECEIVER_ORDER_DUMP === "1") {
+			console.error(`order of the starts without an exclusive mkdir:\n${order.join("\n")}`);
+		}
+		assert.ok(
+			order.length > 0,
+			`the observer of the operations of the filesystem recorded nothing`,
+		);
+		assert.match(
+			messages,
+			/the receiver listens on/,
+			`no receiver was started: ${messages}\n${evidence}`,
+		);
+		assert.match(
+			messages,
+			/the receiver already runs/,
+			`the second start did not see the first: ${messages}\n${evidence}`,
+		);
+		const running = runningReceivers(home);
+		assert.equal(
+			running.length,
+			1,
+			`expected one receiver, found ${running.join(",")}: ${evidence}`,
+		);
+		const logFile = join(home, ".pi-harness-runtime", "diagnostics-receiver", "receiver.log");
+		const log = existsSync(logFile) ? readFileSync(logFile, "utf8") : "";
+		assert.ok(
+			!log.includes("EADDRINUSE"),
+			`a second receiver was launched on a busy port: ${log}\n${evidence}`,
+		);
+	} finally {
+		cleanup(home);
+	}
+});
 test("a receiver that is starting is waited for and never started twice", { timeout: TIMEOUT_MS }, async () => {
 	requireBun();
 	const home = makeHome();

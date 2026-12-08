@@ -309,6 +309,25 @@ launch_lock_owner_pid() {
 	echo "$pid"
 }
 
+# The claim of the lock of the launch.
+#
+# The creation of the directory of the lock is not enough to own it: a mkdir
+# that succeeds on a directory that is already there hands the same lock to
+# two starts at once, and the runner of the CI had exactly that mkdir. The
+# file of the owner is therefore CREATED EXCLUSIVELY: the start that created
+# it owns the lock, and the start that did not owns nothing. The pid is
+# written with an atomic rename, so a reader finds the file ABSENT, EMPTY or
+# COMPLETE - never half written.
+launch_lock_claim() {
+	if ( set -C; : >"$LAUNCH_LOCK_OWNER" ) 2>/dev/null; then
+		owner_tmp="$LAUNCH_LOCK_OWNER.tmp.$$"
+		printf '%s\n' "$$" >"$owner_tmp" 2>/dev/null || true
+		mv -f "$owner_tmp" "$LAUNCH_LOCK_OWNER" 2>/dev/null || true
+		return 0
+	fi
+	return 1
+}
+
 # The lock of the launch, taken before the launch.
 #
 # The creation of the directory is atomic, so mkdir is the lock. The owner is
@@ -316,10 +335,7 @@ launch_lock_owner_pid() {
 # COMPLETE, never empty and never half written. A lock whose owner lives is
 # never taken over, and a lock whose owner is gone is the residue of a crash.
 launch_lock_acquire() {
-	if mkdir "$LAUNCH_LOCKDIR" 2>/dev/null; then
-		owner_tmp="$LAUNCH_LOCK_OWNER.tmp.$$"
-		printf '%s\n' "$$" >"$owner_tmp" 2>/dev/null || true
-		mv -f "$owner_tmp" "$LAUNCH_LOCK_OWNER" 2>/dev/null || true
+	if mkdir "$LAUNCH_LOCKDIR" 2>/dev/null && launch_lock_claim; then
 		LAUNCH_LOCKED=yes
 		return 0
 	fi
@@ -338,10 +354,7 @@ launch_lock_acquire() {
 	fi
 	# The owner is gone: the lock is the residue of a crash.
 	rm -rf "$LAUNCH_LOCKDIR" 2>/dev/null || true
-	if mkdir "$LAUNCH_LOCKDIR" 2>/dev/null; then
-		owner_tmp="$LAUNCH_LOCK_OWNER.tmp.$$"
-		printf '%s\n' "$$" >"$owner_tmp" 2>/dev/null || true
-		mv -f "$owner_tmp" "$LAUNCH_LOCK_OWNER" 2>/dev/null || true
+	if mkdir "$LAUNCH_LOCKDIR" 2>/dev/null && launch_lock_claim; then
 		LAUNCH_LOCKED=yes
 		return 0
 	fi
