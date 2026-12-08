@@ -599,14 +599,25 @@ LOG="${log}"
 REAL="${real}"
 OP="${op}"
 ancestors
+# The state of the target BEFORE the operation: an operation that reports
+# success on a target that was already there tells that the target of the
+# two starts is not the same path.
+PRE=0
+case "$1" in
+-*|'') ;;
+*) [ -e "$1" ] && PRE=1 ;;
+esac
 "$REAL" "$@"
 status=$?
+# The identity of the target AFTER the operation: two operations on one
+# directory see one inode, two directories never see the same one.
+ID=$(stat -c '%d:%i' "$1" 2>/dev/null || echo -)
 # The moment of the completion of the operation: two operations that
 # finished at different moments never carry the same moment, and the
 # order of the moments is the order of the operations.
 ts=$(date +%s%N 2>/dev/null || echo 0)
 case "$ts" in *[!0-9]*|"") ts=0 ;; esac
-printf '%s\\t%s\\t%s\\t%s\\t%s\\n' "$ts" "$CHAIN" "$OP" "$status" "$*" >> "$LOG"
+printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$ts" "$CHAIN" "$OP" "$status" "$*" "$PRE" "$ID" >> "$LOG"
 exit $status
 `,
 		);
@@ -638,11 +649,18 @@ function globalOrder(log, pids, lockPaths = ["lock"], home = "") {
 	const homePattern = home
 		? new RegExp(`${home.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/?`, "g")
 		: null;
+	const names = new Map();
+	const nameOf = (args) => {
+		// A short name for every distinct path of the race: two paths that
+		// look the same after the shortening are told apart by their name.
+		if (!names.has(args)) names.set(args, `p${names.size + 1}`);
+		return names.get(args);
+	};
 	readFileSync(log, "utf8")
 		.split("\n")
 		.forEach((line, index) => {
 			if (!line) return;
-			const [ts, chain, op, status, args] = line.split("\t");
+			const [ts, chain, op, status, args, pre, id] = line.split("\t");
 			if (!/^\d+$/.test(ts ?? "")) return;
 			// Only the operations of the locks are kept: the runner of the CI
 			// keeps the last lines of a failing file, and the race of the
@@ -656,6 +674,8 @@ function globalOrder(log, pids, lockPaths = ["lock"], home = "") {
 				op,
 				status,
 				args,
+				pre: pre === "1",
+				id: id || "-",
 				owner,
 			});
 		});
@@ -670,9 +690,16 @@ function globalOrder(log, pids, lockPaths = ["lock"], home = "") {
 		const args = event.args
 			.replace(homePattern ?? /(?!)/g, "")
 			.replace(/\.pi-harness-runtime\/diagnostics-receiver\//g, "");
+		// The identity of the target: the name of the path, whether it was
+		// there before the operation and the inode it has after it. Two
+		// operations on one directory share the inode, and the name tells
+		// two paths apart that look the same after the shortening.
+		const identity = `${nameOf(event.args)}${event.pre ? "" : "+"}${
+			event.id === "-" ? "" : event.id.split(":")[1]
+		}`;
 		return `+${delta}ms ${event.owner >= 0 ? `s${event.owner + 1}` : "?"} ${event.op} ${
 			event.status === "0" ? "ok" : `fail(${event.status})`
-		} ${args}`;
+		} ${identity} ${args}`;
 	});
 }
 
