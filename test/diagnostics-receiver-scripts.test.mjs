@@ -613,6 +613,13 @@ if [ -n "$TARGET" ] && [ -e "$TARGET" ]; then
 	PRE=1
 	PREID=$(stat -c '%d:%i' "$TARGET" 2>/dev/null || echo -)
 fi
+# The directory that holds the target: a tree that was replaced under the
+# feet of a start has a new parent, and the inode of the parent names it.
+PARENTID=-
+if [ -n "$TARGET" ]; then
+	PARENT=$(dirname "$TARGET" 2>/dev/null || echo .)
+	PARENTID=$(stat -c '%d:%i' "$PARENT" 2>/dev/null || echo -)
+fi
 "$REAL" "$@"
 status=$?
 # The identity of the target AFTER the operation: two operations on one
@@ -623,7 +630,7 @@ ID=$(stat -c '%d:%i' "$TARGET" 2>/dev/null || echo -)
 # order of the moments is the order of the operations.
 ts=$(date +%s%N 2>/dev/null || echo 0)
 case "$ts" in *[!0-9]*|"") ts=0 ;; esac
-printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$ts" "$CHAIN" "$OP" "$status" "$*" "$PRE" "$ID" "$PREID" >> "$LOG"
+printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$ts" "$CHAIN" "$OP" "$status" "$*" "$PRE" "$ID" "$PREID" "$PARENTID" >> "$LOG"
 exit $status
 `,
 		);
@@ -646,8 +653,7 @@ exit $status
  * the locks is decided by these operations alone.
  */
 function globalOrder(log, pids, lockPaths = ["lock"], home = "") {
-	if (!existsSync(log)) return [];
-	const events = [];
+	const events = orderEvents(log, lockPaths, pids);
 	// The directory of the deployment is long and the runner of the CI keeps
 	// the last lines of a failing file, so the paths are shortened. The
 	// directory of the home has to be removed only when it is known: an
@@ -662,29 +668,6 @@ function globalOrder(log, pids, lockPaths = ["lock"], home = "") {
 		if (!names.has(args)) names.set(args, `p${names.size + 1}`);
 		return names.get(args);
 	};
-	readFileSync(log, "utf8")
-		.split("\n")
-		.forEach((line, index) => {
-			if (!line) return;
-			const [ts, chain, op, status, args, pre, id] = line.split("\t");
-			if (!/^\d+$/.test(ts ?? "")) return;
-			// Only the operations of the locks are kept: the runner of the CI
-			// keeps the last lines of a failing file, and the race of the
-			// locks is decided by these operations alone.
-			if (!lockPaths.some((path) => (args ?? "").includes(path))) return;
-			const ancestors = (chain ?? "").split(" ").filter(Boolean);
-			const owner = pids.findIndex((pid) => ancestors.includes(String(pid)));
-			events.push({
-				key: ts.padStart(20, "0"),
-				index,
-				op,
-				status,
-				args,
-				pre: pre === "1",
-				id: id || "-",
-				owner,
-			});
-		});
 	events.sort((a, b) => (a.key === b.key ? a.index - b.index : a.key < b.key ? -1 : 1));
 	const first = events[0]?.key ?? "0";
 	return events.map((event) => {
@@ -697,11 +680,14 @@ function globalOrder(log, pids, lockPaths = ["lock"], home = "") {
 			.replace(homePattern ?? /(?!)/g, "")
 			.replace(/\.pi-harness-runtime\/diagnostics-receiver\//g, "");
 		// The identity of the target: the name of the path, whether it was
-		// there before the operation and the inode it has after it. Two
-		// operations on one directory share the inode, and the name tells
-		// two paths apart that look the same after the shortening.
+		// there before the operation, the inode it has after it, the inode
+		// it had before it and the inode of the directory that holds it.
+		// Two operations on one directory share the inode, and the name
+		// tells two paths apart that look the same after the shortening.
 		const identity = `${nameOf(event.args)}${event.pre ? "" : "+"}${
-			event.id === "-" ? "" : event.id.split(":")[1]
+			event.id === "-" ? "-" : event.id.split(":")[1]
+		}/${event.preid === "-" ? "-" : event.preid.split(":")[1]}/${
+			event.parentid === "-" ? "-" : event.parentid.split(":")[1]
 		}`;
 		return `+${delta}ms ${event.owner >= 0 ? `s${event.owner + 1}` : "?"} ${event.op} ${
 			event.status === "0" ? "ok" : `fail(${event.status})`
@@ -709,7 +695,65 @@ function globalOrder(log, pids, lockPaths = ["lock"], home = "") {
 	});
 }
 
-function evidenceOf(home, results, order = []) {
+/**
+ * The operations of the observer, parsed.
+ *
+ * Only the operations of the locks are kept: the runner of the CI keeps the
+ * last lines of a failing file, and the race of the locks is decided by
+ * these operations alone. The raw log carries the rest.
+ */
+function orderEvents(log, lockPaths, pids) {
+	if (!existsSync(log)) return [];
+	const events = [];
+	readFileSync(log, "utf8")
+		.split("\n")
+		.forEach((line, index) => {
+			if (!line) return;
+			const [ts, chain, op, status, args, pre, id, preid, parentid] = line.split("\t");
+			if (!/^\d+$/.test(ts ?? "")) return;
+			if (!lockPaths.some((path) => (args ?? "").includes(path))) return;
+			const ancestors = (chain ?? "").split(" ").filter(Boolean);
+			const owner = pids.findIndex((pid) => ancestors.includes(String(pid)));
+			events.push({
+				key: ts.padStart(20, "0"),
+				index,
+				op,
+				status,
+				args,
+				pre: pre === "1",
+				id: id || "-",
+				preid: preid || "-",
+				parentid: parentid || "-",
+				owner,
+			});
+		});
+	return events;
+}
+
+/**
+ * Every operation of the observer, without a filter.
+ *
+ * The order above keeps only the operations of the locks, because the
+ * runner of the CI keeps the last lines of a failing file. The raw log is
+ * the evidence that nothing happened outside that filter: a removal that
+ * the filter would hide is still in the log.
+ */
+function rawOrder(log, home = "") {
+	if (!existsSync(log)) return [];
+	const homePattern = home
+		? new RegExp(`${home.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/?`, "g")
+		: null;
+	return readFileSync(log, "utf8")
+		.split("\n")
+		.filter((line) => line.length > 0)
+		.map((line) => {
+			const fields = line.split("\t");
+			fields[4] = (fields[4] ?? "").replace(homePattern ?? /(?!)/g, "");
+			return fields.join(" ");
+		});
+}
+
+function evidenceOf(home, results, order = [], raw = []) {
 	const deploy = join(home, ".pi-harness-runtime", "diagnostics-receiver");
 	const lines = results.map(
 		(result, index) =>
@@ -724,6 +768,12 @@ function evidenceOf(home, results, order = []) {
 	if (order.length > 0) {
 		lines.push("order:");
 		lines.push(...order);
+	}
+	// The raw log of the observer comes before the order: it carries every
+	// operation, also the ones that the order leaves out.
+	if (raw.length > 0) {
+		lines.push("raw:");
+		lines.push(...raw);
 	}
 	return lines.join("\n");
 }
@@ -828,6 +878,7 @@ test("two concurrent starts leave exactly one receiver", { timeout: 150_000 }, a
 				200,
 			);
 			const order = globalOrder(observer.log, [first.pid, second.pid], ["lock"], home);
+			const raw = rawOrder(observer.log, home);
 			// The instrument has to work: an observer that records nothing,
 			// or an operation that belongs to no start, would make the order
 			// of the evidence a silence instead of an order.
@@ -842,7 +893,7 @@ test("two concurrent starts leave exactly one receiver", { timeout: 150_000 }, a
 			if (process.env.PI_RECEIVER_ORDER_DUMP === "1") {
 				console.error(`order of round ${round}:\n${order.join("\n")}`);
 			}
-			const evidence = evidenceOf(home, [first, second], order);
+			const evidence = evidenceOf(home, [first, second], order, raw);
 			assert.match(
 				messages,
 				/the receiver listens on/,
@@ -960,6 +1011,7 @@ test("two starts that do not share the lock of the deployment still leave exactl
 		]);
 		const messages = tail(`${outputOf(first)}${outputOf(second)}`, 200);
 		const order = globalOrder(observer.log, [first.pid, second.pid], ["lock"], home);
+		const raw = rawOrder(observer.log, home);
 		assert.ok(
 			order.length > 0,
 			`the observer of the operations of the filesystem recorded nothing`,
@@ -971,7 +1023,7 @@ test("two starts that do not share the lock of the deployment still leave exactl
 		if (process.env.PI_RECEIVER_ORDER_DUMP === "1") {
 			console.error(`order of the starts without a shared lock:\n${order.join("\n")}`);
 		}
-		const evidence = evidenceOf(home, [first, second], order);
+		const evidence = evidenceOf(home, [first, second], order, raw);
 		assert.match(
 			messages,
 			/the receiver listens on/,
