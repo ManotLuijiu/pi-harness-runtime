@@ -537,26 +537,6 @@ function textOf(path) {
 
 /** The state of a deployment, as the evidence of a failing race. */
 /**
- * The lines of the trace that show what happened to the locks.
- *
- * The branch markers name the decisions of a start, but they do not show the
- * directories that were created and removed. A race of the locks is decided
- * by those lines, so they are part of the evidence, bounded to keep the
- * message of the assertion small enough for the runner.
- */
-const LOCK_TRACE = /mkdir|rmdir|rm -|mv -|owner|LAUNCH_LOCKED|LOCKED=|lock_acquire|lock_release|launch_lock|stat -c/;
-
-function lockTrace(err) {
-	const lines = [];
-	for (const line of String(err ?? "").split("\n")) {
-		if (!isTraceLine(line)) continue;
-		if (!LOCK_TRACE.test(line)) continue;
-		lines.push(line.slice(TRACE_MARK.length).trim());
-	}
-	return tail(lines.join("\n"), 40);
-}
-
-/**
  * The real program of a command, outside the directory of the observer.
  *
  * The observer replaces a command of the filesystem by a wrapper, and the
@@ -643,16 +623,31 @@ exit $status
  * strings, never as numbers. Every operation names the shell that asked for
  * it through its ancestors, so the operation belongs to the start that owns
  * that shell.
+ *
+ * Only the operations of the locks are kept, and they are kept short: the
+ * runner of the CI keeps the last lines of a failing file, and the race of
+ * the locks is decided by these operations alone.
  */
-function globalOrder(log, pids) {
+function globalOrder(log, pids, lockPaths = ["lock"], home = "") {
 	if (!existsSync(log)) return [];
 	const events = [];
+	// The directory of the deployment is long and the runner of the CI keeps
+	// the last lines of a failing file, so the paths are shortened. The
+	// directory of the home has to be removed only when it is known: an
+	// empty pattern would match every character of every path.
+	const homePattern = home
+		? new RegExp(`${home.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/?`, "g")
+		: null;
 	readFileSync(log, "utf8")
 		.split("\n")
 		.forEach((line, index) => {
 			if (!line) return;
 			const [ts, chain, op, status, args] = line.split("\t");
 			if (!/^\d+$/.test(ts ?? "")) return;
+			// Only the operations of the locks are kept: the runner of the CI
+			// keeps the last lines of a failing file, and the race of the
+			// locks is decided by these operations alone.
+			if (!lockPaths.some((path) => (args ?? "").includes(path))) return;
 			const ancestors = (chain ?? "").split(" ").filter(Boolean);
 			const owner = pids.findIndex((pid) => ancestors.includes(String(pid)));
 			events.push({
@@ -665,23 +660,31 @@ function globalOrder(log, pids) {
 			});
 		});
 	events.sort((a, b) => (a.key === b.key ? a.index - b.index : a.key < b.key ? -1 : 1));
-	return events.map(
-		(event) =>
-			`${event.key} ${event.owner >= 0 ? `s${event.owner + 1}` : "?"} ${event.op} ${event.args}${
-				event.status && event.status !== "0" ? ` (status ${event.status})` : ""
-			}`,
-	);
+	const first = events[0]?.key ?? "0";
+	return events.map((event) => {
+		// The moment of the operation relative to the first one of the race,
+		// in milliseconds: the race itself lasts a few milliseconds, and a
+		// full moment of nanoseconds would push the operations out of the
+		// window that the CI keeps.
+		const delta = (BigInt(event.key) - BigInt(first)) / 1000000n;
+		const args = event.args
+			.replace(homePattern ?? /(?!)/g, "")
+			.replace(/\.pi-harness-runtime\/diagnostics-receiver\//g, "");
+		return `+${delta}ms ${event.owner >= 0 ? `s${event.owner + 1}` : "?"} ${event.op} ${
+			event.status === "0" ? "ok" : `fail(${event.status})`
+		} ${args}`;
+	});
 }
 
 function evidenceOf(home, results, order = []) {
 	const deploy = join(home, ".pi-harness-runtime", "diagnostics-receiver");
 	const lines = results.map(
 		(result, index) =>
-			`start ${index + 1}: code=${result.code} signal=${result.signal} pid=${result.pid}\nbranch: ${branchMarkers(result.err) || "(none)"}\nmessages: ${scriptMessages(result.err) || "(none)"}\nlocks: ${lockTrace(result.err) || "(none)"}`,
+			`start ${index + 1}: code=${result.code} signal=${result.signal} pid=${result.pid}\nbranch: ${branchMarkers(result.err) || "(none)"}\nmessages: ${scriptMessages(result.err) || "(none)"}`,
 	);
 	lines.push(`pid file: ${textOf(join(deploy, "receiver.pid"))}`);
 	lines.push(`state file: ${textOf(join(deploy, "receiver.state"))}`);
-	lines.push(`receiver log: ${tail(textOf(join(deploy, "receiver.log")), 12)}`);
+	lines.push(`receiver log: ${tail(textOf(join(deploy, "receiver.log")), 4)}`);
 	// The merged order comes last: the runner of the CI keeps the last lines
 	// of a failing file, so the order has to be the part of the evidence that
 	// survives the cut.
@@ -791,7 +794,7 @@ test("two concurrent starts leave exactly one receiver", { timeout: 150_000 }, a
 				`${outputOf(first)}${outputOf(second)}`,
 				200,
 			);
-			const order = globalOrder(observer.log, [first.pid, second.pid]);
+			const order = globalOrder(observer.log, [first.pid, second.pid], ["lock"], home);
 			// The instrument has to work: an observer that records nothing,
 			// or an operation that belongs to no start, would make the order
 			// of the evidence a silence instead of an order.
@@ -923,7 +926,7 @@ test("two starts that do not share the lock of the deployment still leave exactl
 			run("start.sh", home, port, watched(join(home, "lock-second")), 60_000, true),
 		]);
 		const messages = tail(`${outputOf(first)}${outputOf(second)}`, 200);
-		const order = globalOrder(observer.log, [first.pid, second.pid]);
+		const order = globalOrder(observer.log, [first.pid, second.pid], ["lock"], home);
 		assert.ok(
 			order.length > 0,
 			`the observer of the operations of the filesystem recorded nothing`,
