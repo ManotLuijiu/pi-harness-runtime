@@ -203,11 +203,11 @@ function run(script, home, port, extra = {}, timeoutMs = 60_000, trace = false) 
 			} catch {
 				/* the group is already gone */
 			}
-			resolve({ code: null, signal: null, out, err, timedOut: true });
+			resolve({ code: null, signal: null, out, err, timedOut: true, pid: child.pid });
 		}, timeoutMs);
 		child.on("close", (code, signal) => {
 			clearTimeout(timer);
-			resolve({ code, signal, out, err, timedOut: false });
+			resolve({ code, signal, out, err, timedOut: false, pid: child.pid });
 		});
 	});
 }
@@ -536,15 +536,159 @@ function textOf(path) {
 }
 
 /** The state of a deployment, as the evidence of a failing race. */
-function evidenceOf(home, results) {
+/**
+ * The lines of the trace that show what happened to the locks.
+ *
+ * The branch markers name the decisions of a start, but they do not show the
+ * directories that were created and removed. A race of the locks is decided
+ * by those lines, so they are part of the evidence, bounded to keep the
+ * message of the assertion small enough for the runner.
+ */
+const LOCK_TRACE = /mkdir|rmdir|rm -|mv -|owner|LAUNCH_LOCKED|LOCKED=|lock_acquire|lock_release|launch_lock|stat -c/;
+
+function lockTrace(err) {
+	const lines = [];
+	for (const line of String(err ?? "").split("\n")) {
+		if (!isTraceLine(line)) continue;
+		if (!LOCK_TRACE.test(line)) continue;
+		lines.push(line.slice(TRACE_MARK.length).trim());
+	}
+	return tail(lines.join("\n"), 40);
+}
+
+/**
+ * The real program of a command, outside the directory of the observer.
+ *
+ * The observer replaces a command of the filesystem by a wrapper, and the
+ * wrapper has to call the real program: a wrapper that called itself would
+ * loop.
+ */
+function which(name, excludeDir) {
+	for (const dir of (process.env.PATH ?? "").split(":")) {
+		if (!dir || dir === excludeDir) continue;
+		const candidate = join(dir, name);
+		if (existsSync(candidate)) return candidate;
+	}
+	return null;
+}
+
+/**
+ * An observer of the operations of the filesystem that the starts use.
+ *
+ * The branch markers name the decisions of a start, but they name no order
+ * between the starts and no removal of a lock: the release of a lock and
+ * the takeover of the residue of a dead owner are invisible in them, and a
+ * race of the locks is decided by exactly those operations.
+ *
+ * The observer writes every operation into ONE log, with the moment of the
+ * operation and the shell that asked for it, so the case can merge the
+ * operations of both starts into one order. The observer is a fixture-only
+ * instrument: the scripts of the deployment are not changed by it, and the
+ * log is a temporary file of the case.
+ */
+function orderObserver(home) {
+	const dir = join(home, "observer");
+	const log = join(home, "observer.log");
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(log, "");
+	for (const op of ["mkdir", "rmdir", "rm", "mv"]) {
+		const real = which(op, dir);
+		assert.ok(real, `the case needs a real ${op}`);
+		writeFileSync(
+			join(dir, op),
+			`#!/bin/sh
+# The chain of the shells that led to this operation: the observer is a
+# child of the shell that asked for the operation, and a command
+# substitution adds a shell between them.
+ancestors() {
+	CHAIN=""
+	p=$PPID
+	i=0
+	while [ $i -lt 6 ]; do
+		[ -n "$p" ] || break
+		[ "$p" -gt 1 ] 2>/dev/null || break
+		CHAIN="$CHAIN $p"
+		IFS= read -r line < "/proc/$p/stat" 2>/dev/null || break
+		r=\${line##*') '}
+		set -- $r
+		p=\${2:-}
+		i=$((i+1))
+	done
+}
+LOG="${log}"
+REAL="${real}"
+OP="${op}"
+ancestors
+"$REAL" "$@"
+status=$?
+# The moment of the completion of the operation: two operations that
+# finished at different moments never carry the same moment, and the
+# order of the moments is the order of the operations.
+ts=$(date +%s%N 2>/dev/null || echo 0)
+case "$ts" in *[!0-9]*|"") ts=0 ;; esac
+printf '%s\\t%s\\t%s\\t%s\\t%s\\n' "$ts" "$CHAIN" "$OP" "$status" "$*" >> "$LOG"
+exit $status
+`,
+		);
+		chmodSync(join(dir, op), 0o755);
+	}
+	return { dir, log };
+}
+
+/**
+ * The merged order of the operations of both starts.
+ *
+ * The moments come from `date +%s%N`, so they carry more digits than a
+ * number of JavaScript can hold exactly: they are compared as equal-length
+ * strings, never as numbers. Every operation names the shell that asked for
+ * it through its ancestors, so the operation belongs to the start that owns
+ * that shell.
+ */
+function globalOrder(log, pids) {
+	if (!existsSync(log)) return [];
+	const events = [];
+	readFileSync(log, "utf8")
+		.split("\n")
+		.forEach((line, index) => {
+			if (!line) return;
+			const [ts, chain, op, status, args] = line.split("\t");
+			if (!/^\d+$/.test(ts ?? "")) return;
+			const ancestors = (chain ?? "").split(" ").filter(Boolean);
+			const owner = pids.findIndex((pid) => ancestors.includes(String(pid)));
+			events.push({
+				key: ts.padStart(20, "0"),
+				index,
+				op,
+				status,
+				args,
+				owner,
+			});
+		});
+	events.sort((a, b) => (a.key === b.key ? a.index - b.index : a.key < b.key ? -1 : 1));
+	return events.map(
+		(event) =>
+			`${event.key} ${event.owner >= 0 ? `s${event.owner + 1}` : "?"} ${event.op} ${event.args}${
+				event.status && event.status !== "0" ? ` (status ${event.status})` : ""
+			}`,
+	);
+}
+
+function evidenceOf(home, results, order = []) {
 	const deploy = join(home, ".pi-harness-runtime", "diagnostics-receiver");
 	const lines = results.map(
 		(result, index) =>
-			`start ${index + 1}: code=${result.code} signal=${result.signal}\nbranch: ${branchMarkers(result.err) || "(none)"}\nmessages: ${scriptMessages(result.err) || "(none)"}`,
+			`start ${index + 1}: code=${result.code} signal=${result.signal} pid=${result.pid}\nbranch: ${branchMarkers(result.err) || "(none)"}\nmessages: ${scriptMessages(result.err) || "(none)"}\nlocks: ${lockTrace(result.err) || "(none)"}`,
 	);
 	lines.push(`pid file: ${textOf(join(deploy, "receiver.pid"))}`);
 	lines.push(`state file: ${textOf(join(deploy, "receiver.state"))}`);
 	lines.push(`receiver log: ${tail(textOf(join(deploy, "receiver.log")), 12)}`);
+	// The merged order comes last: the runner of the CI keeps the last lines
+	// of a failing file, so the order has to be the part of the evidence that
+	// survives the cut.
+	if (order.length > 0) {
+		lines.push("order:");
+		lines.push(...order);
+	}
 	return lines.join("\n");
 }
 
@@ -633,16 +777,36 @@ test("two concurrent starts leave exactly one receiver", { timeout: 150_000 }, a
 					: round % 3 === 1
 						? { PATH: shadowSs(home) }
 						: {};
+			// The observer of the operations of the filesystem: the order of
+			// the operations of both starts is the evidence of a race of the
+			// locks, and the branch markers name no order.
+			const observer = orderObserver(home);
+			const watched = { ...extra, PATH: `${observer.dir}:${extra.PATH ?? process.env.PATH ?? ""}` };
 
 			const [first, second] = await Promise.all([
-				run("start.sh", home, port, extra, 60_000, true),
-				run("start.sh", home, port, extra, 60_000, true),
+				run("start.sh", home, port, watched, 60_000, true),
+				run("start.sh", home, port, watched, 60_000, true),
 			]);
 			const messages = tail(
 				`${outputOf(first)}${outputOf(second)}`,
 				200,
 			);
-			const evidence = evidenceOf(home, [first, second]);
+			const order = globalOrder(observer.log, [first.pid, second.pid]);
+			// The instrument has to work: an observer that records nothing,
+			// or an operation that belongs to no start, would make the order
+			// of the evidence a silence instead of an order.
+			assert.ok(
+				order.length > 0,
+				`round ${round}: the observer of the operations of the filesystem recorded nothing`,
+			);
+			assert.ok(
+				order.every((line) => !line.includes(" ? ")),
+				`round ${round}: an operation of the filesystem belongs to no start: ${order.join("\n")}`,
+			);
+			if (process.env.PI_RECEIVER_ORDER_DUMP === "1") {
+				console.error(`order of round ${round}:\n${order.join("\n")}`);
+			}
+			const evidence = evidenceOf(home, [first, second], order);
 			assert.match(
 				messages,
 				/the receiver listens on/,
@@ -749,12 +913,29 @@ test("two starts that do not share the lock of the deployment still leave exactl
 		// still binding its port is invisible to both of them, so the lock
 		// of the launch is the one fact that keeps the second start from
 		// launching a second receiver.
+		const observer = orderObserver(home);
+		const watched = (lockdir) => ({
+			LOCKDIR: lockdir,
+			PATH: `${observer.dir}:${forkingSetsid(home)}`,
+		});
 		const [first, second] = await Promise.all([
-			run("start.sh", home, port, { LOCKDIR: join(home, "lock-first"), PATH: forkingSetsid(home) }, 60_000, true),
-			run("start.sh", home, port, { LOCKDIR: join(home, "lock-second"), PATH: forkingSetsid(home) }, 60_000, true),
+			run("start.sh", home, port, watched(join(home, "lock-first")), 60_000, true),
+			run("start.sh", home, port, watched(join(home, "lock-second")), 60_000, true),
 		]);
 		const messages = tail(`${outputOf(first)}${outputOf(second)}`, 200);
-		const evidence = evidenceOf(home, [first, second]);
+		const order = globalOrder(observer.log, [first.pid, second.pid]);
+		assert.ok(
+			order.length > 0,
+			`the observer of the operations of the filesystem recorded nothing`,
+		);
+		assert.ok(
+			order.every((line) => !line.includes(" ? ")),
+			`an operation of the filesystem belongs to no start: ${order.join("\n")}`,
+		);
+		if (process.env.PI_RECEIVER_ORDER_DUMP === "1") {
+			console.error(`order of the starts without a shared lock:\n${order.join("\n")}`);
+		}
+		const evidence = evidenceOf(home, [first, second], order);
 		assert.match(
 			messages,
 			/the receiver listens on/,
