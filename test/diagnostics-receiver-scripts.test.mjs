@@ -11,6 +11,7 @@
  * 2. a malformed pid is refused without any signal,
  * 3. two concurrent starts leave exactly one receiver,
  * 3b. the lock of a live owner survives a reader that finds it a moment later,
+ * 3c. a start never launches a receiver while another start is launching one,
  * 3a. a busy port never gets a second receiver,
  * 4. a genuine receiver is stopped and its files are removed,
  * 5. a listener that answers 404 is not the receiver,
@@ -67,6 +68,12 @@ const token = process.env.FAKE_TOKEN ?? "";
 // A receiver that hangs never takes the port at all.
 if (mode === "delayed") {
 	await new Promise((resolve) => setTimeout(resolve, 3000));
+}
+if (mode === "late") {
+	// A receiver that takes its port very late: every start that asks the
+	// port before that moment sees a free port, so two starts that are
+	// inside the lock of the launch at the same time both launch.
+	await new Promise((resolve) => setTimeout(resolve, 5000));
 }
 if (mode === "hang") {
 	await new Promise(() => {});
@@ -202,11 +209,11 @@ function run(script, home, port, extra = {}, timeoutMs = 60_000, trace = false) 
 			} catch {
 				/* the group is already gone */
 			}
-			resolve({ code: null, signal: null, out, err, timedOut: true });
+			resolve({ code: null, signal: null, out, err, timedOut: true, pid: child.pid });
 		}, timeoutMs);
 		child.on("close", (code, signal) => {
 			clearTimeout(timer);
-			resolve({ code, signal, out, err, timedOut: false });
+			resolve({ code, signal, out, err, timedOut: false, pid: child.pid });
 		});
 	});
 }
@@ -241,6 +248,100 @@ function shadowSs(home) {
 	writeFileSync(join(dir, "ss"), "#!/bin/sh\nexit 0\n");
 	chmodSync(join(dir, "ss"), 0o755);
 	return `${dir}:${process.env.PATH ?? ""}`;
+}
+
+/**
+ * A PATH whose answers about the port and the process table are the answers
+ * of an earlier moment.
+ *
+ * The CI runner asked the port and the process table slowly: the answers it
+ * got were the answers of the moment it asked, and the start that asked
+ * decided on them long after the receiver of the other start was up and
+ * holding the port. A stub that waits for a moment cannot reproduce that
+ * shape, because the moment it waits for is the moment the race decides.
+ *
+ * The stubs below reproduce the shape without a race:
+ *
+ * - the launcher delays its first probe, so it cannot launch before the
+ *   decider has taken the answers of that moment;
+ * - the decider takes its answers at that moment, waits for the launcher to
+ *   take and to release the lock of the launch, and only then delivers them:
+ *   the answers are old, and the launch of the decider happens when the lock
+ *   is free;
+ * - the search of the process table never finds a receiver of this
+ *   deployment, and every start of the case uses that stub, so no stub of
+ *   the suite is ever visible to a real search of the process table.
+ */
+function staleProbes(home, role) {
+	const dir = join(home, `bin-${role}`);
+	mkdirSync(dir, { recursive: true });
+	const state = join(home, `stale-${role}`);
+	mkdirSync(state, { recursive: true });
+	const curl = ["/usr/bin/curl", "/bin/curl", "/usr/local/bin/curl"].find((candidate) =>
+		existsSync(candidate),
+	);
+	assert.ok(curl, "the case needs a real curl");
+	// The table of the processes of the moment before the receiver was
+	// launched: it holds no receiver of this deployment.
+	writeFileSync(join(dir, "pgrep"), "#!/bin/sh\nexit 1\n");
+	chmodSync(join(dir, "pgrep"), 0o755);
+	const script =
+		role === "decider"
+			? `#!/bin/sh
+DIR="$PI_STALE_DIR"
+count=0
+if [ -f "$DIR/count" ]; then count=$(cat "$DIR/count"); fi
+count=$((count+1))
+printf '%s' "$count" > "$DIR/count"
+case "$*" in
+*api/logs/health*)
+	if [ "$count" -eq 1 ]; then
+		out=$(${curl} "$@" 2>/dev/null); status=$?
+		${curl} -s -o /dev/null --max-time 2 "http://127.0.0.1:$PORT/" >/dev/null 2>&1
+		printf '%s' "$status" > "$DIR/port.status"
+		i=0
+		while [ $i -lt 600 ]; do
+			if [ -d "$PI_STALE_LOCKDIR" ]; then break; fi
+			i=$((i+1)); sleep 0.1
+		done
+		i=0
+		while [ $i -lt 600 ]; do
+			if [ ! -d "$PI_STALE_LOCKDIR" ]; then break; fi
+			i=$((i+1)); sleep 0.1
+		done
+		printf '%s' "$out"
+		exit $status
+	fi
+	;;
+*)
+	if [ "$count" -eq 2 ]; then
+		status=0
+		if [ -f "$DIR/port.status" ]; then status=$(cat "$DIR/port.status"); fi
+		exit $status
+	fi
+	;;
+esac
+exec ${curl} "$@"
+`
+			: `#!/bin/sh
+if [ ! -f "$PI_STALE_DIR/delayed" ]; then
+	: > "$PI_STALE_DIR/delayed"
+	sleep 4
+fi
+exec ${curl} "$@"
+`;
+	writeFileSync(join(dir, "curl"), script);
+	chmodSync(join(dir, "curl"), 0o755);
+	return {
+		PATH: `${dir}:${process.env.PATH ?? ""}`,
+		PI_STALE_DIR: state,
+		PI_STALE_LOCKDIR: join(
+			home,
+			".pi-harness-runtime",
+			"diagnostics-receiver",
+			".receiver.launch.lock",
+		),
+	};
 }
 
 /** Does the port accept a connection? */
@@ -317,6 +418,115 @@ function tail(text, lines = 120) {
 }
 
 /**
+ * The messages that the scripts wrote on the error stream.
+ *
+ * The trace of the shell and the messages of the script share the error
+ * stream, so the two have to be told apart. The shell traces a command
+ * before it runs it, and the only command of the deployment that writes a
+ * message on the error stream is an echo: the message follows the trace of
+ * the echo as the lines right after it. An echo whose output is captured by
+ * a substitution writes nothing on the error stream, so no line follows it.
+ * The unmarked lines that follow another command are the value that the
+ * command captured, and they are not messages.
+ */
+function scriptMessages(err) {
+	const lines = String(err ?? "").split("\n");
+	// A start that runs without the tracer writes its messages on the error
+	// stream alone, so every line of it is a message.
+	if (!lines.some((line) => isTraceLine(line))) return lines.join("\n");
+	const messages = [];
+	let expected = false;
+	for (const line of lines) {
+		if (isTraceLine(line)) {
+			expected = line.startsWith(`${TRACE_MARK}echo `);
+			continue;
+		}
+		if (!expected) continue;
+		messages.push(line);
+	}
+	return messages.join("\n");
+}
+
+/**
+ * The branch that a start took, in the order it took it.
+ *
+ * The trace of a start is long, and the reader of a failing race needs the
+ * decisions, not every command: the lock of the deployment, the lock of the
+ * launch, the readiness and the port before and inside the lock, the search
+ * of the process table, the launch and the adoption. The tokens name them.
+ */
+const BRANCH_FUNCTIONS = new Map([
+	["lock_acquire", "LOCK"],
+	["launch_lock_acquire", "LLOCK"],
+	["launch_lock_release", "LLOCK-REL"],
+	["readiness", "READY?"],
+	["port_busy", "PORT?"],
+	["find_receiver_pid", "FIND"],
+	["adopt_receiver", "ADOPT"],
+	["port_owner_pid", "PORT-OWNER"],
+	["pid_is_the_receiver_process", "PROOF?"],
+]);
+
+const BRANCH_VALUES = new Set([
+	"LOCKED",
+	"LAUNCH_LOCKED",
+	"PID",
+	"LAUNCHED",
+	"RUNNING",
+	"ADOPTED",
+	"owner",
+	"pid",
+	"status",
+]);
+
+/**
+ * The token of a traced command, and the function it belongs to.
+ *
+ * The token is empty when the command is not a decision of the start, and the
+ * function is the one of the last decision, so a value is read in the
+ * context of the check that produced it.
+ */
+function valueToken(fn, name, value) {
+	if (name === "status") return `${fn === "PORT?" ? "BUSY" : "READY"}=${value}`;
+	if (name === "owner") return fn === "LLOCK" ? `LLOCK=OWNER:${value}` : `UID=${value}`;
+	if (name === "pid") return `${fn === "PORT-OWNER" ? "PORT-PID" : "PID-OF"}=${value}`;
+	return `${name}=${value}`;
+}
+
+function markerToken(cmd, fn) {
+	const known = BRANCH_FUNCTIONS.get(cmd.split(" ")[0]);
+	if (known) return { fn: known, token: known };
+	if (cmd.startsWith("setsid ")) return { fn, token: "LAUNCH" };
+	if (cmd.startsWith("kill -0 ")) {
+		return { fn, token: `ALIVE?${cmd.slice("kill -0 ".length)}` };
+	}
+	if (cmd.startsWith("mkdir ")) {
+		const target = cmd.slice("mkdir ".length);
+		return { fn, token: fn === "LLOCK" ? "LLOCK-MKDIR" : `MKDIR:${target}` };
+	}
+	if (cmd.startsWith("LAUNCH_LOCKED=")) {
+		const held = cmd.slice("LAUNCH_LOCKED=".length) === "yes";
+		return { fn, token: `LLOCK=${held ? "TOOK" : "RELEASED"}` };
+	}
+	const assigned = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(cmd);
+	if (!assigned || !BRANCH_VALUES.has(assigned[1])) return { fn, token: "" };
+	return { fn, token: valueToken(fn, assigned[1], assigned[2]) };
+}
+
+/** The branch that a start took, in the order it took it. */
+function branchMarkers(err) {
+	const tokens = [];
+	let fn = "";
+	for (const line of String(err ?? "").split("\n")) {
+		if (!isTraceLine(line)) continue;
+		const marker = markerToken(line.slice(TRACE_MARK.length).trim(), fn);
+		fn = marker.fn;
+		if (marker.token) tokens.push(marker.token);
+	}
+	return tokens.join(" ");
+}
+
+/**
  * The text of a file of the deployment, or a marker when it is absent.
  *
  * A failure of a race is only readable when the state of the deployment is
@@ -332,25 +542,307 @@ function textOf(path) {
 }
 
 /** The state of a deployment, as the evidence of a failing race. */
-function evidenceOf(home, results) {
+/**
+ * The real program of a command, outside the directory of the observer.
+ *
+ * The observer replaces a command of the filesystem by a wrapper, and the
+ * wrapper has to call the real program: a wrapper that called itself would
+ * loop.
+ */
+function which(name, excludeDir, path = process.env.PATH ?? "") {
+	for (const dir of path.split(":")) {
+		if (!dir || dir === excludeDir) continue;
+		const candidate = join(dir, name);
+		if (existsSync(candidate)) return candidate;
+	}
+	return null;
+}
+
+/**
+ * A mkdir that is not exclusive.
+ *
+ * The lock of the launch is a lock only when the creation of its directory
+ * is exclusive. A machine whose mkdir succeeds on a directory that is
+ * already there hands the same lock to two starts at once, and the runner
+ * of the CI had exactly that mkdir. The shim reproduces that machine, so
+ * the case can prove that the lock of the launch survives a mkdir that is
+ * not exclusive.
+ */
+function looseMkdir(home) {
+	const dir = join(home, "loose-mkdir");
+	mkdirSync(dir, { recursive: true });
+	const real = which("mkdir", dir);
+	assert.ok(real, "the case needs a real mkdir");
+	writeFileSync(
+		join(dir, "mkdir"),
+		`#!/bin/sh
+# A mkdir that is not exclusive: it succeeds on a directory that is already
+# there, whatever the order of the two starts that create it.
+target=""
+for a in "$@"; do
+	case "$a" in
+		-*) continue ;;
+	esac
+	target="$a"
+	break
+done
+${real} "$@" 2>/dev/null
+status=$?
+if [ "$status" -eq 0 ]; then exit 0; fi
+if [ -n "$target" ] && [ -d "$target" ]; then exit 0; fi
+exit $status
+`,
+	);
+	chmodSync(join(dir, "mkdir"), 0o755);
+	return dir;
+}
+/**
+ * An observer of the operations of the filesystem that the starts use.
+ *
+ * The branch markers name the decisions of a start, but they name no order
+ * between the starts and no removal of a lock: the release of a lock and
+ * the takeover of the residue of a dead owner are invisible in them, and a
+ * race of the locks is decided by exactly those operations.
+ *
+ * The observer writes every operation into ONE log, with the moment of the
+ * operation and the shell that asked for it, so the case can merge the
+ * operations of both starts into one order. The observer is a fixture-only
+ * instrument: the scripts of the deployment are not changed by it, and the
+ * log is a temporary file of the case.
+ */
+function orderObserver(home, path = process.env.PATH ?? "") {
+	const dir = join(home, "observer");
+	const log = join(home, "observer.log");
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(log, "");
+	const real = {};
+	for (const op of ["mkdir", "rmdir", "rm", "mv"]) {
+		// The binary of the operation is the one the child of the case
+		// would use: the observer replaces the binary of the PATH of the
+		// child, so it has to call the binary that the child would have
+		// called without it. An observer that calls another binary would
+		// measure a machine that the case does not run on.
+		real[op] = which(op, dir, `${dir}:${path}`);
+		const binary = real[op];
+		assert.ok(binary, `the case needs a real ${op}`);
+		assert.ok(real, `the case needs a real ${op}`);
+		writeFileSync(
+			join(dir, op),
+			`#!/bin/sh
+# The chain of the shells that led to this operation: the observer is a
+# child of the shell that asked for the operation, and a command
+# substitution adds a shell between them.
+ancestors() {
+	CHAIN=""
+	p=$PPID
+	i=0
+	while [ $i -lt 6 ]; do
+		[ -n "$p" ] || break
+		[ "$p" -gt 1 ] 2>/dev/null || break
+		CHAIN="$CHAIN $p"
+		IFS= read -r line < "/proc/$p/stat" 2>/dev/null || break
+		r=\${line##*') '}
+		set -- $r
+		p=\${2:-}
+		i=$((i+1))
+	done
+}
+LOG="${log}"
+REAL="${binary}"
+OP="${op}"
+ancestors
+# The target of the operation is its LAST argument: "mkdir DIR", "rmdir DIR",
+# "rm -f FILE" and "rm -rf DIR" all name it last.
+TARGET=""
+for a in "$@"; do TARGET="$a"; done
+# The state of the target BEFORE the operation: an operation that reports
+# success on a target that was already there tells that the target of the
+# two starts is not the same path, and the inode of the target before the
+# operation names the directory that an operation is about to remove.
+PRE=0
+PREID=-
+if [ -n "$TARGET" ] && [ -e "$TARGET" ]; then
+	PRE=1
+	PREID=$(stat -c '%d:%i' "$TARGET" 2>/dev/null || echo -)
+fi
+# The directory that holds the target: a tree that was replaced under the
+# feet of a start has a new parent, and the inode of the parent names it.
+PARENTID=-
+if [ -n "$TARGET" ]; then
+	PARENT=$(dirname "$TARGET" 2>/dev/null || echo .)
+	PARENTID=$(stat -c '%d:%i' "$PARENT" 2>/dev/null || echo -)
+fi
+"$REAL" "$@"
+status=$?
+# The identity of the target AFTER the operation: two operations on one
+# directory see one inode, two directories never see the same one.
+ID=$(stat -c '%d:%i' "$TARGET" 2>/dev/null || echo -)
+# The moment of the completion of the operation: two operations that
+# finished at different moments never carry the same moment, and the
+# order of the moments is the order of the operations.
+ts=$(date +%s%N 2>/dev/null || echo 0)
+case "$ts" in *[!0-9]*|"") ts=0 ;; esac
+printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$ts" "$CHAIN" "$OP" "$status" "$*" "$PRE" "$ID" "$PREID" "$PARENTID" >> "$LOG"
+exit $status
+`,
+		);
+		chmodSync(join(dir, op), 0o755);
+	}
+	return { dir, log, real };
+}
+
+/**
+ * The merged order of the operations of both starts.
+ *
+ * The moments come from `date +%s%N`, so they carry more digits than a
+ * number of JavaScript can hold exactly: they are compared as equal-length
+ * strings, never as numbers. Every operation names the shell that asked for
+ * it through its ancestors, so the operation belongs to the start that owns
+ * that shell.
+ *
+ * Only the operations of the locks are kept, and they are kept short: the
+ * runner of the CI keeps the last lines of a failing file, and the race of
+ * the locks is decided by these operations alone.
+ */
+function globalOrder(log, pids, lockPaths = ["lock"], home = "") {
+	const events = orderEvents(log, lockPaths, pids);
+	// The directory of the deployment is long and the runner of the CI keeps
+	// the last lines of a failing file, so the paths are shortened. The
+	// directory of the home has to be removed only when it is known: an
+	// empty pattern would match every character of every path.
+	const homePattern = home
+		? new RegExp(`${home.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/?`, "g")
+		: null;
+	const names = new Map();
+	const nameOf = (args) => {
+		// A short name for every distinct path of the race: two paths that
+		// look the same after the shortening are told apart by their name.
+		if (!names.has(args)) names.set(args, `p${names.size + 1}`);
+		return names.get(args);
+	};
+	events.sort((a, b) => (a.key === b.key ? a.index - b.index : a.key < b.key ? -1 : 1));
+	const first = events[0]?.key ?? "0";
+	return events.map((event) => {
+		// The moment of the operation relative to the first one of the race,
+		// in milliseconds: the race itself lasts a few milliseconds, and a
+		// full moment of nanoseconds would push the operations out of the
+		// window that the CI keeps.
+		const delta = (BigInt(event.key) - BigInt(first)) / 1000000n;
+		const args = event.args
+			.replace(homePattern ?? /(?!)/g, "")
+			.replace(/\.pi-harness-runtime\/diagnostics-receiver\//g, "");
+		// The identity of the target: the name of the path, whether it was
+		// there before the operation, the inode it has after it, the inode
+		// it had before it and the inode of the directory that holds it.
+		// Two operations on one directory share the inode, and the name
+		// tells two paths apart that look the same after the shortening.
+		const identity = `${nameOf(event.args)}${event.pre ? "" : "+"}${
+			event.id === "-" ? "-" : event.id.split(":")[1]
+		}/${event.preid === "-" ? "-" : event.preid.split(":")[1]}/${
+			event.parentid === "-" ? "-" : event.parentid.split(":")[1]
+		}`;
+		return `+${delta}ms ${event.owner >= 0 ? `s${event.owner + 1}` : "?"} ${event.op} ${
+			event.status === "0" ? "ok" : `fail(${event.status})`
+		} ${identity} ${args}`;
+	});
+}
+
+/**
+ * The operations of the observer, parsed.
+ *
+ * Only the operations of the locks are kept: the runner of the CI keeps the
+ * last lines of a failing file, and the race of the locks is decided by
+ * these operations alone. The raw log carries the rest.
+ */
+function orderEvents(log, lockPaths, pids) {
+	if (!existsSync(log)) return [];
+	const events = [];
+	readFileSync(log, "utf8")
+		.split("\n")
+		.forEach((line, index) => {
+			if (!line) return;
+			const [ts, chain, op, status, args, pre, id, preid, parentid] = line.split("\t");
+			if (!/^\d+$/.test(ts ?? "")) return;
+			if (!lockPaths.some((path) => (args ?? "").includes(path))) return;
+			const ancestors = (chain ?? "").split(" ").filter(Boolean);
+			const owner = pids.findIndex((pid) => ancestors.includes(String(pid)));
+			events.push({
+				key: ts.padStart(20, "0"),
+				index,
+				op,
+				status,
+				args,
+				pre: pre === "1",
+				id: id || "-",
+				preid: preid || "-",
+				parentid: parentid || "-",
+				owner,
+			});
+		});
+	return events;
+}
+
+/**
+ * Every operation of the observer, without a filter.
+ *
+ * The order above keeps only the operations of the locks, because the
+ * runner of the CI keeps the last lines of a failing file. The raw log is
+ * the evidence that nothing happened outside that filter: a removal that
+ * the filter would hide is still in the log.
+ */
+function rawOrder(log, home = "") {
+	if (!existsSync(log)) return [];
+	const homePattern = home
+		? new RegExp(`${home.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/?`, "g")
+		: null;
+	return readFileSync(log, "utf8")
+		.split("\n")
+		.filter((line) => line.length > 0)
+		.map((line) => {
+			const fields = line.split("\t");
+			fields[4] = (fields[4] ?? "").replace(homePattern ?? /(?!)/g, "");
+			return fields.join(" ");
+		});
+}
+
+function evidenceOf(home, results, order = [], raw = [], observer = null) {
 	const deploy = join(home, ".pi-harness-runtime", "diagnostics-receiver");
 	const lines = results.map(
 		(result, index) =>
-			`start ${index + 1}: code=${result.code} signal=${result.signal}\n${tail(result.err, 80)}`,
+			`start ${index + 1}: code=${result.code} signal=${result.signal} pid=${result.pid}\nbranch: ${branchMarkers(result.err) || "(none)"}\nmessages: ${scriptMessages(result.err) || "(none)"}`,
 	);
 	lines.push(`pid file: ${textOf(join(deploy, "receiver.pid"))}`);
 	lines.push(`state file: ${textOf(join(deploy, "receiver.state"))}`);
-	lines.push(`receiver log: ${tail(textOf(join(deploy, "receiver.log")), 40)}`);
+	lines.push(`receiver log: ${tail(textOf(join(deploy, "receiver.log")), 4)}`);
+	// The binary of every observed operation: the observer replaces the
+	// binary of the PATH of the child, so the evidence has to name the
+	// binary that it really called.
+	if (observer?.real) {
+		const binaries = Object.entries(observer.real)
+			.map(([op, binary]) => `${op}=${binary}`)
+			.join(" ");
+		lines.push(`binaries: ${binaries}`);
+	}
+	// The merged order comes last: the runner of the CI keeps the last lines
+	// of a failing file, so the order has to be the part of the evidence that
+	// survives the cut.
+	if (order.length > 0) {
+		lines.push("order:");
+		lines.push(...order);
+	}
+	// The raw log of the observer comes before the order: it carries every
+	// operation, also the ones that the order leaves out.
+	if (raw.length > 0) {
+		lines.push("raw:");
+		lines.push(...raw);
+	}
 	return lines.join("\n");
 }
 
 /** The output of the scripts, without the trace of the shell. */
 function outputOf(result) {
-	const errors = String(result.err ?? "")
-		.split("\n")
-		.filter((line) => !isTraceLine(line))
-		.join("\n");
-	return `${result.out}${errors ? `\n${errors}` : ""}`;
+	const messages = scriptMessages(result.err);
+	return `${result.out}${messages ? `\n${messages}` : ""}`;
 }
 
 /** Stop everything the test left behind. */
@@ -432,16 +924,37 @@ test("two concurrent starts leave exactly one receiver", { timeout: 150_000 }, a
 					: round % 3 === 1
 						? { PATH: shadowSs(home) }
 						: {};
+			// The observer of the operations of the filesystem: the order of
+			// the operations of both starts is the evidence of a race of the
+			// locks, and the branch markers name no order.
+			const observer = orderObserver(home);
+			const watched = { ...extra, PATH: `${observer.dir}:${extra.PATH ?? process.env.PATH ?? ""}` };
 
 			const [first, second] = await Promise.all([
-				run("start.sh", home, port, extra, 60_000, true),
-				run("start.sh", home, port, extra, 60_000, true),
+				run("start.sh", home, port, watched, 60_000, true),
+				run("start.sh", home, port, watched, 60_000, true),
 			]);
 			const messages = tail(
 				`${outputOf(first)}${outputOf(second)}`,
 				200,
 			);
-			const evidence = evidenceOf(home, [first, second]);
+			const order = globalOrder(observer.log, [first.pid, second.pid], ["lock"], home);
+			const raw = rawOrder(observer.log, home);
+			// The instrument has to work: an observer that records nothing,
+			// or an operation that belongs to no start, would make the order
+			// of the evidence a silence instead of an order.
+			assert.ok(
+				order.length > 0,
+				`round ${round}: the observer of the operations of the filesystem recorded nothing`,
+			);
+			assert.ok(
+				order.every((line) => !line.includes(" ? ")),
+				`round ${round}: an operation of the filesystem belongs to no start: ${order.join("\n")}`,
+			);
+			if (process.env.PI_RECEIVER_ORDER_DUMP === "1") {
+				console.error(`order of round ${round}:\n${order.join("\n")}`);
+			}
+			const evidence = evidenceOf(home, [first, second], order, raw);
 			assert.match(
 				messages,
 				/the receiver listens on/,
@@ -479,6 +992,188 @@ test("two concurrent starts leave exactly one receiver", { timeout: 150_000 }, a
 	}
 });
 
+test("a start that asks the port and the process table late never launches a second receiver", { timeout: 120_000 }, async () => {
+	requireBun();
+	const home = makeHome();
+	try {
+		const port = await freePort();
+		const deploy = join(home, ".pi-harness-runtime", "diagnostics-receiver");
+		// The CI runner asked the port and the process table slowly: the
+		// answers it got were the answers of the moment it asked. The start
+		// that asked therefore decided that no receiver of this deployment
+		// runs and that the port is free - and it decided that when the
+		// receiver of the other start was long up and long holding the port.
+		//
+		// The start that decides has to ask the port and the receiver again
+		// before it launches, because the state of the port can change
+		// between the question and the launch.
+		const [first, second] = await Promise.all([
+			run("start.sh", home, port, {
+				LOCKDIR: join(home, "lock-first"),
+				...staleProbes(home, "launcher"),
+			}, 60_000, true),
+			run("start.sh", home, port, {
+				LOCKDIR: join(home, "lock-second"),
+				...staleProbes(home, "decider"),
+			}, 60_000, true),
+		]);
+		const messages = tail(`${outputOf(first)}${outputOf(second)}`, 200);
+		const evidence = evidenceOf(home, [first, second]);
+		assert.equal(first.code, 0, `the first start failed: ${messages}\n${evidence}`);
+		assert.equal(second.code, 0, `the second start failed: ${messages}\n${evidence}`);
+		const launches = messages.match(/the receiver listens on/g) ?? [];
+		assert.equal(
+			launches.length,
+			1,
+			`expected one launch, found ${launches.length}: ${messages}\n${evidence}`,
+		);
+		assert.match(
+			messages,
+			/the receiver already runs/,
+			`the second start did not see the first: ${messages}\n${evidence}`,
+		);
+		const running = runningReceivers(home);
+		assert.equal(
+			running.length,
+			1,
+			`expected one receiver, found ${running.join(",")}`,
+		);
+		const logFile = join(deploy, "receiver.log");
+		const log = existsSync(logFile) ? readFileSync(logFile, "utf8") : "";
+		assert.ok(
+			!log.includes("EADDRINUSE"),
+			`a second receiver was launched on a busy port: ${log}`,
+		);
+	} finally {
+		cleanup(home);
+	}
+});
+test("two starts that do not share the lock of the deployment still leave exactly one receiver", { timeout: 120_000 }, async () => {
+	requireBun();
+	const home = makeHome();
+	try {
+		const port = await freePort();
+		const deploy = join(home, ".pi-harness-runtime", "diagnostics-receiver");
+		// The two starts do NOT share the lock of the deployment: the lock of
+		// a deployment is a fact of the machine, and a machine that does not
+		// hold it (a lock that another user left, a lock that was taken
+		// over) lets two starts run at the same time. The receiver that is
+		// still binding its port is invisible to both of them, so the lock
+		// of the launch is the one fact that keeps the second start from
+		// launching a second receiver.
+		const observer = orderObserver(home);
+		const watched = (lockdir) => ({
+			LOCKDIR: lockdir,
+			PATH: `${observer.dir}:${forkingSetsid(home)}`,
+		});
+		const [first, second] = await Promise.all([
+			run("start.sh", home, port, watched(join(home, "lock-first")), 60_000, true),
+			run("start.sh", home, port, watched(join(home, "lock-second")), 60_000, true),
+		]);
+		const messages = tail(`${outputOf(first)}${outputOf(second)}`, 200);
+		const order = globalOrder(observer.log, [first.pid, second.pid], ["lock"], home);
+		const raw = rawOrder(observer.log, home);
+		assert.ok(
+			order.length > 0,
+			`the observer of the operations of the filesystem recorded nothing`,
+		);
+		assert.ok(
+			order.every((line) => !line.includes(" ? ")),
+			`an operation of the filesystem belongs to no start: ${order.join("\n")}`,
+		);
+		if (process.env.PI_RECEIVER_ORDER_DUMP === "1") {
+			console.error(`order of the starts without a shared lock:\n${order.join("\n")}`);
+		}
+		const evidence = evidenceOf(home, [first, second], order, raw);
+		assert.match(
+			messages,
+			/the receiver listens on/,
+			`no receiver was started: ${messages}\n${evidence}`,
+		);
+		assert.match(
+			messages,
+			/the receiver already runs/,
+			`the second start did not see the first: ${messages}\n${evidence}`,
+		);
+		const running = runningReceivers(home);
+		assert.equal(
+			running.length,
+			1,
+			`expected one receiver, found ${running.join(",")}`,
+		);
+		const logFile = join(deploy, "receiver.log");
+		const log = existsSync(logFile) ? readFileSync(logFile, "utf8") : "";
+		assert.ok(
+			!log.includes("EADDRINUSE"),
+			`a second receiver was launched on a busy port: ${log}`,
+		);
+	} finally {
+		cleanup(home);
+	}
+});
+
+test("a mkdir that is not exclusive never lets two starts launch a second receiver", { timeout: 120_000 }, async () => {
+	requireBun();
+	const home = makeHome();
+	try {
+		const port = await freePort();
+		// The lock of the launch is a lock only when the creation of its
+		// directory is exclusive. The runner of the CI had a mkdir that
+		// succeeded on a directory that was already there, so both starts
+		// took the same lock, both found the port free and both launched a
+		// receiver. The case runs on such a mkdir, with a receiver that
+		// takes its port late, so the lock of the launch has to hold anyway.
+		const loose = looseMkdir(home);
+		const observer = orderObserver(home, `${loose}:${process.env.PATH ?? ""}`);
+		const first_probes = staleProbes(home, "one");
+		const second_probes = staleProbes(home, "two");
+		const watched = (lockdir, probes) => ({
+			LOCKDIR: lockdir,
+			FAKE_MODE: "late",
+			...probes,
+			PATH: `${observer.dir}:${loose}:${probes.PATH}`,
+		});
+		const [first, second] = await Promise.all([
+			run("start.sh", home, port, watched(join(home, "lock-first"), first_probes), 60_000, true),
+			run("start.sh", home, port, watched(join(home, "lock-second"), second_probes), 60_000, true),
+		]);
+		const messages = tail(`${outputOf(first)}${outputOf(second)}`, 200);
+		const order = globalOrder(observer.log, [first.pid, second.pid], ["lock"], home);
+		const raw = rawOrder(observer.log, home);
+		const evidence = evidenceOf(home, [first, second], order, raw, observer);
+		if (process.env.PI_RECEIVER_ORDER_DUMP === "1") {
+			console.error(`order of the starts without an exclusive mkdir:\n${order.join("\n")}`);
+		}
+		assert.ok(
+			order.length > 0,
+			`the observer of the operations of the filesystem recorded nothing`,
+		);
+		assert.match(
+			messages,
+			/the receiver listens on/,
+			`no receiver was started: ${messages}\n${evidence}`,
+		);
+		assert.match(
+			messages,
+			/the receiver already runs/,
+			`the second start did not see the first: ${messages}\n${evidence}`,
+		);
+		const running = runningReceivers(home);
+		assert.equal(
+			running.length,
+			1,
+			`expected one receiver, found ${running.join(",")}: ${evidence}`,
+		);
+		const logFile = join(home, ".pi-harness-runtime", "diagnostics-receiver", "receiver.log");
+		const log = existsSync(logFile) ? readFileSync(logFile, "utf8") : "";
+		assert.ok(
+			!log.includes("EADDRINUSE"),
+			`a second receiver was launched on a busy port: ${log}\n${evidence}`,
+		);
+	} finally {
+		cleanup(home);
+	}
+});
 test("a receiver that is starting is waited for and never started twice", { timeout: TIMEOUT_MS }, async () => {
 	requireBun();
 	const home = makeHome();
@@ -526,6 +1221,62 @@ test("a receiver that is starting is waited for and never started twice", { time
 		} finally {
 			try {
 				process.kill(starting.pid, "SIGKILL");
+			} catch {
+				/* the process is already gone */
+			}
+		}
+	} finally {
+		cleanup(home);
+	}
+});
+
+test("a start never launches a receiver while another start of the deployment is launching one", { timeout: TIMEOUT_MS }, async () => {
+	requireBun();
+	const home = makeHome();
+	try {
+		const port = await freePort();
+		const deploy = join(home, ".pi-harness-runtime", "diagnostics-receiver");
+		// Another start of this deployment is launching a receiver right now.
+		// Its receiver is invisible to every check of this start: it has no
+		// pid file, it does not answer yet, the port looks free and the
+		// process table does not hold it yet. The lock of the launch is the
+		// one fact that the other start leaves behind, so this start has to
+		// wait for its receiver instead of launching a second one.
+		const owner = spawn("sleep", ["30"], { detached: true, stdio: "ignore" });
+		const launchLock = join(deploy, ".receiver.launch.lock");
+		mkdirSync(launchLock, { recursive: true });
+		writeFileSync(join(launchLock, "owner"), `${owner.pid}\n`);
+		try {
+			const result = await run("start.sh", home, port, { START_TIMEOUT: "4" });
+			assert.notEqual(
+				result.code,
+				0,
+				`the start ignored the lock of the launch: ${result.out}${result.err}`,
+			);
+			assert.match(
+				outputOf(result),
+				/another start of this deployment is launching a receiver/,
+				`the start did not report the lock of the launch: ${result.out}${result.err}`,
+			);
+			assert.deepEqual(
+				runningReceivers(home),
+				[],
+				"the start launched a receiver while another start was launching one",
+			);
+			const logFile = join(deploy, "receiver.log");
+			const log = existsSync(logFile) ? readFileSync(logFile, "utf8") : "";
+			assert.ok(
+				!log.includes("EADDRINUSE"),
+				`a second receiver was launched on the port of the first one: ${log}`,
+			);
+			assert.ok(isAlive(owner.pid), "the owner of the lock of the launch was signalled");
+			assert.ok(
+				existsSync(join(launchLock, "owner")),
+				"the lock of the launch of the other start was taken over",
+			);
+		} finally {
+			try {
+				process.kill(owner.pid, "SIGKILL");
 			} catch {
 				/* the process is already gone */
 			}

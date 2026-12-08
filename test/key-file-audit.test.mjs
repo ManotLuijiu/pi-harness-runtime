@@ -21,6 +21,8 @@ import {
 	formatKeyFileFixes,
 	formatKeyPermissionFix,
 	formatKeyPermissionFixes,
+	formatKeyFileReplacement,
+	keyFileReplacementOffer,
 	keyPermissionFailureReason,
 	formatUnrepairableKeyFix,
 	scanExposedKeyDirectories,
@@ -1111,4 +1113,122 @@ test("a path with a space stays one command", () => {
 		reason: "owned by another account",
 	});
 	assert.equal(command, "sudo chmod 600 '/home/user/.pi-harness-runtime/keys/my key.txt'");
+});
+
+// The replacement of a key file of another account.
+//
+// The harness cannot change the mode of a file that belongs to another
+// account, so it offers the sudo command. The replacement needs no root:
+// the key directory belongs to the user, so the same bytes can be written
+// into a private copy and renamed over the file. The offer is never run,
+// and it is only made where the copy would be the same bytes.
+
+const KEYS_DIR = "/home/user/.pi-harness-runtime/keys";
+const OTHER_ACCOUNT_FILE = `${KEYS_DIR}/telegram-bot-token.txt`;
+const OTHER_ACCOUNT = {
+	path: OTHER_ACCOUNT_FILE,
+	kind: "file",
+	reason: "owned by another account",
+};
+
+function statOf(entries) {
+	return (path) => entries[path];
+}
+
+test("the replacement keeps the value, sets the mode 600 and leaves the original alone on a failure", () => {
+	const command = formatKeyFileReplacement({
+		path: OTHER_ACCOUNT_FILE,
+		keysDir: KEYS_DIR,
+	});
+	// The link check runs first: the copy never follows a link.
+	assert.ok(
+		command.indexOf("[ ! -L ") < command.indexOf("cat "),
+		"the link check runs before the copy",
+	);
+	// The copy is private from its first byte.
+	assert.match(command, /umask 077; cat /);
+	// The mode is set before the rename.
+	assert.ok(
+		command.indexOf("chmod 600") < command.indexOf("mv -f"),
+		"the mode is set before the rename",
+	);
+	// The original is only touched by the rename.
+	assert.match(command, /mv -f "\$tmp" /);
+	// The temporary file is removed when the chain fails.
+	assert.match(command, /\|\| rm -f "\$tmp"/);
+	// The command names no value.
+	assert.equal(command.includes("secret"), false);
+});
+
+test("the replacement is offered when the key directory belongs to the user", () => {
+	const offer = keyFileReplacementOffer({
+		failure: OTHER_ACCOUNT,
+		keysDir: KEYS_DIR,
+		uid: 1000,
+		stat: statOf({
+			[KEYS_DIR]: { mode: 0o700, isDirectory: true, uid: 1000 },
+			[OTHER_ACCOUNT_FILE]: { mode: 0o644, isFile: true, uid: 2000 },
+		}),
+	});
+	assert.ok(offer, "the offer is made");
+	assert.equal(offer.path, OTHER_ACCOUNT_FILE);
+	assert.match(offer.command, /mv -f/);
+});
+
+test("the replacement is not offered when the key directory belongs to another account", () => {
+	// The rename would need the permission to write in the directory, and
+	// that permission belongs to another account.
+	const offer = keyFileReplacementOffer({
+		failure: OTHER_ACCOUNT,
+		keysDir: KEYS_DIR,
+		uid: 1000,
+		stat: statOf({
+			[KEYS_DIR]: { mode: 0o700, isDirectory: true, uid: 2000 },
+			[OTHER_ACCOUNT_FILE]: { mode: 0o644, isFile: true, uid: 2000 },
+		}),
+	});
+	assert.equal(offer, undefined, "the replacement would need root");
+});
+
+test("the replacement is not offered for a link", () => {
+	const offer = keyFileReplacementOffer({
+		failure: OTHER_ACCOUNT,
+		keysDir: KEYS_DIR,
+		uid: 1000,
+		stat: statOf({
+			[KEYS_DIR]: { mode: 0o700, isDirectory: true, uid: 1000 },
+			[OTHER_ACCOUNT_FILE]: {
+				mode: 0o644,
+				isFile: true,
+				isSymbolicLink: true,
+				uid: 2000,
+			},
+		}),
+	});
+	assert.equal(offer, undefined, "a link is never copied");
+});
+
+test("the replacement is not offered when the bytes cannot be read", () => {
+	const offer = keyFileReplacementOffer({
+		failure: OTHER_ACCOUNT,
+		keysDir: KEYS_DIR,
+		uid: 1000,
+		stat: statOf({
+			[KEYS_DIR]: { mode: 0o700, isDirectory: true, uid: 1000 },
+			[OTHER_ACCOUNT_FILE]: { mode: 0o600, isFile: true, uid: 2000 },
+		}),
+	});
+	assert.equal(offer, undefined, "the copy would not be the same bytes");
+});
+
+test("the replacement is not offered for a directory", () => {
+	const offer = keyFileReplacementOffer({
+		failure: { path: KEYS_DIR, kind: "directory", reason: "owned by another account" },
+		keysDir: KEYS_DIR,
+		uid: 1000,
+		stat: statOf({
+			[KEYS_DIR]: { mode: 0o755, isDirectory: true, uid: 2000 },
+		}),
+	});
+	assert.equal(offer, undefined, "only a file can be replaced by a copy");
 });

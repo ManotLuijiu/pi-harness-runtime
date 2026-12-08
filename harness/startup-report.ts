@@ -218,6 +218,16 @@ export function exposedKeyFilesReport(options: {
 		/** Why the harness could not repair it. */
 		reason: string;
 	}[];
+	/**
+	 * The commands that replace a key file of another account with a
+	 * private copy of itself.
+	 */
+	replacements?: {
+		/** The path of the file, as the user reads it. */
+		path: string;
+		/** The command that replaces the file with a private copy. */
+		command: string;
+	}[];
 }): StartupReport | null {
 	const directories = options.exposedDirectories ?? [];
 	if (options.exposed.length === 0 && directories.length === 0) return null;
@@ -228,9 +238,13 @@ export function exposedKeyFilesReport(options: {
 
 	// The entries the harness could not repair: the user has to do it, and
 	// the reason decides how.
-	for (const failure of options.unrepairable ?? []) {
-		details.push(...unrepairableAdvice(failure));
-	}
+	details.push(
+		...unrepairableDetails(
+			options.unrepairable ?? [],
+			options.replacements ?? [],
+		),
+	);
+
 
 	const fileFixes = options.fileFixes ?? [];
 	const oneFile = files === 1 && dirs === 0 && fileFixes.length === 1;
@@ -267,11 +281,38 @@ export function exposedKeyFilesReport(options: {
  * needs nothing. The path is a line of its own, so the instruction that
  * follows stays readable on a narrow terminal.
  */
-function unrepairableAdvice(failure: {
-	path: string;
-	command: string;
-	reason: string;
-}): string[] {
+/**
+ * The advice for every entry the harness could not repair.
+ *
+ * The entries are few and each of them carries its own reason, so the
+ * advice is built here and the line stays readable.
+ */
+function unrepairableDetails(
+	unrepairable: {
+		path: string;
+		command: string;
+		reason: string;
+	}[],
+	replacements: { path: string; command: string }[],
+): string[] {
+	const details: string[] = [];
+	for (const failure of unrepairable) {
+		const replacement = replacements.find(
+			(item) => item.path === failure.path,
+		);
+		details.push(...unrepairableAdvice(failure, replacement));
+	}
+	return details;
+}
+
+function unrepairableAdvice(
+	failure: {
+		path: string;
+		command: string;
+		reason: string;
+	},
+	replacement?: { path: string; command: string },
+): string[] {
 	const path = failure.path;
 	const command = failure.command;
 	switch (failure.reason) {
@@ -279,6 +320,7 @@ function unrepairableAdvice(failure: {
 			return [
 				path,
 				"The harness could not change it: the file belongs to another account.",
+				...(replacement ? replacementAdvice(replacement) : []),
 				sudoAsk(),
 				command,
 			];
@@ -308,6 +350,26 @@ function unrepairableAdvice(failure: {
  * `sudo -n`, so it never waits for a password: a password belongs in the
  * terminal of the user and never in the chat of the agent.
  */
+/**
+ * The offer to replace a file of another account with a private copy.
+ *
+ * The offer stands next to the sudo command because it is the cheaper way:
+ * the key directory belongs to the user, so the copy needs no root. The
+ * harness does not run it - a file of another account may be written by a
+ * process of that account, and that is the decision of the user.
+ */
+function replacementAdvice(replacement: {
+	path: string;
+	command: string;
+}): string[] {
+	return [
+		"The key directory is yours, so the file can be replaced without root:",
+		replacement.command,
+		"The replacement keeps the value, sets the mode 600 and renames the copy over the file; the original stays untouched when it fails.",
+		"The harness does not do it silently: a file of another account may be written by a process of that account.",
+	];
+}
+
 function sudoAsk(): string {
 	return "May the agent run the command below with sudo for you? It uses `sudo -n`, so it never waits for a password. If your sudo asks for one, run the command in your own terminal. A password never belongs in the chat.";
 }
