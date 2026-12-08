@@ -522,6 +522,26 @@ export class ProviderRecoveryRuntime {
 	}
 
 	/**
+	 * Cancel the automatic resumes of the provider and keep the recovery
+	 * of a quota that waits for its reset.
+	 *
+	 * A run that the harness stopped itself (the obsolete continuation) or
+	 * that the guard of a repetition stopped is not a stop of the human:
+	 * the human cancelled nothing, so a quota that is exhausted keeps
+	 * waiting for its reset and the recovery of that quota stays owed.
+	 * Only the automatic resumes of the provider die here, and the
+	 * recovery of the quota is untouched: its timer, its action and a
+	 * deferred recovery of it stay.
+	 */
+	cancelProviderResumes(): void {
+		this.candidate = null;
+		this.cancelOverloadResume();
+		this.options.controller.invalidatePending({
+			sessionId: this.options.context().sessionId,
+		});
+	}
+
+	/**
 	 * The session ended: every pending resume dies with it.
 	 */
 	reset(): void {

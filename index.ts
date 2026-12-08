@@ -249,7 +249,7 @@ import {
 import {
 	clearInternalControlTurnStop,
 	markInternalControlTurnStop,
-	takeInternalControlTurnStop,
+	readInternalControlTurnStop,
 } from "./harness/run-stop.ts";
 import { reviewPendingOf as reviewPendingOfPhase } from "./harness/review-pending.ts";
 import { RepetitionGuardRuntime } from "./harness/repetition-guard-runtime.ts";
@@ -12576,6 +12576,9 @@ issue is not authorized work of the current request).
 		// that could take the fact of an internal stop. The next run does
 		// not inherit it.
 		clearInternalControlTurnStop();
+		// The stop of the guard of a repetition belongs to the run that is
+		// going as well: the next run does not inherit it.
+		repetitionGuard.clearStoppedByGuard();
 		taskTracking.agentStarted();
 		await refreshTaskTracking();
 		refreshTaskTrackingFooter();
@@ -12618,7 +12621,20 @@ issue is not authorized work of the current request).
 			activeRunAbortSignal?.aborted === true;
 		activeRunAbortSignal = undefined;
 		if (abortedRun) {
-			providerRecoveryRuntime?.cancel();
+			// A stop of the harness is not a stop of the human: the harness
+			// stops a turn that carried nothing but an obsolete control
+			// message, and the guard of a repetition stops a run that
+			// repeats itself. The human cancelled nothing in both cases, so
+			// a quota that is exhausted keeps waiting for its reset and the
+			// recovery of that quota stays owed. The Escape of the human
+			// ends every pending resume.
+			const stoppedByHarness =
+				readInternalControlTurnStop() || repetitionGuard.stoppedByGuard();
+			if (stoppedByHarness) {
+				providerRecoveryRuntime?.cancelProviderResumes();
+			} else {
+				providerRecoveryRuntime?.cancel();
+			}
 			providerFailureAttemptsInRun = 0;
 			return;
 		}
@@ -12945,10 +12961,12 @@ issue is not authorized work of the current request).
 		// that stop belongs to no human; the human stops a run, and that
 		// stop may not.
 		const stop = classifyRunStop({
-			// The fact is taken by the boundary of the run: the next run of
-			// the model does not inherit it.
-			stoppedByGuard: repetitionGuard.takeStoppedByGuard(),
-			stoppedInternally: takeInternalControlTurnStop(),
+			// The facts are read, not taken: the end of the run reads them
+			// too, because it has to tell a stop of the harness from the
+			// Escape of the human. The start of the next run forgets them,
+			// so the next run of the model does not inherit them.
+			stoppedByGuard: repetitionGuard.stoppedByGuard(),
+			stoppedInternally: readInternalControlTurnStop(),
 			stopReason: m.stopReason,
 			signalAborted: ctx.signal?.aborted === true,
 		});
@@ -12956,7 +12974,11 @@ issue is not authorized work of the current request).
 			// The guard stopped the run: the provider is not at fault, so
 			// the recovery of the provider does not start. The recovery of
 			// the repetition is decided at the boundary of the run.
-			providerRecoveryRuntime?.cancel();
+			//
+			// The human cancelled nothing, so a quota that is exhausted
+			// keeps waiting for its reset: only the automatic resumes of
+			// the provider die here.
+			providerRecoveryRuntime?.cancelProviderResumes();
 			providerFailureAttemptsInRun = 0;
 			logToFile(
 				"[repetition-guard]",
@@ -12969,7 +12991,11 @@ issue is not authorized work of the current request).
 			// obsolete continuation only. The provider is not at fault, and
 			// the human cancelled nothing: the request keeps its state and
 			// waits for the work that is still to come.
-			providerRecoveryRuntime?.cancel();
+			//
+			// A quota that is exhausted keeps waiting for its reset, so
+			// the recovery of the quota stays owed: only the automatic
+			// resumes of the provider die here.
+			providerRecoveryRuntime?.cancelProviderResumes();
 			providerFailureAttemptsInRun = 0;
 			logToFile(
 				"[resume-scope]",

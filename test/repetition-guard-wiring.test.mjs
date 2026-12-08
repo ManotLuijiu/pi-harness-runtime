@@ -124,21 +124,31 @@ test("the stop of the guard is never the stop of the human", () => {
 	// The stop is classified with the state of the guard, not with the
 	// signal alone.
 	assert.match(body, /classifyRunStop\(\{/);
-	// The fact is taken by the boundary of the run: the next run of the
-	// model does not inherit the stop of the guard.
-	assert.match(body, /stoppedByGuard: repetitionGuard\.takeStoppedByGuard\(\)/);
+	// The fact is read by the boundary of the run: the end of the run
+	// reads it too, because it has to tell a stop of the harness from the
+	// Escape of the human. The start of the next run forgets it, so the
+	// next run of the model does not inherit the stop of the guard.
+	assert.match(body, /stoppedByGuard: repetitionGuard\.stoppedByGuard\(\)/);
+	const start = callbackBody('pi.on("agent_start", async () => {');
+	assert.ok(start, "the harness knows the start of a run");
+	assert.match(
+		start,
+		/repetitionGuard\.clearStoppedByGuard\(\)/,
+		"the stop of the guard belongs to the run that is going",
+	);
 	// The two stops are two different branches.
 	assert.match(body, /if \(stop === "guard"\)/);
 	assert.match(body, /if \(stop === "human"\)/);
 	// The recovery of the provider does not start for a run that the guard
-	// stopped: the provider is not at fault.
+	// stopped: the provider is not at fault. The human cancelled nothing,
+	// so a quota that is exhausted keeps waiting for its reset.
 	const guard = body.slice(body.indexOf('if (stop === "guard")'));
 	const human = body.indexOf('if (stop === "human")');
 	assert.ok(guard.length > 0 && human > 0);
 	assert.match(
 		guard.slice(0, human),
-		/providerRecoveryRuntime\?\.cancel\(\)/,
-		"the recovery of the provider must not fight the guard",
+		/providerRecoveryRuntime\?\.cancelProviderResumes\(\)/,
+		"the recovery of the provider must not fight the guard, and the recovery of the quota keeps waiting for its reset",
 	);
 });
 
