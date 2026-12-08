@@ -212,6 +212,7 @@ import {
 	readPiRetrySettings,
 } from "./harness/pi-retry-policy.ts";
 import { ProviderRecoveryRuntime } from "./harness/provider-recovery-runtime.ts";
+import type { ProviderRecoveryDispatchResult } from "./harness/provider-recovery-runtime.ts";
 import { confirmedQuotaReset } from "./harness/provider-quota-reset.ts";
 import {
 	capturedQuotaReset,
@@ -971,13 +972,96 @@ async function resolveWeeklyDecision(
 }
 
 /**
+ * The owner of a pause of the work.
+ *
+ * The vocabulary lives in the package of the judge: the harness reads the
+ * state of a pause through the compiled artifact, never through a second
+ * definition of its own.
+ */
+type PauseOwnerName = import("./packages/jev-judge/dist/continuation-controller.js").PauseOwner;
+/**
  * The continuation controller of the todos.
  *
  * The runtime reads the pause state of the user through this handle: the
  * injected resume is a resume, and a resume that ignores a pause overrides
  * the decision of the user.
  */
-let todoContinuationHandle: { isExplicitlyPaused(): boolean } | null = null;
+let todoContinuationHandle: {
+	isExplicitlyPaused(): boolean;
+	/**
+	 * The owner of the current pause.
+	 *
+	 * The owner says who asked for the pause. A pause of the human stops
+	 * the work, a wait for an answer only delays it, and a refusal waits
+	 * for the approval of the human. The recovery of a provider reads the
+	 * owner before it dispatches a resume.
+	 */
+	pauseOwner?: () => PauseOwnerName | null;
+} | null = null;
+/**
+ * The pause that the current question owns.
+ *
+ * A question that waits for an answer pauses the work. The answer of that
+ * question releases exactly that pause: a pause that came later belongs to
+ * somebody else - the human may stop the work while the question is open -
+ * and it stays.
+ */
+let questionPause: { requestId: string; epoch: number } | null = null;
+/**
+ * Pause the work and remember who owns the pause.
+ *
+ * The owner says who asked for the pause, and the owner decides who may
+ * release it:
+ *
+ * - A pause of the human is never released automatically. Only an explicit
+ *   resume of the human clears it.
+ * - A pause of a question is released by the answer of that question, and
+ *   by nothing else.
+ * - A pause of a refusal waits for the approval of the human.
+ *
+ * The epoch of the pause is remembered when a question owns it, so that
+ * the answer of that question releases exactly that pause and a pause that
+ * came later keeps its own epoch.
+ */
+function pauseWork(owner: PauseOwnerName, requestId?: string): number | undefined {
+	const controller = sharedState.todoContinuationController as {
+		explicitPause?: (owner?: PauseOwnerName) => number;
+		pauseOwner?: () => PauseOwnerName | null;
+	} | null;
+	const epoch = controller?.explicitPause?.(owner);
+	if (typeof epoch !== "number") return undefined;
+	// A pause that is stronger than the requested one keeps its owner and
+	// its epoch: the epoch that is returned then belongs to that pause and
+	// not to this request.
+	if (owner === "question" && requestId !== undefined && controller?.pauseOwner?.() === "question") {
+		questionPause = { requestId, epoch };
+	} else {
+		questionPause = null;
+	}
+	return epoch;
+}
+/**
+ * Release the pause that a question owned.
+ *
+ * The release is scoped twice over: the owner has to be the question, and
+ * the epoch has to be the epoch of that question. A pause of the human is
+ * never released here, and a pause that came later keeps its own epoch.
+ *
+ * The request is named when the release belongs to an answer of that
+ * question. A release without a request releases the pause of the current
+ * question, which is the pause of a resume that continues the work.
+ */
+function releaseQuestionPause(requestId?: string): boolean {
+	const held = questionPause;
+	if (!held) return false;
+	if (requestId !== undefined && held.requestId !== requestId) return false;
+	const controller = sharedState.todoContinuationController as {
+		releaseOwnedPause?: (owner: PauseOwnerName, epoch?: number) => boolean;
+	} | null;
+	const released = controller?.releaseOwnedPause?.("question", held.epoch) === true;
+	if (released) questionPause = null;
+	return released;
+}
 
 /**
  * The context of the running extension.
@@ -3030,10 +3114,31 @@ function settlePendingDecision(
 		}`,
 	);
 	if (outcome === "yes") {
-		(sharedState.todoContinuationController as any)?.resume?.();
+		// The answer releases the pause that its own question set. A pause
+		// that came later belongs to somebody else - the human may stop
+		// the work while the question is open - and it stays.
+		const released = releaseQuestionPause(requestId);
+		if (!released) {
+			const owner = (
+				sharedState.todoContinuationController as {
+					pauseOwner?: () => PauseOwnerName | null;
+				} | null
+			)?.pauseOwner?.();
+			if (owner === null || owner === undefined) {
+				// Nothing paused the work: the answer only continues it.
+				(sharedState.todoContinuationController as any)?.resume?.();
+			}
+		}
 	} else {
-		(sharedState.todoContinuationController as any)?.explicitPause?.();
+		// The work stays blocked until it is resumed explicitly. That is a
+		// hold of the human and not a wait for an answer: only an explicit
+		// resume of the human clears it, and a recovery of the provider
+		// does not continue the work behind a decline.
+		pauseWork("user");
 	}
+	// The question is answered: a recovery that waited for the answer may
+	// go out now.
+	void providerRecoveryRuntime?.reconsiderDeferredQuota();
 }
 
 /**
@@ -4488,7 +4593,13 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					resume?: () => void;
 					isExplicitlyPaused?: () => boolean;
 					pauseEpoch?: () => number;
-					pauseState?: () => { paused: boolean; pauseEpoch: number };
+					pauseOwner?: () => PauseOwnerName | null;
+					pauseState?: () => {
+						paused: boolean;
+						pauseEpoch: number;
+						owner?: PauseOwnerName | null;
+					};
+					releaseApprovedPause?: (epoch?: number) => boolean;
 					dispatchAdvisory?: (
 						message: string,
 						options?: { meta?: { reason?: string } },
@@ -4508,6 +4619,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					controller?.pauseState?.() ?? {
 						paused: controller?.isExplicitlyPaused?.() === true,
 						pauseEpoch: controller?.pauseEpoch?.(),
+						owner: controller?.pauseOwner?.() ?? null,
 					};
 				const decision = decideApprovalResume(state.context, pause);
 				if (!decision.resume) {
@@ -4516,12 +4628,22 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 						`The work stays paused: ${decision.reason}`,
 					);
 				} else {
-					// The resume continues the work of the request. The
-					// action itself still goes through the checks of the
-					// repository: an approval of the human is not a passed
-					// validation.
-					controller?.resume?.();
+					// The approval releases the refusal of the judge, and only
+					// that pause: the release is scoped to the epoch of the
+					// refusal, and a pause of the human that came later keeps
+					// its own epoch and stays.
+					const released =
+						controller?.releaseApprovedPause?.(state.context.pauseEpoch) ?? false;
+					if (!released) {
+						logToFile(
+							"[Approval]",
+							"The pause of the refusal was not released: the work stays paused",
+						);
+					}
 				}
+				// The refusal is gone: a recovery that waited for it may go
+				// out now.
+				void providerRecoveryRuntime?.reconsiderDeferredQuota();
 				// The agent has to learn about the approval: a resume alone
 				// leaves the session idle, and the work stays blocked
 				// without the approval that released it. One guarded
@@ -4587,7 +4709,10 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				// The row of a refusal that nobody received is over: the
 				// human answered it.
 				pendingActions.remove(jevEscalationActionId(state.context.originalRequestId));
-				(sharedState.todoContinuationController as any)?.explicitPause?.();
+				// The escalation is answered and the action stays blocked.
+				// The pause belongs to that question: the work of the
+				// request may continue, the blocked action does not.
+				pauseWork("question");
 			},
 			log: (message) => logToFile("[auto-continue]", message),
 		});
@@ -5202,8 +5327,10 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			clearWait();
 			updateAutoContinueStatus("IDLE");
 			sharedState.pendingCountdown?.stop();
-			// A refusal never continues the work on its own.
-			(sharedState.todoContinuationController as any)?.explicitPause?.();
+			// A refusal never continues the work on its own. The refusal is
+			// not a stop of the human: it waits for the approval of the
+			// human, and a recovery of the provider waits with it.
+			pauseWork("refusal");
 			// The agent is told the answer: it must not delete anything.
 			pi.sendMessage(
 				buildLocalRefusalMessage({
@@ -5789,7 +5916,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 						// continue behind a decline: the pause is explicit,
 						// so nothing but an explicit resume directive clears
 						// it.
-						(sharedState.todoContinuationController as any)?.explicitPause?.();
+						pauseWork("user");
 						// The user took over: a pending resume of the provider
 						// would inject itself against the decline.
 						providerRecoveryRuntime?.cancel();
@@ -6593,7 +6720,10 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					"wait",
 					evaluation.policyApplied ?? "human-required",
 				);
-				(sharedState.todoContinuationController as any)?.explicitPause?.();
+				// The pause belongs to the question: the answer of that
+				// question releases it, and the work is not stopped by the
+				// human.
+				pauseWork("question", requestId);
 				// The wait is over: the work is paused until a human answers.
 				clearWait();
 				// The record keeps the decision, its reason and the blocker
@@ -6698,14 +6828,20 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				// clear a pause the user set with a "stop". The pause of the
 				// work is one state: a temporary pause of the user counts too.
 				const controller = sharedState.todoContinuationController as {
-					pauseState?: () => { paused: boolean; pauseEpoch: number };
+					pauseState?: () => {
+						paused: boolean;
+						pauseEpoch: number;
+						owner?: PauseOwnerName | null;
+					};
 					isExplicitlyPaused?: () => boolean;
-					explicitPause?: () => void;
+					explicitPause?: (owner?: PauseOwnerName) => number;
 				} | null;
 				const pausedBefore =
 					controller?.pauseState?.()?.paused ??
 					controller?.isExplicitlyPaused?.() === true;
-				controller?.explicitPause?.();
+				// The refusal owns the pause: it waits for the approval of
+				// the human and for nothing else.
+				pauseWork("refusal");
 				// The epoch of the pause that the refusal set. A pause that
 				// comes after it belongs to somebody else - the user may
 				// stop the work while the question is open - and the
@@ -6900,7 +7036,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				// behind it. The pause ends when the question is answered
 				// (a channel answer resumes it) or cancelled (a reply of
 				// the user in Pi cancels it).
-				(sharedState.todoContinuationController as any)?.explicitPause?.();
+				pauseWork("question", result.evaluation.requestId);
 				addHarnessMessage("Jev", "auto-continue evaluation failed", "err", [
 					"How to fix: Check logs at /tmp/pi-harness.log for API errors",
 					"Ensure TYPESAFE_API_KEY is valid, then restart.",
@@ -7570,13 +7706,20 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					if (taskIntakeController) {
 						taskIntakeController.resumeIntake();
 					}
+					// The human took the work back: a recovery of the quota
+					// that waited for a blocker may go out now. The
+					// recovery stays owed until it is dispatched, so it
+					// may not be stranded by the wait.
+					void providerRecoveryRuntime?.reconsiderDeferredQuota();
 					// Allow normal processing after resume
 				}
 
 				// Check for explicit stop/pause request
 				if (detectExplicitPause(userMessage)) {
 					if (todoContinuationController) {
-						todoContinuationController.explicitPause();
+						// The stop of the human is the strongest owner: no
+						// internal wait and no refusal replaces it.
+						pauseWork("user");
 						logToFile("[auto-continue]", "Explicit pause/stop detected");
 					}
 					// The user took over: a pending resume would inject
@@ -12287,6 +12430,11 @@ issue is not authorized work of the current request).
 		context: () => ({
 			sessionId: activeSessionId,
 			explicitlyPaused: todoContinuationHandle?.isExplicitlyPaused() ?? false,
+			// The owner of the pause says what the pause is. A pause of the
+			// human stops the work, a wait for an answer delays it, and a
+			// refusal waits for the approval of the human. Without the
+			// owner, a wait for an answer would look like a stop.
+			pauseOwner: todoContinuationHandle?.pauseOwner?.() ?? null,
 			questionPending:
 				sharedState.pqController?.hasPendingQuestion?.() ?? false,
 			// A request of the user that is running right now. A resume that
@@ -12350,16 +12498,24 @@ issue is not authorized work of the current request).
 			// with the user.
 			if (activeExtensionContext?.hasPendingMessages()) {
 				logToFile("[pi-harness]", "Resume skipped: hasPendingMessages=true");
-				return;
+				return { dispatched: false, reason: "the session has pending messages" };
 			}
 			// The session is busy: a request of the user is running. The
 			// queued messages do not show it, because a message that Pi
 			// picked up is not queued anymore.
 			if (activeExtensionContext?.isIdle?.() === false) {
 				logToFile("[pi-harness]", "Resume skipped: the session is busy");
-				return;
+				return { dispatched: false, reason: "the session is busy" };
 			}
-			await queueAutoResume(reason, PROVIDER_OVERLOAD_RESUME_PROMPT, "followUp");
+			const outcome = await queueAutoResume(reason, PROVIDER_OVERLOAD_RESUME_PROMPT, "followUp");
+			if (outcome.dispatched) {
+				// The resume continues the work, and the continuation of the
+				// todos needs the pause of the question to be gone. The
+				// release is scoped to that question: a pause of the human
+				// that came later keeps its own epoch and stays.
+				releaseQuestionPause();
+			}
+			return outcome;
 		},
 		log: (message) => logToFile("[pi-harness]", message),
 	});
@@ -12473,6 +12629,9 @@ issue is not authorized work of the current request).
 		// recovery reads.
 		await quotaCaptureController.wait();
 		providerRecoveryRuntime?.noteSettled();
+		// The session is idle again: a recovery that waited for the session
+		// to settle may go out now.
+		void providerRecoveryRuntime?.reconsiderDeferredQuota();
 		// The run is over: the streak of its failures ends with it, so the
 		// next run starts its own count.
 		providerFailureAttemptsInRun = 0;
@@ -14916,7 +15075,7 @@ issue is not authorized work of the current request).
 			 */
 			scope?: "request" | "turn";
 		} = {},
-	): Promise<void> {
+	): Promise<ProviderRecoveryDispatchResult> {
 		try {
 			if (options.scope !== "turn") {
 				// An automatic resume continues the request that is running.
@@ -14931,7 +15090,9 @@ issue is not authorized work of the current request).
 				if (decision.action === "suppress") {
 					logToFile("[resume-scope]", `Resume suppressed: ${decision.reason}`);
 					reportSuppressedResume(decision.report);
-					return;
+					// The resume did not go out. A caller that owns a
+					// recovery waits for it instead of losing it.
+					return { dispatched: false, reason: decision.reason };
 				}
 			}
 			// The resume is a message of the harness, not a message of the
@@ -14957,12 +15118,17 @@ issue is not authorized work of the current request).
 				// "Trigger: Context compacted", never as "Error: ...".
 				trigger: reason,
 			});
+			return { dispatched: true };
 		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
 			logToFile(
 				"[pi-harness]",
 				`Failed to queue ${reason} auto-resume:`,
-				error instanceof Error ? error.message : String(error),
+				message,
 			);
+			// The resume did not go out. A caller that owns a recovery waits
+			// for it instead of losing it.
+			return { dispatched: false, reason: message };
 		}
 	}
 

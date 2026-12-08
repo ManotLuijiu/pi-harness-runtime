@@ -21,6 +21,7 @@
  */
 
 import type { NotificationResult } from "../packages/notification/src/types.ts";
+import type { PauseOwner } from "../packages/jev-judge/dist/continuation-controller.js";
 
 /** The context of a refusal of the judge. */
 export interface JevRejectionContext {
@@ -186,6 +187,13 @@ export interface PauseOwnership {
 	 * is the current one.
 	 */
 	pauseEpoch?: number;
+	/**
+	 * The owner of the current pause.
+	 *
+	 * The owner says who asked for the pause. A pause of the human is a
+	 * stop of the human, and the approval of an action never clears it.
+	 */
+	owner?: PauseOwner | null;
 }
 
 /**
@@ -219,6 +227,15 @@ export function decideApprovalResume(
 ): ApprovalResumeDecision {
 	if (!pause.paused) {
 		return { resume: true, reason: "the work was not paused" };
+	}
+	if (pause.owner === "user") {
+		// A stop of the human is not the pause of the refusal: the
+		// approval of an action never clears it.
+		return {
+			resume: false,
+			reason:
+				"the work was stopped by the human, and only an explicit resume of the human clears that pause",
+		};
 	}
 	if (context.pausedBefore === true) {
 		return {

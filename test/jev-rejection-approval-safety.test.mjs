@@ -227,14 +227,16 @@ function makeChain() {
 				continuation.pauseState(),
 			);
 			if (decision.resume) {
-				continuation.resume();
+				// The release is scoped to the epoch of the refusal: a
+				// pause that came later keeps its own epoch and stays.
+				continuation.releaseApprovedPause(state.context.pauseEpoch);
 			}
 			void continuation.dispatchAdvisory(
 				buildJevApprovalContinuation(state.context, state.questionId),
 				{ meta: { reason: "human-approval" } },
 			);
 		},
-		onRejected: () => continuation.explicitPause(),
+		onRejected: () => continuation.explicitPause("question"),
 	});
 	return { items, provider, dispatched, continuation, controller, runtime };
 }
@@ -258,7 +260,9 @@ async function settle() {
  * tell its own pause apart from a pause that came later.
  */
 function refusal(chain) {
-	chain.continuation.explicitPause();
+	// The refusal of the judge owns the pause: it waits for the approval
+	// of the human and for nothing else.
+	chain.continuation.explicitPause("refusal");
 	return {
 		originalRequestId: "req-approval-1",
 		sessionId: "session-approval",
@@ -314,7 +318,7 @@ test("the approval of the human resumes the work only through the decision", () 
 	// may not clear the pause does not resume.
 	assert.match(
 		indexSource,
-		/if \(!decision\.resume\) \{[\s\S]{0,600}?\} else \{[\s\S]{0,600}?controller\?\.resume\?\.\(\);/,
+		/if \(!decision\.resume\) \{[\s\S]{0,600}?\} else \{[\s\S]{0,600}?controller\?\.releaseApprovedPause\?\.\(state\.context\.pauseEpoch\)/,
 		"the work resumes only when the decision allows it",
 	);
 });
@@ -474,7 +478,10 @@ test("the pause of a new session is not the pause of an old refusal", async () =
 			todoProvider: fakeProvider([]),
 		},
 	);
-	next.explicitPause();
+	// The pause of the new session is not a stop of the human: the epoch
+	// tells the two apart, so the refusal of the old session can never
+	// release it.
+	next.explicitPause("question");
 	assert.notEqual(next.pauseEpoch(), context.pauseEpoch);
 
 	const decision = decideApprovalResume(context, next.pauseState());
@@ -489,7 +496,7 @@ test("a repeated refusal refreshes the pause the escalation owns", async () => {
 
 	// The judge refuses the same request again. The new refusal owns the
 	// new pause, so the approval releases the work.
-	chain.continuation.explicitPause();
+	chain.continuation.explicitPause("refusal");
 	const repeated = { ...context, pauseEpoch: chain.continuation.pauseEpoch() };
 	const again = await chain.runtime.escalate(repeated);
 	assert.equal(again.reused, true);

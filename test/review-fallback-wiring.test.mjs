@@ -159,8 +159,9 @@ test("the wait branch of the harness assesses the fallback before it pauses the 
 	assert.match(branch, /assessReviewFallback\(/);
 	assert.match(branch, /reviewFallbackFacts\(/);
 	// The assessment comes before the pause of the work.
+	const pauseAt = Math.max(branch.indexOf("pauseWork("), branch.indexOf("explicitPause"));
 	assert.ok(
-		branch.indexOf("assessReviewFallback(") < branch.indexOf("explicitPause"),
+		branch.indexOf("assessReviewFallback(") < pauseAt,
 		"the fallback is assessed before the work is paused",
 	);
 });
