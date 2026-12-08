@@ -599,25 +599,31 @@ LOG="${log}"
 REAL="${real}"
 OP="${op}"
 ancestors
+# The target of the operation is its LAST argument: "mkdir DIR", "rmdir DIR",
+# "rm -f FILE" and "rm -rf DIR" all name it last.
+TARGET=""
+for a in "$@"; do TARGET="$a"; done
 # The state of the target BEFORE the operation: an operation that reports
 # success on a target that was already there tells that the target of the
-# two starts is not the same path.
+# two starts is not the same path, and the inode of the target before the
+# operation names the directory that an operation is about to remove.
 PRE=0
-case "$1" in
--*|'') ;;
-*) [ -e "$1" ] && PRE=1 ;;
-esac
+PREID=-
+if [ -n "$TARGET" ] && [ -e "$TARGET" ]; then
+	PRE=1
+	PREID=$(stat -c '%d:%i' "$TARGET" 2>/dev/null || echo -)
+fi
 "$REAL" "$@"
 status=$?
 # The identity of the target AFTER the operation: two operations on one
 # directory see one inode, two directories never see the same one.
-ID=$(stat -c '%d:%i' "$1" 2>/dev/null || echo -)
+ID=$(stat -c '%d:%i' "$TARGET" 2>/dev/null || echo -)
 # The moment of the completion of the operation: two operations that
 # finished at different moments never carry the same moment, and the
 # order of the moments is the order of the operations.
 ts=$(date +%s%N 2>/dev/null || echo 0)
 case "$ts" in *[!0-9]*|"") ts=0 ;; esac
-printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$ts" "$CHAIN" "$OP" "$status" "$*" "$PRE" "$ID" >> "$LOG"
+printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$ts" "$CHAIN" "$OP" "$status" "$*" "$PRE" "$ID" "$PREID" >> "$LOG"
 exit $status
 `,
 		);
