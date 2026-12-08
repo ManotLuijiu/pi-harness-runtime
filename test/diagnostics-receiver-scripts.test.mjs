@@ -412,16 +412,112 @@ function tail(text, lines = 120) {
 }
 
 /**
- * The first lines of a text.
+ * The messages that the scripts wrote on the error stream.
  *
- * The beginning of the trace of a start holds the lock: the token, the
- * acquisition of the lock and the checks that come before the launch. The end
- * of the trace names the line that the start took, so the evidence of a
- * failing race keeps both ends.
+ * The trace of the shell and the messages of the script share the error
+ * stream, so the two have to be told apart. The shell traces a command
+ * before it runs it, and the only command of the deployment that writes a
+ * message on the error stream is an echo: the message follows the trace of
+ * the echo as the lines right after it. An echo whose output is captured by
+ * a substitution writes nothing on the error stream, so no line follows it.
+ * The unmarked lines that follow another command are the value that the
+ * command captured, and they are not messages.
  */
-function head(text, lines = 120) {
-	const all = String(text ?? "").split("\n");
-	return all.length <= lines ? all.join("\n") : all.slice(0, lines).join("\n");
+function scriptMessages(err) {
+	const lines = String(err ?? "").split("\n");
+	// A start that runs without the tracer writes its messages on the error
+	// stream alone, so every line of it is a message.
+	if (!lines.some((line) => isTraceLine(line))) return lines.join("\n");
+	const messages = [];
+	let expected = false;
+	for (const line of lines) {
+		if (isTraceLine(line)) {
+			expected = line.startsWith(`${TRACE_MARK}echo `);
+			continue;
+		}
+		if (!expected) continue;
+		messages.push(line);
+	}
+	return messages.join("\n");
+}
+
+/**
+ * The branch that a start took, in the order it took it.
+ *
+ * The trace of a start is long, and the reader of a failing race needs the
+ * decisions, not every command: the lock of the deployment, the lock of the
+ * launch, the readiness and the port before and inside the lock, the search
+ * of the process table, the launch and the adoption. The tokens name them.
+ */
+const BRANCH_FUNCTIONS = new Map([
+	["lock_acquire", "LOCK"],
+	["launch_lock_acquire", "LLOCK"],
+	["launch_lock_release", "LLOCK-REL"],
+	["readiness", "READY?"],
+	["port_busy", "PORT?"],
+	["find_receiver_pid", "FIND"],
+	["adopt_receiver", "ADOPT"],
+	["port_owner_pid", "PORT-OWNER"],
+	["pid_is_the_receiver_process", "PROOF?"],
+]);
+
+const BRANCH_VALUES = new Set([
+	"LOCKED",
+	"LAUNCH_LOCKED",
+	"PID",
+	"LAUNCHED",
+	"RUNNING",
+	"ADOPTED",
+	"owner",
+	"pid",
+	"status",
+]);
+
+/**
+ * The token of a traced command, and the function it belongs to.
+ *
+ * The token is empty when the command is not a decision of the start, and the
+ * function is the one of the last decision, so a value is read in the
+ * context of the check that produced it.
+ */
+function valueToken(fn, name, value) {
+	if (name === "status") return `${fn === "PORT?" ? "BUSY" : "READY"}=${value}`;
+	if (name === "owner") return fn === "LLOCK" ? `LLOCK=OWNER:${value}` : `UID=${value}`;
+	if (name === "pid") return `${fn === "PORT-OWNER" ? "PORT-PID" : "PID-OF"}=${value}`;
+	return `${name}=${value}`;
+}
+
+function markerToken(cmd, fn) {
+	const known = BRANCH_FUNCTIONS.get(cmd.split(" ")[0]);
+	if (known) return { fn: known, token: known };
+	if (cmd.startsWith("setsid ")) return { fn, token: "LAUNCH" };
+	if (cmd.startsWith("kill -0 ")) {
+		return { fn, token: `ALIVE?${cmd.slice("kill -0 ".length)}` };
+	}
+	if (cmd.startsWith("mkdir ")) {
+		const target = cmd.slice("mkdir ".length);
+		return { fn, token: fn === "LLOCK" ? "LLOCK-MKDIR" : `MKDIR:${target}` };
+	}
+	if (cmd.startsWith("LAUNCH_LOCKED=")) {
+		const held = cmd.slice("LAUNCH_LOCKED=".length) === "yes";
+		return { fn, token: `LLOCK=${held ? "TOOK" : "RELEASED"}` };
+	}
+	const assigned = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(cmd);
+	if (!assigned || !BRANCH_VALUES.has(assigned[1])) return { fn, token: "" };
+	return { fn, token: valueToken(fn, assigned[1], assigned[2]) };
+}
+
+/** The branch that a start took, in the order it took it. */
+function branchMarkers(err) {
+	const tokens = [];
+	let fn = "";
+	for (const line of String(err ?? "").split("\n")) {
+		if (!isTraceLine(line)) continue;
+		const marker = markerToken(line.slice(TRACE_MARK.length).trim(), fn);
+		fn = marker.fn;
+		if (marker.token) tokens.push(marker.token);
+	}
+	return tokens.join(" ");
 }
 
 /**
@@ -444,21 +540,18 @@ function evidenceOf(home, results) {
 	const deploy = join(home, ".pi-harness-runtime", "diagnostics-receiver");
 	const lines = results.map(
 		(result, index) =>
-			`start ${index + 1}: code=${result.code} signal=${result.signal}\n--- head ---\n${head(result.err, 60)}\n--- tail ---\n${tail(result.err, 80)}`,
+			`start ${index + 1}: code=${result.code} signal=${result.signal}\nbranch: ${branchMarkers(result.err) || "(none)"}\nmessages: ${scriptMessages(result.err) || "(none)"}`,
 	);
 	lines.push(`pid file: ${textOf(join(deploy, "receiver.pid"))}`);
 	lines.push(`state file: ${textOf(join(deploy, "receiver.state"))}`);
-	lines.push(`receiver log: ${tail(textOf(join(deploy, "receiver.log")), 40)}`);
+	lines.push(`receiver log: ${tail(textOf(join(deploy, "receiver.log")), 12)}`);
 	return lines.join("\n");
 }
 
 /** The output of the scripts, without the trace of the shell. */
 function outputOf(result) {
-	const errors = String(result.err ?? "")
-		.split("\n")
-		.filter((line) => !isTraceLine(line))
-		.join("\n");
-	return `${result.out}${errors ? `\n${errors}` : ""}`;
+	const messages = scriptMessages(result.err);
+	return `${result.out}${messages ? `\n${messages}` : ""}`;
 }
 
 /** Stop everything the test left behind. */
