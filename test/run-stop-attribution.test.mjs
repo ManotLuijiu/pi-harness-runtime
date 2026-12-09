@@ -34,6 +34,11 @@ import {
 } from "../harness/run-stop-attribution.ts";
 import { classifyRunStop } from "../harness/repetition-guard.ts";
 import {
+	clearInternalControlTurnStop,
+	markInternalControlTurnStop,
+	readInternalControlTurnStop,
+} from "../harness/run-stop.ts";
+import {
 	isCriticalSessionDiagnostic,
 	projectDiagnosticFields,
 	SESSION_DIAGNOSTIC_EVENTS,
@@ -178,6 +183,33 @@ test("the settlement of a run writes the record of the stop", () => {
 	clearRunStopAttribution();
 });
 
+test("a run that never reached the boundary is named by the settlement alone", () => {
+	// A run that the harness stopped on an obsolete continuation carries
+	// no assistant message, so the boundary of the run never runs and
+	// nothing named the stop before the settlement of the run. The
+	// settlement has to name the stop of the harness on its own.
+	clearRunStopAttribution();
+	assert.equal(
+		settleRunStop({
+			aborted: true,
+			stoppedByGuard: false,
+			stoppedInternally: true,
+		}),
+		"internal",
+		"the settlement names the stop of the harness on its own",
+	);
+	// The record of the stop of the run is written once.
+	assert.equal(
+		settleRunStop({
+			aborted: true,
+			stoppedByGuard: false,
+			stoppedInternally: true,
+		}),
+		undefined,
+	);
+	clearRunStopAttribution();
+});
+
 test("an ordinary run writes no record of a stop", () => {
 	clearRunStopAttribution();
 	assert.equal(
@@ -287,6 +319,38 @@ test("the settlement of a run writes the record of the stop", () => {
 	assert.match(helper, /stoppedByGuard: repetitionGuard\.stoppedByGuard\(\)/);
 	assert.match(helper, /stoppedInternally: readInternalControlTurnStop\(\)/);
 	assert.match(helper, /if \(cause\) recordRunStop\(cause\)/);
+});
+
+test("the fact of the stop of the harness survives being read", () => {
+	// Both seams read the fact of the stop of the harness, the boundary of
+	// the run first. A reader that emptied the fact would leave the
+	// settlement of a run without a boundary without the stop it had.
+	clearInternalControlTurnStop();
+	markInternalControlTurnStop();
+	assert.equal(readInternalControlTurnStop(), true);
+	// The fact is still there after it was read.
+	assert.equal(readInternalControlTurnStop(), true);
+	// The start of the next run forgets it.
+	clearInternalControlTurnStop();
+	assert.equal(readInternalControlTurnStop(), false);
+});
+
+test("the fact of the stop of the harness is read and never taken", () => {
+	// The fact of the stop of the harness belongs to the run that is
+	// going, and both seams read it. A reader that took the fact would
+	// empty it before the settlement of the run, and a run without a
+	// boundary would lose the stop it had.
+	assert.doesNotMatch(indexSource, /takeInternalControlTurnStop\(/);
+	// The signal of the run is learned at the boundary of the run, so a
+	// run without an assistant message learns of the abort from the event
+	// of the core instead.
+	const signal = around(
+		indexSource,
+		"activeRunAbortSignal = ctx.signal",
+		800,
+		200,
+	);
+	assert.match(signal, /pi\.on\("message_end"/);
 });
 
 test("the record of the stop names the cause as a field of the session", () => {
