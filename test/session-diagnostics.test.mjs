@@ -199,11 +199,11 @@ test("the record of a stop of a run names the component that stopped it", () => 
 });
 
 test("the links of the chain are never sampled", () => {
-	// The contract names 27 events; 21 of them are the links of the chain
+	// The contract names 28 events; 22 of them are the links of the chain
 	// and the session lifecycle. Only the high-volume work transitions may
 	// be sampled away.
-	assert.equal(Object.keys(SESSION_DIAGNOSTIC_EVENTS).length, 27);
-	assert.equal(CRITICAL_SESSION_DIAGNOSTIC_EVENTS.size, 21);
+	assert.equal(Object.keys(SESSION_DIAGNOSTIC_EVENTS).length, 28);
+	assert.equal(CRITICAL_SESSION_DIAGNOSTIC_EVENTS.size, 22);
 	for (const link of [
 		SESSION_DIAGNOSTIC_EVENTS.questionDetected,
 		SESSION_DIAGNOSTIC_EVENTS.questionOptions,

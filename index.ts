@@ -461,6 +461,7 @@ import {
 	disposeSessionDiagnostics,
 	exportSessionDiagnostics,
 	inspectSessionDiagnostics,
+	recordProviderFailureDiagnostic,
 	recordSessionDiagnostic,
 	sessionDiagnosticsStatus,
 	setSessionDiagnosticsDeliveryListener,
@@ -13121,6 +13122,20 @@ issue is not authorized work of the current request).
 		const failedAttempt = m.stopReason === "error";
 		if (failedAttempt) {
 			providerFailureAttemptsInRun += 1;
+			// The failure of the provider is captured at the seam where it
+			// happens, and it is captured for every failed attempt: the
+			// classification below knows some failures and knows nothing
+			// of the others, and a failure that nobody classifies is
+			// exactly the failure that nobody can explain.
+			//
+			// The core of Pi hands over the text of the error and never
+			// its stack, so the record says `text` and never claims a
+			// frame. The body of the message is never read: it would carry
+			// the content of the user.
+			recordProviderFailureDiagnostic({
+				sessionId: activeSessionId || `pi-${process.pid}`,
+				text: typeof m.errorMessage === "string" ? m.errorMessage : undefined,
+			});
 		} else {
 			// A turn that did not fail ends the streak of the failures of
 			// the run: the next failure is the first attempt of its own

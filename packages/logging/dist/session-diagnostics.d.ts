@@ -107,6 +107,16 @@ export declare const SESSION_DIAGNOSTIC_EVENTS: {
      * archive does not have to guess it from the text of the host.
      */
     readonly runStopped: "session.diagnostics.run.stopped";
+    /**
+     * A turn of the provider failed, and the failure is described.
+     *
+     * The host hands the extension the MESSAGE of a failed turn and never
+     * its stack, so the record of a provider failure has to say which
+     * evidence it has: the kind of the failure, the function that threw
+     * when a stack named it, and the kind of the evidence itself. A reader
+     * of the archive must never read a text signature as a stack.
+     */
+    readonly providerFailure: "session.diagnostics.provider.failure";
 };
 /** The name of one event of the contract. */
 export type SessionDiagnosticEventName = (typeof SESSION_DIAGNOSTIC_EVENTS)[keyof typeof SESSION_DIAGNOSTIC_EVENTS];
@@ -203,6 +213,44 @@ export interface SessionDiagnosticFields {
      * are three different things: only `human` is a decision of the human.
      */
     stopCause?: string;
+    /**
+     * The kind of the failure, as a code and not as a sentence.
+     *
+     * The body of the message of the failure is never kept: the class of
+     * the error is the fact, the sentence that described it is content.
+     */
+    failureKind?: string;
+    /**
+     * The function that threw, when a stack named it.
+     *
+     * The value is a name and a basename and a line, never a directory: the
+     * layout of the machine is the shape of the private workspace.
+     */
+    failureSite?: string;
+    /**
+     * The frames of the stack, sanitized and bounded.
+     *
+     * The list is empty when the boundary handed over no stack: an empty
+     * list is a fact, and it is different from a missing field.
+     */
+    failureFrames?: string[];
+    /**
+     * The kind of the evidence the capture has.
+     *
+     * `text` is the provider boundary, where the host hands over the
+     * message and nothing else. `stack` is a boundary the harness owns,
+     * where the error arrives as an object. The value says which one it is,
+     * so a text signature is never read as a stack.
+     */
+    failureEvidence?: string;
+    /**
+     * The name of the last structured event before the failure.
+     *
+     * It is the last link of the chain that was written before the failure
+     * arrived, so a reader of the archive knows what the harness had
+     * observed when the turn failed.
+     */
+    lastEventType?: string;
     /** The state of a Todo. */
     todoStatus?: string;
     /** The phase of the work. */
