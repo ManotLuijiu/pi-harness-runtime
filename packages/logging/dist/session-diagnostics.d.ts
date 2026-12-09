@@ -96,6 +96,17 @@ export declare const SESSION_DIAGNOSTIC_EVENTS: {
     readonly quotaWait: "session.diagnostics.quota.wait";
     /** Something was cancelled. */
     readonly cancelled: "session.diagnostics.cancelled";
+    /**
+     * A run was stopped, and the component that stopped it is named.
+     *
+     * The record of a run that ends in an abort says only that the run
+     * was aborted. That is not enough: a stop of the guard of a repetition,
+     * a stop of the harness itself and the Escape of the human are three
+     * different things, and only the last one is a decision of the human.
+     * The name of the component belongs to the record, so a reader of the
+     * archive does not have to guess it from the text of the host.
+     */
+    readonly runStopped: "session.diagnostics.run.stopped";
 };
 /** The name of one event of the contract. */
 export type SessionDiagnosticEventName = (typeof SESSION_DIAGNOSTIC_EVENTS)[keyof typeof SESSION_DIAGNOSTIC_EVENTS];
@@ -184,6 +195,14 @@ export interface SessionDiagnosticFields {
     deadlineAt?: string;
     /** How long the wait lasted. */
     elapsedMs?: number;
+    /**
+     * The component that stopped the run.
+     *
+     * The value is a code and not a sentence: `guard`, `internal` or
+     * `human`. The host says only that a run was aborted, and the three
+     * are three different things: only `human` is a decision of the human.
+     */
+    stopCause?: string;
     /** The state of a Todo. */
     todoStatus?: string;
     /** The phase of the work. */

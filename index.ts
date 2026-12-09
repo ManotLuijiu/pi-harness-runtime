@@ -252,6 +252,12 @@ import {
 	markInternalControlTurnStop,
 	readInternalControlTurnStop,
 } from "./harness/run-stop.ts";
+import {
+	attributeRunStop,
+	clearRunStopAttribution,
+	settleRunStop,
+	type RunStopCause,
+} from "./harness/run-stop-attribution.ts";
 import { reviewPendingOf as reviewPendingOfPhase } from "./harness/review-pending.ts";
 import { RepetitionGuardRuntime } from "./harness/repetition-guard-runtime.ts";
 import { decideRepetitionRecovery } from "./harness/repetition-recovery.ts";
@@ -3226,6 +3232,48 @@ function recordSessionLifecycle(
 	} catch {
 		// The trace is best effort: the work of the agent goes first.
 	}
+}
+
+/**
+ * Record the component that stopped a run.
+ *
+ * The record of a run that ends in an abort says only that the run was
+ * aborted. The component that stopped it belongs to the record too: the
+ * guard of a repetition, the harness itself and the Escape of the human
+ * are three different things, and only the last one is a decision of the
+ * human.
+ *
+ * The cause is a code and not a sentence, and the record belongs to the
+ * run: it is written once, and the next run of the model does not inherit
+ * it. Nothing here ever throws: a failure of the diagnostics must never
+ * break the work of the agent.
+ */
+function recordRunStop(cause: RunStopCause): void {
+	try {
+		recordSessionDiagnostic(SESSION_DIAGNOSTIC_EVENTS.runStopped, {
+			// The record belongs to the session of the runtime.
+			sessionId: activeSessionId || `pi-${process.pid}`,
+			fields: { stopCause: cause },
+		});
+	} catch {
+		// The trace is best effort: the work of the agent goes first.
+	}
+}
+
+/**
+ * Write the record of the component that stopped the run that is over.
+ *
+ * The record belongs to the run: it is written once, at the end of the
+ * run, and the next run of the model does not inherit it. A run that was
+ * not stopped leaves no record of a stop it never had.
+ */
+function recordSettledRunStop(aborted: boolean): void {
+	const cause = settleRunStop({
+		aborted,
+		stoppedByGuard: repetitionGuard.stoppedByGuard(),
+		stoppedInternally: readInternalControlTurnStop(),
+	});
+	if (cause) recordRunStop(cause);
 }
 
 /**
@@ -12607,6 +12655,10 @@ issue is not authorized work of the current request).
 		// The stop of the guard of a repetition belongs to the run that is
 		// going as well: the next run does not inherit it.
 		repetitionGuard.clearStoppedByGuard();
+		// The component that stopped the run belongs to the run that is
+		// going: the next run of the model does not inherit the stop of
+		// this one, and it does not inherit its record either.
+		clearRunStopAttribution();
 		taskTracking.agentStarted();
 		await refreshTaskTracking();
 		refreshTaskTrackingFooter();
@@ -12639,15 +12691,17 @@ issue is not authorized work of the current request).
 		// An aborted run is a decision of the user, not a failure of the
 		// provider: an automatic resume would fight the user.
 		//
-		// The installed core of Pi does not carry an abort flag on this
-		// event. The signal of the run is the way the harness learns about
-		// it: the signal belongs to the run that is going, and Escape
-		// aborts it. The optional flag of a newer core is read when it is
-		// there, and it is never assumed.
+		// The core of Pi carries an abort flag on this event. The signal of
+		// the run is the fallback for a core that does not: the signal
+		// belongs to the run that is going, and Escape aborts it. The flag
+		// of the event is read when it is there, and the signal is never
+		// assumed.
 		const abortedRun =
 			("aborted" in event && event.aborted === true) ||
 			activeRunAbortSignal?.aborted === true;
 		activeRunAbortSignal = undefined;
+		// The record of the stop of the run belongs to this run.
+		recordSettledRunStop(abortedRun);
 		if (abortedRun) {
 			// A stop of the harness is not a stop of the human: the harness
 			// stops a turn that carried nothing but an obsolete control
@@ -12998,6 +13052,14 @@ issue is not authorized work of the current request).
 			stopReason: m.stopReason,
 			signalAborted: ctx.signal?.aborted === true,
 		});
+		if (stop !== "none") {
+			// The boundary of the run and the settlement of the run see the
+			// same stop, so the record of the stop belongs to the run and is
+			// written once. The boundary only names the cause here: the
+			// settlement of the run writes the record, because the run is
+			// over only there.
+			attributeRunStop(stop);
+		}
 		if (stop === "guard") {
 			// The guard stopped the run: the provider is not at fault, so
 			// the recovery of the provider does not start. The recovery of

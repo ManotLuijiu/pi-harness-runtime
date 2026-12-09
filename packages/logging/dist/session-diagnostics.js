@@ -96,6 +96,17 @@ export const SESSION_DIAGNOSTIC_EVENTS = {
     quotaWait: "session.diagnostics.quota.wait",
     /** Something was cancelled. */
     cancelled: "session.diagnostics.cancelled",
+    /**
+     * A run was stopped, and the component that stopped it is named.
+     *
+     * The record of a run that ends in an abort says only that the run
+     * was aborted. That is not enough: a stop of the guard of a repetition,
+     * a stop of the harness itself and the Escape of the human are three
+     * different things, and only the last one is a decision of the human.
+     * The name of the component belongs to the record, so a reader of the
+     * archive does not have to guess it from the text of the host.
+     */
+    runStopped: "session.diagnostics.run.stopped",
 };
 /**
  * The events that are never sampled.
@@ -125,6 +136,7 @@ export const CRITICAL_SESSION_DIAGNOSTIC_EVENTS = new Set([
     SESSION_DIAGNOSTIC_EVENTS.workResumed,
     SESSION_DIAGNOSTIC_EVENTS.workSettled,
     SESSION_DIAGNOSTIC_EVENTS.cancelled,
+    SESSION_DIAGNOSTIC_EVENTS.runStopped,
 ]);
 /** True when the event is a link of the chain and must not be sampled. */
 export function isCriticalSessionDiagnostic(event) {
