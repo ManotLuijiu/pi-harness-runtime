@@ -21,6 +21,7 @@
  * The shape of a todo that the capture reads.
  */
 import { createHash } from "node:crypto";
+import { HARNESS_BLOCK_MARKER, ownerIntentOf } from "./resume-control.ts";
 
 export interface CaptureTodo {
 	/** The subject of the todo. */
@@ -901,7 +902,14 @@ function isEvidenceClause(clause: string): boolean {
  * without meaning is not a step either.
  */
 export function stepsOfRequest(text: string | undefined): string[] {
-	const value = withoutSessionFooter(canonicalRequest(text).request).trim();
+	// The work of a request is read from the intent of the owner. The
+	// harness appends its own instructions to the text it receives, and
+	// the instruction of the harness is not a step of the work. A text
+	// that a harness message quotes is resolved first: that text carries
+	// the request of the owner inside it.
+	const canonical = canonicalRequest(text);
+	const intent = canonical.quoted ? canonical.request : ownerIntentOf(canonical.request).text;
+	const value = withoutSessionFooter(intent).trim();
 	if (value.length === 0) return [];
 	const clauses = value
 		.split(CLAUSE_SEPARATORS)
@@ -1040,6 +1048,7 @@ export function captureInstruction(
 	todoToolName = "todo",
 ): string {
 	const lines: string[] = [
+		HARNESS_BLOCK_MARKER,
 		"The task list of this session does not hold the work of this request.",
 	];
 	const canonical = canonicalRequest(request).request.trim();

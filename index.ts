@@ -109,6 +109,11 @@ import {
 	type CaptureTodo,
 } from "./harness/request-capture.ts";
 import {
+	classifyControlDirective,
+	isPureControlDirective,
+	ownerIntentOf,
+} from "./harness/resume-control.ts";
+import {
 	captureRequestWork,
 	dropRecordedIntakeAdvisories,
 	filterObsoleteIntakeAdvisories,
@@ -5911,11 +5916,33 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				// and the work of a request is read from its text.
 				const fromHarness = messageProvenance.originOf(content) === "harness";
 				if (!fromHarness) {
+					// The intent of the owner is the work to record. The
+					// harness appends its own instructions to the text it
+					// receives, and those instructions are not work of the
+					// owner: the block of the harness is consumed and the
+					// text around it is kept.
+					const intent = ownerIntentOf(content).text;
+					// A message with no intent of the owner carries no work:
+					// it is empty, or it is a block of the harness. It is
+					// consumed here, so it never enters the batch of the
+					// intake and never asks for an item of the task list.
+					if (intent.length === 0) {
+						logToFile("[auto-continue]", "A message with no intent of the owner arrived and was consumed");
+						return;
+					}
+					// A directive that carries nothing else is no new work:
+					// it continues the request that runs. It is consumed
+					// here, so it never enters the batch of the intake and
+					// never asks for an item of the task list.
+					if (isPureControlDirective(intent)) {
+						logToFile("[auto-continue]", "A control directive arrived, the work of the request continues");
+						return;
+					}
 					// The text of the request is what the reminder names,
 					// and the steps of the request are read from it. The
 					// request of the human is the work to record; a
 					// message of the harness is not.
-					currentRequestText = content;
+					currentRequestText = intent;
 					const now = Date.now();
 					// Reset batch if window expired
 					if (now - lastPromptTime > PROMPT_WINDOW_MS) {
@@ -5923,7 +5950,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 						pendingPromptContents = [];
 					}
 					pendingUserPromptCount++;
-					pendingPromptContents.push(content);
+					pendingPromptContents.push(intent);
 					lastPromptTime = now;
 					logToFile("[auto-continue]", "User prompt arrived, pending count:", String(pendingUserPromptCount));
 
@@ -7788,8 +7815,10 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					userMessage = textBlocks.map((c) => c.text).join("\n");
 				}
 
-				// Check for explicit resume request
-				if (detectResume(userMessage)) {
+				// Check for explicit resume request. The directive is read on
+				// the intent of the owner: a resume that carries the
+				// instructions of the harness is still a resume.
+				if (detectResume(ownerIntentOf(userMessage).text)) {
 					if (todoContinuationController) {
 						todoContinuationController.resume();
 						logToFile("[auto-continue]", "Resume detected, continuing work");
@@ -7910,21 +7939,9 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 		// Detect resume requests - ONLY explicit resume directives, not acknowledgments
 		// Acknowledgments like "okay" or "yes" should NOT clear an explicit pause
 		function detectResume(text: string): boolean {
-			const lower = text.toLowerCase().trim().replace(/[.!?,;]+$/, '');  // Strip trailing punctuation
-			// Only explicit resume/continue directives clear the pause
-			const resumePatterns = [
-				/^(resume|continue|go\s+ahead|carry\s+on|proceed)$/i,
-				/^(please\s+)?(resume|continue)$/i,
-				/^(please\s+)?(resume|continue)\s+(the\s+)?(work|agent|task)/i,
-				/^(please\s+)?go\s+ahead/i,
-				/^(please\s+)?carry\s+on/i,
-			];
-			for (const pattern of resumePatterns) {
-				if (pattern.test(lower)) {
-					return true;
-				}
-			}
-			return false;
+			// The rule of the directive lives in one place, so the seam of
+			// the intake and the seam of the pause read the same rule.
+			return classifyControlDirective(text).kind === "resume";
 		}
 
 		// --- agent_before_settle: the checkpoint of the reconciliation ---
@@ -12623,16 +12640,38 @@ issue is not authorized work of the current request).
 	pi.on("input", (event) => {
 		if (event.source === "extension") return;
 		providerRecoveryRuntime?.cancelPending();
-		// A request of the human begins a new scope: the todos of the
-		// previous request are history, and the completion of that request
-		// is not the completion of this one. The message of the harness
-		// itself carries the source `extension` and begins nothing.
-		beginHumanRequest();
 		// The words of the human are remembered here: Pi reports the input
 		// of the human before the message arrives, and this handler runs
 		// before the message arrives, so a message of the human that repeats
 		// the words of the harness keeps the human as its origin.
 		messageProvenance.noteHuman(event.text ?? "");
+		// A directive that carries nothing else continues the request that
+		// runs. It is not a new request of the human, so it begins no new
+		// scope, no new generation and no new task tracking: the identity,
+		// the checkpoints and the todos of the request that runs stay what
+		// they are, and the work that was waiting for the owner goes on
+		// where it was.
+		const intent = ownerIntentOf(event.text ?? "").text;
+		if (intent.length > 0 && isPureControlDirective(intent)) {
+			// The request that the directive continues has to exist. A
+			// directive without a request to continue is reported, and no
+			// work is invented for it.
+			if (!requestScopeTracker.request) {
+				logToFile("[auto-continue]", "A control directive arrived and no request is running to continue");
+				sendHarnessMessage(
+					pi,
+					"The session has no request to continue. Name the work that should continue, and it is recorded as the request.",
+				);
+			} else {
+				logToFile("[auto-continue]", "A control directive continues the request that runs");
+			}
+			return;
+		}
+		// A request of the human begins a new scope: the todos of the
+		// previous request are history, and the completion of that request
+		// is not the completion of this one. The message of the harness
+		// itself carries the source `extension` and begins nothing.
+		beginHumanRequest();
 	});
 
 	// --- The state of the task list of the session -------------------------
