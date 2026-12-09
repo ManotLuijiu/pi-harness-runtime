@@ -58,6 +58,7 @@ import {
 	projectDiagnosticFields,
 	readSessionArchive,
 	resolveSessionDiagnosticsConfig,
+	sanitizeRecord,
 } from "../packages/logging/dist/index.js";
 
 const indexSource = readFileSync(new URL("../index.ts", import.meta.url), "utf8");
@@ -508,4 +509,68 @@ test("a failure of the harness boundary that is not an error records nothing", (
 		error: undefined,
 	});
 	assert.equal(recorded, undefined);
+});
+
+// --- the projection of the server --------------------------------------------
+
+test("the facts of a failure survive the projection of the server ingest", () => {
+	// The projection of the server is the last thing the facts of a
+	// failure meet before they travel. The frames are an array of
+	// strings, and the projection has to keep them an array of strings:
+	// a dropped or a mangled frame is a failure without a site, and the
+	// promise of the capture is that the site travels.
+	clearDiagnosticEventTracker();
+	noteDiagnosticEvent(
+		"session-projection",
+		SESSION_DIAGNOSTIC_EVENTS.questionDetected,
+	);
+	const error = new TypeError(MNQ_ERROR);
+	error.stack = [
+		"TypeError: Cannot read properties of undefined (reading 'length')",
+		"    at estimateMessageTokens (/home/frappe/.pi/agent/install/releases/1.6.1/node_modules/@earendil-works/pi-ai/dist/utils/estimate.js:48:33)",
+	].join("\n");
+	const capture = captureFailure(error);
+	assert.equal(capture.evidence, "stack");
+	const diagnostic = buildProviderFailureDiagnostic({
+		sessionId: "session-projection",
+		capture,
+	});
+	assert.ok(diagnostic);
+	const projected = sanitizeRecord({
+		ts: new Date().toISOString(),
+		level: "error",
+		source: "harness.diagnostics",
+		event: diagnostic.event,
+		sessionId: "session-projection",
+		fields: diagnostic.fields,
+	});
+	assert.equal(
+		projected.ok,
+		true,
+		"the record of the failure is accepted by the ingest",
+	);
+	const fields = projected.record.fields;
+	// The facts arrive as they were written.
+	assert.equal(fields.failureKind, "TypeError");
+	assert.equal(fields.failureEvidence, "stack");
+	assert.equal(fields.failureSite, "estimateMessageTokens@estimate.js:48");
+	assert.equal(
+		Array.isArray(fields.failureFrames),
+		true,
+		"the frames stay an array of strings",
+	);
+	assert.deepEqual(fields.failureFrames, [
+		"estimateMessageTokens@estimate.js:48",
+	]);
+	// The context of the failure travels with it.
+	assert.equal(
+		fields.lastEventType,
+		SESSION_DIAGNOSTIC_EVENTS.questionDetected,
+	);
+	// The body of the message does not travel, and neither does the
+	// layout of the machine.
+	const line = JSON.stringify(projected.record);
+	assert.equal(line.includes("reading"), false);
+	assert.equal(line.includes("/home/frappe"), false);
+	clearDiagnosticEventTracker();
 });
