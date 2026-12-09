@@ -15,6 +15,7 @@
  *   "not running (script available)" so it cannot be mistaken for a running
  *   server or for evidence about the workspace mode.
  */
+import { formatDisk } from "./workspace-disk.js";
 /**
  * The state of a dev/build server.
  */
@@ -723,6 +724,11 @@ export function formatEnvStatusLine(env) {
     const ramStr = formatRam(env);
     if (ramStr) {
         status += ` | RAM: ${ramStr}`;
+    }
+    // The disk stands beside the RAM: both are the headroom of the
+    // machine, and a full disk blocks a build as surely as a full memory.
+    if (env.disk) {
+        status += ` | Disk: ${formatDisk(env.disk)}`;
     }
     return status;
 }

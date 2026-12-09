@@ -50,6 +50,7 @@ import {
 	resolveRecipientSelection,
 } from "./harness/plan-handoff-recipient-selection.ts";
 import { ExplorationGuardRuntime } from "./harness/exploration-guard-runtime.ts";
+import { WorkspaceDiskSampler } from "./harness/workspace-disk-sampler.ts";
 import {
 	jevDecisionOutcome,
 	jevDecisionStatus,
@@ -1102,6 +1103,25 @@ let planReceiver: PlanReceiver | null = null;
  * countdown of the provider. It says what it saw, and the agent decides.
  */
 let explorationGuard: ExplorationGuardRuntime | null = null;
+
+/**
+ * The sampler of the disk of the workspace.
+ *
+ * The sampler belongs to the session: it starts with the session and stops
+ * with it. The measurement is asynchronous and cached, so the row of the
+ * workspace never waits for the filesystem, and a filesystem that is slow
+ * or gone never blocks the startup of Pi.
+ */
+let workspaceDiskSampler: WorkspaceDiskSampler | null = null;
+
+/**
+ * The setter that published the row of the workspace last.
+ *
+ * The row is published again when a new measurement of the disk arrives,
+ * so the free space of the workspace stays visible without waiting for the
+ * next event of the session.
+ */
+let workspaceEnvStatusSetter: ((key: string, value: string) => void) | null = null;
 
 /**
  * The watcher of the handoffs of the issue tracker.
@@ -5772,6 +5792,11 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				logToFile("[WorkspaceEnv]", "Detection failed:", String(e));
 			}
 
+			// --- Measure the disk of the workspace ---
+			// The measurement runs in the background: the startup of the
+			// session never waits for the filesystem.
+			startWorkspaceDiskSampler();
+
 			// --- Drain pending greeting when Pi becomes active ---
 			if (codexSessionState.pendingGreeting) {
 				const pg = codexSessionState.pendingGreeting;
@@ -7558,6 +7583,9 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			// The pending actions of the guard belong to the session that
 			// is ending: a completed request is not continued by the guard.
 			explorationGuard?.deactivate();
+			// The sampler of the disk belongs to the session that is
+			// ending: it must not keep a timer alive.
+			stopWorkspaceDiskSampler();
 		});
 
 		// --- task-intake: Automatic todo capture from user requests -----------
@@ -15534,10 +15562,78 @@ async function setWorkspaceEnvStatus(setStatus: (key: string, value: string) => 
 		const { getWorkspaceEnv, formatEnvStatusLine } = await import("./packages/contracts/dist/workspace-env.js");
 		const workspacePath = _piSessionCwd || process.cwd();
 		const env = getWorkspaceEnv(workspacePath);
-		const statusLine = formatEnvStatusLine(env);
+		// The disk is a live measurement, so it is attached here and never
+		// stored in the cache of the environment: the cache would keep a
+		// number that is minutes old and call it the current state.
+		const statusLine = formatEnvStatusLine({
+			...env,
+			disk: workspaceDiskSampler?.current ?? undefined,
+		});
+		// The setter is kept, so a new measurement of the disk can publish
+		// the row again without waiting for the next event of the session.
+		workspaceEnvStatusSetter = setStatus;
 		setStatus("harness-workspace", statusLine);
 	} catch (err) {
 		// Workspace env detection failed - don't show status line
 		logToFile("[WorkspaceEnv]", "Status line failed:", String(err));
+	}
+}
+
+/**
+ * Start the sampler of the disk of the workspace.
+ *
+ * The sampler reads the statistics of the filesystem of the workspace in
+ * the background: the startup of Pi never waits for it, and a filesystem
+ * that is slow or gone never blocks the row.
+ */
+function startWorkspaceDiskSampler(): void {
+	try {
+		workspaceDiskSampler?.dispose();
+		const sampler = new WorkspaceDiskSampler({
+			onUpdate: () => {
+				publishWorkspaceEnvStatus();
+			},
+		});
+		workspaceDiskSampler = sampler;
+		sampler.start(_piSessionCwd || process.cwd());
+	} catch (error) {
+		workspaceDiskSampler = null;
+		logToFile(
+			"[workspace-disk]",
+			"the sampler of the disk could not be started:",
+			oneLineError(error),
+		);
+	}
+}
+
+/**
+ * Stop the sampler of the disk of the workspace.
+ *
+ * The sampler belongs to the session: a session that is ending must not
+ * keep a timer alive.
+ */
+function stopWorkspaceDiskSampler(): void {
+	workspaceDiskSampler?.dispose();
+	workspaceDiskSampler = null;
+	workspaceEnvStatusSetter = null;
+}
+
+/**
+ * Publish the row of the workspace again.
+ *
+ * A new measurement of the disk changes the row, and the row is the only
+ * place where the free space of the workspace is visible.
+ */
+function publishWorkspaceEnvStatus(): void {
+	const setter = workspaceEnvStatusSetter;
+	if (!setter) return;
+	try {
+		void setWorkspaceEnvStatus(setter);
+	} catch (error) {
+		logToFile(
+			"[workspace-disk]",
+			"the row of the workspace could not be published:",
+			oneLineError(error),
+		);
 	}
 }
