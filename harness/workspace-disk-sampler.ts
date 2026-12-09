@@ -567,7 +567,10 @@ function decodeSection(parsed: JsonValue): DecodedSettings["diskStatus"] {
  * is an object or a list is no value at all.
  */
 function decodeThreshold(value: JsonValue): DiskThresholdSetting | undefined {
-	if (value === null || value === undefined) return value;
+	// The value is null or undefined here, but the compiler only narrows that
+	// in a program with strict null checks, so the two results are named
+	// instead of returned through the value.
+	if (value === null || value === undefined) return value === null ? null : undefined;
 	if (
 		typeof value === "number" ||
 		typeof value === "string" ||
