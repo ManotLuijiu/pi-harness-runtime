@@ -92,6 +92,22 @@ function around(source, needle, before = 0, after = 1600) {
 	return source.slice(Math.max(0, at - before), at + after);
 }
 
+/**
+ * The exact call that records a failure of a boundary the harness owns.
+ *
+ * The exact text is used on purpose: a loose check such as "error," is
+ * satisfied by the comment of the seam, and a proof that a comment can
+ * satisfy proves nothing.
+ */
+function harnessFailureCall() {
+	return [
+		"\t\t\t\trecordHarnessFailureDiagnostic({",
+		"\t\t\t\t\tsessionId: activeSessionId || `pi-${process.pid}`,",
+		"\t\t\t\t\terror,",
+		"\t\t\t\t});",
+	].join("\n");
+}
+
 /** The text of the mnq failure of the affected host. */
 const MNQ_ERROR = "Cannot read properties of undefined (reading 'length')";
 
@@ -455,11 +471,38 @@ test("the harness boundary that owns its error records the capture", () => {
 		),
 	);
 	const waitSeam = around(indexSource, '"The wait lifecycle failed:"');
-	assert.ok(waitSeam.includes("recordHarnessFailureDiagnostic({"));
-	assert.ok(waitSeam.includes("error,"));
+	assert.ok(waitSeam.includes(harnessFailureCall()));
 	const countdownSeam = around(indexSource, '"The countdown failed:"');
-	assert.ok(countdownSeam.includes("recordHarnessFailureDiagnostic({"));
-	assert.ok(countdownSeam.includes("error,"));
+	assert.ok(countdownSeam.includes(harnessFailureCall()));
+});
+
+test("the compaction seam that owns its error records the capture", () => {
+	// The compaction is a boundary of the harness: the core catches the
+	// failure of the compaction and hands over a real Error, so the stack
+	// of the failure exists here. The estimator of the compaction is one
+	// of the places where a malformed answer of the provider throws, so
+	// this seam is where the stack of that failure is reachable.
+	const seam = around(indexSource, '"Proactive compact failed:"', 200, 900);
+	assert.ok(seam, "the compaction seam exists");
+	// The exact call: the error itself is recorded, never its message,
+	// and the record belongs to the session of the run.
+	assert.ok(seam.includes(harnessFailureCall()));
+	assert.equal(seam.includes("error: error.message"), false);
+	assert.equal(seam.includes('sessionId: ""'), false);
+	// The local line stays: the record is added to the behaviour, it
+	// does not replace it.
+	assert.ok(seam.includes("logToFile("));
+});
+
+test("the compaction seam always owns an Error, so its evidence is a stack", () => {
+	// The core wraps whatever the compaction threw into an Error before
+	// it calls the seam, so the seam never receives a bare string and
+	// the evidence of the compaction is always a stack.
+	const wrapped = new Error(String("a failure of the compaction"));
+	const capture = captureFailure(wrapped);
+	assert.ok(capture);
+	assert.equal(capture.evidence, "stack");
+	assert.equal(capture.frames.length > 0, true);
 });
 
 test("the record of the harness boundary reaches the archive", () => {

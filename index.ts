@@ -15545,6 +15545,16 @@ issue is not authorized work of the current request).
 				proactiveCompactInFlight = false;
 				consecutiveCompactFailures += 1;
 				logToFile("[pi-harness]", "Proactive compact failed:", error.message);
+				// The compaction is a boundary of the harness: the core
+				// hands over a real Error, so the stack of the failure
+				// exists here. The estimator of the compaction is one of
+				// the places where a malformed answer of the provider
+				// throws, so the record may name the component that
+				// failed.
+				recordHarnessFailureDiagnostic({
+					sessionId: activeSessionId || `pi-${process.pid}`,
+					error,
+				});
 			},
 		};
 		ctx.compact(compactOptions);
