@@ -47,6 +47,7 @@ import {
 	noteDiagnosticEvent,
 } from "../harness/session-diagnostic-event-tracker.ts";
 import { buildProviderFailureDiagnostic } from "../harness/provider-failure-diagnostic.ts";
+import { recordHarnessFailureDiagnostic } from "../harness/session-diagnostics.ts";
 import {
 	CRITICAL_SESSION_DIAGNOSTIC_EVENTS,
 	LOCAL_ONLY_FIELD_KEYS,
@@ -387,4 +388,124 @@ test("the write path notifies the tracker of every link of the chain", () => {
 	assert.ok(build >= 0);
 	assert.ok(write >= 0);
 	assert.ok(build < write);
+});
+
+// --- the boundary the harness owns -------------------------------------------
+
+test("a boundary that owns its error records a stack and not a text", () => {
+	clearDiagnosticEventTracker();
+	noteDiagnosticEvent("session-1", SESSION_DIAGNOSTIC_EVENTS.questionDetected);
+	const error = new TypeError(MNQ_ERROR);
+	error.stack = [
+		"TypeError: Cannot read properties of undefined (reading 'length')",
+		"    at estimateMessageTokens (/home/frappe/.pi/agent/install/releases/1.6.1/node_modules/@earendil-works/pi-ai/dist/utils/estimate.js:48:33)",
+	].join("\n");
+	const diagnostic = buildProviderFailureDiagnostic({
+		sessionId: "session-1",
+		capture: captureFailure(error),
+	});
+	assert.ok(diagnostic);
+	// The evidence says what it is: a stack, and not a text that only
+	// pretends to be one.
+	assert.equal(diagnostic.fields.failureEvidence, "stack");
+	assert.equal(diagnostic.fields.failureKind, "TypeError");
+	// The frame that named the function is the site of the failure.
+	assert.equal(diagnostic.fields.failureSite, "estimateMessageTokens@estimate.js:48");
+	assert.equal(diagnostic.fields.failureFrames?.length, 1);
+	// The link that came before the failure is the context of the failure.
+	assert.equal(diagnostic.fields.lastEventType, SESSION_DIAGNOSTIC_EVENTS.questionDetected);
+	// The body of the message never travels.
+	assert.equal(JSON.stringify(diagnostic).includes("reading"), false);
+});
+
+test("the two evidence kinds never mix in one record", () => {
+	clearDiagnosticEventTracker();
+	// The provider boundary hands over a text: the record claims no frame.
+	const fromText = buildProviderFailureDiagnostic({
+		sessionId: "session-1",
+		text: MNQ_ERROR,
+	});
+	assert.ok(fromText);
+	assert.equal(fromText.fields.failureEvidence, "text");
+	assert.equal(fromText.fields.failureSite, undefined);
+	assert.equal(fromText.fields.failureFrames, undefined);
+	// The harness boundary owns its error: the record claims a frame.
+	const fromError = buildProviderFailureDiagnostic({
+		sessionId: "session-1",
+		capture: captureFailure(new TypeError(MNQ_ERROR)),
+	});
+	assert.ok(fromError);
+	assert.equal(fromError.fields.failureEvidence, "stack");
+	assert.ok(fromError.fields.failureSite);
+});
+
+test("the harness boundary that owns its error records the capture", () => {
+	// The helper belongs to the write path, so the capture of a real
+	// Error is reachable and the behaviour is provable.
+	const helper = around(harnessSource, "export function recordHarnessFailureDiagnostic");
+	assert.ok(helper.includes("captureFailure(options.error)"));
+	assert.ok(helper.includes("capture,"));
+	assert.ok(helper.includes("recordProviderFailureDiagnostic("));
+	// Both harness-owned error seams record the failure, so the stack
+	// path is not a code path that nothing reaches.
+	assert.ok(
+		indexSource.includes(
+			"recordHarnessFailureDiagnostic,",
+		),
+	);
+	const waitSeam = around(indexSource, '"The wait lifecycle failed:"');
+	assert.ok(waitSeam.includes("recordHarnessFailureDiagnostic({"));
+	assert.ok(waitSeam.includes("error,"));
+	const countdownSeam = around(indexSource, '"The countdown failed:"');
+	assert.ok(countdownSeam.includes("recordHarnessFailureDiagnostic({"));
+	assert.ok(countdownSeam.includes("error,"));
+});
+
+test("the record of the harness boundary reaches the archive", () => {
+	// The behaviour of the helper is proved, not only its shape: the
+	// recorder of the runtime is built on its first use, so the archive
+	// of this test is the archive of the runtime.
+	const dir = tempDir("harness-failure");
+	const previousLocal = process.env.PI_SESSION_DIAGNOSTICS;
+	const previousDir = process.env.PI_SESSION_DIAGNOSTICS_DIR;
+	try {
+		process.env.PI_SESSION_DIAGNOSTICS = "local";
+		process.env.PI_SESSION_DIAGNOSTICS_DIR = dir;
+		const error = new TypeError(MNQ_ERROR);
+		error.stack = [
+			"TypeError: Cannot read properties of undefined (reading 'length')",
+			"    at estimateMessageTokens (/home/frappe/.pi/agent/install/releases/1.6.1/node_modules/@earendil-works/pi-ai/dist/utils/estimate.js:48:33)",
+		].join("\n");
+		const recorded = recordHarnessFailureDiagnostic({
+			sessionId: "session-stack",
+			error,
+		});
+		assert.ok(recorded, "the failure of the harness boundary is recorded");
+		assert.equal(recorded.critical, true);
+		assert.equal(recorded.fields.failureEvidence, "stack");
+		assert.equal(recorded.fields.failureSite, "estimateMessageTokens@estimate.js:48");
+		// The archive holds the facts of the failure and no body.
+		const archived = readSessionArchive(dir, { sessionId: "session-stack" });
+		const row = archived.find((entry) => entry.event === SESSION_DIAGNOSTIC_EVENTS.providerFailure);
+		assert.ok(row, "the archive holds the row of the failure");
+		const line = JSON.stringify(row);
+		assert.equal(line.includes("failureEvidence"), true);
+		assert.equal(line.includes("reading"), false);
+	} finally {
+		if (previousLocal === undefined) delete process.env.PI_SESSION_DIAGNOSTICS;
+		else process.env.PI_SESSION_DIAGNOSTICS = previousLocal;
+		if (previousDir === undefined) delete process.env.PI_SESSION_DIAGNOSTICS_DIR;
+		else process.env.PI_SESSION_DIAGNOSTICS_DIR = previousDir;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a failure of the harness boundary that is not an error records nothing", () => {
+	// An invented failure is a lie: without an error there is no stack
+	// and no kind, so the runtime writes nothing.
+	const recorded = recordHarnessFailureDiagnostic({
+		sessionId: "session-stack",
+		error: undefined,
+	});
+	assert.equal(recorded, undefined);
 });

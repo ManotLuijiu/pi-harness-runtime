@@ -461,6 +461,7 @@ import {
 	disposeSessionDiagnostics,
 	exportSessionDiagnostics,
 	inspectSessionDiagnostics,
+	recordHarnessFailureDiagnostic,
 	recordProviderFailureDiagnostic,
 	recordSessionDiagnostic,
 	sessionDiagnosticsStatus,
@@ -4062,6 +4063,13 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			},
 			onError: (error) => {
 				logToFile("[auto-continue]", "The wait lifecycle failed:", oneLineError(error));
+				// The boundary of the harness owns its error, so the stack
+				// exists here and the record may name the component that
+				// failed.
+				recordHarnessFailureDiagnostic({
+					sessionId: activeSessionId || `pi-${process.pid}`,
+					error,
+				});
 			},
 		});
 
@@ -4601,6 +4609,13 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			},
 			onError: (error: unknown) => {
 				logToFile("[auto-continue]", "The countdown failed:", oneLineError(error));
+				// The boundary of the harness owns its error, so the stack
+				// exists here and the record may name the component that
+				// failed.
+				recordHarnessFailureDiagnostic({
+					sessionId: activeSessionId || `pi-${process.pid}`,
+					error,
+				});
 			},
 		});
 		sharedState.pendingCountdown = pendingCountdown;
