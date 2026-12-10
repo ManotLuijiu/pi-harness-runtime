@@ -124,6 +124,8 @@ import {
 	writeIntakeOwner,
 } from "./harness/intake-ownership.ts";
 import type { TaskIntakeCoverage } from "./packages/jev-judge/dist/task-intake.js";
+import type { ReconciliationValidation } from "./packages/jev-judge/dist/todo-reconciliation.js";
+import { reconciliationStatusText } from "./packages/jev-judge/dist/todo-reconciliation.js";
 import {
 	CONTEXT_TIER_COMPACT,
 	contextFillNotice,
@@ -291,6 +293,7 @@ import { consumeObsoleteContinuation } from "./harness/obsolete-continuation.ts"
 import {
 	RequestLifecycleController,
 	buildContinuationInstruction,
+	readRequestWork,
 	type ContinuationDecision,
 	type LifecycleTodo,
 	type RequestWorkSnapshot,
@@ -2248,7 +2251,12 @@ async function readRequestWorkSnapshot(): Promise<RequestWorkSnapshot> {
 			read.scope,
 		) as unknown as LifecycleTodo[];
 		const ledger = sharedState.validationLedger as
-			| { isFinalTierPending?: (item: unknown) => boolean }
+			| {
+					isFinalTierPending?: (item: unknown) => boolean;
+					stateFor?: (
+						item: unknown,
+					) => import("./packages/jev-judge/dist/validation-plan.js").ValidationState;
+			  }
 			| null
 			| undefined;
 		// The ledger is the source of the truth about the final tier. A
@@ -2256,6 +2264,24 @@ async function readRequestWorkSnapshot(): Promise<RequestWorkSnapshot> {
 		// is never a passed validation.
 		const validationAvailability: "available" | "unknown" =
 			typeof ledger?.isFinalTierPending === "function" ? "available" : "unknown";
+		// The state of the validation of every item of the list. The
+		// classifier reads it to tell a proven item from an item whose
+		// check never ran: a ledger that throws is a ledger that cannot be
+		// read, and the state of that item stays unknown.
+		const validationState = (
+			item: LifecycleTodo,
+		): ReconciliationValidation | undefined => {
+			if (typeof ledger?.stateFor !== "function") return undefined;
+			try {
+				return validationStateOfTodo(
+					ledger.stateFor(
+						item as unknown as import("./packages/jev-judge/dist/todo-provider.js").TodoItem,
+					),
+				);
+			} catch {
+				return undefined;
+			}
+		};
 		// The issues of the backlog that the request authorizes are work of
 		// the request: an authorized issue that no todo carries is still
 		// outstanding work.
@@ -2276,6 +2302,7 @@ async function readRequestWorkSnapshot(): Promise<RequestWorkSnapshot> {
 			validationPending: (item) =>
 				Boolean(ledger?.isFinalTierPending?.(item)),
 			validationAvailability,
+			validationState,
 			reviewPending: reviewPendingOf(own),
 			authorizedIssues: authorized,
 			authorizedOutstanding: reconciliation.outstanding,
@@ -2481,6 +2508,29 @@ async function continueRequestWork(): Promise<boolean> {
 }
 
 /**
+ * The reminder of the reconciliation belongs to the request.
+ *
+ * The harness and the Jev package are one reminder system: they share
+ * the classifier, the counts and the fingerprint of the state. When the
+ * agent was already told about the state of the items of this request, the
+ * checkpoint of the package stands down, and the agent is not told twice
+ * about the same state.
+ *
+ * The fingerprint is the state: the wording of an item is not part of it,
+ * and a blocker, a dependency, a status, a result of the validation or the
+ * relevant metadata that moved is a new state.
+ */
+async function reconciliationReminderOwned(): Promise<boolean> {
+	if (!requestLifecycle) return false;
+	const told = requestLifecycle.reconciledFingerprint();
+	if (!told) return false;
+	const snapshot = await readRequestWorkSnapshot();
+	if (!snapshot.available) return false;
+	const current = readRequestWork(snapshot).reconciliation?.fingerprint ?? "";
+	return current !== "" && current === told;
+}
+
+/**
  * The status of the task list of the session.
  *
  * The row names the work that is open and says that a completion is
@@ -2501,18 +2551,33 @@ async function refreshTaskTracking(): Promise<void> {
 	// replace the row of the current one.
 	await taskTracking.refresh(async () => {
 		try {
-			const read = await requestScopeTracker.read();
-			if (read.items === null) return { todos: undefined };
-			const items = itemsOfRequest(read.items, read.scope);
-			const todos: TaskTrackingTodo[] = items.map((item) => ({
+			const snapshot = await readRequestWorkSnapshot();
+			if (!snapshot.available || snapshot.items === null) {
+				return { todos: undefined };
+			}
+			const own = snapshot.ownItems ?? snapshot.items;
+			const todos: TaskTrackingTodo[] = own.map((item) => ({
 				subject: item.subject,
 				status: item.status,
 			}));
-			const validation = await readTaskValidation(items as unknown as TwoPhaseTodoLike[]);
+			const validation = await readTaskValidation(own as unknown as TwoPhaseTodoLike[]);
+			// The reconciliation is the reason of a stop: the row names the
+			// blocker that leads the open items and the counts beside it.
+			// The text comes from the shared classifier, so the footer and
+			// the reminder of the reconciliation say the same thing.
+			const report = readRequestWork(snapshot).reconciliation;
+			const reconciliation =
+				report && report.blocked.length > 0
+					? {
+							text: reconciliationStatusText(report),
+							blocked: report.blocked.length,
+						}
+					: undefined;
 			return {
 				todos,
 				validationPending: validation.pending,
 				validationFailed: validation.failed,
+				reconciliation,
 			};
 		} catch (error) {
 			logToFile(
@@ -4139,6 +4204,9 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 		async function runReconciliationCheckpoint(): Promise<void> {
 			if (!todoContinuationController) return;
 			if (isWaitingForUser()) return;
+			// The request already told the agent about this state of its
+			// items: one reminder system, one reminder.
+			if (await reconciliationReminderOwned()) return;
 			try {
 				const checkpoint = await todoContinuationController.requestReconciliation();
 				if (checkpoint.dispatched) {
@@ -7990,6 +8058,9 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				// The judge wait of the fallback owns the moment: a request
 				// behind that wait is not a request the agent reads.
 				if (isWaitingForUser()) return undefined;
+				// The request already told the agent about this state of its
+				// items: one reminder system, one reminder.
+				if (await reconciliationReminderOwned()) return undefined;
 				const draft = await todoContinuationController.buildReconciliationCheckpoint();
 				if (!draft) return undefined;
 				// The state is recorded before the draft is returned: the host

@@ -22,6 +22,14 @@
  *   cleanup of the old one never touches the new one.
  */
 
+import {
+	buildReconciliationInstruction,
+	reconcileTodos,
+	RECONCILIATION_INSTRUCTION_MARKER,
+	type ReconciliationReport,
+	type ReconciliationValidation,
+} from "../packages/jev-judge/dist/todo-reconciliation.js";
+
 /** The state of the work of the request. */
 export type RequestWorkState = "unfinished" | "complete" | "unknown" | "pending";
 
@@ -33,6 +41,8 @@ export interface LifecycleTodo {
 	description?: string;
 	status?: string;
 	metadata?: Record<string, unknown> | null;
+	/** The items this todo waits for. */
+	blockedBy?: readonly (number | string)[];
 }
 
 /** A snapshot of the work of the request. */
@@ -63,6 +73,14 @@ export interface RequestWorkSnapshot {
 	 * and a state that cannot be read is never a completion.
 	 */
 	validationAvailability?: "available" | "unknown";
+	/**
+	 * The state of the validation of this item, as the ledger reports it.
+	 *
+	 * `undefined` means that the ledger does not know the item: the state
+	 * of its validation is unknown, and an unknown state is never a passed
+	 * validation.
+	 */
+	validationState?: (item: LifecycleTodo) => ReconciliationValidation | undefined;
 	/**
 	 * Is the review work of the request still to come?
 	 *
@@ -115,6 +133,15 @@ export interface RequestWorkView {
 	available: boolean;
 	/** Why the state is what it is. */
 	reason: string;
+	/**
+	 * What every open item of the request needs.
+	 *
+	 * The reconciliation is what turns the count of the open items into
+	 * the reason of the stop: an item that waits for the owner, an item
+	 * whose work is authorized and an item whose evidence is missing need
+	 * three different things.
+	 */
+	reconciliation?: ReconciliationReport<LifecycleTodo>;
 }
 
 /**
@@ -228,6 +255,16 @@ export function readRequestWork(
 	const open = relevant.filter(isOpenLifecycleTodo);
 	const openOwn = open.filter((item) => ownKeys.has(itemKey(item)));
 	const deferred = open.filter((item) => !ownKeys.has(itemKey(item)));
+	// The reconciliation is what every open item of the request needs:
+	// the count of the items does not say whether they wait for the owner
+	// or for the work of the agent.
+	const reconciliation = reconcileTodos(openOwn, {
+		completedItems: own.filter((item) => !isOpenLifecycleTodo(item)),
+		validationState: snapshot.validationState
+			? (item) => snapshot.validationState?.(item)
+			: undefined,
+		validationAvailable: snapshot.validationAvailability !== "unknown",
+	});
 
 	if (openOwn.length > 0) {
 		return {
@@ -236,6 +273,7 @@ export function readRequestWork(
 			deferred,
 			available: true,
 			reason: `${openOwn.length} todo(s) of the request are still open`,
+			reconciliation,
 		};
 	}
 	const authorized = authorizedWorkOf(snapshot);
@@ -349,6 +387,16 @@ export interface ContinuationOptions {
 	recoveries?: number;
 	/** How many bounded recoveries a request may have. */
 	maxRecoveries?: number;
+	/**
+	 * The state of the items the agent was already told about.
+	 *
+	 * The reconciliation is a reminder: the agent is told once about a
+	 * state of the list, and it is not told again while nothing changed.
+	 * The fingerprint is the state: it ignores the wording of an item and
+	 * it moves when the blocker, the dependency, the status, the result of
+	 * the validation or the relevant metadata moved.
+	 */
+	reconciledFingerprint?: string;
 }
 
 /** The default number of bounded recoveries of a request. */
@@ -417,12 +465,43 @@ export function decideContinuation(
 	const maxRecoveries = options.maxRecoveries ?? DEFAULT_MAX_RECOVERIES;
 	const recoveries = options.recoveries ?? 0;
 	if (view.work === "unfinished") {
+		const report = view.reconciliation;
+		// The candidates are the todos themselves: the classified items
+		// keep the todo they came from, so the continuation continues the
+		// work of the item and not a copy of it.
+		const actionable = report
+			? [...report.actionable, ...report.uncertain, ...report.ready].map(
+					(entry) => entry.source,
+				)
+			: view.open;
+		if (report && actionable.length === 0) {
+			// Every open item of the request waits for something outside
+			// the agent: the request parks with the reason of the blocker
+			// instead of waking the agent for work it cannot do.
+			const leading = report.leading;
+			return {
+				action: "wait",
+				reason: leading
+					? `the open work of the request waits for something outside the agent: ${leading.reason}`
+					: `the open work of the request waits for something outside the agent (${view.reason})`,
+				work: view.work,
+			};
+		}
+		const reconciliationFirst =
+			report !== undefined &&
+			report.ready.length > 0 &&
+			report.fingerprint !== options.reconciledFingerprint;
 		return {
 			action: "continue",
 			reason: view.reason,
-			instruction: buildContinuationInstruction(view),
+			instruction: reconciliationFirst
+				? buildReconciliationInstruction(report)
+				: buildContinuationInstruction({
+						...view,
+						open: actionable,
+					}),
 			work: view.work,
-			candidates: view.open,
+			candidates: actionable,
 		};
 	}
 	if (view.work === "complete") {
@@ -563,6 +642,13 @@ interface RequestLifecycleState {
 	continuations: number;
 	/** Is the continuation of the request still queued? */
 	outstanding: boolean;
+	/**
+	 * The state of the items for which the reconciliation was sent.
+	 *
+	 * The reconciliation is sent once for a state of the items: the agent
+	 * was already told, and it is not told again while nothing changed.
+	 */
+	reconciledFingerprint: string;
 }
 
 /**
@@ -588,6 +674,7 @@ export class RequestLifecycleController {
 			progressRestarts: 0,
 			continuations: 0,
 			outstanding: false,
+			reconciledFingerprint: "",
 		};
 	}
 
@@ -648,6 +735,7 @@ export class RequestLifecycleController {
 			progressRestarts: 0,
 			continuations: 0,
 			outstanding: false,
+			reconciledFingerprint: "",
 		};
 	}
 
@@ -801,6 +889,9 @@ export class RequestLifecycleController {
 		const decision = decideContinuation(view, {
 			recoveries: state.recoveries,
 			maxRecoveries: this.options.maxRecoveries,
+			// The agent was already told about this state of the list: the
+			// reminder is not repeated while nothing changed.
+			reconciledFingerprint: state.reconciledFingerprint,
 		});
 		if (decision.action === "idle") {
 			this.markTerminal(decision.reason);
@@ -829,6 +920,18 @@ export class RequestLifecycleController {
 			state.outstanding = true;
 		}
 		const sent = await this.send(decision);
+		if (sent === "sent") {
+			// The state of the items is recorded only when the reminder
+			// really reached the agent: a message that was not sent was
+			// never seen, and the state stays unknown to the agent.
+			const fingerprint = view.reconciliation?.fingerprint ?? "";
+			if (
+				fingerprint &&
+				decision.instruction?.startsWith(RECONCILIATION_INSTRUCTION_MARKER)
+			) {
+				state.reconciledFingerprint = fingerprint;
+			}
+		}
 		if (sent !== "sent") {
 			// The message did not reach the agent: there is no queue entry,
 			// and the work stays continuable.
@@ -993,6 +1096,19 @@ export class RequestLifecycleController {
 		state.outstanding = false;
 	}
 
+	/**
+	 * The state of the items the agent was already told about.
+	 *
+	 * The empty string means that the agent was not told about the list
+	 * yet. The harness reads it to keep one reminder system: the
+	 * checkpoint of the package stands down while the request already
+	 * reconciled its own items, and the agent is not told twice about the
+	 * same state.
+	 */
+	reconciledFingerprint(): string {
+		return this.state.reconciledFingerprint;
+	}
+
 	/** The key of the open work, for the deduplication of the continuation. */
 	private workKey(view: RequestWorkView): string {
 		if (view.work !== "unfinished") return "";
@@ -1000,7 +1116,15 @@ export class RequestLifecycleController {
 			.map((item) => `${itemKey(item)}:${(item.status ?? "").trim()}`)
 			.sort()
 			.join("|");
+		// The state of the reconciliation is part of the work: a blocker
+		// that changed, a dependency that was resolved or a validation that
+		// ran is a different state of the work, and the budget of the
+		// continuations starts again for it.
+		const state = view.reconciliation?.fingerprint ?? "";
+		const withState = state ? `${work}|${state}` : work;
 		const progress = this.options.progress?.() ?? "";
-		return progress ? `${work}${PROGRESS_SEPARATOR}${progress}` : work;
+		return progress
+			? `${withState}${PROGRESS_SEPARATOR}${progress}`
+			: withState;
 	}
 }

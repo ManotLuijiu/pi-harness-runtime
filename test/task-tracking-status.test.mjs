@@ -187,3 +187,70 @@ test("the row stays away until the task list was read", () => {
 	controller.agentStarted();
 	assert.equal(controller.status(), undefined);
 });
+
+test("a stopped request whose item waits for the owner names the blocker", () => {
+	const status = taskTrackingStatus({
+		running: false,
+		todos: [todo("the reboot of the receiver")],
+		reconciliation: {
+			text: "[TASK] Waiting for owner approval · 1 blocked · 0 actionable",
+			blocked: 1,
+		},
+	});
+	assert.equal(status.key, "stopped-blocked");
+	assert.equal(
+		status.text,
+		"[TASK] Waiting for owner approval · 1 blocked · 0 actionable",
+	);
+});
+
+test("a running agent keeps the count of the open items", () => {
+	const status = taskTrackingStatus({
+		running: true,
+		todos: [todo("the reboot of the receiver")],
+		reconciliation: {
+			text: "[TASK] Waiting for owner approval · 1 blocked · 0 actionable",
+			blocked: 1,
+		},
+	});
+	assert.equal(status.key, "working-open");
+	assert.equal(status.text, "[TASK] Working - 1 open Todos");
+});
+
+test("a reconciliation without a blocked item keeps the row of the count", () => {
+	const status = taskTrackingStatus({
+		running: false,
+		todos: [todo("the report")],
+		reconciliation: {
+			text: "[TASK] Waiting for external evidence · 0 blocked · 1 actionable",
+			blocked: 0,
+		},
+	});
+	assert.equal(status.key, "stopped-open");
+	assert.equal(status.text, "[TASK] Stopped - 1 open Todos remain");
+});
+
+test("the controller keeps the reconciliation of the open items", () => {
+	const controller = new TaskTrackingStatusController();
+	controller.agentSettled();
+	controller.stateChanged([todo("the reboot of the receiver")]);
+	controller.reconciliationChanged({
+		text: "[TASK] Waiting for owner approval · 1 blocked · 0 actionable",
+		blocked: 1,
+	});
+	assert.equal(controller.status().key, "stopped-blocked");
+});
+
+test("the controller forgets the reconciliation when the session is replaced", () => {
+	const controller = new TaskTrackingStatusController();
+	controller.agentSettled();
+	controller.stateChanged([todo("the reboot of the receiver")]);
+	controller.reconciliationChanged({
+		text: "[TASK] Waiting for owner approval · 1 blocked · 0 actionable",
+		blocked: 1,
+	});
+	controller.reset();
+	controller.agentSettled();
+	controller.stateChanged([todo("the reboot of the receiver")]);
+	assert.equal(controller.status().key, "stopped-open");
+});

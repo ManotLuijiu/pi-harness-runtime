@@ -1,5 +1,5 @@
 import { createTodoProvider } from "./todo-provider.js";
-import { buildReconciliationRequest, buildTodoReconciliationBlock, reconciliationCounts, reconciliationFingerprint, todoReconciliationItems, } from "./todo-reconciliation.js";
+import { buildReconciliationRequest, buildTodoReconciliationBlock, reconcileTodos, reconciliationCounts, reconciliationFingerprint, todoReconciliationItems, } from "./todo-reconciliation.js";
 import { buildValidationSteerSuffix, formatDuration, parseValidationPlan, validationBudgetStatus, } from "./validation-plan.js";
 /**
  * Simple debug logger that writes to file, not stdout
@@ -1262,9 +1262,15 @@ export class TodoContinuationController {
             debugLog("TodoContinuation", "The todo list could not be read:", String(error));
             return { state: "unknown", reason: "the todo list could not be read" };
         }
-        const open = this.reconciliationStateFor(items);
-        if (open.length === 0)
+        const legacy = this.reconciliationStateFor(items);
+        if (legacy.length === 0)
             return { state: "empty" };
+        // The classifier is the single authority: the counts, the
+        // fingerprint and the message are read from the classified items,
+        // so every surface of the harness sees the same state.
+        const open = reconcileTodos(legacy, {
+            validationAvailable: this._validationLedger !== undefined,
+        }).items;
         const counts = reconciliationCounts(open);
         const fingerprint = reconciliationFingerprint(open);
         const message = buildReconciliationRequest(open, counts);
@@ -1393,8 +1399,12 @@ export class TodoContinuationController {
      * which tier already ran and which one is still pending.
      */
     reconciliationStateFor(items) {
+        // The lookup is keyed: the identity of an item is its number when
+        // it has one, and a comparison of numbers alone would miss an item
+        // whose identity the list spells differently.
+        const byKey = new Map(items.map((item) => [`id:${item.id}`, item]));
         return todoReconciliationItems(items).map((entry) => {
-            const task = items.find((i) => i.id === entry.id);
+            const task = byKey.get(`id:${entry.id}`);
             const validation = this.validationStateFor(task);
             return validation ? { ...entry, validation } : entry;
         });

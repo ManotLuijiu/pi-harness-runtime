@@ -33,6 +33,19 @@ const OPEN_STATUSES = new Set(["pending", "in_progress"]);
 const COMPLETED_STATUS = "completed";
 
 /**
+ * The reconciliation of the open todos of the request.
+ *
+ * The row comes from the shared classifier of the package, so the footer
+ * and the log say the same thing about the same state.
+ */
+export interface TaskTrackingReconciliation {
+	/** The row that the classifier built. */
+	text: string;
+	/** The items that wait for something outside the agent. */
+	blocked: number;
+}
+
+/**
  * What the status knows about the session.
  */
 export interface TaskTrackingFacts {
@@ -50,6 +63,14 @@ export interface TaskTrackingFacts {
 	validationPending?: boolean;
 	/** Did a required validation of the work fail? */
 	validationFailed?: boolean;
+	/**
+	 * The reconciliation of the open todos of the request.
+	 *
+	 * `undefined` means that the reconciliation was not read: the row
+	 * keeps the text it had, and the counts of a state that nobody read
+	 * are never shown.
+	 */
+	reconciliation?: TaskTrackingReconciliation;
 }
 
 /**
@@ -62,7 +83,8 @@ export type TaskTrackingStatusKey =
 	| "working-open"
 	| "stopped-open"
 	| "working-completed"
-	| "stopped-completed";
+	| "stopped-completed"
+	| "stopped-blocked";
 
 /**
  * The status of the task list.
@@ -118,6 +140,22 @@ export function completedTodos(
 }
 
 /**
+ * The row of a stopped request whose items wait for someone else.
+ *
+ * The row is used only when the request is stopped and at least one item
+ * waits for something outside the agent: while the agent works, the count
+ * of the open items says more than the blocker does.
+ */
+function blockedReconciliationText(
+	facts: TaskTrackingFacts,
+): string | undefined {
+	if (facts.running) return undefined;
+	const reconciliation = facts.reconciliation;
+	if (!reconciliation || reconciliation.blocked <= 0) return undefined;
+	return reconciliation.text;
+}
+
+/**
  * The status of the task list.
  */
 export function taskTrackingStatus(
@@ -132,6 +170,16 @@ export function taskTrackingStatus(
 	const tracked = facts.todos.length;
 	const open = openTodos(facts.todos);
 	const done = completedTodos(facts.todos).length;
+	// A stopped request whose items wait for the owner says why it waits
+	// instead of counting what remains: the blocker is the reason of the
+	// stop, and the count of the open items does not say it.
+	const blockedText = blockedReconciliationText(facts);
+	if (blockedText !== undefined) {
+		return {
+			key: "stopped-blocked",
+			text: blockedText,
+		};
+	}
 	// The validation of the work is named first: it says more about the
 	// completion than the count of the todos does.
 	const validation = facts.validationPending === true
@@ -194,6 +242,7 @@ export class TaskTrackingStatusController {
 	private todos: TaskTrackingTodo[] | undefined;
 	private validationPending = false;
 	private validationFailed = false;
+	private reconciliation: TaskTrackingReconciliation | undefined;
 	/** Has the task list been read at all? */
 	private known = false;
 	/** The revision of the activity. Every event that changes the state bumps it. */
@@ -219,6 +268,7 @@ export class TaskTrackingStatusController {
 		this.todos = undefined;
 		this.validationPending = false;
 		this.validationFailed = false;
+		this.reconciliation = undefined;
 		this.known = false;
 		this.revision += 1;
 	}
@@ -244,6 +294,18 @@ export class TaskTrackingStatusController {
 	}
 
 	/**
+	 * The reconciliation of the open todos changed.
+	 *
+	 * `undefined` means that the reconciliation was not read.
+	 */
+	reconciliationChanged(
+		reconciliation: TaskTrackingReconciliation | undefined,
+	): void {
+		this.reconciliation = reconciliation;
+		this.revision += 1;
+	}
+
+	/**
 	 * Read the task list and keep it, unless a newer event happened
 	 * while the read was in flight.
 	 *
@@ -255,6 +317,7 @@ export class TaskTrackingStatusController {
 			todos: TaskTrackingTodo[] | undefined;
 			validationPending?: boolean;
 			validationFailed?: boolean;
+			reconciliation?: TaskTrackingReconciliation;
 		}>,
 	): Promise<void> {
 		const revision = this.revision;
@@ -263,6 +326,7 @@ export class TaskTrackingStatusController {
 			todos: TaskTrackingTodo[] | undefined;
 			validationPending?: boolean;
 			validationFailed?: boolean;
+			reconciliation?: TaskTrackingReconciliation;
 		};
 		try {
 			state = await read();
@@ -270,7 +334,7 @@ export class TaskTrackingStatusController {
 			state = { todos: undefined };
 		}
 		if (revision !== this.revision) return;
-		// Two reads can be in flight at the same time. The one that started
+		// Two reads can be in flight at the same time. The one started
 		// last holds the newer state, so the older one is dropped instead
 		// of overwriting it.
 		if (seq !== this.refreshSeq) return;
@@ -279,6 +343,7 @@ export class TaskTrackingStatusController {
 		this.known = true;
 		this.validationPending = state.validationPending === true;
 		this.validationFailed = state.validationFailed === true;
+		this.reconciliation = state.reconciliation;
 	}
 
 	/**
@@ -296,6 +361,7 @@ export class TaskTrackingStatusController {
 			todos: this.todos,
 			validationPending: this.validationPending,
 			validationFailed: this.validationFailed,
+			reconciliation: this.reconciliation,
 		});
 	}
 }

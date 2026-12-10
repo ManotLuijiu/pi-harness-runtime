@@ -195,8 +195,8 @@ export { TodoContinuationController, createTodoContinuation, ADVISORY_SOURCE_EXP
 export type { ContinuationConfig, ContinuationState, ContinuationResult, AdvisoryMeta, } from "./continuation-controller.js";
 export { createTodoProvider } from "./todo-provider.js";
 export type { TodoProvider, TodoAvailability, TodoItem, TodoStatus, TodoSnapshot, TodoContext } from "./todo-provider.js";
-export { TODO_RECONCILIATION_REMINDER, todoReconciliationItems, buildTodoReconciliationBlock, } from "./todo-reconciliation.js";
-export type { TodoReconciliationItem } from "./todo-reconciliation.js";
+export { TODO_RECONCILIATION_REMINDER, TODO_PARTIAL_COMPLETION_REMINDER, TODO_BLOCKED_REASON_METADATA_KEY, TODO_COMPLETION_CONDITION_METADATA_KEY, TODO_BLOCKER_OWNER_METADATA_KEY, TODO_BLOCKER_NEXT_ACTION_METADATA_KEY, todoReconciliationItems, buildTodoReconciliationBlock, buildReconciliationRequest, blockedReasonOf, completionConditionOf, blockerOf, reconcileTodos, classifyReconciliationItem, reconciliationKeyOf, reconciliationCounts, reconciliationFingerprint, reconciliationLabel, reconciliationStatusText, buildReconciliationInstruction, RECONCILIATION_INSTRUCTION_MARKER, validationFactsOf, } from "./todo-reconciliation.js";
+export type { TodoReconciliationItem, TodoBlocker, TodoBlockerMetadata, TodoMetadataSource, ReconciliationClass, ReconciliationClassCounts, ReconciliationCounts, ReconciliationBlockItem, ReconciliationCountItem, ReconciliationContext, ReconciliationItem, ReconciliationReport, ReconciliationRequestItem, ReconciliationValidation, } from "./todo-reconciliation.js";
 export { parseValidationPlan, formatValidationContext, buildValidationSteerSuffix, describeTier, parseTier, parseDurationMs, formatDuration, summarizeValidationState, validationBudgetStatus, planWorkload, planHasPilot, } from "./validation-plan.js";
 export type { ValidationPlan, ValidationTier, ValidationTierKind, ValidationState, ValidationTierState, ValidationBudgetStatus, } from "./validation-plan.js";
 export { ValidationLedger, defaultLedgerPath, parseRunRecord, parseLedgerContent, } from "./validation-ledger.js";

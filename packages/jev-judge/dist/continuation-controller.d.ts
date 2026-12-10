@@ -1,5 +1,5 @@
 import type { TodoHistoryEntry, TodoItem, TodoContext, TodoProvider } from "./todo-provider.js";
-import { type ReconciliationCounts, type TodoReconciliationItem } from "./todo-reconciliation.js";
+import { type ReconciliationCounts, type ReconciliationItem } from "./todo-reconciliation.js";
 import { type ValidationBudgetStatus } from "./validation-plan.js";
 import type { ValidationLedger } from "./validation-ledger.js";
 /**
@@ -236,7 +236,7 @@ export interface ReconciliationCheckpointResult {
     /** The counts of the open work, when the list could be read. */
     counts?: ReconciliationCounts;
     /** The open work, when the list could be read. */
-    open?: TodoReconciliationItem[];
+    open?: ReconciliationItem[];
 }
 /**
  * The state of the reconciliation of a request.
@@ -251,7 +251,7 @@ export type ReconciliationState = {
     state: "empty";
 } | {
     state: "ready";
-    open: TodoReconciliationItem[];
+    open: ReconciliationItem[];
     counts: ReconciliationCounts;
     fingerprint: string;
     message: string;
