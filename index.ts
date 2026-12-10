@@ -272,6 +272,13 @@ import { reviewPendingOf as reviewPendingOfPhase } from "./harness/review-pendin
 import { RepetitionGuardRuntime } from "./harness/repetition-guard-runtime.ts";
 import { decideRepetitionRecovery } from "./harness/repetition-recovery.ts";
 import {
+	MalformedFramingGuard,
+	MALFORMED_FRAMING_REASON,
+	MALFORMED_FRAMING_RESUME_PROMPT,
+	decideMalformedFramingRecovery,
+	detectMalformedFraming,
+} from "./harness/malformed-framing.ts";
+import {
 	buildAutoResumeMessage,
 	autoResumeDetails,
 	findAutoResumeIndex,
@@ -2739,6 +2746,17 @@ const repetitionGuard = new RepetitionGuardRuntime({
 });
 
 /**
+ * The guard of an answer that carries a malformed provider framing.
+ *
+ * A provider may deliver the frame of its own tool invocation as text. The
+ * turn then ends without an error, so nothing fails and no failure path can
+ * recover the run: the work of the request is stranded behind a garbage
+ * answer. The guard marks the answer and gives the request one bounded
+ * continuation at the boundary of the run.
+ */
+const malformedFramingGuard = new MalformedFramingGuard();
+
+/**
  * The identity of the row of the guard of the repetition.
  *
  * The row names the request the repetition belongs to: two requests of one
@@ -2863,6 +2881,10 @@ function resetGuardsOfNewRequest(): void {
 	// noise of that run stays in the transcript, and it stays out of the
 	// context of the next call of the model.
 	repetitionGuard.resetRun();
+	// The guard of a malformed framing starts with the new request as well:
+	// an answer that carried the framing belongs to the request that is
+	// over, and its continuation belongs to it too.
+	malformedFramingGuard.resetRun();
 }
 
 /**
@@ -12828,9 +12850,68 @@ issue is not authorized work of the current request).
 	}
 
 	/** Remember the delta of the stream of the turn that runs. */
-	function rememberProviderObservationDelta(delta: string): void {
-		if (providerObservationDeltas.length >= PROVIDER_OBSERVATION_MAX_DELTAS) return;
+	function rememberProviderObservationDelta(delta: string): void {		if (providerObservationDeltas.length >= PROVIDER_OBSERVATION_MAX_DELTAS) return;
 		providerObservationDeltas.push(delta);
+	}
+
+	/**
+	 * Did the answer call a tool?
+	 *
+	 * An answer that called a tool did the work: the framing beside it is
+	 * at most noise, and the guard does not fire.
+	 */
+	function carriesToolCall(message: unknown): boolean {
+		if (!message || typeof message !== "object") return false;
+		const content = (message as { content?: unknown }).content;
+		if (!Array.isArray(content)) return false;
+		return content.some(
+			(part) =>
+				part &&
+				typeof part === "object" &&
+				(part as { type?: unknown }).type === "toolCall",
+		);
+	}
+
+	/**
+	 * Did the turn fail?
+	 *
+	 * A failed turn is the work of the failure path: the recovery of a
+	 * provider that failed belongs to that path, and the guard of the
+	 * framing does not add a second recovery beside it.
+	 */
+	function carriesError(message: unknown): boolean {
+		if (!message || typeof message !== "object") return false;
+		const errorMessage = (message as { errorMessage?: unknown }).errorMessage;
+		return typeof errorMessage === "string" && errorMessage.trim().length > 0;
+	}
+
+	/**
+	 * Mark an answer that carries a malformed framing of the provider.
+	 *
+	 * The answer is examined when it ends: the text of the answer and the
+	 * tool calls it carried are both known there. The fact is marked, and
+	 * the continuation is decided at the boundary of the run.
+	 */
+	function noteMalformedFramingOfAnswer(message: unknown): void {
+		const text = textBlocksOfMessage(message);
+		if (!text) return;
+		// A turn that failed is recovered by the failure path of the
+		// provider, and the guard of the framing stays out of it.
+		if (carriesError(message)) return;
+		const finding = detectMalformedFraming({
+			text,
+			hadToolCall: carriesToolCall(message),
+		});
+		if (!finding.detected) return;
+		malformedFramingGuard.mark({
+			sessionId: activeSessionId,
+			requestGeneration: requestScopeTracker.generation,
+			reason: finding.reason ?? "the answer carries a malformed framing",
+		});
+		logToFile(
+			"[malformed-framing]",
+			`the answer of the provider carries a malformed framing (${finding.reason})`,
+		);
 	}
 
 	/**
@@ -12951,6 +13032,65 @@ issue is not authorized work of the current request).
 			// recovery when the human replaced the request in the meantime.
 			scope: "request",
 		});
+	});
+
+	// The run settled: an answer that carried a malformed framing of the
+	// provider is decided here. The turn ended without an error, so nothing
+	// failed and no failure path could recover the run. The continuation
+	// waits for the boundary of the run, so the run that carried the
+	// framing is over before the work starts again.
+	pi.on("agent_settled", async (event) => {
+		const state = malformedFramingGuard.takeState();
+		if (!state) return;
+		// The stop of the human is never overridden: the continuation is not
+		// sent when the human aborted the run. The flag of the event is the
+		// primary fact, and the signal of the run is the fallback.
+		const abortedByHuman =
+			("aborted" in event && event.aborted === true) ||
+			activeRunAbortSignal?.aborted === true;
+		const decision = decideMalformedFramingRecovery({
+			detected: true,
+			recoveryTried: malformedFramingGuard.recoveryTried(),
+			requestMatches:
+				state.requestGeneration === requestScopeTracker.generation,
+			work: await currentRequestWorkState(),
+			paused: todoContinuationHandle?.isExplicitlyPaused() === true,
+			questionOpen: isQuestionOpen(
+				sharedState.pqController?.getCurrentQuestion?.(),
+			),
+			budgetSpent: malformedFramingGuard.budgetSpent(
+				state.requestGeneration,
+			),
+			abortedByHuman,
+		});
+		if (decision.action !== "recover") {
+			logToFile(
+				"[malformed-framing]",
+				`the continuation was refused: ${decision.reason}`,
+			);
+			if (decision.action === "block") {
+				void nc("Error", {
+					jobId: "malformed-framing",
+					requirement: `the answer of the provider carried a malformed framing again and the continuation was refused: ${decision.reason}`,
+				});
+			}
+			return;
+		}
+		// One continuation per run: a framing that survives its continuation
+		// is not continued a second time.
+		if (!malformedFramingGuard.claimRecovery(state.requestGeneration)) return;
+		await queueAutoResume(
+			MALFORMED_FRAMING_REASON,
+			MALFORMED_FRAMING_RESUME_PROMPT,
+			"followUp",
+			{
+				// The continuation continues the request that carried the
+				// framing. The guard of a stale resume reads that scope and
+				// neutralizes the continuation when the human replaced the
+				// request in the meantime.
+				scope: "request",
+			},
+		);
 	});
 
 	/**
@@ -13140,6 +13280,13 @@ issue is not authorized work of the current request).
 		// failure of the turn is classified, so a turn that fails is captured
 		// like a turn that succeeds.
 		recordProviderObservationOfTurn(event.message);
+
+		// An answer that carries the frame of an invocation of the provider
+		// is not an answer of the request: the provider delivered its tool
+		// call as text. The turn ends without an error, so no failure path
+		// can recover the run. The fact is marked here, and the continuation
+		// is decided at the boundary of the run.
+		noteMalformedFramingOfAnswer(event.message);
 
 		// A turn ran: a continuation that was queued is no longer queued.
 		// The row leaves with it, so it never stays behind as a promise.

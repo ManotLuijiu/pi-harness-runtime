@@ -18,6 +18,7 @@ import {
 	decideResumeScope,
 	RESUME_SCOPE_RULE,
 } from "../harness/resume-scope.ts";
+import { MALFORMED_FRAMING_REASON } from "../harness/malformed-framing.ts";
 
 const indexSource = readFileSync(new URL("../index.ts", import.meta.url), "utf8");
 
@@ -99,4 +100,27 @@ test("a resume of a request that waits for its review is suppressed", () => {
 	assert.equal(decision.action, "suppress");
 	assert.match(decision.report, /review phase/);
 	assert.match(decision.report, /post-compact/, "the report names the reason");
+});
+
+test("the repair of a stranded request is not held back by the review", () => {
+	// The request has no open todo because the answer of the provider was
+	// garbage: the review of the workflow was never materialized because
+	// the work of the request was never done. The repair is what lets the
+	// agent record its work and do it.
+	const decision = decideResumeScope({
+		work: "pending",
+		reason: MALFORMED_FRAMING_REASON,
+	});
+	assert.equal(decision.action, "continue");
+	assert.match(decision.reason, /stranded by a malformed answer/);
+});
+
+test("the repair of a stranded request does not continue a finished request", () => {
+	// A proven completion is a completion: the repair does not reopen it.
+	const decision = decideResumeScope({
+		work: "complete",
+		reason: MALFORMED_FRAMING_REASON,
+	});
+	assert.equal(decision.action, "suppress");
+	assert.match(decision.report, /complete/);
 });

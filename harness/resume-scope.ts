@@ -15,6 +15,8 @@
  * stopping work that is unfinished is worse than asking again.
  */
 
+import { MALFORMED_FRAMING_REASON } from "./malformed-framing.ts";
+
 /** The state of the work of the request that is running. */
 export type ResumeWorkState = "unfinished" | "complete" | "unknown" | "pending";
 
@@ -75,7 +77,11 @@ export const RESUME_SCOPE_RULE = [
  * - The work waits for the review phase of the workflow: the resume is
  *   suppressed. The request is not over, but the next step belongs to the
  *   workflow and not to the agent, so a resume must not send the agent
- *   into a review that the workflow materializes itself.
+ *   into a review that the workflow materializes itself. The repair of a
+ *   request that a malformed answer of the provider stranded is the one
+ *   exception: that request has no open todo because the answer of the
+ *   provider was garbage, and the repair is what lets the agent record its
+ *   work and do it.
  */
 export function decideResumeScope(input: ResumeScopeInput): ResumeScopeDecision {
 	if (input.work === "complete") {
@@ -87,6 +93,18 @@ export function decideResumeScope(input: ResumeScopeInput): ResumeScopeDecision 
 		};
 	}
 	if (input.work === "pending") {
+		// The repair of a stranded request is not held back by a review that
+		// the workflow has not materialized yet: the request has no open
+		// todo because the answer of the provider was garbage, and the
+		// repair is what lets the agent record its work and do it.
+		if (input.reason === MALFORMED_FRAMING_REASON) {
+			return {
+				action: "continue",
+				terminal: false,
+				reason:
+					"the request was stranded by a malformed answer of the provider, so the repair continues it",
+			};
+		}
 		return {
 			action: "suppress",
 			terminal: false,

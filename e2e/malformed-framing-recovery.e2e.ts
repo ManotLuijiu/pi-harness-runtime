@@ -78,6 +78,18 @@ const INVOKE_FRAME = `<invoke name="bash">ls -la</invoke>`;
 /** The text of the malformed answer of the provider. */
 const MALFORMED_TEXT = `${MARKER}\n${INVOKE_FRAME}`;
 
+/**
+ * The mode of the synthetic provider.
+ *
+ * - "truncated": the stream of the malformed answer ends without a
+ *   message_stop, so the adapter of the installed pi fails the turn with a
+ *   real error and the auto-retry of the pi is the recovery that runs.
+ * - "completed": the stream of the malformed answer is well formed and ends
+ *   with a message_stop, so the turn ends without an error: the framing
+ *   arrives as the answer of the agent and nothing fails.
+ */
+type ProviderMode = "truncated" | "completed";
+
 const checklist = new Checklist();
 
 /**
@@ -100,7 +112,7 @@ class SyntheticModelProvider {
 	readonly userTexts: string[] = [];
 	port = 0;
 
-	constructor() {
+	constructor(private readonly mode: ProviderMode = "truncated") {
 		this.server = createServer((req, res) => this.handle(req, res));
 	}
 
@@ -116,6 +128,10 @@ class SyntheticModelProvider {
 			this.readTodoCalls(body);
 
 			if (this.requests === 1) {
+				if (this.mode === "completed") {
+					this.answerCompletedMalformed(res);
+					return;
+				}
 				this.answerMalformed(res);
 				return;
 			}
@@ -197,6 +213,17 @@ class SyntheticModelProvider {
 		// pi fails the turn with "Anthropic stream ended before
 		// message_stop".
 		res.end();
+	}
+
+	/**
+	 * The malformed answer of a stream that ends normally.
+	 *
+	 * The stream is well formed and ends with a message_stop, so the turn of
+	 * the installed pi ends without an error: the framing of the provider
+	 * arrives as the answer of the agent, and nothing fails.
+	 */
+	private answerCompletedMalformed(res: ServerResponse): void {
+		this.answer(res, null, MALFORMED_TEXT);
 	}
 
 	/** The answer that records the work of the request in the task list. */
@@ -551,7 +578,48 @@ function todoCallsCarryFraming(calls: Array<Record<string, unknown>>): boolean {
 	});
 }
 
-async function main(): Promise<void> {
+/**
+ * The outcome of one case of the acceptance.
+ */
+interface CaseOutcome {
+	/** The mode of the provider of the case. */
+	mode: ProviderMode;
+	/** The number of the requests that the provider served. */
+	requests: number;
+	/** The number of the answers of the agent. */
+	answers: number;
+	/** The texts of the answers of the agent, in the order they arrived. */
+	answerTexts: string[];
+	/** The number of the settlements of the run. */
+	settled: number;
+	/** The marked resumes of the harness in the transcript. */
+	markedResumes: number;
+	/** The tool calls of the todo list of the transcript. */
+	todoCalls: Array<Record<string, unknown>>;
+}
+
+/**
+ * Wait for a fact of the run, within a budget.
+ *
+ * The wait is bounded, so the acceptance never hangs: a fact that does not
+ * arrive is a fact that the acceptance reports as missing.
+ */
+async function waitFor(condition: () => boolean, timeoutMs: number): Promise<boolean> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (condition()) return true;
+		await sleep(500);
+	}
+	return condition();
+}
+
+/**
+ * Run one case of the acceptance against the installed pi.
+ *
+ * Every case has its own root, its own home and its own agent directory, so
+ * the cases share no session, no task list and no provider.
+ */
+async function runCase(mode: ProviderMode): Promise<CaseOutcome> {
 	const root = mkdtempSync(join(tmpdir(), "pi-malformed-framing-"));
 	const workDir = join(root, "work");
 	const homeDir = join(root, "home");
@@ -560,7 +628,7 @@ async function main(): Promise<void> {
 	mkdirSync(workDir, { recursive: true });
 	mkdirSync(homeDir, { recursive: true });
 
-	const provider = new SyntheticModelProvider();
+	const provider = new SyntheticModelProvider(mode);
 	const judge = new SyntheticJudge();
 	await provider.start();
 	await judge.start();
@@ -587,65 +655,125 @@ async function main(): Promise<void> {
 			`Here is what the provider sent:\n\n${MALFORMED_TEXT}\n\nplease fix the parser of the intake and save the note in the workspace.`,
 		);
 
-		// The next turn has to run: the provider is asked again after the
-		// malformed answer.
-		const deadline = Date.now() + RECOVERY_TIMEOUT_MS;
-		while (provider.requests < 2 && Date.now() < deadline) {
-			await sleep(500);
+		if (mode === "truncated") {
+			// The next turn has to run: the provider is asked again after the
+			// malformed answer.
+			await waitFor(() => provider.requests >= 2, RECOVERY_TIMEOUT_MS);
+			await waitFor(() => host.messageEndTexts.length > 0, RECOVERY_TIMEOUT_MS);
+		} else {
+			// The turn of the malformed answer ends without an error, so the
+			// run settles. A bounded continuation has to follow it, without
+			// human input.
+			await waitFor(() => host.settled >= 1, RECOVERY_TIMEOUT_MS);
+			await waitFor(
+				() => markedResumesOf(sessionDir) > 0,
+				RECOVERY_TIMEOUT_MS,
+			);
+			await waitFor(() => host.messageEndTexts.length > 1, RECOVERY_TIMEOUT_MS);
 		}
-		checklist.check(
-			provider.requests >= 2,
-			`the next turn ran after the malformed answer (the provider saw ${provider.requests} request(s))`,
-		);
 
-		// The agent has to answer after the failure.
-		const answerDeadline = Date.now() + RECOVERY_TIMEOUT_MS;
-		while (host.answers.length === 0 && Date.now() < answerDeadline) {
-			await sleep(500);
-		}
-		checklist.check(
-			host.answers.length > 0,
-			"the agent answered after the malformed answer",
-		);
+		// The intake of the request is asked by the harness: the stand-in of
+		// the judge answers it, and the request is recorded as the work.
+		await waitFor(() => judge.requests >= 1, INTAKE_TIMEOUT_MS);
 
-		// The framing is not work: no item of the task list carries it. The
-		// items are read from the transcript of the session, where the tool
-		// calls of the agent are recorded.
 		const todoCalls = todoCallsOfSession(sessionDir);
-		checklist.check(
-			!todoCallsCarryFraming(todoCalls),
-			`no item of the task list carries the framing of the provider (the transcript holds ${todoCalls.length} todo call(s))`,
-		);
-		checklist.check(
-			todoCalls.some((call) =>
-				String(call?.subject ?? "").includes("Fix the parser of the intake"),
-			),
-			"the intake recorded the real request of the owner as the work",
-		);
-
 		const marked = markedResumesOf(sessionDir);
+		console.log(`the mode of the provider: ${mode}`);
 		console.log(`the requests of the provider: ${provider.requests}`);
 		console.log(`the requests of the judge: ${judge.requests}`);
-		console.log(`the answers of the agent: ${host.answers.length}`);
-		console.log(`the todo calls of the session: ${todoCallsOfSession(sessionDir).length}`);
+		console.log(`the answers of the agent: ${host.messageEndTexts.length}`);
+		console.log(`the settlements of the run: ${host.settled}`);
+		console.log(`the todo calls of the session: ${todoCalls.length}`);
 		console.log(`the marked resumes of the harness: ${marked}`);
-		console.log(
-			`the recovery that ran: ${
-				marked > 0
-					? "the marked resume of the harness"
-					: provider.requests >= 2
-						? "the auto-retry of the installed pi"
-						: "none"
-			}`,
-		);
 		console.log("--- the last events of the session ---");
 		for (const event of host.events.slice(-30)) console.log(event);
 		for (const note of host.notes.slice(-10)) console.error(note);
+		console.log("--- the decisions of the harness ---");
+		for (const line of log.read().split("\n")) {
+			if (!/malformed-framing|resume-scope/.test(line)) continue;
+			console.log(line.slice(0, 300));
+		}
+
+		return {
+			mode,
+			requests: provider.requests,
+			answers: host.messageEndTexts.length,
+			answerTexts: host.messageEndTexts,
+			settled: host.settled,
+			markedResumes: marked,
+			todoCalls,
+		};
 	} finally {
 		await host.stop();
 		await judge.stop();
 		await provider.stop();
 	}
+}
+
+async function main(): Promise<void> {
+	console.log("--- the case of the truncated stream ---");
+	const truncated = await runCase("truncated");
+	checklist.check(
+		truncated.requests >= 2,
+		`the next turn ran after the malformed answer (the provider saw ${truncated.requests} request(s))`,
+	);
+	checklist.check(
+		truncated.answers > 0,
+		"the agent answered after the malformed answer",
+	);
+	checklist.check(
+		!todoCallsCarryFraming(truncated.todoCalls),
+		`no item of the task list carries the framing of the provider (the transcript holds ${truncated.todoCalls.length} todo call(s))`,
+	);
+	checklist.check(
+		truncated.todoCalls.some((call) =>
+			String(call?.subject ?? "").includes("Fix the parser of the intake"),
+		),
+		"the intake recorded the real request of the owner as the work",
+	);
+	console.log(
+		`the recovery that ran: ${
+			truncated.markedResumes > 0
+				? "the marked resume of the harness"
+				: truncated.requests >= 2
+					? "the auto-retry of the installed pi"
+					: "none"
+		}`,
+	);
+
+	console.log("--- the case of the normally completed malformed answer ---");
+	const completed = await runCase("completed");
+	checklist.check(
+		completed.settled >= 1,
+		`the run of the normally completed malformed answer settled (${completed.settled} settlement(s))`,
+	);
+	checklist.check(
+		(completed.answerTexts[0] ?? "").includes(MARKER),
+		"the framing of the provider arrived as the answer of the agent",
+	);
+	checklist.check(
+		completed.markedResumes > 0,
+		`a bounded continuation ran without human input (the harness marked ${completed.markedResumes} resume(s))`,
+	);
+	checklist.check(
+		completed.answers > 1,
+		`the agent answered again after the continuation (${completed.answers} answer(s))`,
+	);
+	checklist.check(
+		!(completed.answerTexts.at(-1) ?? "").includes(MARKER),
+		"the answer after the continuation carries no framing",
+	);
+	checklist.check(
+		!todoCallsCarryFraming(completed.todoCalls),
+		`no item of the task list carries the framing of the provider (the transcript holds ${completed.todoCalls.length} todo call(s))`,
+	);
+	console.log(
+		`the recovery that ran: ${
+			completed.markedResumes > 0
+				? "the bounded continuation of the harness"
+				: "none"
+		}`,
+	);
 }
 
 await main();
