@@ -1688,6 +1688,33 @@ describe("TodoContinuationController - the reconciliation rides along", () => {
 			message.slice(message.indexOf(TODO_RECONCILIATION_REMINDER));
 		expect(blockOf(steerMessage)).toBe(blockOf(continueMessage));
 	});
+
+	it("the block stands down when the agent was told about the list", async () => {
+		const provider = new MockTodoProvider();
+		const item = provider.addItem({
+			subject: "the open item of the request",
+			status: "in_progress",
+		} as never);
+		const sent: string[] = [];
+		const controller = new TodoContinuationController(makeCtx(), {
+			dispatch: async (content) => {
+				sent.push(content);
+			},
+			todoProvider: provider,
+		});
+
+		// The harness owns the reminder of the request and told the agent
+		// about the state of the list: the legacy block would be a second
+		// reminder for the same state.
+		controller.noteReconciliationTold();
+		await controller.steerToContinue(item.id);
+
+		expect(sent).toHaveLength(1);
+		expect(sent[0]).not.toContain(TODO_RECONCILIATION_REMINDER);
+		// The continuation itself still goes out: the gate silences the
+		// reminder, not the work.
+		expect(sent[0]).toContain("Continue todo item ID");
+	});
 });
 
 /**

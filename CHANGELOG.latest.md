@@ -1,4 +1,4 @@
-## [1.1.546](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.546) (2026-12-10)
+## [1.1.547](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.547) (2026-12-10)
 
 
 ### Features
@@ -183,6 +183,7 @@
 * **receiver:** own the lock of the launch with an exclusive claim ([490d984](https://github.com/ManotLuijiu/pi-harness-runtime/commit/490d984c6b53f1a4b850db0f31c0af5fead0d5de))
 * **receiver:** prove the receiver by its executable and not by a mention of its path ([07317b1](https://github.com/ManotLuijiu/pi-harness-runtime/commit/07317b1410669b54478d35b6c4dff138e9f89632))
 * **receiver:** wait for a receiver that is still starting before a launch ([4c4d548](https://github.com/ManotLuijiu/pi-harness-runtime/commit/4c4d5482a33ab2093a41741516d7e66e337a6d18))
+* **reconciliation:** one reminder for the state of the list of a request ([1447a4f](https://github.com/ManotLuijiu/pi-harness-runtime/commit/1447a4f6df7d4c2cd46f951bb5257d0ae288b2a6))
 * **recovery:** a cancelled countdown does not own the next attempt ([7b79f30](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7b79f301389fae48201e696d3086d257ed722fb9))
 * **recovery:** a cancelled retry of Pi is a cancelled decision, a spent budget is not ([7e13f15](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7e13f156a279cded2b2d4b0c99358100b3d5e038))
 * **recovery:** a manual request takes the work back from the countdown ([fa81d8f](https://github.com/ManotLuijiu/pi-harness-runtime/commit/fa81d8fd9d6160166a095e07bdf17049bbafa32d))
