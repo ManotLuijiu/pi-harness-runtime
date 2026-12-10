@@ -276,6 +276,8 @@ export const MASKED_MODE_VALUE = "<set>";
  * the name of an environment before its value may decide the mode.
  */
 export function isEnvShapedKey(key: string): boolean {
+	// OmniGraph selects a skill source independently of the workspace mode.
+	if (key.toUpperCase() === "OMNIGRAPH_SOURCE_MODE") return false;
 	return /(^|_)(ENV|ENVIRONMENT|MODE|STAGE)$/i.test(key);
 }
 
