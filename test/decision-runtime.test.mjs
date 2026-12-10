@@ -239,6 +239,8 @@ test("the decision that may run now is the question of the judge", () => {
 	// asked about the decision that may run now.
 	const judgeQuestion = judgeQuestionOf(undefined, runtime);
 	assert.ok(judgeQuestion, "the judge has no question");
+	assert.equal(runtime.suppressedBy(undefined), undefined);
+	assert.equal(runtime.entryFor(undefined), undefined);
 	assert.equal(judgeQuestion.decision.unitId, "du-receiver");
 	assert.equal(judgeQuestion.kind, "approval");
 	assert.equal(judgeQuestion.askType, "approval");
