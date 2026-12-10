@@ -51,7 +51,7 @@ test("the frame of an invocation that arrived as text is found", () => {
 
 test("the marker of the provider that arrived as text is found", () => {
 	const finding = detectMalformedFraming({
-		text: `The provider wrote ${MALFORMED_FRAMING_MARKER} into the answer.`,
+		text: "Continue the review.]<]minimax[>[]<]minimax[>[Record the result.",
 		hadToolCall: false,
 	});
 	assert.equal(finding.detected, true);

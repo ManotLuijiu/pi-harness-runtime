@@ -70,7 +70,7 @@ const INTAKE_TIMEOUT_MS = 60_000;
  * The unit is thirteen ASCII bytes: the three bytes of the fragment and the
  * ten bytes that follow them. It carries no zero-width space.
  */
-const MARKER = "5D 3C 5Dminimax[>[";
+const MARKER = "]<]minimax[>[";
 
 /** The frame of a provider call that was delivered as text. */
 const INVOKE_FRAME = `<invoke name="bash">ls -la</invoke>`;
@@ -223,7 +223,7 @@ class SyntheticModelProvider {
 	 * arrives as the answer of the agent, and nothing fails.
 	 */
 	private answerCompletedMalformed(res: ServerResponse): void {
-		this.answer(res, null, MALFORMED_TEXT);
+		this.answer(res, null, `Continue the review.${MARKER}[]<]minimax[>[Record the result.`);
 	}
 
 	/** The answer that records the work of the request in the task list. */

@@ -33,7 +33,7 @@
  * width space. It is the fragment of the provider and the name of its model
  * behind it.
  */
-export const MALFORMED_FRAMING_MARKER = "5D 3C 5Dminimax[>[";
+export const MALFORMED_FRAMING_MARKER = "]<]minimax[>[";
 
 /**
  * The reason of the continuation that repairs a stranded request.
