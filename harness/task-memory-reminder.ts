@@ -17,6 +17,7 @@ import {
 export const TASK_MEMORY_REMINDER = [
 	"[harness:task-memory-reminder] Keep this request's work and findings durable.",
 	"Before more exploration, use exploration_checkpoint to record findings with file locations, rejected hypotheses, open questions and the next action. Put essential evidence and continuation notes in the relevant todo descriptions too, so compaction does not force you to repeat completed exploration. Reuse saved findings; recheck files only when they changed or a specific question requires it.",
+	"Give every todo you create its own completion condition in the metadata key completionCondition: the check that decides it. An item without that condition has no acceptance, so nobody can tell when it is done.",
 	"If either tool is unavailable, state that limitation instead of claiming that tasks or findings were saved. This reminder does not authorize new work, clear a pause or answer a pending approval.",
 ].join("\n");
 

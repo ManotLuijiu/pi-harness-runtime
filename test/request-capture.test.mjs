@@ -168,6 +168,8 @@ test("a reminder that quotes the request is not decomposed again", () => {
 		"These steps of it have no item in the task list yet: Deploy the runtime reader on the server; verify the installation.",
 		"Use todo (the local Todos list, not bd). Read the pending and the in_progress items first; reuse the existing items and avoid duplicates.",
 		"Add one item per missing step, the subject in the imperative, and the description with what the step is and how it is checked.",
+		"Give every item you create its own completion condition in the metadata key completionCondition: the check that decides it, in the words of the step.",
+		"Put an external blocker in the metadata key blockedReason, with the reason, who can clear it and the exact next action; an item that waits for someone else stays open with that blocker.",
 		"Update progress, blockers and the exact next action, and mark an item completed only when its required validation has passed.",
 		"Do not start unrelated backlog work.",
 	].join(" ");
