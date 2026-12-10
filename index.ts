@@ -263,6 +263,11 @@ import {
 	settleRunStop,
 	type RunStopCause,
 } from "./harness/run-stop-attribution.ts";
+import {
+	appendProviderObservation,
+	observeHarnessTurn,
+	providerObservationFile,
+} from "./harness/provider-observation.ts";
 import { reviewPendingOf as reviewPendingOfPhase } from "./harness/review-pending.ts";
 import { RepetitionGuardRuntime } from "./harness/repetition-guard-runtime.ts";
 import { decideRepetitionRecovery } from "./harness/repetition-recovery.ts";
@@ -12790,6 +12795,64 @@ issue is not authorized work of the current request).
 		providerFailureAttemptsInRun = 0;
 	});
 
+	// --- The capture of the layers of an answer -------------------------------
+	//
+	// The question behind the leak of the marker was "did the provider send
+	// the malformed invocation in the body of the response or in a delta of
+	// the stream?". That binary is imprecise, because a delta travels inside
+	// the body as well, so the capture keeps the LAYERS apart.
+	//
+	// The capture is armed by the operator with PI_PROVIDER_OBSERVATION and it
+	// is off by default, so the harness pays nothing when nobody is looking.
+	// It writes a local artifact and nothing else: the layers that the
+	// harness cannot reach are named as not available with the reason why, so
+	// a live capture never guesses the layer it did not see.
+	const PROVIDER_OBSERVATION_MAX_DELTAS = 2000;
+	let providerObservationDeltas: string[] = [];
+
+	/** The text of the blocks of a message of the provider. */
+	function textBlocksOfMessage(message: unknown): string | undefined {
+		if (!message || typeof message !== "object") return undefined;
+		const content = (message as { content?: unknown }).content;
+		if (!Array.isArray(content)) return undefined;
+		const texts = content
+			.filter(
+				(part): part is { type: "text"; text: string } =>
+					part &&
+					typeof part === "object" &&
+					(part as { type?: unknown }).type === "text" &&
+					typeof (part as { text?: unknown }).text === "string",
+			)
+			.map((part) => part.text);
+		return texts.length > 0 ? texts.join("\n") : undefined;
+	}
+
+	/** Remember the delta of the stream of the turn that runs. */
+	function rememberProviderObservationDelta(delta: string): void {
+		if (providerObservationDeltas.length >= PROVIDER_OBSERVATION_MAX_DELTAS) return;
+		providerObservationDeltas.push(delta);
+	}
+
+	/**
+	 * Record the observations of the turn that ended.
+	 *
+	 * The capture is best effort: a file that cannot be written is a lost
+	 * observation and never a broken turn.
+	 */
+	function recordProviderObservationOfTurn(message: unknown): void {
+		const file = providerObservationFile();
+		const deltas = providerObservationDeltas;
+		providerObservationDeltas = [];
+		if (!file) return;
+		appendProviderObservation(
+			file,
+			observeHarnessTurn({
+				adapterBlock: textBlocksOfMessage(message),
+				harnessDelta: deltas.length > 0 ? deltas.join("") : undefined,
+			}),
+		);
+	}
+
 	// --- The guard of an output that repeats itself ------------------------
 	//
 	// A model that repeats one symbol fills the context of the session with
@@ -12802,6 +12865,11 @@ issue is not authorized work of the current request).
 	pi.on("message_update", (event, ctx) => {
 		const delta = textDeltaOf(event.assistantMessageEvent);
 		if (!delta) return;
+		// The delta of the stream is one of the layers of the capture, and it
+		// is the only layer that the harness sees while the answer arrives.
+		if (providerObservationFile()) {
+			rememberProviderObservationDelta(delta);
+		}
 		const state = repetitionGuard.observeDelta(delta, () => {
 			// The runtime marked the guard before it called this: the state
 			// of the run is known before the run is stopped.
@@ -13066,6 +13134,12 @@ issue is not authorized work of the current request).
 			return;
 		}
 		if (event.message.role !== "assistant") return;
+
+		// The turn is over, so the layers of its answer are recorded when the
+		// operator armed the capture. The recording happens before the
+		// failure of the turn is classified, so a turn that fails is captured
+		// like a turn that succeeds.
+		recordProviderObservationOfTurn(event.message);
 
 		// A turn ran: a continuation that was queued is no longer queued.
 		// The row leaves with it, so it never stays behind as a promise.

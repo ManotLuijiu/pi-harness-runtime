@@ -1,0 +1,13 @@
+{
+	"note": "The blocks that the adapter of the provider produced from the stream of the sibling fixture malformed-invocation.sse. The fixture is synthetic and sanitized: it names no client, no credential and no path of a real machine.",
+	"message": {
+		"role": "assistant",
+		"stopReason": "end_turn",
+		"content": [
+			{
+				"type": "text",
+				"text": "[[invoke:bash]] {\"command\":\"echo fixture\"}"
+			}
+		]
+	}
+}
