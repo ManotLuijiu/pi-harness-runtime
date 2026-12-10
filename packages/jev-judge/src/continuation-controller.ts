@@ -433,6 +433,15 @@ export class TodoContinuationController {
 	private _validationLedger?: ValidationLedger;  // Optional ledger of validation runs
 	/** The session and generation the reconciliation block was last sent for */
 	private _reconciliationSentFor: string | null = null;
+	/**
+	 * The session and generation the agent was told about the list.
+	 *
+	 * The harness owns the reminder of a request: when it told the agent
+	 * about the state of the list, the legacy block of this controller
+	 * stands down for that generation, so the agent is not told twice
+	 * about the same state.
+	 */
+	private _reconciliationToldFor: string | null = null;
 	/** True when a reconciliation was requested for the current generation */
 	private _reconciliationRequested = false;
 	/**
@@ -530,6 +539,11 @@ export class TodoContinuationController {
 	private reconciliationBlockFor(items: TodoItem[]): string {
 		const open = this.reconciliationStateFor(items);
 		if (open.length === 0) return "";
+		// The agent was already told about the list of this request: the
+		// block would be a second reminder for the same state.
+		if (this._reconciliationToldFor === this.reconciliationKey()) {
+			return "";
+		}
 		if (!this._reconciliationRequested && this._reconciliationSentFor === this.reconciliationKey()) {
 			return "";
 		}
@@ -1694,6 +1708,21 @@ export class TodoContinuationController {
 	}
 
 	/**
+	 * The agent was told about the list of this request.
+	 *
+	 * The harness owns the reminder of a request and sends it with the
+	 * reconciliation instruction of the unified classifier. The legacy
+	 * block of this controller then stands down for the generation: one
+	 * reminder system tells the agent once about one state.
+	 *
+	 * The request that waits for its owner keeps the block: the harness
+	 * sends nothing there, and the block is the only advisory.
+	 */
+	noteReconciliationTold(): void {
+		this._reconciliationToldFor = this.reconciliationKey();
+	}
+
+	/**
 	 * The reconciliation checkpoint of the request.
 	 *
 	 * The agent closes its own todos with the real todo tool, so the
@@ -1852,6 +1881,7 @@ export class TodoContinuationController {
 		this._totalAttempts = 0;
 		this._reconciliationSentFor = null;
 		this._reconciliationRequested = false;
+		this._reconciliationToldFor = null;
 		this.state = {
 			sessionId: `session-${Date.now()}`,
 			generation: 0,

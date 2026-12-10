@@ -20,6 +20,10 @@ const controllerSource = readFileSync(
 	join(here, "..", "packages", "jev-judge", "src", "continuation-controller.ts"),
 	"utf8",
 );
+const lifecycleSource = readFileSync(
+	join(here, "..", "harness", "request-lifecycle.ts"),
+	"utf8",
+);
 
 /** The source around a place, with a window before and after it. */
 function around(source, needle, before = 0, after = 1200) {
@@ -43,8 +47,13 @@ test("the continuation of the request goes through the guarded path", () => {
 	);
 	assert.match(
 		region,
-		/open: \[item\],/,
+		/continuationMessageFor\(instruction, item\)/,
 		"the message names the eligible item and not every pending item",
+	);
+	assert.match(
+		lifecycleSource,
+		/open: \[item\],/,
+		"the builder of the message names the eligible item",
 	);
 });
 

@@ -312,6 +312,15 @@ export declare class TodoContinuationController {
     private _validationLedger?;
     /** The session and generation the reconciliation block was last sent for */
     private _reconciliationSentFor;
+    /**
+     * The session and generation the agent was told about the list.
+     *
+     * The harness owns the reminder of a request: when it told the agent
+     * about the state of the list, the legacy block of this controller
+     * stands down for that generation, so the agent is not told twice
+     * about the same state.
+     */
+    private _reconciliationToldFor;
     /** True when a reconciliation was requested for the current generation */
     private _reconciliationRequested;
     /**
@@ -665,6 +674,18 @@ export declare class TodoContinuationController {
      * item: a rewritten sentence is not a new state.
      */
     markReconciliationAsked(fingerprint: string): void;
+    /**
+     * The agent was told about the list of this request.
+     *
+     * The harness owns the reminder of a request and sends it with the
+     * reconciliation instruction of the unified classifier. The legacy
+     * block of this controller then stands down for the generation: one
+     * reminder system tells the agent once about one state.
+     *
+     * The request that waits for its owner keeps the block: the harness
+     * sends nothing there, and the block is the only advisory.
+     */
+    noteReconciliationTold(): void;
     /**
      * The reconciliation checkpoint of the request.
      *

@@ -125,7 +125,10 @@ import {
 } from "./harness/intake-ownership.ts";
 import type { TaskIntakeCoverage } from "./packages/jev-judge/dist/task-intake.js";
 import type { ReconciliationValidation } from "./packages/jev-judge/dist/todo-reconciliation.js";
-import { reconciliationStatusText } from "./packages/jev-judge/dist/todo-reconciliation.js";
+import {
+	RECONCILIATION_INSTRUCTION_MARKER,
+	reconciliationStatusText,
+} from "./packages/jev-judge/dist/todo-reconciliation.js";
 import {
 	CONTEXT_TIER_COMPACT,
 	contextFillNotice,
@@ -292,7 +295,7 @@ import {
 import { consumeObsoleteContinuation } from "./harness/obsolete-continuation.ts";
 import {
 	RequestLifecycleController,
-	buildContinuationInstruction,
+	continuationMessageFor,
 	readRequestWork,
 	type ContinuationDecision,
 	type LifecycleTodo,
@@ -15641,6 +15644,7 @@ issue is not authorized work of the current request).
 					meta?: { reason?: string; requestGeneration?: string };
 				},
 			) => Promise<{ dispatched: boolean; reason?: string }>;
+			noteReconciliationTold?: () => void;
 		} | null;
 		if (!controller?.decide || !controller.dispatchAdvisory) {
 			logToFile(
@@ -15662,19 +15666,16 @@ issue is not authorized work of the current request).
 			return false;
 		}
 		// The message names the eligible item and not every pending item of
-		// the request.
+		// the request. The reconciliation instruction is the exception: it
+		// carries the state of the list, and a message about one item would
+		// throw that state away.
 		const item = candidates.find(
 			(candidate) => Number(candidate.id) === eligible.nextItemId,
 		);
-		const message = item
-			? buildContinuationInstruction({
-					work: "unfinished",
-					open: [item],
-					deferred: [],
-					available: true,
-					reason: "",
-				})
-			: instruction;
+		const reconciliation = instruction.startsWith(
+			RECONCILIATION_INSTRUCTION_MARKER,
+		);
+		const message = continuationMessageFor(instruction, item);
 		const result = await controller.dispatchAdvisory(message, {
 			itemId: eligible.nextItemId,
 			meta: {
@@ -15687,6 +15688,11 @@ issue is not authorized work of the current request).
 				"[request-work]",
 				`The continuation was not dispatched: ${result.reason ?? "unknown reason"}`,
 			);
+		} else if (reconciliation) {
+			// The agent was told about the state of the list: the legacy
+			// block of the controller stands down for this generation, so
+			// one reminder system tells the agent once about one state.
+			controller.noteReconciliationTold?.();
 		}
 		return result.dispatched === true;
 	}

@@ -451,6 +451,32 @@ export function buildContinuationInstruction(
 }
 
 /**
+ * The message that goes out when the request continues.
+ *
+ * The reconciliation instruction carries the state of the list: it names
+ * every open item of the request with its classification, and it is not
+ * replaced by a message about one item, because the state of the list is
+ * the point of that message. Every other instruction names the eligible
+ * item, so the agent is not handed the whole list of the request.
+ */
+export function continuationMessageFor(
+	instruction: string,
+	item?: LifecycleTodo | null,
+): string {
+	if (instruction.startsWith(RECONCILIATION_INSTRUCTION_MARKER)) {
+		return instruction;
+	}
+	if (!item) return instruction;
+	return buildContinuationInstruction({
+		work: "unfinished",
+		open: [item],
+		deferred: [],
+		available: true,
+		reason: "",
+	});
+}
+
+/**
  * The decision of the lifecycle, from the state of the work.
  *
  * - Work remains: the request continues, exactly once for that work.
