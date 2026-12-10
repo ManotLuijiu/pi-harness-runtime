@@ -29,7 +29,11 @@
 #   - an AUTHENTICATED answer of the health route of the receiver,
 #   - the EXACT identity and the ownership of the receiver process,
 #   - a receiver that STARTED AFTER the boot and inside the window of the
-#     cron job, so a receiver that was started by hand does not pass,
+#     cron job, so a receiver that was started by hand does not pass. The
+#     quantity that decides is the number of the seconds since the boot at
+#     which the process started, not the age of the process, and an early
+#     start beside a matching entry of the crontab is CONSISTENT with a
+#     startup by the cron job without proving who launched the process,
 #   - the cron startup evidence: the entry is present and it did not change,
 #   - the CONTINUITY of the durable data of the receiver.
 #
@@ -58,6 +62,12 @@ BOOT_LOG=${BOOT_LOG:-$DEPLOY/boot.log}
 BOOT_ID_FILE=${BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}
 UPTIME_FILE=${UPTIME_FILE:-/proc/uptime}
 STAT_FILE=${STAT_FILE:-/proc/stat}
+# The ticks of the start of the receiver. The kernel holds them in
+# /proc/<pid>/stat. The path of an override is accepted, so the acceptance is
+# exercisable against a temporary home without a boot, exactly like the other
+# facts of the kernel. The override feeds the TIMING of the acceptance only:
+# the identity of the process is always proven by the kernel.
+START_TICKS_FILE=${START_TICKS_FILE:-}
 # The window in which the receiver has to have started after the boot: the
 # entry of the crontab runs at the boot, so a receiver that started later was
 # started by hand and not by the cron job.
@@ -129,13 +139,50 @@ clk_tck() {
 	getconf CLK_TCK 2>/dev/null || echo 100
 }
 
+# The ticks of the start of the receiver: the kernel, unless the facts of the
+# kernel are overridden for a deterministic test.
+receiver_start_ticks() {
+	pid=${1:-}
+	if [ -n "$START_TICKS_FILE" ] && [ -r "$START_TICKS_FILE" ]; then
+		tr -d '[:space:]' <"$START_TICKS_FILE" 2>/dev/null || true
+		return 0
+	fi
+	process_start_time "$pid" 2>/dev/null || true
+}
+
 # The seconds since the boot at which the process started.
+#
+# This is the quantity that the acceptance of the boot needs: the number of
+# the seconds between the boot and the start of the process. It is NOT the age
+# of the process, which is the number of the seconds between the start of the
+# process and now.
 process_start_seconds() {
 	pid=${1:-}
-	ticks=$(process_start_time "$pid" 2>/dev/null || true)
+	ticks=$(receiver_start_ticks "$pid" 2>/dev/null || true)
 	[ -n "$ticks" ] || return 1
+	# A negative number of ticks is a fact that cannot be true: the kernel
+	# counts the ticks since the boot, so they never go below zero. The
+	# value is read anyway, so the acceptance can name the impossible fact
+	# instead of reporting that it could not read it.
+	case "$ticks" in
+		'' | *[!0-9-]* | *-*-*)
+			return 1
+			;;
+	esac
 	tck=$(clk_tck)
-	echo $((ticks / tck))
+	mag=${ticks#-}
+	seconds=$((mag / tck))
+	# The shell truncates towards zero, so a small negative number would
+	# become zero and an impossible fact would look like a start at the
+	# boot. The division rounds down instead.
+	if [ $((mag % tck)) -ne 0 ]; then
+		seconds=$((seconds + 1))
+	fi
+	if [ "$mag" != "$ticks" ]; then
+		echo $((0 - seconds))
+		return 0
+	fi
+	echo "$seconds"
 }
 
 # The age of the process in seconds: the seconds since the boot minus the
@@ -233,6 +280,17 @@ boot_log_bytes() {
 	wc -c <"$BOOT_LOG" 2>/dev/null | tr -d ' ' || echo 0
 }
 
+# The facts of the kernel that this run overrides. An override makes the run a
+# test and not an acceptance, so it is named in the output of both modes.
+kernel_facts_overridden() {
+	overridden=""
+	[ "$BOOT_ID_FILE" != "/proc/sys/kernel/random/boot_id" ] && overridden="BOOT_ID_FILE"
+	[ "$UPTIME_FILE" != "/proc/uptime" ] && overridden="$overridden UPTIME_FILE"
+	[ "$STAT_FILE" != "/proc/stat" ] && overridden="$overridden STAT_FILE"
+	[ -n "$START_TICKS_FILE" ] && overridden="$overridden START_TICKS_FILE"
+	echo "${overridden# }"
+}
+
 # The facts of the host before the reboot.
 record_facts() {
 	echo "boot_id=$(boot_id)"
@@ -244,11 +302,13 @@ record_facts() {
 		echo "receiver_pid=$pid"
 		echo "receiver_start_ticks=$(process_start_time "$pid" 2>/dev/null || echo unknown)"
 		echo "receiver_owner=$(process_owner "$pid" 2>/dev/null || echo unknown)"
+		echo "receiver_start_seconds_since_boot=$(process_start_seconds "$pid" 2>/dev/null || echo unknown)"
 		echo "receiver_age_seconds=$(process_age_seconds "$pid" 2>/dev/null || echo unknown)"
 	else
 		echo "receiver_pid=none"
 		echo "receiver_start_ticks=unknown"
 		echo "receiver_owner=unknown"
+		echo "receiver_start_seconds_since_boot=unknown"
 		echo "receiver_age_seconds=unknown"
 	fi
 	echo "state_file=$(state_file_facts)"
@@ -258,6 +318,7 @@ record_facts() {
 	echo "durable_incidents=$(durable_count "$INCIDENT_DIR")"
 	echo "boot_log_bytes=$(boot_log_bytes)"
 	echo "credential_present=$(credential_present)"
+	echo "kernel_facts_overridden=$(kernel_facts_overridden)"
 }
 
 # The value of a fact of the baseline.
@@ -294,6 +355,10 @@ verify_mode() {
 		exit 1
 	fi
 	check "the pre-boot baseline was read" "readable" "readable"
+
+	# An overridden fact of the kernel is named: the run is then a test of the
+	# acceptance and not the acceptance itself.
+	report "the facts of the kernel that this run overrides" "$(kernel_facts_overridden || echo none)"
 
 	# The boot really happened.
 	base_boot=$(baseline_value boot_id)
@@ -354,20 +419,40 @@ verify_mode() {
 	count=$(proven_receiver_pids | wc -l | tr -d ' ')
 	check "exactly one receiver runs" "1" "${count:-0}"
 
-	# The receiver was started BY the boot: a receiver that was started by
-	# hand after the boot is not the promise of the @reboot entry.
+	# The receiver started AFTER the boot: the quantity that decides is the
+	# number of the seconds since the boot at which the process started. The
+	# age of the process is a different quantity (the seconds since the start
+	# of the process) and it is only reported.
+	#
+	# The bounds of that number are validated against the uptime of the host:
+	# a process cannot start before the boot and it cannot start after the
+	# uptime of the host.
+	#
+	# An early start beside a matching entry of the crontab is CONSISTENT with
+	# a startup by the cron job, but it does not prove who launched the
+	# process: the deployment records no provenance of the startup.
 	if [ -n "$pid" ]; then
-		age=$(process_age_seconds "$pid" 2>/dev/null || true)
-		if [ -z "$age" ]; then
+		start=$(process_start_seconds "$pid" 2>/dev/null || true)
+		up=$(uptime_seconds)
+		if [ -z "$start" ] || [ -z "$up" ]; then
 			check "the receiver started inside the window of the boot" "yes" "unknown"
 		else
-			report "the age of the receiver in seconds" "$age"
-			if [ "$age" -ge 0 ] && [ "$age" -le "$BOOT_WINDOW_SECONDS" ]; then
+			report "the seconds since the boot at which the receiver started" "$start"
+			report "the age of the receiver in seconds" "$((up - start))"
+			if [ "$start" -lt 0 ]; then
+				check "the receiver started inside the window of the boot" "yes" \
+					"no (it started before the boot, which cannot be)"
+			elif [ "$up" -lt 0 ] || [ "$start" -gt "$up" ]; then
+				check "the receiver started inside the window of the boot" "yes" \
+					"no (the facts are inconsistent: it started $start s after the boot and the uptime of the host is $up s)"
+			elif [ "$start" -le "$BOOT_WINDOW_SECONDS" ]; then
 				check "the receiver started inside the window of the boot" "yes" "yes"
 			else
 				check "the receiver started inside the window of the boot" "yes" \
-					"no (it started $age s after the boot, the window is $BOOT_WINDOW_SECONDS s)"
+					"no (it started $start s after the boot, the window is $BOOT_WINDOW_SECONDS s)"
 			fi
+			report "the start of the receiver" \
+				"consistent with a startup by the cron job, but it does not prove who started the process"
 		fi
 	fi
 

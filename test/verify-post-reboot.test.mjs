@@ -134,9 +134,11 @@ function makeHome() {
 	const bootIdFile = join(home, "boot_id");
 	const uptimeFile = join(home, "uptime");
 	const statFile = join(home, "stat");
+	const startTicksFile = join(home, "start_ticks");
 	writeFileSync(bootIdFile, "boot-id-of-the-case\n");
 	writeFileSync(uptimeFile, "1000 0.00\n");
 	writeFileSync(statFile, "btime 1700000000\n");
+	writeFileSync(startTicksFile, "0\n");
 
 	// The credential of the ingest.
 	writeFileSync(join(keys, "log-ingest-token.txt"), `${CREDENTIAL}\n`);
@@ -159,6 +161,7 @@ function makeHome() {
 		BOOT_ID_FILE: bootIdFile,
 		UPTIME_FILE: uptimeFile,
 		STAT_FILE: statFile,
+		START_TICKS_FILE: startTicksFile,
 		BOOT_LOG: join(deploy, "boot.log"),
 		LOG_ROOT: logs,
 		INBOUND_DIR: join(logs, "inbound"),
@@ -182,6 +185,7 @@ function makeHome() {
 		marker,
 		bootIdFile,
 		uptimeFile,
+		startTicksFile,
 		crontab,
 		curlStatus,
 		curlBody,
@@ -199,10 +203,24 @@ function startReceiver(home) {
 	return child.pid;
 }
 
-/** The facts of the kernel, written for the case: the age of the process. */
-function writeUptime(home, pid, ageSeconds) {
-	const started = Math.floor(Number(startTicks(pid)) / CLK_TCK);
-	writeFileSync(home.uptimeFile, `${started + ageSeconds} 0.00\n`);
+/**
+ * The facts of the kernel, written for the case.
+ *
+ * The uptime of the host and the seconds since the boot at which the
+ * receiver started are two views of the same moment, so they are written
+ * together: the age of the receiver is the uptime minus the start.
+ *
+ * The second number is the quantity that the acceptance of the boot decides.
+ * The age of the process is a different quantity, and a case that used the
+ * age as the moment of the start would accept a receiver that was started by
+ * hand a day after the boot.
+ */
+function writeBootFacts(home, uptimeSeconds, startedAfterBootSeconds) {
+	writeFileSync(home.uptimeFile, `${uptimeSeconds} 0.00\n`);
+	writeFileSync(
+		home.startTicksFile,
+		`${Math.round(startedAfterBootSeconds * CLK_TCK)}\n`,
+	);
 }
 
 /** The state and the pid file of a receiver of the case. */
@@ -243,7 +261,7 @@ test("a boot log of a genuine new boot passes and no start or stop happens", () 
 	const pid = startReceiver(home);
 	try {
 		writeReceiverFiles(home, pid);
-		writeUptime(home, pid, 30);
+		writeBootFacts(home, 30, 30);
 		writeDurable(join(home.logs, "outbox"), 2);
 		writeDurable(join(home.logs, "index"), 1);
 		const baseline = join(home.home, "pre-boot.txt");
@@ -254,7 +272,7 @@ test("a boot log of a genuine new boot passes and no start or stop happens", () 
 		// job wrote its log.
 		writeFileSync(home.bootIdFile, "boot-id-of-the-second-boot\n");
 		writeFileSync(join(home.deploy, "boot.log"), "the receiver listens on 127.0.0.1:18099\n");
-		writeUptime(home, pid, 40);
+		writeBootFacts(home, 40, 30);
 		writeFileSync(home.curlStatus, "200\n");
 		writeFileSync(home.curlBody, '{"configured":true,"outbox":{"pending":0}}\n');
 
@@ -279,7 +297,7 @@ test("a simulated boot without a changed boot id fails the acceptance", () => {
 	const pid = startReceiver(home);
 	try {
 		writeReceiverFiles(home, pid);
-		writeUptime(home, pid, 30);
+		writeBootFacts(home, 30, 30);
 		const baseline = join(home.home, "pre-boot.txt");
 		assert.equal(run(home, ["record", "--out", baseline]).code, 0);
 		writeFileSync(home.curlStatus, "200\n");
@@ -299,7 +317,7 @@ test("an absent credential is reported accurately", () => {
 	const pid = startReceiver(home);
 	try {
 		writeReceiverFiles(home, pid);
-		writeUptime(home, pid, 30);
+		writeBootFacts(home, 30, 30);
 		const baseline = join(home.home, "pre-boot.txt");
 		assert.equal(run(home, ["record", "--out", baseline]).code, 0);
 		writeFileSync(home.bootIdFile, "boot-id-of-the-second-boot\n");
@@ -319,7 +337,7 @@ test("an invalid credential is reported accurately", () => {
 	const pid = startReceiver(home);
 	try {
 		writeReceiverFiles(home, pid);
-		writeUptime(home, pid, 30);
+		writeBootFacts(home, 30, 30);
 		const baseline = join(home.home, "pre-boot.txt");
 		assert.equal(run(home, ["record", "--out", baseline]).code, 0);
 		writeFileSync(home.bootIdFile, "boot-id-of-the-second-boot\n");
@@ -346,7 +364,7 @@ test("an unrelated pid is reported accurately and is never signalled", () => {
 		// The pid file names a process that is not the receiver: the kernel
 		// reuses the numbers.
 		writeFileSync(join(home.deploy, "receiver.pid"), `${unrelated.pid}\n`);
-		writeUptime(home, pid, 30);
+		writeBootFacts(home, 30, 30);
 		const baseline = join(home.home, "pre-boot.txt");
 		assert.equal(run(home, ["record", "--out", baseline]).code, 0);
 		writeFileSync(home.bootIdFile, "boot-id-of-the-second-boot\n");
@@ -371,7 +389,7 @@ test("a receiver that was started by hand after the boot is reported accurately"
 	const pid = startReceiver(home);
 	try {
 		writeReceiverFiles(home, pid);
-		writeUptime(home, pid, 30);
+		writeBootFacts(home, 30, 30);
 		const baseline = join(home.home, "pre-boot.txt");
 		assert.equal(run(home, ["record", "--out", baseline]).code, 0);
 		writeFileSync(home.bootIdFile, "boot-id-of-the-second-boot\n");
@@ -380,7 +398,7 @@ test("a receiver that was started by hand after the boot is reported accurately"
 
 		// The receiver was started twelve days after the boot: it was not the
 		// cron job that started it.
-		writeUptime(home, pid, 12 * 24 * 60 * 60);
+		writeBootFacts(home, 12 * 24 * 60 * 60, 12 * 24 * 60 * 60 - 60);
 		const verified = run(home, ["verify", "--pre-boot", baseline]);
 		assert.equal(verified.code, 1);
 		assert.match(
@@ -393,13 +411,125 @@ test("a receiver that was started by hand after the boot is reported accurately"
 	}
 });
 
+test("a receiver that started right after the boot is accepted when the check runs much later", () => {
+	const home = makeHome();
+	const pid = startReceiver(home);
+	try {
+		writeReceiverFiles(home, pid);
+		writeBootFacts(home, 30, 30);
+		const baseline = join(home.home, "pre-boot.txt");
+		assert.equal(run(home, ["record", "--out", baseline]).code, 0);
+		writeFileSync(home.bootIdFile, "boot-id-of-the-second-boot\n");
+		writeFileSync(home.curlStatus, "200\n");
+		writeFileSync(home.curlBody, '{"configured":true}\n');
+
+		// The host has been up for twelve days and the receiver started 30
+		// seconds after the boot. The start was timely, so the age of the
+		// process (twelve days) may not refuse a healthy receiver.
+		writeBootFacts(home, 12 * 24 * 60 * 60, 30);
+		const verified = run(home, ["verify", "--pre-boot", baseline]);
+		assert.equal(verified.code, 0, verified.out + verified.err);
+		assert.match(
+			verified.out,
+			/PASS {2}the receiver started inside the window of the boot {2}\(yes\)/,
+		);
+		assert.match(
+			verified.out,
+			/INFO {2}the seconds since the boot at which the receiver started {2}\(30\)/,
+		);
+		assert.match(verified.out, /INFO {2}the age of the receiver in seconds {2}\(1036770\)/);
+	} finally {
+		cleanup(home, [pid]);
+	}
+});
+
+test("a receiver that was started by hand on a long-running host is refused", () => {
+	const home = makeHome();
+	const pid = startReceiver(home);
+	try {
+		writeReceiverFiles(home, pid);
+		writeBootFacts(home, 30, 30);
+		const baseline = join(home.home, "pre-boot.txt");
+		assert.equal(run(home, ["record", "--out", baseline]).code, 0);
+		writeFileSync(home.bootIdFile, "boot-id-of-the-second-boot\n");
+		writeFileSync(home.curlStatus, "200\n");
+		writeFileSync(home.curlBody, '{"configured":true}\n');
+
+		// The host has been up for a day and the receiver started 86370
+		// seconds after the boot: the start was late, so the age of the
+		// process (30 seconds) may not accept it.
+		writeBootFacts(home, 86400, 86370);
+		const verified = run(home, ["verify", "--pre-boot", baseline]);
+		assert.equal(verified.code, 1, verified.out);
+		assert.match(
+			verified.out,
+			/FAIL {2}the receiver started inside the window of the boot {2}\(expected yes, got no \(it started 86370 s after the boot/,
+		);
+		assert.match(verified.out, /INFO {2}the age of the receiver in seconds {2}\(30\)/);
+	} finally {
+		cleanup(home, [pid]);
+	}
+});
+
+test("facts that disagree with the uptime of the host are refused", () => {
+	const home = makeHome();
+	const pid = startReceiver(home);
+	try {
+		writeReceiverFiles(home, pid);
+		writeBootFacts(home, 30, 30);
+		const baseline = join(home.home, "pre-boot.txt");
+		assert.equal(run(home, ["record", "--out", baseline]).code, 0);
+		writeFileSync(home.bootIdFile, "boot-id-of-the-second-boot\n");
+		writeFileSync(home.curlStatus, "200\n");
+		writeFileSync(home.curlBody, '{"configured":true}\n');
+
+		// The receiver cannot have started after the uptime of the host: the
+		// facts are inconsistent, so the acceptance refuses them.
+		writeBootFacts(home, 100, 500);
+		const verified = run(home, ["verify", "--pre-boot", baseline]);
+		assert.equal(verified.code, 1, verified.out);
+		assert.match(
+			verified.out,
+			/FAIL {2}the receiver started inside the window of the boot {2}\(expected yes, got no \(the facts are inconsistent/,
+		);
+	} finally {
+		cleanup(home, [pid]);
+	}
+});
+
+test("a receiver that started before the boot is refused", () => {
+	const home = makeHome();
+	const pid = startReceiver(home);
+	try {
+		writeReceiverFiles(home, pid);
+		writeBootFacts(home, 30, 30);
+		const baseline = join(home.home, "pre-boot.txt");
+		assert.equal(run(home, ["record", "--out", baseline]).code, 0);
+		writeFileSync(home.bootIdFile, "boot-id-of-the-second-boot\n");
+		writeFileSync(home.curlStatus, "200\n");
+		writeFileSync(home.curlBody, '{"configured":true}\n');
+
+		// A process cannot have started before the boot of the kernel, so
+		// such a number of seconds is a fact that cannot be true.
+		writeBootFacts(home, 30, -5);
+		const verified = run(home, ["verify", "--pre-boot", baseline]);
+		assert.equal(verified.code, 1, verified.out);
+		assert.match(
+			verified.out,
+			/FAIL {2}the receiver started inside the window of the boot {2}\(expected yes, got no \(it started before the boot/,
+		);
+	} finally {
+		cleanup(home, [pid]);
+	}
+});
+
 test("a duplicate receiver is reported accurately", () => {
 	const home = makeHome();
 	const first = startReceiver(home);
 	const second = startReceiver(home);
 	try {
 		writeReceiverFiles(home, first);
-		writeUptime(home, first, 30);
+		writeBootFacts(home, 30, 30);
 		const baseline = join(home.home, "pre-boot.txt");
 		assert.equal(run(home, ["record", "--out", baseline]).code, 0);
 		writeFileSync(home.bootIdFile, "boot-id-of-the-second-boot\n");
@@ -419,7 +549,7 @@ test("missing evidence is reported accurately", () => {
 	const pid = startReceiver(home);
 	try {
 		writeReceiverFiles(home, pid);
-		writeUptime(home, pid, 30);
+		writeBootFacts(home, 30, 30);
 		writeFileSync(home.curlStatus, "200\n");
 		writeFileSync(home.curlBody, '{"configured":true}\n');
 
@@ -451,7 +581,7 @@ test("the verifier writes nothing into the deployment", () => {
 	const pid = startReceiver(home);
 	try {
 		writeReceiverFiles(home, pid);
-		writeUptime(home, pid, 30);
+		writeBootFacts(home, 30, 30);
 		const before = readdirSync(home.deploy).sort();
 		const baseline = join(home.home, "pre-boot.txt");
 		assert.equal(run(home, ["record", "--out", baseline]).code, 0);
@@ -477,7 +607,7 @@ test("the record names the facts of the pre-boot state and never the credential"
 	const pid = startReceiver(home);
 	try {
 		writeReceiverFiles(home, pid);
-		writeUptime(home, pid, 30);
+		writeBootFacts(home, 30, 30);
 		writeDurable(join(home.logs, "outbox"), 3);
 		const recorded = run(home, ["record"]);
 		assert.equal(recorded.code, 0, recorded.err);
@@ -496,7 +626,7 @@ test("a changed entry of the crontab is reported", () => {
 	const pid = startReceiver(home);
 	try {
 		writeReceiverFiles(home, pid);
-		writeUptime(home, pid, 30);
+		writeBootFacts(home, 30, 30);
 		const baseline = join(home.home, "pre-boot.txt");
 		assert.equal(run(home, ["record", "--out", baseline]).code, 0);
 		writeFileSync(home.bootIdFile, "boot-id-of-the-second-boot\n");
@@ -520,7 +650,7 @@ test("durable data that was lost is reported", () => {
 	const pid = startReceiver(home);
 	try {
 		writeReceiverFiles(home, pid);
-		writeUptime(home, pid, 30);
+		writeBootFacts(home, 30, 30);
 		writeDurable(join(home.logs, "outbox"), 3);
 		const baseline = join(home.home, "pre-boot.txt");
 		assert.equal(run(home, ["record", "--out", baseline]).code, 0);
