@@ -1,4 +1,4 @@
-## [1.1.547](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.547) (2026-12-10)
+## [1.1.548](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.548) (2026-12-10)
 
 
 ### Features
@@ -50,6 +50,7 @@
 * **quota:** the empty week waits for the human, the overload of a compaction shares the executor ([bbb0c39](https://github.com/ManotLuijiu/pi-harness-runtime/commit/bbb0c3909b11735343e84be690c4c47e67a563bb))
 * **receiver:** accept a real reboot without touching the receiver ([1a41c32](https://github.com/ManotLuijiu/pi-harness-runtime/commit/1a41c32cb5c0eee5c7eb638a7f4218e6b14c59a6))
 * **reconciliation:** reconcile the request todos before Pi stops ([f1549e5](https://github.com/ManotLuijiu/pi-harness-runtime/commit/f1549e5d078e227e23324206d6db21fde43fd714))
+* **reconciliation:** tell the agent to give every Todo a completion condition ([940f862](https://github.com/ManotLuijiu/pi-harness-runtime/commit/940f86223ef130d9ae1385386d72e47619d3e985))
 * **recovery:** a MiniMax quota exhaustion waits for the captured reset plus ten minutes ([5af08a0](https://github.com/ManotLuijiu/pi-harness-runtime/commit/5af08a0e86c8c93fa5b7ff64a7b08e4514bc68f3))
 * **review:** the review starts on its own when the implementation is done ([04f51f5](https://github.com/ManotLuijiu/pi-harness-runtime/commit/04f51f599cd3222b6c74dd8fadb1373bd72d9bd7))
 * **scope:** a marked resume and a backlog that only an approval starts ([19d3320](https://github.com/ManotLuijiu/pi-harness-runtime/commit/19d33204819cf05e678996fddf4c4621f0dd7d2f))
