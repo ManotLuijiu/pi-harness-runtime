@@ -86,20 +86,43 @@ process_owner() {
 	stat -c %u "/proc/$1" 2>/dev/null || true
 }
 
-# Does the command line of a process hold the entry of the receiver as one of
-# its OWN arguments?
+# Does the command line of a process RUN the entry of the receiver?
 #
-# The arguments are separated by the null bytes of the kernel, so a shell that
-# merely MENTIONS the path (the command line of a harness, of a crontab line,
-# of an editor) holds it inside one argument and not as the argument itself.
-# A substring match cannot tell the two apart, and the difference decides
-# whether a process is the receiver or only a process that talks about it.
+# The proof has two parts, and both are needed.
+#
+# The first part is the argument: the arguments are separated by the null
+# bytes of the kernel, so a shell that merely MENTIONS the path (the command
+# line of a harness, of a crontab line, of an editor) holds it inside one
+# argument and not as the argument itself. A substring match cannot tell the
+# two apart, and the difference decides whether a process is the receiver or
+# only a process that talks about it.
+#
+# The second part is the executable: the process must RUN the entry, so its
+# own executable must be the runtime of the deployment or the entry itself.
+# Without that part the argument alone is not a proof: the wrapper of the
+# launch (setsid, nohup), a shell that names the path and a process that only
+# mentions it all hold the entry as one of their arguments, and a start that
+# takes such a process for the receiver adopts a process that answers
+# nothing.
 process_runs_entry() {
 	pid=${1:-}
 	[ -n "$pid" ] || return 1
-	tr '\000' '\n' <"/proc/$pid/cmdline" 2>/dev/null | awk -v entry="$RECEIVER_ENTRY" '
+	tr '\000' '\n' <"/proc/$pid/cmdline" 2>/dev/null | awk -v entry="$RECEIVER_ENTRY" -v runtime="$BUN" '
+		NR == 1 { first = $0 }
 		$0 == entry { found = 1 }
-		END { exit(found ? 0 : 1) }'
+		END {
+			if (!found) exit 1
+			if (first == entry || first == runtime) exit 0
+			# The runtime is compared by its base name: the deployment
+			# may name it plainly and the kernel may hold the whole
+			# path.
+			base = first
+			sub(/.*\//, "", base)
+			rbase = runtime
+			sub(/.*\//, "", rbase)
+			if (rbase != "" && base == rbase) exit 0
+			exit 1
+		}'
 }
 
 # The proof that a pid belongs to the receiver of THIS deployment.

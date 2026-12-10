@@ -50,13 +50,21 @@ test("the scope of a request is begun in one place only", () => {
 });
 
 test("the interactive input of the human begins a request", () => {
-	const region = around('pi.on("input"');
+	// The whole handler is read, and not a window of it: the handler grew
+	// when the directive that carries nothing else was given its own path.
+	const start = indexSource.indexOf('pi.on("input"');
+	const region = indexSource.slice(start, indexSource.indexOf("\n\t});", start));
 	assert.ok(region, "the input event of Pi is registered");
 	assert.match(region, /beginHumanRequest\(\)/, "the input begins a request");
 	assert.match(
 		region,
 		/if \(event\.source === "extension"\) return;/,
 		"the traffic of the harness begins nothing",
+	);
+	assert.match(
+		region,
+		/isPureControlDirective\(intent\)/,
+		"a directive that carries nothing else continues the request that runs",
 	);
 });
 

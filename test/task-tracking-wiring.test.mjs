@@ -142,8 +142,8 @@ test("the session gives the reminder the steps of the request", () => {
 	);
 	assert.match(
 		indexSource,
-		/currentRequestText = content;/,
-		"the session keeps the text of the request",
+		/currentRequestText = intent;/,
+		"the session keeps the intent of the owner as the text of the request",
 	);
 });
 

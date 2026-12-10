@@ -37,6 +37,7 @@ import type {
 import { MAX_RESET_EVIDENCE_AGE_MS, normalizeProviderIdentity } from "./provider-recovery.ts";
 import { QUOTA_RESET_BUFFER_MS } from "./provider-quota-reset.ts";
 import type { WeeklyQuotaExhaustion } from "./weekly-quota-exhaustion.ts";
+import type { PauseOwner } from "../packages/jev-judge/dist/continuation-controller.js";
 
 /**
  * The state of the session, read when a resume would run.
@@ -46,6 +47,15 @@ export interface ProviderRecoverySessionState {
 	sessionId: string;
 	/** The user paused the work explicitly. */
 	explicitlyPaused: boolean;
+	/**
+	 * The owner of the current pause.
+	 *
+	 * The owner tells a stop of the human (`user`) apart from a wait for an
+	 * answer (`question`). A pause without an owner is a pause of the human:
+	 * a caller that does not know the owner must not continue the work on its
+	 * own.
+	 */
+	pauseOwner?: PauseOwner | null;
 	/** A question waits for the answer of the user. */
 	questionPending: boolean;
 	/**
@@ -65,6 +75,17 @@ export interface ProviderRecoverySessionState {
 export type ProviderRecoveryDecision =
 	| { allowed: true }
 	| { allowed: false; reason: string };
+/**
+ * The outcome of a dispatch of a resume.
+ *
+ * A dispatcher that says nothing has dispatched: the older contract of the
+ * dispatcher is a `void`, and a dispatcher that keeps that shape must keep
+ * working. A dispatcher that refuses says so, and the refusal keeps the
+ * recovery instead of losing it.
+ */
+export type ProviderRecoveryDispatchResult =
+	| { dispatched: true }
+	| { dispatched: false; reason: string };
 
 /**
  * Whether a scheduled resume may still be dispatched.
@@ -84,7 +105,22 @@ export function mayDispatchResume(state: {
 		return { allowed: false, reason: "the session changed" };
 	}
 	if (state.current.explicitlyPaused) {
-		return { allowed: false, reason: "the user paused the work" };
+		const owner = state.current.pauseOwner ?? "user";
+		if (owner === "user") {
+			return { allowed: false, reason: "the user paused the work" };
+		}
+		if (owner === "refusal") {
+			// A refusal is not a wait for an answer: nobody answers it, and it
+			// is never released automatically. It blocks the dispatch until the
+			// human releases it.
+			return { allowed: false, reason: "a refusal waits for the human" };
+		}
+		// A wait for an answer only blocks while the answer is missing. A wait
+		// whose question is closed is a wait that is over, and it must not keep
+		// the work frozen forever.
+		if (state.current.questionPending) {
+			return { allowed: false, reason: "a question waits for the user" };
+		}
 	}
 	if (state.current.questionPending) {
 		return { allowed: false, reason: "a question waits for the user" };
@@ -93,6 +129,100 @@ export function mayDispatchResume(state: {
 		return { allowed: false, reason: "the session is busy" };
 	}
 	return { allowed: true };
+}
+
+/**
+ * The decision about the quota reset that reached its deadline.
+ *
+ * The decision has three outcomes, because a deadline is not the same as a
+ * permission:
+ *
+ * - `dispatch` continues the request that the quota interrupted.
+ * - `cancel` ends the recovery: the work is over, or the human stopped it.
+ * - `defer` keeps the recovery for later: something else owns the session
+ *   right now, and the recovery waits for it.
+ */
+export type QuotaExpiryDecision =
+	| { action: "dispatch" }
+	| { action: "cancel"; reason: string }
+	| { action: "defer"; reason: string };
+
+/**
+ * What happens when the countdown of the quota reaches its deadline.
+ *
+ * The decision is made from the state of the session, and it never asks the
+ * judge: the reset of a quota is a fact of the provider, and the work that
+ * waits for it continues on its own.
+ *
+ * A pause of the human cancels the recovery, because a resume that ignores a
+ * stop of the human overrides the decision of the human. A pause that waits
+ * for an answer only defers the recovery while the answer is missing.
+ */
+export function decideQuotaExpiry(state: {
+	/** The session the countdown was scheduled in. */
+	scheduledSessionId: string;
+	/** The state of the session now. */
+	current: ProviderRecoverySessionState;
+}): QuotaExpiryDecision {
+	if (state.scheduledSessionId !== state.current.sessionId) {
+		return { action: "cancel", reason: "the session changed" };
+	}
+	if (state.current.explicitlyPaused) {
+		const owner = state.current.pauseOwner ?? "user";
+		if (owner === "user") {
+			return { action: "cancel", reason: "the user paused the work" };
+		}
+		if (owner === "refusal") {
+			// A refusal is not a stop of the user, so the recovery is not
+			// cancelled. It waits for the human that may release it, and it
+			// stays visible while it waits.
+			return { action: "defer", reason: "a refusal waits for the human" };
+		}
+	}
+	if (state.current.questionPending) {
+		return { action: "defer", reason: "a question waits for the user" };
+	}
+	if (state.current.sessionBusy) {
+		return { action: "defer", reason: "the session is busy" };
+	}
+	return { action: "dispatch" };
+}
+
+/**
+ * The number of times a deferred recovery may be reconsidered.
+ *
+ * The deferral is not a timer: the recovery is reconsidered when the session
+ * settles, when the question is answered, and when the human resumes the
+ * work. The bound keeps a deferral from repeating forever, and the row of the
+ * pending action stays visible when the bound is reached.
+ */
+export const MAX_QUOTA_DEFERRALS = 8;
+/**
+ * The number of the dispatched recoveries that are remembered.
+ *
+ * The claim keeps a duplicate timer event, a second capture or a second
+ * reconsideration from launching the same recovery twice. The claims are
+ * bounded, and a claim that fell out of the window does not block a
+ * recovery of a later deadline.
+ */
+export const MAX_QUOTA_DISPATCH_CLAIMS = 32;
+
+/**
+ * A quota recovery that waits for its next chance.
+ */
+interface DeferredQuotaRecovery {
+	/** The session the countdown was scheduled in. */
+	sessionId: string;
+	/** The provider whose quota was exhausted. */
+	provider?: string;
+	/** The code of the failure that started the countdown. */
+	code?: string;
+	/** Why the recovery waits. */
+	reason: string;
+	/** The number of the reconsiderations that ran. */
+	attempts: number;
+	/** The deadline of the countdown that started the recovery. */
+	dueAt?: number;
 }
 
 /**
@@ -151,12 +281,20 @@ export interface ProviderRecoveryRuntimeOptions {
 	overloadActionId: string;
 	/** The state of the session, read when a resume would run. */
 	context: () => ProviderRecoverySessionState;
-	/** The dispatcher. It sends the resume through the existing executor. */
-	dispatch: (reason: string) => void | Promise<void>;
+	/**
+	 * The dispatcher. It sends the resume through the existing executor.
+	 *
+	 * The dispatcher may report the outcome of the send: a dispatcher that
+	 * refuses says so, and the recovery waits instead of being lost. A
+	 * dispatcher that says nothing has dispatched.
+	 */
+	dispatch: (
+		reason: string,
+	) => void | ProviderRecoveryDispatchResult | Promise<void | ProviderRecoveryDispatchResult>;
 	/** The clock. It is injected, so the tests are exact. */
 	now?: () => number;
 	/** The timer that starts a resume. */
-	setTimeout?: (callback: () => void, delayMs: number) => unknown;
+	setTimeout?: (callback: () => void | Promise<void>, delayMs: number) => unknown;
 	/** The timer that stops a resume. */
 	clearTimeout?: (handle: unknown) => void;
 	/** The reset evidence of the provider, when the harness observed one. */
@@ -211,7 +349,10 @@ export interface ProviderRecoveryRuntimeOptions {
 export class ProviderRecoveryRuntime {
 	private readonly options: ProviderRecoveryRuntimeOptions;
 	private readonly now: () => number;
-	private readonly setTimer: (callback: () => void, delayMs: number) => unknown;
+	private readonly setTimer: (
+		callback: () => void | Promise<void>,
+		delayMs: number,
+	) => unknown;
 	private readonly clearTimer: (handle: unknown) => void;
 	/** The failure that waits for the settled boundary. */
 	private candidate: ProviderFailureCandidate | null = null;
@@ -221,6 +362,12 @@ export class ProviderRecoveryRuntime {
 	private overloadTimer: unknown = null;
 	/** The number of the overload resumes that ran. */
 	private overloadAttempts = 0;
+	/** The quota recovery that waits for its next chance. */
+	private deferredQuota: DeferredQuotaRecovery | null = null;
+	/** The recoveries of a quota that were dispatched already. */
+	private readonly quotaDispatchClaims = new Set<string>();
+	/** A dispatch of a recovery of a quota that runs right now. */
+	private quotaDispatchInFlight = false;
 
 	constructor(options: ProviderRecoveryRuntimeOptions) {
 		this.options = options;
@@ -364,7 +511,30 @@ export class ProviderRecoveryRuntime {
 	 */
 	cancelPending(): void {
 		this.candidate = null;
+		// A deferred recovery is a pending resume too: an intervention of the
+		// human ends it, and it does not come back on its own.
+		this.deferredQuota = null;
 		this.cancelRecoveryAttempt();
+		this.cancelOverloadResume();
+		this.options.controller.invalidatePending({
+			sessionId: this.options.context().sessionId,
+		});
+	}
+
+	/**
+	 * Cancel the automatic resumes of the provider and keep the recovery
+	 * of a quota that waits for its reset.
+	 *
+	 * A run that the harness stopped itself (the obsolete continuation) or
+	 * that the guard of a repetition stopped is not a stop of the human:
+	 * the human cancelled nothing, so a quota that is exhausted keeps
+	 * waiting for its reset and the recovery of that quota stays owed.
+	 * Only the automatic resumes of the provider die here, and the
+	 * recovery of the quota is untouched: its timer, its action and a
+	 * deferred recovery of it stay.
+	 */
+	cancelProviderResumes(): void {
+		this.candidate = null;
 		this.cancelOverloadResume();
 		this.options.controller.invalidatePending({
 			sessionId: this.options.context().sessionId,
@@ -392,6 +562,124 @@ export class ProviderRecoveryRuntime {
 	 */
 	get hasPendingOverload(): boolean {
 		return this.overloadTimer !== null;
+	}
+
+	/**
+	 * Whether a quota recovery waits for its next chance.
+	 */
+	get hasDeferredQuotaRecovery(): boolean {
+		return this.deferredQuota !== null;
+	}
+
+	/**
+	 * Reconsider a quota recovery that was deferred.
+	 *
+	 * A deferral is not a refusal and not a cancellation: the recovery of the
+	 * quota is still owed, and the action of the pending actions stays
+	 * visible while it waits.
+	 *
+	 * The method is called when the session settles, when the question of the
+	 * human is answered, and when the human resumes the work. There is no
+	 * timer behind it: the recovery waits for the event that unblocks it, and
+	 * the number of the reconsiderations is bounded.
+	 *
+	 * The method reports whether a resume was dispatched.
+	 */
+	async reconsiderDeferredQuota(): Promise<boolean> {
+		const deferred = this.deferredQuota;
+		if (!deferred) return false;
+		const decision = decideQuotaExpiry({
+			scheduledSessionId: deferred.sessionId,
+			current: this.options.context(),
+		});
+		if (decision.action === "defer") {
+			const attempts = deferred.attempts + 1;
+			this.deferredQuota = { ...deferred, attempts, reason: decision.reason };
+			if (attempts > MAX_QUOTA_DEFERRALS) {
+				// The bound is reached: the row stays visible, and the
+				// recovery waits for a human instead of repeating itself.
+				this.showDeferredQuota(deferred.sessionId, decision.reason);
+				this.log(
+					`Provider quota recovery stays deferred: ${decision.reason} (${attempts} attempts)`,
+				);
+				return false;
+			}
+			this.showDeferredQuota(deferred.sessionId, decision.reason);
+			this.log(
+				`Provider quota recovery deferred: ${decision.reason} (attempt ${attempts})`,
+			);
+			return false;
+		}
+		this.deferredQuota = null;
+		this.options.actions.remove(this.options.recoveryActionId);
+		if (decision.action === "cancel") {
+			this.log(`Provider quota recovery cancelled: ${decision.reason}`);
+			return false;
+		}
+		if (deferred.provider) {
+			this.options.controller.cancel({
+				sessionId: deferred.sessionId,
+				provider: deferred.provider,
+			});
+		}
+		return this.dispatchQuotaRecovery({
+			sessionId: deferred.sessionId,
+			...(deferred.provider ? { provider: deferred.provider } : {}),
+			...(deferred.code ? { code: deferred.code } : {}),
+			...(deferred.dueAt !== undefined ? { dueAt: deferred.dueAt } : {}),
+		});
+	}
+
+	/**
+	 * Keep the recovery of the quota for later.
+	 *
+	 * The action of the pending actions stays visible: the row of a deferred
+	 * recovery says that the reset is over and that the work waits for the
+	 * blocker, and it never shows a countdown that is not running.
+	 */
+	private deferQuotaRecovery(params: {
+		sessionId: string;
+		provider?: string;
+		code?: string;
+		reason: string;
+		/** The deadline of the countdown that started the recovery. */
+		dueAt?: number;
+		/** The number of the deferrals that ran already. */
+		attempts?: number;
+	}): void {
+		const attempts = params.attempts ?? (this.deferredQuota?.attempts ?? 0) + 1;
+		this.deferredQuota = {
+			sessionId: params.sessionId,
+			...(params.provider ? { provider: params.provider } : {}),
+			...(params.code ? { code: params.code } : {}),
+			...(params.dueAt !== undefined ? { dueAt: params.dueAt } : {}),
+			reason: params.reason,
+			attempts,
+		};
+		this.showDeferredQuota(params.sessionId, params.reason);
+		this.log(`Provider quota recovery deferred: ${params.reason}`);
+	}
+
+	/**
+	 * Show the row of a deferred recovery.
+	 *
+	 * The row has no deadline: a recovery that waits for an event does not
+	 * count down, and a row that counts down to zero would claim that a
+	 * recovery is running while nothing runs.
+	 */
+	private showDeferredQuota(sessionId: string, reason: string): void {
+		const deferred = this.deferredQuota;
+		this.options.actions.remove(this.options.recoveryActionId);
+		this.options.actions.register({
+			id: this.options.recoveryActionId,
+			sessionId,
+			owner: "provider-recovery",
+			kind: "retry",
+			state: "queued",
+			...(deferred?.provider ? { provider: deferred.provider } : {}),
+			...(deferred?.code ? { code: deferred.code } : {}),
+			reason: `quota reset reached; deferred: ${reason}`,
+		});
 	}
 
 	/**
@@ -539,25 +827,40 @@ export class ProviderRecoveryRuntime {
 		const arm = () => {
 			// Node timers longer than roughly 24 days otherwise fire
 			// immediately.
-			this.recoveryTimer = this.setTimer(() => {
+			this.recoveryTimer = this.setTimer(async () => {
 				if (this.now() < dueAt) {
 					arm();
 					return;
 				}
 				this.recoveryTimer = null;
-				this.options.actions.remove(this.options.recoveryActionId);
-				if (
-					!mayDispatchResume({
-						scheduledSessionId: sessionId,
-						current: this.options.context(),
-					}).allowed
-				) {
+				this.log(`Provider quota reset reached: ${new Date(dueAt).toISOString()}`);
+				const decision = decideQuotaExpiry({
+					scheduledSessionId: sessionId,
+					current: this.options.context(),
+				});
+				if (decision.action === "cancel") {
+					this.options.actions.remove(this.options.recoveryActionId);
+					this.log(`Provider quota recovery cancelled: ${decision.reason}`);
 					return;
 				}
+				if (decision.action === "defer") {
+					this.deferQuotaRecovery({
+						sessionId,
+						...(provider ? { provider } : {}),
+						dueAt,
+						reason: decision.reason,
+					});
+					return;
+				}
+				this.options.actions.remove(this.options.recoveryActionId);
 				if (provider) {
 					this.options.controller.cancel({ sessionId, provider });
 				}
-				this.dispatchIfOwned(sessionId, "provider-recovery");
+				await this.dispatchQuotaRecovery({
+					sessionId,
+					...(provider ? { provider } : {}),
+					dueAt,
+				});
 			}, Math.min(2_147_483_647, Math.max(0, dueAt - this.now())));
 		};
 		arm();
@@ -701,29 +1004,48 @@ export class ProviderRecoveryRuntime {
 		this.log(`Provider quota reset wait until ${new Date(dueAt).toISOString()} (${evidence.window})`);
 		const arm = () => {
 			// Node timers longer than roughly 24 days otherwise fire immediately.
-			this.recoveryTimer = this.setTimer(() => {
+			this.recoveryTimer = this.setTimer(async () => {
 				if (this.now() < dueAt) { arm(); return; }
 				this.recoveryTimer = null;
-				this.options.actions.remove(this.options.recoveryActionId);
-				// The deadline is an event of the work: the row of the pending
-				// actions is gone and the work may run again. The log names it,
+				// The deadline is an event of the work: the log names it,
 				// because a countdown that ends without a word leaves the user
 				// with a pause they cannot explain.
 				this.log(`Provider quota reset reached: ${new Date(dueAt).toISOString()}`);
-				const decision = mayDispatchResume({
+				// The action of the pending actions stays until the decision is
+				// made. A recovery that is decided against is removed, and a
+				// recovery that waits keeps its row: the row is the only place
+				// where the user can see that the work waits for the quota.
+				const decision = decideQuotaExpiry({
 					scheduledSessionId: sessionId,
 					current: this.options.context(),
 				});
-				if (decision.allowed === false) {
-					this.log(`Resume skipped (provider-recovery): ${decision.reason}`);
+				if (decision.action === "cancel") {
+					this.options.actions.remove(this.options.recoveryActionId);
+					this.log(`Provider quota recovery cancelled: ${decision.reason}`);
+					return;
+				}
+				if (decision.action === "defer") {
+					this.deferQuotaRecovery({
+						sessionId,
+						provider,
+						...(code ? { code } : {}),
+						dueAt,
+						reason: decision.reason,
+					});
 					return;
 				}
 				// A newly observed exhausted window may have a later reset.
 				if (recheck()) return;
+				this.options.actions.remove(this.options.recoveryActionId);
 				// The reset itself does not prove success. Give the request a
 				// fresh bounded budget if it still fails after this one probe.
 				this.options.controller.cancel({ sessionId, provider });
-				this.dispatchIfOwned(sessionId, "provider-recovery");
+				await this.dispatchQuotaRecovery({
+					sessionId,
+					provider,
+					...(code ? { code } : {}),
+					dueAt,
+				});
 			}, Math.min(2_147_483_647, Math.max(0, dueAt - this.now())));
 		};
 		arm();
@@ -804,7 +1126,7 @@ export class ProviderRecoveryRuntime {
 			reason: failure.reason,
 		});
 		const delayMs = Math.max(0, dueAt - this.now());
-		this.recoveryTimer = this.setTimer(() => {
+		this.recoveryTimer = this.setTimer(async () => {
 			this.recoveryTimer = null;
 			// The row leaves when the attempt runs: a countdown must not stay
 			// at 00:00.
@@ -812,7 +1134,7 @@ export class ProviderRecoveryRuntime {
 			if (!mayDispatchResume({ scheduledSessionId: sessionId, current: this.options.context() }).allowed) return;
 			// Quota may have become exhausted while a short retry counted down.
 			if (this.scheduleQuotaReset(candidate, sessionId)) return;
-			this.dispatchIfOwned(sessionId, "provider-recovery");
+			await this.dispatchIfOwned(sessionId, "provider-recovery");
 		}, delayMs);
 	}
 
@@ -851,10 +1173,10 @@ export class ProviderRecoveryRuntime {
 			attempt: this.overloadAttempts,
 			reason: "the provider is overloaded",
 		});
-		this.overloadTimer = this.setTimer(() => {
+		this.overloadTimer = this.setTimer(async () => {
 			this.overloadTimer = null;
 			this.options.actions.remove(this.options.overloadActionId);
-			this.dispatchIfOwned(sessionId, "provider-overload");
+			await this.dispatchIfOwned(sessionId, "provider-overload");
 		}, delayMs);
 		return true;
 	}
@@ -887,17 +1209,126 @@ export class ProviderRecoveryRuntime {
 	 * The ownership is checked at the moment of the dispatch, not at the
 	 * moment of the scheduling: the user may pause the work while the
 	 * countdown runs.
+	 *
+	 * The method reports why a dispatch did not happen, so that a caller which
+	 * can wait keeps the recovery instead of losing it.
 	 */
-	private dispatchIfOwned(sessionId: string, reason: string): void {
+	private async dispatchRecovery(
+		sessionId: string,
+		reason: string,
+	): Promise<{ dispatched: boolean; reason: string }> {
 		const decision = mayDispatchResume({
 			scheduledSessionId: sessionId,
 			current: this.options.context(),
 		});
 		if (decision.allowed === false) {
 			this.log(`Resume skipped (${reason}): ${decision.reason}`);
-			return;
+			return { dispatched: false, reason: decision.reason };
 		}
-		void this.options.dispatch(reason);
+		let outcome: void | ProviderRecoveryDispatchResult;
+		try {
+			outcome = await this.options.dispatch(reason);
+		} catch (error) {
+			const detail = error instanceof Error ? error.message : String(error);
+			this.log(`Resume failed (${reason}): ${detail}`);
+			return { dispatched: false, reason: `the dispatch failed: ${detail}` };
+		}
+		if (outcome && typeof outcome === "object" && outcome.dispatched === false) {
+			this.log(`Resume refused (${reason}): ${outcome.reason}`);
+			return { dispatched: false, reason: outcome.reason };
+		}
+		return { dispatched: true, reason: "" };
+	}
+
+	/**
+	 * Dispatch a resume of the cycle, and forget it when the session took it
+	 * away in the meantime.
+	 */
+	private async dispatchIfOwned(sessionId: string, reason: string): Promise<void> {
+		await this.dispatchRecovery(sessionId, reason);
+	}
+	/**
+	 * Dispatch the recovery of a quota that reached its deadline.
+	 *
+	 * The dispatch is claimed: a recovery that was dispatched once is not
+	 * dispatched again by a second timer event, a second capture or a
+	 * second reconsideration. A dispatch that is refused keeps the recovery
+	 * instead of losing it, and the row of the pending action stays visible
+	 * while it waits.
+	 */
+	private async dispatchQuotaRecovery(params: {
+		sessionId: string;
+		provider?: string;
+		code?: string;
+		dueAt?: number;
+	}): Promise<boolean> {
+		const claim = this.quotaRecoveryClaim(params);
+		if (this.quotaDispatchClaims.has(claim)) {
+			// The recovery of this deadline ran already. A duplicate timer
+			// event, a second capture or a second reconsideration must not
+			// launch it a second time.
+			this.log("Provider quota recovery already dispatched for this deadline");
+			return false;
+		}
+		if (this.quotaDispatchInFlight) {
+			// Another dispatch runs right now. The recovery waits instead of
+			// racing it.
+			this.deferQuotaRecovery({
+				sessionId: params.sessionId,
+				...(params.provider ? { provider: params.provider } : {}),
+				...(params.code ? { code: params.code } : {}),
+				...(params.dueAt !== undefined ? { dueAt: params.dueAt } : {}),
+				reason: "another dispatch of the recovery runs right now",
+			});
+			return false;
+		}
+		this.quotaDispatchInFlight = true;
+		try {
+			const outcome = await this.dispatchRecovery(params.sessionId, "provider-recovery");
+			if (!outcome.dispatched) {
+				// The dispatch was refused: the recovery of the quota is still
+				// owed, and it waits for the next chance.
+				this.deferQuotaRecovery({
+					sessionId: params.sessionId,
+					...(params.provider ? { provider: params.provider } : {}),
+					...(params.code ? { code: params.code } : {}),
+					...(params.dueAt !== undefined ? { dueAt: params.dueAt } : {}),
+					reason: outcome.reason,
+				});
+				return false;
+			}
+			this.rememberQuotaDispatch(claim);
+			return true;
+		} finally {
+			this.quotaDispatchInFlight = false;
+		}
+	}
+	/**
+	 * The identity of a recovery of a quota.
+	 *
+	 * The identity names the session, the provider and the deadline. Two
+	 * recoveries with the same identity are the same recovery.
+	 */
+	private quotaRecoveryClaim(params: {
+		sessionId: string;
+		provider?: string;
+		dueAt?: number;
+	}): string {
+		return `${params.sessionId}|${params.provider ?? ""}|${params.dueAt ?? ""}`;
+	}
+	/**
+	 * Remember that a recovery ran already.
+	 *
+	 * The claims are bounded: only the recent ones are kept, and a claim
+	 * that fell out of the window does not block a new recovery.
+	 */
+	private rememberQuotaDispatch(claim: string): void {
+		this.quotaDispatchClaims.add(claim);
+		while (this.quotaDispatchClaims.size > MAX_QUOTA_DISPATCH_CLAIMS) {
+			const oldest = this.quotaDispatchClaims.values().next();
+			if (oldest.done) break;
+			this.quotaDispatchClaims.delete(oldest.value);
+		}
 	}
 
 	/**

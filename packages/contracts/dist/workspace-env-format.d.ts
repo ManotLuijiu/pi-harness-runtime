@@ -15,6 +15,7 @@
  *   "not running (script available)" so it cannot be mistaken for a running
  *   server or for evidence about the workspace mode.
  */
+import type { DiskSnapshot } from "./workspace-disk.js";
 /**
  * Workspace mode with explicit states
  */
@@ -67,6 +68,14 @@ export interface WorkspaceEnvResult {
     lowRamWarning: boolean;
     buildAllowed: boolean;
     detectedAt: number;
+    /**
+     * The disk of the workspace.
+     *
+     * The field is optional: a session that has not measured the disk yet
+     * has no disk in the row, and a measurement that failed carries the
+     * availability "unavailable" - never a healthy value.
+     */
+    disk?: DiskSnapshot;
 }
 /**
  * The state of a dev/build server.

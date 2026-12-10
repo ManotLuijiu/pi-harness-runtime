@@ -344,7 +344,7 @@ test("the runtime uses the rules in its handlers", () => {
 	);
 	assert.match(
 		indexSource,
-		/evaluation_error[\s\S]*?explicitPause\?\.\(\)/,
+		/evaluation_error[\s\S]*?pauseWork\(\s*"question"/,
 		"a failed evaluation pauses the work",
 	);
 	assert.ok(
@@ -353,7 +353,7 @@ test("the runtime uses the rules in its handlers", () => {
 	);
 	assert.match(
 		indexSource,
-		/isRejection\(content\)[\s\S]*?explicitPause\?\.\(\)/,
+		/isRejection\(content\)[\s\S]*?pauseWork\(\s*"user"/,
 		"a rejection of the proposal pauses the work",
 	);
 	assert.match(

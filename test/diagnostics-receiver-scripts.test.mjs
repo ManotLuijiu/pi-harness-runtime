@@ -129,6 +129,26 @@ function freePort() {
 	});
 }
 
+/**
+ * Wait until the health route of a listener answers, or give up.
+ *
+ * The listener of a case needs a moment before it takes its port, and the
+ * case that uses it must not race that moment.
+ */
+async function waitForTheHealthRoute(port, attempts = 40) {
+	for (let i = 0; i < attempts; i++) {
+		try {
+			const answer = await fetch(`http://127.0.0.1:${port}/api/logs/health`, {
+				signal: AbortSignal.timeout(1000),
+			});
+			if (answer.status === 200) return true;
+		} catch {
+			/* the listener is not up yet */
+		}
+		await new Promise((resolve) => setTimeout(resolve, 100));
+	}
+	return false;
+}
 /** A temporary home with the deployment of the receiver and the credential. */
 function makeHome() {
 	const home = mkdtempSync(join(tmpdir(), "sd-scripts-"));
@@ -1582,6 +1602,80 @@ test("a listener that answers 401 is not the receiver", { timeout: TIMEOUT_MS },
 		assert.notEqual(result.code, 0, "an unauthorized answer was accepted as the receiver");
 		assert.match(result.err, /did not answer/);
 		assert.equal(runningReceivers(home).length, 0, "the failed start left a process behind");
+	} finally {
+		cleanup(home);
+	}
+});
+test("a process that only mentions the receiver is never adopted and never signalled", { timeout: TIMEOUT_MS }, async () => {
+	requireBun();
+	const home = makeHome();
+	try {
+		const port = await freePort();
+		const deploy = join(home, ".pi-harness-runtime", "diagnostics-receiver");
+		const entry = join(deploy, "receiver.ts");
+		// A listener that answers the health route of the receiver, but that
+		// is not the receiver of this deployment: its command line names
+		// another file, so it can never be proven.
+		const listenerEntry = join(home, "listener.ts");
+		writeFileSync(
+			listenerEntry,
+			`const server = Bun.serve({
+	port: Number(process.env.PORT ?? "0"),
+	hostname: "127.0.0.1",
+	fetch() {
+		return new Response(JSON.stringify({ configured: true }), {
+			status: 200,
+			headers: { "content-type": "application/json" },
+		});
+	},
+});
+`,
+		);
+		const listener = spawn(process.execPath, ["run", listenerEntry], {
+			env: { ...scriptEnv(home, port), PORT: String(port) },
+			detached: true,
+			stdio: "ignore",
+		});
+		// A decoy: a process of this user that holds the path of the receiver
+		// as one of its arguments, and that is not the receiver. A proof that
+		// only looks at the argument takes it for the receiver, and a start
+		// that adopts it writes the pid of a process that answers nothing.
+		// The process must be one that keeps the argument in its command
+		// line and that stays alive: sleep refuses a second argument.
+		const decoy = spawn("tail", ["-f", entry], { detached: true, stdio: "ignore" });
+		try {
+			assert.ok(
+				await waitForTheHealthRoute(port),
+				"the listener of the case never answered the health route",
+			);
+			const result = await run("start.sh", home, port);
+			assert.notEqual(
+				result.code,
+				0,
+				`a process that only mentions the receiver was adopted: ${result.out}${result.err}`,
+			);
+			assert.match(
+				`${result.out}${result.err}`,
+				/could not be proven/,
+				`the start did not report that it proved no receiver: ${result.out}${result.err}`,
+			);
+			assert.ok(
+				isAlive(decoy.pid),
+				`a process that only mentions the receiver was signalled: ${result.out}${result.err}`,
+			);
+			assert.ok(
+				!existsSync(join(deploy, "receiver.pid")),
+				`the failed start left a pid file behind: ${result.out}${result.err}`,
+			);
+		} finally {
+			for (const pid of [listener.pid, decoy.pid]) {
+				try {
+					process.kill(pid, "SIGKILL");
+				} catch {
+					/* the process is already gone */
+				}
+			}
+		}
 	} finally {
 		cleanup(home);
 	}

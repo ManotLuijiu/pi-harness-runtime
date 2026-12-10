@@ -154,6 +154,8 @@ export class TaskMemoryReminder {
 	private stopped = false;
 	/** When the last nudge about the task list went out. */
 	private lastTodoNudgeAt = 0;
+	/** The fingerprint of the steps that the last nudge named. */
+	private lastTodoNudgeFingerprint = "";
 	/** The turns of the request since the last nudge about the task list. */
 	private todoTurns = 0;
 	/** The tools of the request since the last nudge about the task list. */
@@ -168,6 +170,7 @@ export class TaskMemoryReminder {
 		this.recoveryPending = false;
 		this.stopped = false;
 		this.lastTodoNudgeAt = 0;
+		this.lastTodoNudgeFingerprint = "";
 		this.todoTurns = 0;
 		this.todoTools = 0;
 	}
@@ -277,10 +280,12 @@ export class TaskMemoryReminder {
 			requestText,
 			todoToolName,
 			lastReminderAt: this.lastTodoNudgeAt || undefined,
+			lastReminderFingerprint: this.lastTodoNudgeFingerprint || undefined,
 			now: this.clock(),
 		});
 		if (!decision.remind || !decision.text) return undefined;
 		this.lastTodoNudgeAt = this.clock();
+		this.lastTodoNudgeFingerprint = decision.fingerprint ?? "";
 		this.todoTurns = 0;
 		this.todoTools = 0;
 		return decision.text;
@@ -302,6 +307,11 @@ export class TaskMemoryReminder {
 			// out for. A new request has not heard anything yet, so it
 			// must not wait for a pause that is not its own.
 			this.lastTodoNudgeAt = 0;
+			// The fingerprint of the nudge belongs to the request as
+			// well: the same step of another request is another reminder,
+			// and a reminder that went out for the old request must not
+			// silence it.
+			this.lastTodoNudgeFingerprint = "";
 			this.pressureTier = 0;
 		}
 		const ratio = usage && typeof usage.tokens === "number" && Number.isFinite(usage.tokens) &&

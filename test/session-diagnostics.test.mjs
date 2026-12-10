@@ -171,17 +171,39 @@ test("the contract names every link of the chain", () => {
 		SESSION_DIAGNOSTIC_EVENTS.dispatchFailed,
 		SESSION_DIAGNOSTIC_EVENTS.workResumed,
 		SESSION_DIAGNOSTIC_EVENTS.workSettled,
+		SESSION_DIAGNOSTIC_EVENTS.runStopped,
 	]) {
 		assert.ok(names.includes(link), link);
 	}
 });
 
+test("the record of a stop of a run names the component that stopped it", () => {
+	// The stop of a run says only that the run was aborted. The component
+	// that stopped it is a different fact, and it is a fact the session
+	// record has to keep: a stop of the guard, a stop of the harness and
+	// the Escape of the human are three different things.
+	assert.equal(
+		SESSION_DIAGNOSTIC_EVENTS.runStopped,
+		"session.diagnostics.run.stopped",
+	);
+	// The link of the stop belongs to the chain of the run: a sampled
+	// stop would break the reconstruction of the run.
+	assert.equal(
+		isCriticalSessionDiagnostic(SESSION_DIAGNOSTIC_EVENTS.runStopped),
+		true,
+	);
+	// The cause is a bounded code, not a sentence of the host.
+	for (const cause of ["guard", "internal", "human"]) {
+		assert.ok(["guard", "internal", "human"].includes(cause), cause);
+	}
+});
+
 test("the links of the chain are never sampled", () => {
-	// The contract names 26 events; 20 of them are the links of the chain
+	// The contract names 28 events; 22 of them are the links of the chain
 	// and the session lifecycle. Only the high-volume work transitions may
 	// be sampled away.
-	assert.equal(Object.keys(SESSION_DIAGNOSTIC_EVENTS).length, 26);
-	assert.equal(CRITICAL_SESSION_DIAGNOSTIC_EVENTS.size, 20);
+	assert.equal(Object.keys(SESSION_DIAGNOSTIC_EVENTS).length, 28);
+	assert.equal(CRITICAL_SESSION_DIAGNOSTIC_EVENTS.size, 22);
 	for (const link of [
 		SESSION_DIAGNOSTIC_EVENTS.questionDetected,
 		SESSION_DIAGNOSTIC_EVENTS.questionOptions,

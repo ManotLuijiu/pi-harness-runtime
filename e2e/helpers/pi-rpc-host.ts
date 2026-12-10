@@ -98,6 +98,21 @@ export class PiRpcHost {
 	settled = 0;
 	/** The text of the last answer of the model. */
 	lastAnswer = "";
+	/**
+	 * The texts of the answers of the model, in the order they arrived.
+	 *
+	 * The first answer of a case may be the malformed text of the provider,
+	 * so the texts are kept apart: the last answer alone would hide it.
+	 */
+	readonly answerTexts: string[] = [];
+	/**
+	 * The texts of the assistant messages, in the order they arrived.
+	 *
+	 * The end of the turn repeats the answer of the model, so the answers
+	 * are counted at the end of the message alone: the count of the answers
+	 * is the count of the messages.
+	 */
+	readonly messageEndTexts: string[] = [];
 	/** The lines of the protocol that are not events and not answers. */
 	readonly notes: string[] = [];
 	/** The types of the events of the session, with a short preview. */
@@ -192,6 +207,11 @@ export class PiRpcHost {
 		if (text.length > 0 && isAssistant(event)) {
 			this.answers.push(Date.now());
 			this.lastAnswer = text.slice(0, 400);
+			this.answerTexts.push(text);
+		}
+		// The end of the message is the end of one answer of the model.
+		if (event?.type === "message_end" && isAssistant(event)) {
+			this.messageEndTexts.push(textOf(event?.message?.content));
 		}
 	}
 

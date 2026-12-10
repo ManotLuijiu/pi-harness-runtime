@@ -25,6 +25,17 @@ export function markInternalControlTurnStop(): void {
 }
 
 /**
+ * Read the fact that the harness stopped the run itself.
+ *
+ * The fact belongs to the run that is going, and the next run does not
+ * inherit it: the start of a run forgets it. The reader therefore reads
+ * it, and the boundary of the run and the end of the run both read it.
+ */
+export function readInternalControlTurnStop(): boolean {
+	return internalStop;
+}
+
+/**
  * Take the fact that the harness stopped the run itself.
  *
  * The fact is empty when the run was not stopped by the harness.

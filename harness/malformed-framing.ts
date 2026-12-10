@@ -1,0 +1,411 @@
+/**
+ * The guard of a malformed provider framing in the answer of a model.
+ *
+ * A provider may deliver the frame of its own tool invocation as text. The
+ * model then answers with that frame instead of doing the work, the turn
+ * ends without an error, and nothing fails: no failure path of the harness
+ * can recover such a run, so the work of the request is stranded behind a
+ * garbage answer.
+ *
+ * The guard recognizes the framing in the answer of the model and gives the
+ * request one bounded continuation:
+ *
+ * - the detection is exact: the answer carried no real tool call, and the
+ *   text of the answer carries the frame of an invocation or the marker
+ *   that the provider leaked,
+ * - the continuation is bounded: one per run, and at most
+ *   MALFORMED_FRAMING_MAX_RECOVERIES per request,
+ * - the stop of the human is never overridden: the continuation is refused
+ *   when the human aborted the run or paused the work, and a question that
+ *   waits for an answer holds it back,
+ * - the continuation continues the request that runs and nothing else: the
+ *   scope guard of the resume owns that decision.
+ *
+ * The module owns the pure parts: the detection of the framing, the gate of
+ * the continuation and the state of the runs. The runtime that binds them to
+ * the session lives in the extension.
+ */
+
+/**
+ * The marker that the provider leaked into its answer.
+ *
+ * The unit was measured byte by byte: thirteen ASCII bytes, and no zero
+ * width space. It is the fragment of the provider and the name of its model
+ * behind it.
+ */
+export const MALFORMED_FRAMING_MARKER = "]<]minimax[>[";
+
+/**
+ * The reason of the continuation that repairs a stranded request.
+ *
+ * The reason is named, so the scope guard of a resume can tell a repair of
+ * a stranded request from a resume that looks for work.
+ */
+export const MALFORMED_FRAMING_REASON = "malformed-framing";
+
+/**
+ * The frame of an invocation that arrived as text.
+ *
+ * The frame is the shape of a tool call of the provider: an opening tag
+ * with the name of the tool, or its closing tag. The name is bounded, so
+ * the pattern stays bounded.
+ */
+const INVOKE_FRAME = /<invoke\s+name="[^"]{1,64}">|<\/invoke>/;
+
+/**
+ * The number of the continuations that one request may receive.
+ *
+ * The cap is the retry cap of the guard: a provider that delivers the
+ * framing again and again does not get an unbounded number of turns, and
+ * the work of the request stays open with the reason that is reported.
+ */
+export const MALFORMED_FRAMING_MAX_RECOVERIES = 2;
+
+/**
+ * The continuation that the guard sends.
+ *
+ * The prompt names what happened and asks for the work of the request that
+ * runs, not for the backlog. The frame of the provider is named as noise
+ * that belongs to no request.
+ */
+export const MALFORMED_FRAMING_RESUME_PROMPT = [
+	"The provider delivered the frame of a tool call as text instead of calling the tool.",
+	"The answer of the provider was therefore not an answer of the request.",
+	"Continue the request that runs: do the work that it names and record it.",
+	"Never copy the frame of the provider into the work, and never look for other work.",
+].join(" ");
+
+/**
+ * What the detection found.
+ */
+export interface MalformedFramingFinding {
+	/** The framing was found in the answer. */
+	detected: boolean;
+	/** Why the framing was found. */
+	reason?: string;
+	/** The text of the answer carried the marker of the provider. */
+	marker: boolean;
+	/** The text of the answer carried the frame of an invocation. */
+	frame: boolean;
+}
+
+/**
+ * The detection of the framing in the answer of a model.
+ *
+ * An answer that called a tool is not detected: the work ran, and a frame
+ * beside it is at most noise. The frame of an invocation is the strong
+ * signal, and the marker of the provider is the second one: the marker is
+ * also the text of the documentation of this repository, so a frame that
+ * arrived as text is what makes the detection exact.
+ */
+export function detectMalformedFraming(input: {
+	/** The text of the answer of the model. */
+	text: string | undefined;
+	/** The answer carried a real tool call. */
+	hadToolCall: boolean;
+}): MalformedFramingFinding {
+	const text = input.text ?? "";
+	const marker = text.includes(MALFORMED_FRAMING_MARKER);
+	const frame = INVOKE_FRAME.test(text);
+	if (input.hadToolCall) {
+		return { detected: false, marker, frame };
+	}
+	if (frame) {
+		return {
+			detected: true,
+			reason: "the frame of an invocation of the provider arrived as text",
+			marker,
+			frame,
+		};
+	}
+	if (marker) {
+		return {
+			detected: true,
+			reason: "the marker of the provider arrived as text",
+			marker,
+			frame,
+		};
+	}
+	return { detected: false, marker, frame };
+}
+
+/**
+ * The state of the work of the request.
+ */
+export type MalformedFramingWorkState =
+	| "unfinished"
+	| "complete"
+	| "unknown"
+	| "pending";
+
+/**
+ * What the gate allows.
+ */
+export type MalformedFramingRecoveryAction = "recover" | "block" | "skip";
+
+/**
+ * The facts of the session.
+ */
+export interface MalformedFramingRecoveryInput {
+	/** The framing was found in the answer of the run. */
+	detected: boolean;
+	/** The recovery was already tried for this run. */
+	recoveryTried: boolean;
+	/** The request that carried the framing is still the request that runs. */
+	requestMatches: boolean;
+	/** The work of the request. */
+	work: MalformedFramingWorkState;
+	/** The work is paused. */
+	paused: boolean;
+	/** A question of the human waits for an answer. */
+	questionOpen: boolean;
+	/** The budget of the continuations of the request is spent. */
+	budgetSpent: boolean;
+	/** The human aborted the run. */
+	abortedByHuman: boolean;
+}
+
+/**
+ * The decision of the gate.
+ */
+export interface MalformedFramingRecoveryDecision {
+	/** What may happen. */
+	action: MalformedFramingRecoveryAction;
+	/** The reason of the decision, for the log and for the report. */
+	reason: string;
+}
+
+/**
+ * The first fact of the session that would refuse the continuation.
+ */
+function refusalReasonOf(input: MalformedFramingRecoveryInput): string | undefined {
+	if (input.abortedByHuman) return "the human stopped the run";
+	if (input.paused) return "the work is paused";
+	if (input.questionOpen) return "a question of the human waits for an answer";
+	if (input.budgetSpent) return "the budget of the continuations is spent";
+	if (input.work === "complete") return "the work of the request is complete";
+	return undefined;
+}
+
+/**
+ * The decision of the gate.
+ *
+ * The stop of the human is read before everything else: a continuation that
+ * fights the human is worse than a stranded request.
+ *
+ * A framing that came back after the continuation is read before the facts
+ * that would refuse it: the block is the state of the loop, and the reason
+ * of the refusal is kept in it, so the human hears both.
+ *
+ * An unknown state is not a completion: the uncertainty is preserved, and
+ * the continuation goes on.
+ */
+export function decideMalformedFramingRecovery(
+	input: MalformedFramingRecoveryInput,
+): MalformedFramingRecoveryDecision {
+	if (!input.detected) {
+		return { action: "skip", reason: "no malformed framing was found" };
+	}
+	if (input.abortedByHuman) {
+		return {
+			action: "skip",
+			reason: "the human stopped the run; the continuation is not sent",
+		};
+	}
+	if (!input.requestMatches) {
+		return {
+			action: "skip",
+			reason:
+				"the request that carried the framing was replaced by a newer request",
+		};
+	}
+	if (input.recoveryTried) {
+		const refusal = refusalReasonOf(input);
+		return {
+			action: "block",
+			reason: refusal
+				? `the framing came back after the continuation (${refusal})`
+				: "the framing came back after the continuation",
+		};
+	}
+	if (input.paused) {
+		return { action: "skip", reason: "the work is paused" };
+	}
+	if (input.questionOpen) {
+		return {
+			action: "skip",
+			reason: "a question of the human waits for an answer",
+		};
+	}
+	if (input.budgetSpent) {
+		return {
+			action: "skip",
+			reason: "the budget of the continuations is spent",
+		};
+	}
+	if (input.work === "complete") {
+		return {
+			action: "skip",
+			reason: "the work of the request is complete",
+		};
+	}
+	return {
+		action: "recover",
+		reason: reasonOfWork(input.work),
+	};
+}
+
+/**
+ * The reason of the continuation, by the state of the work.
+ *
+ * The state "pending" does not stop the continuation: the request waits
+ * for the review phase of its workflow, and the framing is the reason why
+ * its work was never done. Only a proven completion stops it.
+ */
+function reasonOfWork(work: MalformedFramingWorkState): string {
+	if (work === "unknown") {
+		return "the state of the work of the request is unknown and the framing was found";
+	}
+	if (work === "pending") {
+		return "the request waits for the review phase of its workflow and the framing stranded its work";
+	}
+	return "the request is unfinished and the framing was found";
+}
+
+/**
+ * The state of a run whose answer carried a malformed framing.
+ */
+export interface MalformedFramingState {
+	/** The session the run belongs to. */
+	sessionId: string;
+	/** The generation of the request the run belongs to. */
+	requestGeneration: number;
+	/** Why the framing was found. */
+	reason: string;
+	/** When the framing was found. */
+	detectedAt: number;
+	/** The continuation of the run was already sent. */
+	recovered: boolean;
+}
+
+/**
+ * The guard of the runs whose answer carries a malformed framing.
+ *
+ * The state of the run is consumed by the decision: the decision sees the
+ * framing once. The claim of the continuation belongs to the run, so a
+ * framing that comes back after its continuation is not continued again.
+ * The budget belongs to the request, so a request that meets the framing
+ * again and again is continued at most a few times.
+ */
+export class MalformedFramingGuard {
+	/** The framing of the run that is alive now. */
+	private live: MalformedFramingState | undefined;
+	/** The continuation of the run was already sent. */
+	private recovered = false;
+	/** The number of the continuations that every request received. */
+	private readonly recoveries = new Map<number, number>();
+
+	/**
+	 * Mark the run whose answer carried the framing.
+	 */
+	mark(input: {
+		sessionId: string;
+		requestGeneration: number;
+		reason: string;
+		now?: () => number;
+	}): MalformedFramingState {
+		const state: MalformedFramingState = {
+			sessionId: input.sessionId,
+			requestGeneration: input.requestGeneration,
+			reason: input.reason,
+			detectedAt: (input.now ?? Date.now)(),
+			// The claim of the continuation belongs to the request: a framing
+			// that comes back after its continuation is not continued again.
+			recovered: this.recovered,
+		};
+		this.live = state;
+		return state;
+	}
+
+	/**
+	 * The state of the run that is alive now.
+	 */
+	current(): MalformedFramingState | undefined {
+		return this.live;
+	}
+
+	/**
+	 * Take the state of the run: the decision sees it once.
+	 */
+	takeState(): MalformedFramingState | undefined {
+		const state = this.live;
+		this.live = undefined;
+		return state;
+	}
+
+	/**
+	 * Was the continuation of the run already sent?
+	 *
+	 * The claim survives a new message: the continuation starts its own
+	 * message, and a framing that comes back after it is the state of the
+	 * loop. A new request drops the claim, because a new request is a new
+	 * run.
+	 */
+	recoveryTried(): boolean {
+		return this.recovered;
+	}
+
+	/**
+	 * Claim the one continuation of the run.
+	 *
+	 * The second call is refused: a framing that survives a continuation is
+	 * not continued forever.
+	 */
+	claimRecovery(requestGeneration: number): boolean {
+		if (this.recovered) return false;
+		this.recovered = true;
+		this.recoveries.set(
+			requestGeneration,
+			(this.recoveries.get(requestGeneration) ?? 0) + 1,
+		);
+		return true;
+	}
+
+	/**
+	 * The number of the continuations that a request received.
+	 */
+	recoveriesOf(requestGeneration: number): number {
+		return this.recoveries.get(requestGeneration) ?? 0;
+	}
+
+	/**
+	 * Is the budget of the continuations of the request spent?
+	 */
+	budgetSpent(requestGeneration: number): boolean {
+		return this.recoveriesOf(requestGeneration) >= MALFORMED_FRAMING_MAX_RECOVERIES;
+	}
+
+	/**
+	 * Forget the run.
+	 *
+	 * A new request is a new run: the state of the old run does not belong
+	 * to it, and the claim of the continuation goes with it. The budget
+	 * belongs to the request, so it stays.
+	 */
+	resetRun(): void {
+		this.live = undefined;
+		this.recovered = false;
+	}
+
+	/**
+	 * Forget everything.
+	 *
+	 * A new session has a new transcript: the framing of the old session is
+	 * not in it.
+	 */
+	reset(): void {
+		this.live = undefined;
+		this.recovered = false;
+		this.recoveries.clear();
+	}
+}

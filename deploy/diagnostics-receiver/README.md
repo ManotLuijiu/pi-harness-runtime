@@ -32,7 +32,8 @@ The components are the shipped ones of `packages/logging`: `LogCredentialStore`,
 | `verify-diagnostics-final.sh` | The final validation of the diagnostics of the machine: the three acceptances of the client, the deployed artifacts against the repository, and the proof that nothing in production moved. |
 | `verify-repaired-client.sh`   | The acceptance of the REPAIRED client of the machine.                |
 | `probe-client.mjs`            | The probe of the client: one event, and what the delivery did.       |
-| `verify-reboot.sh`            | The acceptance of the reboot: the entry of the crontab in a cron.    |
+| `verify-reboot.sh`            | The SIMULATOR of the reboot: the entry of the crontab in a cron. It is not the acceptance of a real boot. |
+| `verify-post-reboot.sh`       | The READ-ONLY acceptance after a real reboot: it reads, it never starts, stops or signals anything. |
 
 ## The deployment
 
@@ -284,19 +285,53 @@ therefore the **user crontab**:
 (crontab -l 2>/dev/null; echo '@reboot ~/.pi-harness-runtime/diagnostics-receiver/start.sh >> ~/.pi-harness-runtime/diagnostics-receiver/boot.log 2>&1') | crontab -
 ```
 
-`verify-reboot.sh` proves what that promise needs **without** a reboot: the
-command of the entry works in the environment of a cron job (the minimal
-`PATH` of cron, no terminal, the home as the working directory), the pid file
-holds the pid of the **running** receiver, and a second invocation of the
-entry does not start a second receiver. The script replays the command
-without the redirection of the entry, so the output of the simulation goes to
-its own file and the boot log stays empty - the emptiness of the boot log is
-the honest proof that no real boot has happened since the entry was
-installed.
+`verify-reboot.sh` is a **simulator**: it proves what that promise needs
+**without** a reboot: the command of the entry works in the environment of a
+cron job (the minimal `PATH` of cron, no terminal, the home as the working
+directory), the pid file holds the pid of the **running** receiver, and a
+second invocation of the entry does not start a second receiver. The script
+replays the command without the redirection of the entry, so the output of the
+simulation goes to its own file and the boot log stays empty - the emptiness
+of the boot log is the honest proof that no real boot has happened since the
+entry was installed.
 
-What stays unproven: that the cron daemon of the target runs the entry at
-the boot. Only a real reboot can show that, and a reboot is the decision of
-the owner.
+The simulator is **not** the acceptance of a real boot, and it must never be
+used as one. It stops the running receiver, it starts the receiver again and
+it requires the boot log to be **absent** - a real boot writes that log, so a
+real boot would fail the simulator. The acceptance of a real boot is
+`verify-post-reboot.sh`, and it is read-only.
+
+What stays unproven by the simulator: that the cron daemon of the target runs
+the entry at the boot. Only a real reboot can show that, and a reboot is the
+decision of the owner.
+
+### The acceptance after a real reboot
+
+`verify-post-reboot.sh` is the acceptance after a real reboot. It **reads and
+reports**: it starts nothing, it stops nothing, it sends no signal, it writes
+nothing into the deployment and it never manufactures a boot log.
+
+```sh
+# before the reboot: the baseline of the state of the host
+./verify-post-reboot.sh record --out /tmp/pre-boot.txt
+
+# after the reboot that the owner authorized
+./verify-post-reboot.sh verify --pre-boot /tmp/pre-boot.txt
+```
+
+The acceptance demands a **changed** kernel boot id, an **authenticated**
+answer of the health route, the **exact** identity and the ownership of the
+receiver process, a receiver that **started after the boot** (inside the
+window of the cron job, so a receiver that was started by hand does not
+pass), the cron startup evidence (the entry is present and it did not change)
+and the **continuity** of the durable data of the receiver. The boot log is
+reported and never decides on its own: the existence of a file is not a
+proof, and an empty log may not prove a failure when the command of the cron
+job produces no output.
+
+The facts of the kernel (`BOOT_ID_FILE`, `UPTIME_FILE`, `STAT_FILE`) and
+every path of the deployment can be overridden from the environment, so the
+acceptance is exercisable against a temporary home without a boot.
 
 ## The client
 
@@ -339,7 +374,9 @@ bun run acceptance.ts      # the acceptance of the deployed receiver
 ./verify-lost-ack.sh       # the lost acknowledgement: the retry must not duplicate the views
 ./verify-diagnostics-final.sh /path/to/the/repository/deploy/diagnostics-receiver
 sh verify-repaired-client.sh /path/to/session-diagnostics.repaired.ts
-./verify-reboot.sh          # the entry of the crontab in the environment of a cron job
+./verify-reboot.sh          # the SIMULATOR: the entry of the crontab in the environment of a cron job
+./verify-post-reboot.sh record --out /tmp/pre-boot.txt   # the baseline before an authorized reboot
+./verify-post-reboot.sh verify --pre-boot /tmp/pre-boot.txt  # the READ-ONLY acceptance after that reboot
 ```
 
 The last one is the acceptance of the **repaired** client. The shipped

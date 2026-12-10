@@ -25,6 +25,8 @@
  * message of the human.
  */
 
+import { ownerIntentOf } from "./resume-control.ts";
+
 /** The origin of a message that reaches Pi. */
 export type MessageOrigin = "harness" | "human";
 
@@ -136,9 +138,17 @@ export function createMessageProvenance(limit = 100): MessageProvenance {
  *
  * The texts are long and distinctive, so the answer is a fact about the
  * message and not a guess about a short word of the human.
+ *
+ * A text that is wholly a block of the harness is a message of the
+ * harness, even when the harness wrote it with new words: the block is
+ * recognized by its own wording and not by a sentence of the owner that
+ * mentions the words of the harness. A text that carries the words of the
+ * owner around such a block is a message of the owner, because the intent
+ * of the owner is never thrown away.
  */
 function isKnownHarnessText(text: string): boolean {
-	return KNOWN_HARNESS_TEXTS.some((known) => text.includes(known));
+	if (KNOWN_HARNESS_TEXTS.some((known) => text.includes(known))) return true;
+	return ownerIntentOf(text).harnessOnly;
 }
 
 /**

@@ -597,3 +597,64 @@ describe("harness footer helpers", () => {
 		expect(withoutAuto[1]).not.toContain("(auto)");
 	});
 });
+
+describe("the disk beside the RAM", () => {
+	/** A workspace row that carries the disk. */
+	const WORKSPACE_WITH_DISK =
+		"Workspace: ~/pi-harness-runtime | OS: Linux | mode: UNKNOWN (no explicit NODE_ENV)" +
+		" | dev server: not detected | dev script: unavailable | build script: available" +
+		" | RAM: 6.4/15 | Disk: 55 GiB free (45% used)";
+
+	it("keeps the field beside the RAM on the row of the workspace", () => {
+		const lines = renderFooterRows(
+			makeSessionInfo(),
+			[{ label: "workspace", text: WORKSPACE_WITH_DISK, maxLines: 8 }],
+			160,
+			plainTheme,
+		);
+
+		// pwd + stats + the workspace row (the row wraps when it does not
+		// fit): the disk needs no row of its own.
+		expect(lines.length).toBeLessThanOrEqual(4);
+		expect(lines.some((line) => line.trim().startsWith("Disk:"))).toBe(false);
+		// The whole row is read, because it wraps.
+		expect(lines.slice(2).join(" ")).toContain(
+			"RAM: 6.4/15 | Disk: 55 GiB free (45% used)",
+		);
+	});
+
+	it("keeps the field reachable on a narrow terminal", () => {
+		const lines = renderFooterRows(
+			makeSessionInfo(),
+			[{ label: "workspace", text: WORKSPACE_WITH_DISK, maxLines: 8 }],
+			40,
+			plainTheme,
+		);
+
+		const workspace = lines.slice(2).join(" ");
+		expect(workspace).toContain("Disk: 55 GiB free (45% used)");
+		for (const line of lines) {
+			expect(visibleWidth(line)).toBeLessThanOrEqual(40);
+		}
+	});
+
+	it("shows a warning of the disk as text and not only as a colour", () => {
+		const lines = renderFooterRows(
+			makeSessionInfo(),
+			[
+				{
+					label: "workspace",
+					text: WORKSPACE_WITH_DISK.replace(
+						"Disk: 55 GiB free (45% used)",
+						"Disk: [WARN] 12 GiB free (88% used)",
+					),
+					maxLines: 8,
+				},
+			],
+			160,
+			plainTheme,
+		);
+
+		expect(lines.slice(2).join(" ")).toContain("Disk: [WARN] 12 GiB free (88% used)");
+	});
+});

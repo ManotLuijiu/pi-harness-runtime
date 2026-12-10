@@ -1,5 +1,5 @@
 import type { TodoHistoryEntry, TodoItem, TodoContext, TodoProvider } from "./todo-provider.js";
-import { type ReconciliationCounts, type TodoReconciliationItem } from "./todo-reconciliation.js";
+import { type ReconciliationCounts, type ReconciliationItem } from "./todo-reconciliation.js";
 import { type ValidationBudgetStatus } from "./validation-plan.js";
 import type { ValidationLedger } from "./validation-ledger.js";
 /**
@@ -120,6 +120,18 @@ export interface ContinuationConfig {
     validationLedger?: ValidationLedger;
 }
 /**
+ * The owner of a pause.
+ *
+ * One flag cannot carry the truth about a pause. A pause that the human set
+ * is a decision of the human, and only an explicit resume of the human clears
+ * it. A pause that waits for an answer is a wait, and the wait is over when
+ * the answer arrives.
+ *
+ * The owner says which of the two a pause is, so a caller that wants to
+ * continue the work can tell a real stop from a wait that is over.
+ */
+export type PauseOwner = "user" | "question" | "refusal";
+/**
  * Continuation state
  */
 export interface ContinuationState {
@@ -132,6 +144,14 @@ export interface ContinuationState {
     continuationQueued: boolean;
     userPaused: boolean;
     explicitPause: boolean;
+    /**
+     * The owner of the current explicit pause.
+     *
+     * `null` means that there is no explicit pause. The owner is what tells a
+     * stop of the human (`user`) apart from a wait for an answer (`question`),
+     * and a wait that is over must not keep the work frozen.
+     */
+    pauseOwner: PauseOwner | null;
     /**
      * The number of pauses of this request.
      *
@@ -216,7 +236,7 @@ export interface ReconciliationCheckpointResult {
     /** The counts of the open work, when the list could be read. */
     counts?: ReconciliationCounts;
     /** The open work, when the list could be read. */
-    open?: TodoReconciliationItem[];
+    open?: ReconciliationItem[];
 }
 /**
  * The state of the reconciliation of a request.
@@ -231,7 +251,7 @@ export type ReconciliationState = {
     state: "empty";
 } | {
     state: "ready";
-    open: TodoReconciliationItem[];
+    open: ReconciliationItem[];
     counts: ReconciliationCounts;
     fingerprint: string;
     message: string;
@@ -369,9 +389,35 @@ export declare class TodoContinuationController {
      */
     private canContinue;
     /**
-     * User explicitly paused - only this clears on explicit resume
+     * The work is paused until it is resumed explicitly.
+     *
+     * The owner says who asked for the pause. The default is the human: a
+     * pause that nobody classified belongs to the human, and a pause of the
+     * human is never released by anything but an explicit resume.
+     *
+     * A pause that is already there is not downgraded by a later one. A
+     * stop of the human stays a stop of the human, and a refusal of the
+     * judge stays a refusal of the judge: an internal wait that comes
+     * later may not turn either of them into something that an answer
+     * releases. The stronger owner keeps the latch and keeps its epoch.
+     *
+     * The method returns the epoch of the pause that is in effect after the
+     * call. A caller that owns the pause remembers that epoch and uses it
+     * to release exactly that pause later.
      */
-    explicitPause(): void;
+    explicitPause(owner?: PauseOwner): number;
+    /**
+     * Release a pause of a refusal that the human approved.
+     *
+     * The approval of the human releases the action the judge refused. It
+     * releases that one pause and nothing else: a pause of the human is
+     * never released here, and a pause that came after the refusal stays.
+     *
+     * The epoch scopes the release. A refusal that the caller does not own
+     * cannot be released by it, and a pause that came later has another
+     * epoch.
+     */
+    releaseApprovedPause(epoch?: number): boolean;
     /**
      * Whether the user paused the work explicitly.
      *
@@ -380,6 +426,26 @@ export declare class TodoContinuationController {
      * resume that ignores a pause overrides the decision of the user.
      */
     isExplicitlyPaused(): boolean;
+    /**
+     * The owner of the current pause.
+     *
+     * `null` means that no explicit pause is active. The owner is read by the
+     * recovery of a provider: a pause of the human cancels that recovery, a
+     * wait for an answer only defers it, and a refusal of the judge blocks
+     * it until the human approves.
+     */
+    pauseOwner(): PauseOwner | null;
+    /**
+     * Release a pause that belongs to the named owner.
+     *
+     * The release is scoped twice over: the owner has to match, and the epoch
+     * has to match when the caller knows it. A pause that came after the one
+     * the caller saw is a different pause, and it stays.
+     *
+     * A pause of the human is never released here. Only an explicit resume of
+     * the human clears that one.
+     */
+    releaseOwnedPause(owner: PauseOwner, epoch?: number): boolean;
     /**
      * The epoch of the current pause.
      *
@@ -402,6 +468,7 @@ export declare class TodoContinuationController {
     pauseState(): {
         paused: boolean;
         pauseEpoch: number;
+        owner: PauseOwner | null;
     };
     /**
      * Resume from explicit pause
@@ -688,6 +755,7 @@ export declare class TodoContinuationController {
         lastSteerMessage: string | null;
         explicitPause: boolean;
         userPaused: boolean;
+        pauseOwner: PauseOwner | null;
         pauseEpoch: number;
         pendingGuardRelease: string | null;
         lastDroppedGuardRelease: string | null;

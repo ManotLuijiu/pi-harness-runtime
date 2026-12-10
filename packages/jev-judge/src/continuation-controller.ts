@@ -3,10 +3,12 @@ import { createTodoProvider } from "./todo-provider.js";
 import {
 	buildReconciliationRequest,
 	buildTodoReconciliationBlock,
+	reconcileTodos,
 	reconciliationCounts,
 	reconciliationFingerprint,
 	todoReconciliationItems,
 	type ReconciliationCounts,
+	type ReconciliationItem,
 	type TodoReconciliationItem,
 } from "./todo-reconciliation.js";
 import {
@@ -195,6 +197,32 @@ export interface ContinuationConfig {
 type DispatchPayload = { send: string } | { abort: string };
 
 /**
+ * The owner of a pause.
+ *
+ * One flag cannot carry the truth about a pause. A pause that the human set
+ * is a decision of the human, and only an explicit resume of the human clears
+ * it. A pause that waits for an answer is a wait, and the wait is over when
+ * the answer arrives.
+ *
+ * The owner says which of the two a pause is, so a caller that wants to
+ * continue the work can tell a real stop from a wait that is over.
+ */
+export type PauseOwner = "user" | "question" | "refusal";
+/**
+ * How strong an owner is.
+ *
+ * The order says which pause keeps the latch when another one arrives. A
+ * stop of the human is the strongest: nothing internal replaces it. A
+ * refusal is stronger than a wait for an answer: a refusal waits for a
+ * human, so an answer must not release it.
+ */
+const PAUSE_OWNER_STRENGTH = {
+	question: 1,
+	refusal: 2,
+	user: 3,
+} satisfies Record<PauseOwner, number>;
+
+/**
  * Continuation state
  */
 export interface ContinuationState {
@@ -207,6 +235,14 @@ export interface ContinuationState {
 	continuationQueued: boolean;
 	userPaused: boolean;
 	explicitPause: boolean;  // True when user explicitly paused
+	/**
+	 * The owner of the current explicit pause.
+	 *
+	 * `null` means that there is no explicit pause. The owner is what tells a
+	 * stop of the human (`user`) apart from a wait for an answer (`question`),
+	 * and a wait that is over must not keep the work frozen.
+	 */
+	pauseOwner: PauseOwner | null;
 	/**
 	 * The number of pauses of this request.
 	 *
@@ -295,7 +331,7 @@ export interface ReconciliationCheckpointResult {
 	/** The counts of the open work, when the list could be read. */
 	counts?: ReconciliationCounts;
 	/** The open work, when the list could be read. */
-	open?: TodoReconciliationItem[];
+	open?: ReconciliationItem[];
 }
 
 /**
@@ -309,7 +345,7 @@ export type ReconciliationState =
 	| { state: "empty" }
 	| {
 			state: "ready";
-			open: TodoReconciliationItem[];
+			open: ReconciliationItem[];
 			counts: ReconciliationCounts;
 			fingerprint: string;
 			message: string;
@@ -354,6 +390,7 @@ export class TodoContinuationController {
 		continuationQueued: false,
 		userPaused: false,
 		explicitPause: false,
+		pauseOwner: null,
 		pauseEpoch: 0,
 		explicitPauseEpoch: 0,
 		tempPauseEpoch: 0,
@@ -560,23 +597,82 @@ export class TodoContinuationController {
 	}
 
 	/**
-	 * User explicitly paused - only this clears on explicit resume
+	 * The work is paused until it is resumed explicitly.
+	 *
+	 * The owner says who asked for the pause. The default is the human: a
+	 * pause that nobody classified belongs to the human, and a pause of the
+	 * human is never released by anything but an explicit resume.
+	 *
+	 * A pause that is already there is not downgraded by a later one. A
+	 * stop of the human stays a stop of the human, and a refusal of the
+	 * judge stays a refusal of the judge: an internal wait that comes
+	 * later may not turn either of them into something that an answer
+	 * releases. The stronger owner keeps the latch and keeps its epoch.
+	 *
+	 * The method returns the epoch of the pause that is in effect after the
+	 * call. A caller that owns the pause remembers that epoch and uses it
+	 * to release exactly that pause later.
 	 */
-	explicitPause(): void {
-		debugLog("TodoContinuation", "Explicit pause requested");
+	explicitPause(owner: PauseOwner = "user"): number {
+		debugLog("TodoContinuation", `Explicit pause requested (${owner})`);
+		// The human is the strongest owner: a pause of the human is never
+		// replaced by an internal pause. A refusal is stronger than a
+		// question: a refusal waits for a human, and an answer of a
+		// question must not release it.
+		const stronger =
+			this.state.explicitPause &&
+			this.state.pauseOwner !== null &&
+			(PAUSE_OWNER_STRENGTH[this.state.pauseOwner] > PAUSE_OWNER_STRENGTH[owner]);
+		if (!stronger) {
+			this.state.pauseOwner = owner;
+			// Every pause has its own epoch: the owner of the current pause
+			// has to be able to tell it apart from the pause that was there
+			// before it.
+			this.state.explicitPauseEpoch = this._nextPauseEpoch();
+			this.state.pauseEpoch = this.state.explicitPauseEpoch;
+		}
 		this.state.explicitPause = true;
 		this.state.userPaused = true;
-		// Every pause has its own epoch: the owner of the current pause
-		// has to be able to tell it apart from the pause that was there
-		// before it.
-		this.state.explicitPauseEpoch = this._nextPauseEpoch();
-		this.state.pauseEpoch = this.state.explicitPauseEpoch;
 		// Disarm the guard completely: keeping continuationQueued set while the
 		// release timer is cancelled would block every later dispatch forever.
 		this.state.continuationQueued = false;
 		this._pendingGuardRelease = null;
 		if (this.inFlight) this._cancelRequested = true;
 		this.cancelGuardTimer();
+		return this.state.explicitPauseEpoch;
+	}
+	/**
+	 * Release a pause of a refusal that the human approved.
+	 *
+	 * The approval of the human releases the action the judge refused. It
+	 * releases that one pause and nothing else: a pause of the human is
+	 * never released here, and a pause that came after the refusal stays.
+	 *
+	 * The epoch scopes the release. A refusal that the caller does not own
+	 * cannot be released by it, and a pause that came later has another
+	 * epoch.
+	 */
+	releaseApprovedPause(epoch?: number): boolean {
+		if (!this.state.explicitPause) return false;
+		if (this.state.pauseOwner !== "refusal") return false;
+		if (epoch !== undefined && this.state.explicitPauseEpoch !== epoch) {
+			return false;
+		}
+		debugLog("TodoContinuation", "Released the refusal pause after the approval");
+		this.state.explicitPause = false;
+		this.state.pauseOwner = null;
+		// A temporary pause of the user is newer than the pause that is
+		// released: the message of the user still waits for its own answer.
+		const tempIsNewer = this.state.tempPauseEpoch > this.state.explicitPauseEpoch;
+		if (!tempIsNewer) this.state.userPaused = false;
+		this.state.pauseEpoch = this.state.userPaused ? this.state.tempPauseEpoch : 0;
+		this.clearQueue();
+		// A released pause gives the transport a fresh budget: the failures
+		// that happened while the work was paused say nothing about the
+		// transport now.
+		this._consecutiveFailures = 0;
+		this._lastFailureAt = 0;
+		return true;
 	}
 
 	/**
@@ -588,6 +684,56 @@ export class TodoContinuationController {
 	 */
 	isExplicitlyPaused(): boolean {
 		return this.state.explicitPause;
+	}
+
+	/**
+	 * The owner of the current pause.
+	 *
+	 * `null` means that no explicit pause is active. The owner is read by the
+	 * recovery of a provider: a pause of the human cancels that recovery, a
+	 * wait for an answer only defers it, and a refusal of the judge blocks
+	 * it until the human approves.
+	 */
+	pauseOwner(): PauseOwner | null {
+		return this.state.explicitPause ? this.state.pauseOwner : null;
+	}
+
+	/**
+	 * Release a pause that belongs to the named owner.
+	 *
+	 * The release is scoped twice over: the owner has to match, and the epoch
+	 * has to match when the caller knows it. A pause that came after the one
+	 * the caller saw is a different pause, and it stays.
+	 *
+	 * A pause of the human is never released here. Only an explicit resume of
+	 * the human clears that one.
+	 */
+	releaseOwnedPause(owner: PauseOwner, epoch?: number): boolean {
+		// Only a wait for an answer is released here. A pause of the human
+		// is cleared by an explicit resume of the human, and a refusal waits
+		// for the approval of the human: neither of them is released by an
+		// answer.
+		if (owner !== "question") return false;
+		if (!this.state.explicitPause) return false;
+		if (this.state.pauseOwner !== owner) return false;
+		if (epoch !== undefined && this.state.explicitPauseEpoch !== epoch) {
+			return false;
+		}
+		debugLog("TodoContinuation", `Released the ${owner} pause`);
+		this.state.explicitPause = false;
+		this.state.pauseOwner = null;
+		// A temporary pause of the user is newer than the pause that is
+		// released: the message of the user still waits for its own answer.
+		const tempIsNewer = this.state.tempPauseEpoch > this.state.explicitPauseEpoch;
+		if (!tempIsNewer) this.state.userPaused = false;
+		this.state.pauseEpoch = this.state.userPaused ? this.state.tempPauseEpoch : 0;
+		this.clearQueue();
+		// A released pause gives the transport a fresh budget: the failures
+		// that happened while the work was paused say nothing about the
+		// transport now.
+		this._consecutiveFailures = 0;
+		this._lastFailureAt = 0;
+		return true;
 	}
 
 	/**
@@ -618,10 +764,11 @@ export class TodoContinuationController {
 	 * The two flags are one pause for the caller: a temporary pause of the
 	 * user is a pause too, and an approval of the human must not clear it.
 	 */
-	pauseState(): { paused: boolean; pauseEpoch: number } {
+	pauseState(): { paused: boolean; pauseEpoch: number; owner: PauseOwner | null } {
 		return {
 			paused: this.state.explicitPause || this.state.userPaused,
 			pauseEpoch: this.pauseEpoch(),
+			owner: this.pauseOwner(),
 		};
 	}
 
@@ -633,6 +780,7 @@ export class TodoContinuationController {
 			debugLog("TodoContinuation", "Resuming from explicit pause");
 			this.state.explicitPause = false;
 			this.state.userPaused = false;
+			this.state.pauseOwner = null;
 			this.clearQueue();
 		}
 		// A resumed session gets a fresh transport budget: an open circuit
@@ -1487,8 +1635,14 @@ export class TodoContinuationController {
 			debugLog("TodoContinuation", "The todo list could not be read:", String(error));
 			return { state: "unknown", reason: "the todo list could not be read" };
 		}
-		const open = this.reconciliationStateFor(items);
-		if (open.length === 0) return { state: "empty" };
+		const legacy = this.reconciliationStateFor(items);
+		if (legacy.length === 0) return { state: "empty" };
+		// The classifier is the single authority: the counts, the
+		// fingerprint and the message are read from the classified items,
+		// so every surface of the harness sees the same state.
+		const open = reconcileTodos(legacy, {
+			validationAvailable: this._validationLedger !== undefined,
+		}).items;
 		const counts = reconciliationCounts(open);
 		const fingerprint = reconciliationFingerprint(open);
 		const message = buildReconciliationRequest(open, counts);
@@ -1620,8 +1774,12 @@ export class TodoContinuationController {
 	 * which tier already ran and which one is still pending.
 	 */
 	private reconciliationStateFor(items: TodoItem[]): TodoReconciliationItem[] {
+		// The lookup is keyed: the identity of an item is its number when
+		// it has one, and a comparison of numbers alone would miss an item
+		// whose identity the list spells differently.
+		const byKey = new Map(items.map((item) => [`id:${item.id}`, item]));
 		return todoReconciliationItems(items).map((entry) => {
-			const task = items.find((i) => i.id === entry.id);
+			const task = byKey.get(`id:${entry.id}`);
 			const validation = this.validationStateFor(task);
 			return validation ? { ...entry, validation } : entry;
 		});
@@ -1667,6 +1825,8 @@ export class TodoContinuationController {
 		this.state.userPaused = true;
 		// A user pause stops automatic continuations until resume() is called.
 		this.state.explicitPause = true;
+		// The pause of the public API belongs to the human.
+		this.state.pauseOwner = "user";
 		// The epoch says that the pause of the user is a pause of its own.
 		this.state.explicitPauseEpoch = this._nextPauseEpoch();
 		this.state.pauseEpoch = this.state.explicitPauseEpoch;
@@ -1702,6 +1862,7 @@ export class TodoContinuationController {
 			continuationQueued: false,
 			userPaused: false,
 			explicitPause: false,
+			pauseOwner: null,
 			// The epochs of the session are not reset to zero: an epoch is
 			// unique in the process, and a caller that remembers one has to
 			// keep it apart from every pause of the new session.
@@ -1780,6 +1941,7 @@ export class TodoContinuationController {
 		lastSteerMessage: string | null;
 		explicitPause: boolean;
 		userPaused: boolean;
+		pauseOwner: PauseOwner | null;
 		pauseEpoch: number;
 		pendingGuardRelease: string | null;
 		lastDroppedGuardRelease: string | null;
@@ -1798,6 +1960,7 @@ export class TodoContinuationController {
 			lastSteerMessage: this.state.lastSteerMessage,
 			explicitPause: this.state.explicitPause,
 			userPaused: this.state.userPaused,
+			pauseOwner: this.state.pauseOwner,
 			pauseEpoch: this.state.pauseEpoch,
 			pendingGuardRelease: this._pendingGuardRelease,
 			lastDroppedGuardRelease: this._lastDroppedGuardRelease,

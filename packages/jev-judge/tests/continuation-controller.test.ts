@@ -1689,3 +1689,116 @@ describe("TodoContinuationController - the reconciliation rides along", () => {
 		expect(blockOf(steerMessage)).toBe(blockOf(continueMessage));
 	});
 });
+
+/**
+ * The ownership of a pause.
+ *
+ * A pause is not one latch any more: a stop of the human, a wait for an
+ * answer and a refusal of the judge are three different facts, and only
+ * one of them may be released without the human.
+ */
+describe("TodoContinuationController - the ownership of a pause", () => {
+	const makePaused = (): TodoContinuationController =>
+		makeController({
+			provider: new MockTodoProvider(),
+			dispatch: async () => {},
+		});
+
+	it("treats an unclassified pause as a pause of the human", () => {
+		const controller = makePaused();
+		const epoch = controller.explicitPause();
+		expect(epoch).toBeGreaterThan(0);
+		expect(controller.pauseOwner()).toBe("user");
+		expect(controller.pauseState().owner).toBe("user");
+		expect(controller.pauseState().paused).toBe(true);
+	});
+
+	it("names the owner of a wait for an answer and of a refusal", () => {
+		const controller = makePaused();
+		const question = controller.explicitPause("question");
+		expect(controller.pauseOwner()).toBe("question");
+		const refusal = controller.explicitPause("refusal");
+		expect(controller.pauseOwner()).toBe("refusal");
+		// Every pause has its own epoch: the owner of the current pause has
+		// to be able to tell it apart from the pause that was there before.
+		expect(refusal).toBeGreaterThan(question);
+	});
+
+	it("does not downgrade a pause of the human", () => {
+		const controller = makePaused();
+		const user = controller.explicitPause("user");
+		expect(controller.explicitPause("question")).toBe(user);
+		expect(controller.pauseOwner()).toBe("user");
+		expect(controller.explicitPause("refusal")).toBe(user);
+		expect(controller.pauseOwner()).toBe("user");
+		expect(controller.pauseEpoch()).toBe(user);
+	});
+
+	it("releases only the question-owned pause that it names", () => {
+		const controller = makePaused();
+		const epoch = controller.explicitPause("question");
+		expect(controller.releaseOwnedPause("question", epoch + 1)).toBe(false);
+		expect(controller.pauseOwner()).toBe("question");
+		expect(controller.releaseOwnedPause("question", epoch)).toBe(true);
+		expect(controller.isExplicitlyPaused()).toBe(false);
+		expect(controller.pauseOwner()).toBeNull();
+	});
+
+	it("never releases a pause of the human or of a refusal", () => {
+		const controller = makePaused();
+		const user = controller.explicitPause("user");
+		expect(controller.releaseOwnedPause("question", user)).toBe(false);
+		expect(controller.releaseOwnedPause("user", user)).toBe(false);
+		expect(controller.pauseOwner()).toBe("user");
+
+		// A refusal owns its own pause: the refusal of the judge is not a
+		// stop of the human, and it is never released by an answer.
+		const refused = makePaused();
+		const refusal = refused.explicitPause("refusal");
+		expect(refused.releaseOwnedPause("question", refusal)).toBe(false);
+		expect(refused.releaseOwnedPause("refusal", refusal)).toBe(false);
+		expect(refused.pauseOwner()).toBe("refusal");
+	});
+
+	it("releases only the refusal that the approval owns", () => {
+		const controller = makePaused();
+		const epoch = controller.explicitPause("refusal");
+		expect(controller.releaseApprovedPause(epoch + 1)).toBe(false);
+		expect(controller.pauseOwner()).toBe("refusal");
+		expect(controller.releaseApprovedPause(epoch)).toBe(true);
+		expect(controller.isExplicitlyPaused()).toBe(false);
+		expect(controller.pauseOwner()).toBeNull();
+	});
+
+	it("keeps a temporary pause of the user that came later", () => {
+		const controller = makePaused();
+		const epoch = controller.explicitPause("question");
+		controller.tempPause();
+		expect(controller.releaseOwnedPause("question", epoch)).toBe(true);
+		// The temporary pause of the user is newer: the message of the user
+		// still waits for its own answer.
+		expect(controller.isExplicitlyPaused()).toBe(false);
+		expect(controller.pauseState().paused).toBe(true);
+	});
+
+	it("gives the transport a fresh budget after a scoped release", async () => {
+		const provider = new MockTodoProvider();
+		provider.addItem({ subject: "keep going", status: "in_progress" } as never);
+		const controller = makeController({
+			provider,
+			dispatch: async () => {
+				throw new Error("the transport is broken");
+			},
+			maxConsecutiveFailures: 3,
+		});
+
+		await controller.steerToContinue(1);
+		expect(controller.getDiagnostics().consecutiveFailures).toBe(1);
+
+		const epoch = controller.explicitPause("question");
+		expect(controller.releaseOwnedPause("question", epoch)).toBe(true);
+		// The failures that happened while the work was paused say nothing
+		// about the transport now.
+		expect(controller.getDiagnostics().consecutiveFailures).toBe(0);
+	});
+});

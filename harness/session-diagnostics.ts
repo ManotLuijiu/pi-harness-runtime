@@ -41,7 +41,11 @@ import {
 	sessionDiagnosticsExportDocument,
 	type SessionDiagnosticsExport,
 	type SessionDiagnosticsFilters,
-} from "./session-diagnostics-report.js";
+} from "./session-diagnostics-report.ts";
+import { buildProviderFailureDiagnostic } from "./provider-failure-diagnostic.ts";
+import { captureFailure } from "./provider-failure-capture.ts";
+import type { ProviderFailureCapture } from "./provider-failure-capture.ts";
+import { noteDiagnosticEvent } from "./session-diagnostic-event-tracker.ts";
 
 /** The producer of the trace of the harness. */
 export const HARNESS_DIAGNOSTICS_PRODUCER = "harness";
@@ -202,7 +206,77 @@ export function recordSessionDiagnostic(
 		if (options.requestId) input.requestId = options.requestId;
 		if (options.questionId) input.questionId = options.questionId;
 		if (options.actionId) input.actionId = options.actionId;
-		return active.record(input);
+		const recorded = active.record(input);
+		// The chain remembers its own last link: a failure that arrives
+		// later has to know what the harness had observed before it. The
+		// tracker keeps the NAME of the link and nothing else, and the
+		// failure of a provider never becomes the context of a failure.
+		if (recorded) noteDiagnosticEvent(options.sessionId, event);
+		return recorded;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Record a failure of a boundary the harness owns.
+ *
+ * The provider boundary of Pi hands over the MESSAGE of an error and
+ * never its stack, so the record of a failure of a provider carries a
+ * text and claims no frame. A boundary that the harness owns receives a
+ * real Error, so the stack exists and the function that threw can be
+ * named: the record then says that its evidence is a stack and carries
+ * the sanitized frames.
+ *
+ * The two evidence kinds never mix in one record: a text is never read as
+ * if it were a stack, and a stack is never claimed where only a text
+ * exists. The site of the failure is the frame that named it, so a reader
+ * of the archive sees the component that failed.
+ *
+ * Nothing here ever throws: a failure of the diagnostics must never break
+ * the work of the agent.
+ */
+export function recordHarnessFailureDiagnostic(options: {
+	sessionId: string;
+	error: unknown;
+}): SessionDiagnosticEvent | undefined {
+	try {
+		const capture = captureFailure(options.error);
+		if (!capture) return undefined;
+		return recordProviderFailureDiagnostic({
+			sessionId: options.sessionId,
+			capture,
+		});
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Record the failure of a provider.
+ *
+ * The boundary of the provider hands over the TEXT of the error and never
+ * its stack, so the record says `text` and never claims a frame. The
+ * context of the failure is the last link of the chain that was written
+ * before the failure arrived, and it is read before the failure is
+ * written: a failure never describes itself.
+ *
+ * Nothing here ever throws: a failure of the diagnostics must never break
+ * the work of the agent.
+ */
+export function recordProviderFailureDiagnostic(options: {
+	sessionId: string;
+	text?: string;
+	capture?: ProviderFailureCapture;
+}): SessionDiagnosticEvent | undefined {
+	try {
+		const diagnostic = buildProviderFailureDiagnostic(options);
+		if (!diagnostic) return undefined;
+		const fields: SessionDiagnosticFields = diagnostic.fields;
+		return recordSessionDiagnostic(diagnostic.event, {
+			sessionId: options.sessionId,
+			fields,
+		});
 	} catch {
 		return undefined;
 	}

@@ -114,6 +114,17 @@ export class RepetitionGuardRuntime {
 	}
 
 	/**
+	 * Forget the fact that the guard stopped a run.
+	 *
+	 * The fact belongs to the run that is going: the start of the next
+	 * run does not inherit it. The reader of the fact reads it, and the
+	 * start of a run forgets it.
+	 */
+	clearStoppedByGuard(): void {
+		this.stopped = false;
+	}
+
+	/**
 	 * Take the fact that the guard stopped a run.
 	 *
 	 * The fact is taken by the boundary of the run: the next run of the

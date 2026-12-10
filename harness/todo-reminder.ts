@@ -18,6 +18,7 @@
 import {
 	canonicalRequest,
 	captureInstruction,
+	contentWords,
 	uncoveredSteps,
 } from "./request-capture.ts";
 
@@ -103,10 +104,34 @@ export interface TodoReminderFacts {
 	todoToolName?: string;
 	/** When the last reminder went out. */
 	lastReminderAt?: number;
+	/**
+	 * The fingerprint of the last reminder.
+	 *
+	 * The fingerprint names the steps that the last reminder named, and
+	 * not the text around them: two reminders of the same step are one
+	 * reminder, and two reminders of different steps stay two.
+	 */
+	lastReminderFingerprint?: string;
 	/** The pause between two reminders. */
 	cooldownMs?: number;
 	/** The clock. */
 	now: number;
+}
+
+/**
+ * The fingerprint of a set of steps.
+ *
+ * The fingerprint names the steps by their content words, so the same
+ * step in two different texts has one fingerprint, and two different steps
+ * have two.
+ */
+export function reminderFingerprint(steps: string[] | undefined): string {
+	if (!steps || steps.length === 0) return "";
+	const words = new Set<string>();
+	for (const step of steps) {
+		for (const word of contentWords(step)) words.add(word);
+	}
+	return [...words].sort((a, b) => a.localeCompare(b)).join(" ");
 }
 
 /**
@@ -119,6 +144,13 @@ export interface TodoReminderDecision {
 	reason: string;
 	/** The text for the agent, when the reminder goes out. */
 	text?: string;
+	/**
+	 * The fingerprint of the steps that the reminder named.
+	 *
+	 * The caller remembers it, so the same work is not reminded about
+	 * twice.
+	 */
+	fingerprint?: string;
 }
 
 /**
@@ -215,9 +247,21 @@ export function decideTodoReminder(
 			reason: "a reminder went out recently",
 		};
 	}
+	// The same work does not need the same reminder twice. The fingerprint
+	// names the steps and not the text around them, so a reminder that
+	// goes out again with the same steps is the same reminder, and a
+	// reminder that names other steps is a new one.
+	const fingerprint = reminderFingerprint(missing);
+	if (fingerprint.length > 0 && fingerprint === facts.lastReminderFingerprint) {
+		return {
+			remind: false,
+			reason: "the same work was reminded about already",
+		};
+	}
 	return {
 		remind: true,
 		reason: `the work of the request is not in the task list (${facts.occasion})`,
 		text: todoReminderText(missing, facts.requestText, facts.todoToolName),
+		fingerprint,
 	};
 }

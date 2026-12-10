@@ -721,6 +721,16 @@ describe("the session variables of a desktop", () => {
 	});
 });
 
+test("the OmniGraph skill source does not supply a workspace mode hint", () => {
+	const processVars = collectProcessEnvVars({ OMNIGRAPH_SOURCE_MODE: "omnigraph" });
+	const dotenvVars = collectDotenvVars([
+		{ name: ".env", content: "OMNIGRAPH_SOURCE_MODE=omnigraph\n" },
+	]);
+
+	expect(resolveWorkspaceMode(processVars, []).hint).toBeNull();
+	expect(resolveWorkspaceMode([], dotenvVars).hint).toBeNull();
+});
+
 describe("the mode detection of a source repository", () => {
 	const published = {
 		isGitRepository: true,

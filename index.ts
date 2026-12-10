@@ -50,6 +50,7 @@ import {
 	resolveRecipientSelection,
 } from "./harness/plan-handoff-recipient-selection.ts";
 import { ExplorationGuardRuntime } from "./harness/exploration-guard-runtime.ts";
+import { WorkspaceDiskSampler } from "./harness/workspace-disk-sampler.ts";
 import {
 	jevDecisionOutcome,
 	jevDecisionStatus,
@@ -108,6 +109,11 @@ import {
 	type CaptureTodo,
 } from "./harness/request-capture.ts";
 import {
+	classifyControlDirective,
+	isPureControlDirective,
+	ownerIntentOf,
+} from "./harness/resume-control.ts";
+import {
 	captureRequestWork,
 	dropRecordedIntakeAdvisories,
 	filterObsoleteIntakeAdvisories,
@@ -118,6 +124,8 @@ import {
 	writeIntakeOwner,
 } from "./harness/intake-ownership.ts";
 import type { TaskIntakeCoverage } from "./packages/jev-judge/dist/task-intake.js";
+import type { ReconciliationValidation } from "./packages/jev-judge/dist/todo-reconciliation.js";
+import { reconciliationStatusText } from "./packages/jev-judge/dist/todo-reconciliation.js";
 import {
 	CONTEXT_TIER_COMPACT,
 	contextFillNotice,
@@ -212,6 +220,7 @@ import {
 	readPiRetrySettings,
 } from "./harness/pi-retry-policy.ts";
 import { ProviderRecoveryRuntime } from "./harness/provider-recovery-runtime.ts";
+import type { ProviderRecoveryDispatchResult } from "./harness/provider-recovery-runtime.ts";
 import { confirmedQuotaReset } from "./harness/provider-quota-reset.ts";
 import {
 	capturedQuotaReset,
@@ -248,11 +257,29 @@ import {
 import {
 	clearInternalControlTurnStop,
 	markInternalControlTurnStop,
-	takeInternalControlTurnStop,
+	readInternalControlTurnStop,
 } from "./harness/run-stop.ts";
+import {
+	attributeRunStop,
+	clearRunStopAttribution,
+	settleRunStop,
+	type RunStopCause,
+} from "./harness/run-stop-attribution.ts";
+import {
+	appendProviderObservation,
+	observeHarnessTurn,
+	providerObservationFile,
+} from "./harness/provider-observation.ts";
 import { reviewPendingOf as reviewPendingOfPhase } from "./harness/review-pending.ts";
 import { RepetitionGuardRuntime } from "./harness/repetition-guard-runtime.ts";
 import { decideRepetitionRecovery } from "./harness/repetition-recovery.ts";
+import {
+	MalformedFramingGuard,
+	MALFORMED_FRAMING_REASON,
+	MALFORMED_FRAMING_RESUME_PROMPT,
+	decideMalformedFramingRecovery,
+	detectMalformedFraming,
+} from "./harness/malformed-framing.ts";
 import {
 	buildAutoResumeMessage,
 	autoResumeDetails,
@@ -266,6 +293,7 @@ import { consumeObsoleteContinuation } from "./harness/obsolete-continuation.ts"
 import {
 	RequestLifecycleController,
 	buildContinuationInstruction,
+	readRequestWork,
 	type ContinuationDecision,
 	type LifecycleTodo,
 	type RequestWorkSnapshot,
@@ -453,6 +481,8 @@ import {
 	disposeSessionDiagnostics,
 	exportSessionDiagnostics,
 	inspectSessionDiagnostics,
+	recordHarnessFailureDiagnostic,
+	recordProviderFailureDiagnostic,
 	recordSessionDiagnostic,
 	sessionDiagnosticsStatus,
 	setSessionDiagnosticsDeliveryListener,
@@ -971,13 +1001,96 @@ async function resolveWeeklyDecision(
 }
 
 /**
+ * The owner of a pause of the work.
+ *
+ * The vocabulary lives in the package of the judge: the harness reads the
+ * state of a pause through the compiled artifact, never through a second
+ * definition of its own.
+ */
+type PauseOwnerName = import("./packages/jev-judge/dist/continuation-controller.js").PauseOwner;
+/**
  * The continuation controller of the todos.
  *
  * The runtime reads the pause state of the user through this handle: the
  * injected resume is a resume, and a resume that ignores a pause overrides
  * the decision of the user.
  */
-let todoContinuationHandle: { isExplicitlyPaused(): boolean } | null = null;
+let todoContinuationHandle: {
+	isExplicitlyPaused(): boolean;
+	/**
+	 * The owner of the current pause.
+	 *
+	 * The owner says who asked for the pause. A pause of the human stops
+	 * the work, a wait for an answer only delays it, and a refusal waits
+	 * for the approval of the human. The recovery of a provider reads the
+	 * owner before it dispatches a resume.
+	 */
+	pauseOwner?: () => PauseOwnerName | null;
+} | null = null;
+/**
+ * The pause that the current question owns.
+ *
+ * A question that waits for an answer pauses the work. The answer of that
+ * question releases exactly that pause: a pause that came later belongs to
+ * somebody else - the human may stop the work while the question is open -
+ * and it stays.
+ */
+let questionPause: { requestId: string; epoch: number } | null = null;
+/**
+ * Pause the work and remember who owns the pause.
+ *
+ * The owner says who asked for the pause, and the owner decides who may
+ * release it:
+ *
+ * - A pause of the human is never released automatically. Only an explicit
+ *   resume of the human clears it.
+ * - A pause of a question is released by the answer of that question, and
+ *   by nothing else.
+ * - A pause of a refusal waits for the approval of the human.
+ *
+ * The epoch of the pause is remembered when a question owns it, so that
+ * the answer of that question releases exactly that pause and a pause that
+ * came later keeps its own epoch.
+ */
+function pauseWork(owner: PauseOwnerName, requestId?: string): number | undefined {
+	const controller = sharedState.todoContinuationController as {
+		explicitPause?: (owner?: PauseOwnerName) => number;
+		pauseOwner?: () => PauseOwnerName | null;
+	} | null;
+	const epoch = controller?.explicitPause?.(owner);
+	if (typeof epoch !== "number") return undefined;
+	// A pause that is stronger than the requested one keeps its owner and
+	// its epoch: the epoch that is returned then belongs to that pause and
+	// not to this request.
+	if (owner === "question" && requestId !== undefined && controller?.pauseOwner?.() === "question") {
+		questionPause = { requestId, epoch };
+	} else {
+		questionPause = null;
+	}
+	return epoch;
+}
+/**
+ * Release the pause that a question owned.
+ *
+ * The release is scoped twice over: the owner has to be the question, and
+ * the epoch has to be the epoch of that question. A pause of the human is
+ * never released here, and a pause that came later keeps its own epoch.
+ *
+ * The request is named when the release belongs to an answer of that
+ * question. A release without a request releases the pause of the current
+ * question, which is the pause of a resume that continues the work.
+ */
+function releaseQuestionPause(requestId?: string): boolean {
+	const held = questionPause;
+	if (!held) return false;
+	if (requestId !== undefined && held.requestId !== requestId) return false;
+	const controller = sharedState.todoContinuationController as {
+		releaseOwnedPause?: (owner: PauseOwnerName, epoch?: number) => boolean;
+	} | null;
+	const released = controller?.releaseOwnedPause?.("question", held.epoch) === true;
+	if (released) questionPause = null;
+	return released;
+}
 
 /**
  * The context of the running extension.
@@ -1018,6 +1131,25 @@ let planReceiver: PlanReceiver | null = null;
  * countdown of the provider. It says what it saw, and the agent decides.
  */
 let explorationGuard: ExplorationGuardRuntime | null = null;
+
+/**
+ * The sampler of the disk of the workspace.
+ *
+ * The sampler belongs to the session: it starts with the session and stops
+ * with it. The measurement is asynchronous and cached, so the row of the
+ * workspace never waits for the filesystem, and a filesystem that is slow
+ * or gone never blocks the startup of Pi.
+ */
+let workspaceDiskSampler: WorkspaceDiskSampler | null = null;
+
+/**
+ * The setter that published the row of the workspace last.
+ *
+ * The row is published again when a new measurement of the disk arrives,
+ * so the free space of the workspace stays visible without waiting for the
+ * next event of the session.
+ */
+let workspaceEnvStatusSetter: ((key: string, value: string) => void) | null = null;
 
 /**
  * The watcher of the handoffs of the issue tracker.
@@ -2119,7 +2251,12 @@ async function readRequestWorkSnapshot(): Promise<RequestWorkSnapshot> {
 			read.scope,
 		) as unknown as LifecycleTodo[];
 		const ledger = sharedState.validationLedger as
-			| { isFinalTierPending?: (item: unknown) => boolean }
+			| {
+					isFinalTierPending?: (item: unknown) => boolean;
+					stateFor?: (
+						item: unknown,
+					) => import("./packages/jev-judge/dist/validation-plan.js").ValidationState;
+			  }
 			| null
 			| undefined;
 		// The ledger is the source of the truth about the final tier. A
@@ -2127,6 +2264,24 @@ async function readRequestWorkSnapshot(): Promise<RequestWorkSnapshot> {
 		// is never a passed validation.
 		const validationAvailability: "available" | "unknown" =
 			typeof ledger?.isFinalTierPending === "function" ? "available" : "unknown";
+		// The state of the validation of every item of the list. The
+		// classifier reads it to tell a proven item from an item whose
+		// check never ran: a ledger that throws is a ledger that cannot be
+		// read, and the state of that item stays unknown.
+		const validationState = (
+			item: LifecycleTodo,
+		): ReconciliationValidation | undefined => {
+			if (typeof ledger?.stateFor !== "function") return undefined;
+			try {
+				return validationStateOfTodo(
+					ledger.stateFor(
+						item as unknown as import("./packages/jev-judge/dist/todo-provider.js").TodoItem,
+					),
+				);
+			} catch {
+				return undefined;
+			}
+		};
 		// The issues of the backlog that the request authorizes are work of
 		// the request: an authorized issue that no todo carries is still
 		// outstanding work.
@@ -2147,6 +2302,7 @@ async function readRequestWorkSnapshot(): Promise<RequestWorkSnapshot> {
 			validationPending: (item) =>
 				Boolean(ledger?.isFinalTierPending?.(item)),
 			validationAvailability,
+			validationState,
 			reviewPending: reviewPendingOf(own),
 			authorizedIssues: authorized,
 			authorizedOutstanding: reconciliation.outstanding,
@@ -2352,6 +2508,29 @@ async function continueRequestWork(): Promise<boolean> {
 }
 
 /**
+ * The reminder of the reconciliation belongs to the request.
+ *
+ * The harness and the Jev package are one reminder system: they share
+ * the classifier, the counts and the fingerprint of the state. When the
+ * agent was already told about the state of the items of this request, the
+ * checkpoint of the package stands down, and the agent is not told twice
+ * about the same state.
+ *
+ * The fingerprint is the state: the wording of an item is not part of it,
+ * and a blocker, a dependency, a status, a result of the validation or the
+ * relevant metadata that moved is a new state.
+ */
+async function reconciliationReminderOwned(): Promise<boolean> {
+	if (!requestLifecycle) return false;
+	const told = requestLifecycle.reconciledFingerprint();
+	if (!told) return false;
+	const snapshot = await readRequestWorkSnapshot();
+	if (!snapshot.available) return false;
+	const current = readRequestWork(snapshot).reconciliation?.fingerprint ?? "";
+	return current !== "" && current === told;
+}
+
+/**
  * The status of the task list of the session.
  *
  * The row names the work that is open and says that a completion is
@@ -2372,18 +2551,33 @@ async function refreshTaskTracking(): Promise<void> {
 	// replace the row of the current one.
 	await taskTracking.refresh(async () => {
 		try {
-			const read = await requestScopeTracker.read();
-			if (read.items === null) return { todos: undefined };
-			const items = itemsOfRequest(read.items, read.scope);
-			const todos: TaskTrackingTodo[] = items.map((item) => ({
+			const snapshot = await readRequestWorkSnapshot();
+			if (!snapshot.available || snapshot.items === null) {
+				return { todos: undefined };
+			}
+			const own = snapshot.ownItems ?? snapshot.items;
+			const todos: TaskTrackingTodo[] = own.map((item) => ({
 				subject: item.subject,
 				status: item.status,
 			}));
-			const validation = await readTaskValidation(items as unknown as TwoPhaseTodoLike[]);
+			const validation = await readTaskValidation(own as unknown as TwoPhaseTodoLike[]);
+			// The reconciliation is the reason of a stop: the row names the
+			// blocker that leads the open items and the counts beside it.
+			// The text comes from the shared classifier, so the footer and
+			// the reminder of the reconciliation say the same thing.
+			const report = readRequestWork(snapshot).reconciliation;
+			const reconciliation =
+				report && report.blocked.length > 0
+					? {
+							text: reconciliationStatusText(report),
+							blocked: report.blocked.length,
+						}
+					: undefined;
 			return {
 				todos,
 				validationPending: validation.pending,
 				validationFailed: validation.failed,
+				reconciliation,
 			};
 		} catch (error) {
 			logToFile(
@@ -2617,6 +2811,17 @@ const repetitionGuard = new RepetitionGuardRuntime({
 });
 
 /**
+ * The guard of an answer that carries a malformed provider framing.
+ *
+ * A provider may deliver the frame of its own tool invocation as text. The
+ * turn then ends without an error, so nothing fails and no failure path can
+ * recover the run: the work of the request is stranded behind a garbage
+ * answer. The guard marks the answer and gives the request one bounded
+ * continuation at the boundary of the run.
+ */
+const malformedFramingGuard = new MalformedFramingGuard();
+
+/**
  * The identity of the row of the guard of the repetition.
  *
  * The row names the request the repetition belongs to: two requests of one
@@ -2741,6 +2946,10 @@ function resetGuardsOfNewRequest(): void {
 	// noise of that run stays in the transcript, and it stays out of the
 	// context of the next call of the model.
 	repetitionGuard.resetRun();
+	// The guard of a malformed framing starts with the new request as well:
+	// an answer that carried the framing belongs to the request that is
+	// over, and its continuation belongs to it too.
+	malformedFramingGuard.resetRun();
 }
 
 /**
@@ -3030,10 +3239,31 @@ function settlePendingDecision(
 		}`,
 	);
 	if (outcome === "yes") {
-		(sharedState.todoContinuationController as any)?.resume?.();
+		// The answer releases the pause that its own question set. A pause
+		// that came later belongs to somebody else - the human may stop
+		// the work while the question is open - and it stays.
+		const released = releaseQuestionPause(requestId);
+		if (!released) {
+			const owner = (
+				sharedState.todoContinuationController as {
+					pauseOwner?: () => PauseOwnerName | null;
+				} | null
+			)?.pauseOwner?.();
+			if (owner === null || owner === undefined) {
+				// Nothing paused the work: the answer only continues it.
+				(sharedState.todoContinuationController as any)?.resume?.();
+			}
+		}
 	} else {
-		(sharedState.todoContinuationController as any)?.explicitPause?.();
+		// The work stays blocked until it is resumed explicitly. That is a
+		// hold of the human and not a wait for an answer: only an explicit
+		// resume of the human clears it, and a recovery of the provider
+		// does not continue the work behind a decline.
+		pauseWork("user");
 	}
+	// The question is answered: a recovery that waited for the answer may
+	// go out now.
+	void providerRecoveryRuntime?.reconsiderDeferredQuota();
 }
 
 /**
@@ -3101,6 +3331,48 @@ function recordSessionLifecycle(
 	} catch {
 		// The trace is best effort: the work of the agent goes first.
 	}
+}
+
+/**
+ * Record the component that stopped a run.
+ *
+ * The record of a run that ends in an abort says only that the run was
+ * aborted. The component that stopped it belongs to the record too: the
+ * guard of a repetition, the harness itself and the Escape of the human
+ * are three different things, and only the last one is a decision of the
+ * human.
+ *
+ * The cause is a code and not a sentence, and the record belongs to the
+ * run: it is written once, and the next run of the model does not inherit
+ * it. Nothing here ever throws: a failure of the diagnostics must never
+ * break the work of the agent.
+ */
+function recordRunStop(cause: RunStopCause): void {
+	try {
+		recordSessionDiagnostic(SESSION_DIAGNOSTIC_EVENTS.runStopped, {
+			// The record belongs to the session of the runtime.
+			sessionId: activeSessionId || `pi-${process.pid}`,
+			fields: { stopCause: cause },
+		});
+	} catch {
+		// The trace is best effort: the work of the agent goes first.
+	}
+}
+
+/**
+ * Write the record of the component that stopped the run that is over.
+ *
+ * The record belongs to the run: it is written once, at the end of the
+ * run, and the next run of the model does not inherit it. A run that was
+ * not stopped leaves no record of a stop it never had.
+ */
+function recordSettledRunStop(aborted: boolean): void {
+	const cause = settleRunStop({
+		aborted,
+		stoppedByGuard: repetitionGuard.stoppedByGuard(),
+		stoppedInternally: readInternalControlTurnStop(),
+	});
+	if (cause) recordRunStop(cause);
 }
 
 /**
@@ -3888,6 +4160,13 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			},
 			onError: (error) => {
 				logToFile("[auto-continue]", "The wait lifecycle failed:", oneLineError(error));
+				// The boundary of the harness owns its error, so the stack
+				// exists here and the record may name the component that
+				// failed.
+				recordHarnessFailureDiagnostic({
+					sessionId: activeSessionId || `pi-${process.pid}`,
+					error,
+				});
 			},
 		});
 
@@ -3925,6 +4204,9 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 		async function runReconciliationCheckpoint(): Promise<void> {
 			if (!todoContinuationController) return;
 			if (isWaitingForUser()) return;
+			// The request already told the agent about this state of its
+			// items: one reminder system, one reminder.
+			if (await reconciliationReminderOwned()) return;
 			try {
 				const checkpoint = await todoContinuationController.requestReconciliation();
 				if (checkpoint.dispatched) {
@@ -4427,6 +4709,13 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			},
 			onError: (error: unknown) => {
 				logToFile("[auto-continue]", "The countdown failed:", oneLineError(error));
+				// The boundary of the harness owns its error, so the stack
+				// exists here and the record may name the component that
+				// failed.
+				recordHarnessFailureDiagnostic({
+					sessionId: activeSessionId || `pi-${process.pid}`,
+					error,
+				});
 			},
 		});
 		sharedState.pendingCountdown = pendingCountdown;
@@ -4488,7 +4777,13 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					resume?: () => void;
 					isExplicitlyPaused?: () => boolean;
 					pauseEpoch?: () => number;
-					pauseState?: () => { paused: boolean; pauseEpoch: number };
+					pauseOwner?: () => PauseOwnerName | null;
+					pauseState?: () => {
+						paused: boolean;
+						pauseEpoch: number;
+						owner?: PauseOwnerName | null;
+					};
+					releaseApprovedPause?: (epoch?: number) => boolean;
 					dispatchAdvisory?: (
 						message: string,
 						options?: { meta?: { reason?: string } },
@@ -4508,6 +4803,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					controller?.pauseState?.() ?? {
 						paused: controller?.isExplicitlyPaused?.() === true,
 						pauseEpoch: controller?.pauseEpoch?.(),
+						owner: controller?.pauseOwner?.() ?? null,
 					};
 				const decision = decideApprovalResume(state.context, pause);
 				if (!decision.resume) {
@@ -4516,12 +4812,22 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 						`The work stays paused: ${decision.reason}`,
 					);
 				} else {
-					// The resume continues the work of the request. The
-					// action itself still goes through the checks of the
-					// repository: an approval of the human is not a passed
-					// validation.
-					controller?.resume?.();
+					// The approval releases the refusal of the judge, and only
+					// that pause: the release is scoped to the epoch of the
+					// refusal, and a pause of the human that came later keeps
+					// its own epoch and stays.
+					const released =
+						controller?.releaseApprovedPause?.(state.context.pauseEpoch) ?? false;
+					if (!released) {
+						logToFile(
+							"[Approval]",
+							"The pause of the refusal was not released: the work stays paused",
+						);
+					}
 				}
+				// The refusal is gone: a recovery that waited for it may go
+				// out now.
+				void providerRecoveryRuntime?.reconsiderDeferredQuota();
 				// The agent has to learn about the approval: a resume alone
 				// leaves the session idle, and the work stays blocked
 				// without the approval that released it. One guarded
@@ -4587,7 +4893,10 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				// The row of a refusal that nobody received is over: the
 				// human answered it.
 				pendingActions.remove(jevEscalationActionId(state.context.originalRequestId));
-				(sharedState.todoContinuationController as any)?.explicitPause?.();
+				// The escalation is answered and the action stays blocked.
+				// The pause belongs to that question: the work of the
+				// request may continue, the blocked action does not.
+				pauseWork("question");
 			},
 			log: (message) => logToFile("[auto-continue]", message),
 		});
@@ -5202,8 +5511,10 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			clearWait();
 			updateAutoContinueStatus("IDLE");
 			sharedState.pendingCountdown?.stop();
-			// A refusal never continues the work on its own.
-			(sharedState.todoContinuationController as any)?.explicitPause?.();
+			// A refusal never continues the work on its own. The refusal is
+			// not a stop of the human: it waits for the approval of the
+			// human, and a recovery of the provider waits with it.
+			pauseWork("refusal");
 			// The agent is told the answer: it must not delete anything.
 			pi.sendMessage(
 				buildLocalRefusalMessage({
@@ -5645,6 +5956,11 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				logToFile("[WorkspaceEnv]", "Detection failed:", String(e));
 			}
 
+			// --- Measure the disk of the workspace ---
+			// The measurement runs in the background: the startup of the
+			// session never waits for the filesystem.
+			startWorkspaceDiskSampler();
+
 			// --- Drain pending greeting when Pi becomes active ---
 			if (codexSessionState.pendingGreeting) {
 				const pg = codexSessionState.pendingGreeting;
@@ -5695,11 +6011,33 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				// and the work of a request is read from its text.
 				const fromHarness = messageProvenance.originOf(content) === "harness";
 				if (!fromHarness) {
+					// The intent of the owner is the work to record. The
+					// harness appends its own instructions to the text it
+					// receives, and those instructions are not work of the
+					// owner: the block of the harness is consumed and the
+					// text around it is kept.
+					const intent = ownerIntentOf(content).text;
+					// A message with no intent of the owner carries no work:
+					// it is empty, or it is a block of the harness. It is
+					// consumed here, so it never enters the batch of the
+					// intake and never asks for an item of the task list.
+					if (intent.length === 0) {
+						logToFile("[auto-continue]", "A message with no intent of the owner arrived and was consumed");
+						return;
+					}
+					// A directive that carries nothing else is no new work:
+					// it continues the request that runs. It is consumed
+					// here, so it never enters the batch of the intake and
+					// never asks for an item of the task list.
+					if (isPureControlDirective(intent)) {
+						logToFile("[auto-continue]", "A control directive arrived, the work of the request continues");
+						return;
+					}
 					// The text of the request is what the reminder names,
 					// and the steps of the request are read from it. The
 					// request of the human is the work to record; a
 					// message of the harness is not.
-					currentRequestText = content;
+					currentRequestText = intent;
 					const now = Date.now();
 					// Reset batch if window expired
 					if (now - lastPromptTime > PROMPT_WINDOW_MS) {
@@ -5707,7 +6045,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 						pendingPromptContents = [];
 					}
 					pendingUserPromptCount++;
-					pendingPromptContents.push(content);
+					pendingPromptContents.push(intent);
 					lastPromptTime = now;
 					logToFile("[auto-continue]", "User prompt arrived, pending count:", String(pendingUserPromptCount));
 
@@ -5789,7 +6127,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 						// continue behind a decline: the pause is explicit,
 						// so nothing but an explicit resume directive clears
 						// it.
-						(sharedState.todoContinuationController as any)?.explicitPause?.();
+						pauseWork("user");
 						// The user took over: a pending resume of the provider
 						// would inject itself against the decline.
 						providerRecoveryRuntime?.cancel();
@@ -6593,7 +6931,10 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					"wait",
 					evaluation.policyApplied ?? "human-required",
 				);
-				(sharedState.todoContinuationController as any)?.explicitPause?.();
+				// The pause belongs to the question: the answer of that
+				// question releases it, and the work is not stopped by the
+				// human.
+				pauseWork("question", requestId);
 				// The wait is over: the work is paused until a human answers.
 				clearWait();
 				// The record keeps the decision, its reason and the blocker
@@ -6698,14 +7039,20 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				// clear a pause the user set with a "stop". The pause of the
 				// work is one state: a temporary pause of the user counts too.
 				const controller = sharedState.todoContinuationController as {
-					pauseState?: () => { paused: boolean; pauseEpoch: number };
+					pauseState?: () => {
+						paused: boolean;
+						pauseEpoch: number;
+						owner?: PauseOwnerName | null;
+					};
 					isExplicitlyPaused?: () => boolean;
-					explicitPause?: () => void;
+					explicitPause?: (owner?: PauseOwnerName) => number;
 				} | null;
 				const pausedBefore =
 					controller?.pauseState?.()?.paused ??
 					controller?.isExplicitlyPaused?.() === true;
-				controller?.explicitPause?.();
+				// The refusal owns the pause: it waits for the approval of
+				// the human and for nothing else.
+				pauseWork("refusal");
 				// The epoch of the pause that the refusal set. A pause that
 				// comes after it belongs to somebody else - the user may
 				// stop the work while the question is open - and the
@@ -6900,7 +7247,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				// behind it. The pause ends when the question is answered
 				// (a channel answer resumes it) or cancelled (a reply of
 				// the user in Pi cancels it).
-				(sharedState.todoContinuationController as any)?.explicitPause?.();
+				pauseWork("question", result.evaluation.requestId);
 				addHarnessMessage("Jev", "auto-continue evaluation failed", "err", [
 					"How to fix: Check logs at /tmp/pi-harness.log for API errors",
 					"Ensure TYPESAFE_API_KEY is valid, then restart.",
@@ -7422,6 +7769,9 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			// The pending actions of the guard belong to the session that
 			// is ending: a completed request is not continued by the guard.
 			explorationGuard?.deactivate();
+			// The sampler of the disk belongs to the session that is
+			// ending: it must not keep a timer alive.
+			stopWorkspaceDiskSampler();
 		});
 
 		// --- task-intake: Automatic todo capture from user requests -----------
@@ -7560,8 +7910,10 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					userMessage = textBlocks.map((c) => c.text).join("\n");
 				}
 
-				// Check for explicit resume request
-				if (detectResume(userMessage)) {
+				// Check for explicit resume request. The directive is read on
+				// the intent of the owner: a resume that carries the
+				// instructions of the harness is still a resume.
+				if (detectResume(ownerIntentOf(userMessage).text)) {
 					if (todoContinuationController) {
 						todoContinuationController.resume();
 						logToFile("[auto-continue]", "Resume detected, continuing work");
@@ -7570,13 +7922,20 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					if (taskIntakeController) {
 						taskIntakeController.resumeIntake();
 					}
+					// The human took the work back: a recovery of the quota
+					// that waited for a blocker may go out now. The
+					// recovery stays owed until it is dispatched, so it
+					// may not be stranded by the wait.
+					void providerRecoveryRuntime?.reconsiderDeferredQuota();
 					// Allow normal processing after resume
 				}
 
 				// Check for explicit stop/pause request
 				if (detectExplicitPause(userMessage)) {
 					if (todoContinuationController) {
-						todoContinuationController.explicitPause();
+						// The stop of the human is the strongest owner: no
+						// internal wait and no refusal replaces it.
+						pauseWork("user");
 						logToFile("[auto-continue]", "Explicit pause/stop detected");
 					}
 					// The user took over: a pending resume would inject
@@ -7675,21 +8034,9 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 		// Detect resume requests - ONLY explicit resume directives, not acknowledgments
 		// Acknowledgments like "okay" or "yes" should NOT clear an explicit pause
 		function detectResume(text: string): boolean {
-			const lower = text.toLowerCase().trim().replace(/[.!?,;]+$/, '');  // Strip trailing punctuation
-			// Only explicit resume/continue directives clear the pause
-			const resumePatterns = [
-				/^(resume|continue|go\s+ahead|carry\s+on|proceed)$/i,
-				/^(please\s+)?(resume|continue)$/i,
-				/^(please\s+)?(resume|continue)\s+(the\s+)?(work|agent|task)/i,
-				/^(please\s+)?go\s+ahead/i,
-				/^(please\s+)?carry\s+on/i,
-			];
-			for (const pattern of resumePatterns) {
-				if (pattern.test(lower)) {
-					return true;
-				}
-			}
-			return false;
+			// The rule of the directive lives in one place, so the seam of
+			// the intake and the seam of the pause read the same rule.
+			return classifyControlDirective(text).kind === "resume";
 		}
 
 		// --- agent_before_settle: the checkpoint of the reconciliation ---
@@ -7711,6 +8058,9 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				// The judge wait of the fallback owns the moment: a request
 				// behind that wait is not a request the agent reads.
 				if (isWaitingForUser()) return undefined;
+				// The request already told the agent about this state of its
+				// items: one reminder system, one reminder.
+				if (await reconciliationReminderOwned()) return undefined;
 				const draft = await todoContinuationController.buildReconciliationCheckpoint();
 				if (!draft) return undefined;
 				// The state is recorded before the draft is returned: the host
@@ -12287,6 +12637,11 @@ issue is not authorized work of the current request).
 		context: () => ({
 			sessionId: activeSessionId,
 			explicitlyPaused: todoContinuationHandle?.isExplicitlyPaused() ?? false,
+			// The owner of the pause says what the pause is. A pause of the
+			// human stops the work, a wait for an answer delays it, and a
+			// refusal waits for the approval of the human. Without the
+			// owner, a wait for an answer would look like a stop.
+			pauseOwner: todoContinuationHandle?.pauseOwner?.() ?? null,
 			questionPending:
 				sharedState.pqController?.hasPendingQuestion?.() ?? false,
 			// A request of the user that is running right now. A resume that
@@ -12350,16 +12705,24 @@ issue is not authorized work of the current request).
 			// with the user.
 			if (activeExtensionContext?.hasPendingMessages()) {
 				logToFile("[pi-harness]", "Resume skipped: hasPendingMessages=true");
-				return;
+				return { dispatched: false, reason: "the session has pending messages" };
 			}
 			// The session is busy: a request of the user is running. The
 			// queued messages do not show it, because a message that Pi
 			// picked up is not queued anymore.
 			if (activeExtensionContext?.isIdle?.() === false) {
 				logToFile("[pi-harness]", "Resume skipped: the session is busy");
-				return;
+				return { dispatched: false, reason: "the session is busy" };
 			}
-			await queueAutoResume(reason, PROVIDER_OVERLOAD_RESUME_PROMPT, "followUp");
+			const outcome = await queueAutoResume(reason, PROVIDER_OVERLOAD_RESUME_PROMPT, "followUp");
+			if (outcome.dispatched) {
+				// The resume continues the work, and the continuation of the
+				// todos needs the pause of the question to be gone. The
+				// release is scoped to that question: a pause of the human
+				// that came later keeps its own epoch and stays.
+				releaseQuestionPause();
+			}
+			return outcome;
 		},
 		log: (message) => logToFile("[pi-harness]", message),
 	});
@@ -12375,16 +12738,38 @@ issue is not authorized work of the current request).
 	pi.on("input", (event) => {
 		if (event.source === "extension") return;
 		providerRecoveryRuntime?.cancelPending();
-		// A request of the human begins a new scope: the todos of the
-		// previous request are history, and the completion of that request
-		// is not the completion of this one. The message of the harness
-		// itself carries the source `extension` and begins nothing.
-		beginHumanRequest();
 		// The words of the human are remembered here: Pi reports the input
 		// of the human before the message arrives, and this handler runs
 		// before the message arrives, so a message of the human that repeats
 		// the words of the harness keeps the human as its origin.
 		messageProvenance.noteHuman(event.text ?? "");
+		// A directive that carries nothing else continues the request that
+		// runs. It is not a new request of the human, so it begins no new
+		// scope, no new generation and no new task tracking: the identity,
+		// the checkpoints and the todos of the request that runs stay what
+		// they are, and the work that was waiting for the owner goes on
+		// where it was.
+		const intent = ownerIntentOf(event.text ?? "").text;
+		if (intent.length > 0 && isPureControlDirective(intent)) {
+			// The request that the directive continues has to exist. A
+			// directive without a request to continue is reported, and no
+			// work is invented for it.
+			if (!requestScopeTracker.request) {
+				logToFile("[auto-continue]", "A control directive arrived and no request is running to continue");
+				sendHarnessMessage(
+					pi,
+					"The session has no request to continue. Name the work that should continue, and it is recorded as the request.",
+				);
+			} else {
+				logToFile("[auto-continue]", "A control directive continues the request that runs");
+			}
+			return;
+		}
+		// A request of the human begins a new scope: the todos of the
+		// previous request are history, and the completion of that request
+		// is not the completion of this one. The message of the harness
+		// itself carries the source `extension` and begins nothing.
+		beginHumanRequest();
 	});
 
 	// --- The state of the task list of the session -------------------------
@@ -12420,6 +12805,13 @@ issue is not authorized work of the current request).
 		// that could take the fact of an internal stop. The next run does
 		// not inherit it.
 		clearInternalControlTurnStop();
+		// The stop of the guard of a repetition belongs to the run that is
+		// going as well: the next run does not inherit it.
+		repetitionGuard.clearStoppedByGuard();
+		// The component that stopped the run belongs to the run that is
+		// going: the next run of the model does not inherit the stop of
+		// this one, and it does not inherit its record either.
+		clearRunStopAttribution();
 		taskTracking.agentStarted();
 		await refreshTaskTracking();
 		refreshTaskTrackingFooter();
@@ -12452,17 +12844,32 @@ issue is not authorized work of the current request).
 		// An aborted run is a decision of the user, not a failure of the
 		// provider: an automatic resume would fight the user.
 		//
-		// The installed core of Pi does not carry an abort flag on this
-		// event. The signal of the run is the way the harness learns about
-		// it: the signal belongs to the run that is going, and Escape
-		// aborts it. The optional flag of a newer core is read when it is
-		// there, and it is never assumed.
+		// The core of Pi carries an abort flag on this event. The signal of
+		// the run is the fallback for a core that does not: the signal
+		// belongs to the run that is going, and Escape aborts it. The flag
+		// of the event is read when it is there, and the signal is never
+		// assumed.
 		const abortedRun =
 			("aborted" in event && event.aborted === true) ||
 			activeRunAbortSignal?.aborted === true;
 		activeRunAbortSignal = undefined;
+		// The record of the stop of the run belongs to this run.
+		recordSettledRunStop(abortedRun);
 		if (abortedRun) {
-			providerRecoveryRuntime?.cancel();
+			// A stop of the harness is not a stop of the human: the harness
+			// stops a turn that carried nothing but an obsolete control
+			// message, and the guard of a repetition stops a run that
+			// repeats itself. The human cancelled nothing in both cases, so
+			// a quota that is exhausted keeps waiting for its reset and the
+			// recovery of that quota stays owed. The Escape of the human
+			// ends every pending resume.
+			const stoppedByHarness =
+				readInternalControlTurnStop() || repetitionGuard.stoppedByGuard();
+			if (stoppedByHarness) {
+				providerRecoveryRuntime?.cancelProviderResumes();
+			} else {
+				providerRecoveryRuntime?.cancel();
+			}
 			providerFailureAttemptsInRun = 0;
 			return;
 		}
@@ -12473,10 +12880,130 @@ issue is not authorized work of the current request).
 		// recovery reads.
 		await quotaCaptureController.wait();
 		providerRecoveryRuntime?.noteSettled();
+		// The session is idle again: a recovery that waited for the session
+		// to settle may go out now.
+		void providerRecoveryRuntime?.reconsiderDeferredQuota();
 		// The run is over: the streak of its failures ends with it, so the
 		// next run starts its own count.
 		providerFailureAttemptsInRun = 0;
 	});
+
+	// --- The capture of the layers of an answer -------------------------------
+	//
+	// The question behind the leak of the marker was "did the provider send
+	// the malformed invocation in the body of the response or in a delta of
+	// the stream?". That binary is imprecise, because a delta travels inside
+	// the body as well, so the capture keeps the LAYERS apart.
+	//
+	// The capture is armed by the operator with PI_PROVIDER_OBSERVATION and it
+	// is off by default, so the harness pays nothing when nobody is looking.
+	// It writes a local artifact and nothing else: the layers that the
+	// harness cannot reach are named as not available with the reason why, so
+	// a live capture never guesses the layer it did not see.
+	const PROVIDER_OBSERVATION_MAX_DELTAS = 2000;
+	let providerObservationDeltas: string[] = [];
+
+	/** The text of the blocks of a message of the provider. */
+	function textBlocksOfMessage(message: unknown): string | undefined {
+		if (!message || typeof message !== "object") return undefined;
+		const content = (message as { content?: unknown }).content;
+		if (!Array.isArray(content)) return undefined;
+		const texts = content
+			.filter(
+				(part): part is { type: "text"; text: string } =>
+					part &&
+					typeof part === "object" &&
+					(part as { type?: unknown }).type === "text" &&
+					typeof (part as { text?: unknown }).text === "string",
+			)
+			.map((part) => part.text);
+		return texts.length > 0 ? texts.join("\n") : undefined;
+	}
+
+	/** Remember the delta of the stream of the turn that runs. */
+	function rememberProviderObservationDelta(delta: string): void {		if (providerObservationDeltas.length >= PROVIDER_OBSERVATION_MAX_DELTAS) return;
+		providerObservationDeltas.push(delta);
+	}
+
+	/**
+	 * Did the answer call a tool?
+	 *
+	 * An answer that called a tool did the work: the framing beside it is
+	 * at most noise, and the guard does not fire.
+	 */
+	function carriesToolCall(message: unknown): boolean {
+		if (!message || typeof message !== "object") return false;
+		const content = (message as { content?: unknown }).content;
+		if (!Array.isArray(content)) return false;
+		return content.some(
+			(part) =>
+				part &&
+				typeof part === "object" &&
+				(part as { type?: unknown }).type === "toolCall",
+		);
+	}
+
+	/**
+	 * Did the turn fail?
+	 *
+	 * A failed turn is the work of the failure path: the recovery of a
+	 * provider that failed belongs to that path, and the guard of the
+	 * framing does not add a second recovery beside it.
+	 */
+	function carriesError(message: unknown): boolean {
+		if (!message || typeof message !== "object") return false;
+		const errorMessage = (message as { errorMessage?: unknown }).errorMessage;
+		return typeof errorMessage === "string" && errorMessage.trim().length > 0;
+	}
+
+	/**
+	 * Mark an answer that carries a malformed framing of the provider.
+	 *
+	 * The answer is examined when it ends: the text of the answer and the
+	 * tool calls it carried are both known there. The fact is marked, and
+	 * the continuation is decided at the boundary of the run.
+	 */
+	function noteMalformedFramingOfAnswer(message: unknown): void {
+		const text = textBlocksOfMessage(message);
+		if (!text) return;
+		// A turn that failed is recovered by the failure path of the
+		// provider, and the guard of the framing stays out of it.
+		if (carriesError(message)) return;
+		const finding = detectMalformedFraming({
+			text,
+			hadToolCall: carriesToolCall(message),
+		});
+		if (!finding.detected) return;
+		malformedFramingGuard.mark({
+			sessionId: activeSessionId,
+			requestGeneration: requestScopeTracker.generation,
+			reason: finding.reason ?? "the answer carries a malformed framing",
+		});
+		logToFile(
+			"[malformed-framing]",
+			`the answer of the provider carries a malformed framing (${finding.reason})`,
+		);
+	}
+
+	/**
+	 * Record the observations of the turn that ended.
+	 *
+	 * The capture is best effort: a file that cannot be written is a lost
+	 * observation and never a broken turn.
+	 */
+	function recordProviderObservationOfTurn(message: unknown): void {
+		const file = providerObservationFile();
+		const deltas = providerObservationDeltas;
+		providerObservationDeltas = [];
+		if (!file) return;
+		appendProviderObservation(
+			file,
+			observeHarnessTurn({
+				adapterBlock: textBlocksOfMessage(message),
+				harnessDelta: deltas.length > 0 ? deltas.join("") : undefined,
+			}),
+		);
+	}
 
 	// --- The guard of an output that repeats itself ------------------------
 	//
@@ -12490,6 +13017,11 @@ issue is not authorized work of the current request).
 	pi.on("message_update", (event, ctx) => {
 		const delta = textDeltaOf(event.assistantMessageEvent);
 		if (!delta) return;
+		// The delta of the stream is one of the layers of the capture, and it
+		// is the only layer that the harness sees while the answer arrives.
+		if (providerObservationFile()) {
+			rememberProviderObservationDelta(delta);
+		}
 		const state = repetitionGuard.observeDelta(delta, () => {
 			// The runtime marked the guard before it called this: the state
 			// of the run is known before the run is stopped.
@@ -12571,6 +13103,65 @@ issue is not authorized work of the current request).
 			// recovery when the human replaced the request in the meantime.
 			scope: "request",
 		});
+	});
+
+	// The run settled: an answer that carried a malformed framing of the
+	// provider is decided here. The turn ended without an error, so nothing
+	// failed and no failure path could recover the run. The continuation
+	// waits for the boundary of the run, so the run that carried the
+	// framing is over before the work starts again.
+	pi.on("agent_settled", async (event) => {
+		const state = malformedFramingGuard.takeState();
+		if (!state) return;
+		// The stop of the human is never overridden: the continuation is not
+		// sent when the human aborted the run. The flag of the event is the
+		// primary fact, and the signal of the run is the fallback.
+		const abortedByHuman =
+			("aborted" in event && event.aborted === true) ||
+			activeRunAbortSignal?.aborted === true;
+		const decision = decideMalformedFramingRecovery({
+			detected: true,
+			recoveryTried: malformedFramingGuard.recoveryTried(),
+			requestMatches:
+				state.requestGeneration === requestScopeTracker.generation,
+			work: await currentRequestWorkState(),
+			paused: todoContinuationHandle?.isExplicitlyPaused() === true,
+			questionOpen: isQuestionOpen(
+				sharedState.pqController?.getCurrentQuestion?.(),
+			),
+			budgetSpent: malformedFramingGuard.budgetSpent(
+				state.requestGeneration,
+			),
+			abortedByHuman,
+		});
+		if (decision.action !== "recover") {
+			logToFile(
+				"[malformed-framing]",
+				`the continuation was refused: ${decision.reason}`,
+			);
+			if (decision.action === "block") {
+				void nc("Error", {
+					jobId: "malformed-framing",
+					requirement: `the answer of the provider carried a malformed framing again and the continuation was refused: ${decision.reason}`,
+				});
+			}
+			return;
+		}
+		// One continuation per run: a framing that survives its continuation
+		// is not continued a second time.
+		if (!malformedFramingGuard.claimRecovery(state.requestGeneration)) return;
+		await queueAutoResume(
+			MALFORMED_FRAMING_REASON,
+			MALFORMED_FRAMING_RESUME_PROMPT,
+			"followUp",
+			{
+				// The continuation continues the request that carried the
+				// framing. The guard of a stale resume reads that scope and
+				// neutralizes the continuation when the human replaced the
+				// request in the meantime.
+				scope: "request",
+			},
+		);
 	});
 
 	/**
@@ -12755,6 +13346,19 @@ issue is not authorized work of the current request).
 		}
 		if (event.message.role !== "assistant") return;
 
+		// The turn is over, so the layers of its answer are recorded when the
+		// operator armed the capture. The recording happens before the
+		// failure of the turn is classified, so a turn that fails is captured
+		// like a turn that succeeds.
+		recordProviderObservationOfTurn(event.message);
+
+		// An answer that carries the frame of an invocation of the provider
+		// is not an answer of the request: the provider delivered its tool
+		// call as text. The turn ends without an error, so no failure path
+		// can recover the run. The fact is marked here, and the continuation
+		// is decided at the boundary of the run.
+		noteMalformedFramingOfAnswer(event.message);
+
 		// A turn ran: a continuation that was queued is no longer queued.
 		// The row leaves with it, so it never stays behind as a promise.
 		pendingActions.removeWhere(
@@ -12786,18 +13390,32 @@ issue is not authorized work of the current request).
 		// that stop belongs to no human; the human stops a run, and that
 		// stop may not.
 		const stop = classifyRunStop({
-			// The fact is taken by the boundary of the run: the next run of
-			// the model does not inherit it.
-			stoppedByGuard: repetitionGuard.takeStoppedByGuard(),
-			stoppedInternally: takeInternalControlTurnStop(),
+			// The facts are read, not taken: the end of the run reads them
+			// too, because it has to tell a stop of the harness from the
+			// Escape of the human. The start of the next run forgets them,
+			// so the next run of the model does not inherit them.
+			stoppedByGuard: repetitionGuard.stoppedByGuard(),
+			stoppedInternally: readInternalControlTurnStop(),
 			stopReason: m.stopReason,
 			signalAborted: ctx.signal?.aborted === true,
 		});
+		if (stop !== "none") {
+			// The boundary of the run and the settlement of the run see the
+			// same stop, so the record of the stop belongs to the run and is
+			// written once. The boundary only names the cause here: the
+			// settlement of the run writes the record, because the run is
+			// over only there.
+			attributeRunStop(stop);
+		}
 		if (stop === "guard") {
 			// The guard stopped the run: the provider is not at fault, so
 			// the recovery of the provider does not start. The recovery of
 			// the repetition is decided at the boundary of the run.
-			providerRecoveryRuntime?.cancel();
+			//
+			// The human cancelled nothing, so a quota that is exhausted
+			// keeps waiting for its reset: only the automatic resumes of
+			// the provider die here.
+			providerRecoveryRuntime?.cancelProviderResumes();
 			providerFailureAttemptsInRun = 0;
 			logToFile(
 				"[repetition-guard]",
@@ -12810,7 +13428,11 @@ issue is not authorized work of the current request).
 			// obsolete continuation only. The provider is not at fault, and
 			// the human cancelled nothing: the request keeps its state and
 			// waits for the work that is still to come.
-			providerRecoveryRuntime?.cancel();
+			//
+			// A quota that is exhausted keeps waiting for its reset, so
+			// the recovery of the quota stays owed: only the automatic
+			// resumes of the provider die here.
+			providerRecoveryRuntime?.cancelProviderResumes();
 			providerFailureAttemptsInRun = 0;
 			logToFile(
 				"[resume-scope]",
@@ -12846,6 +13468,20 @@ issue is not authorized work of the current request).
 		const failedAttempt = m.stopReason === "error";
 		if (failedAttempt) {
 			providerFailureAttemptsInRun += 1;
+			// The failure of the provider is captured at the seam where it
+			// happens, and it is captured for every failed attempt: the
+			// classification below knows some failures and knows nothing
+			// of the others, and a failure that nobody classifies is
+			// exactly the failure that nobody can explain.
+			//
+			// The core of Pi hands over the text of the error and never
+			// its stack, so the record says `text` and never claims a
+			// frame. The body of the message is never read: it would carry
+			// the content of the user.
+			recordProviderFailureDiagnostic({
+				sessionId: activeSessionId || `pi-${process.pid}`,
+				text: typeof m.errorMessage === "string" ? m.errorMessage : undefined,
+			});
 		} else {
 			// A turn that did not fail ends the streak of the failures of
 			// the run: the next failure is the first attempt of its own
@@ -14916,7 +15552,7 @@ issue is not authorized work of the current request).
 			 */
 			scope?: "request" | "turn";
 		} = {},
-	): Promise<void> {
+	): Promise<ProviderRecoveryDispatchResult> {
 		try {
 			if (options.scope !== "turn") {
 				// An automatic resume continues the request that is running.
@@ -14931,7 +15567,9 @@ issue is not authorized work of the current request).
 				if (decision.action === "suppress") {
 					logToFile("[resume-scope]", `Resume suppressed: ${decision.reason}`);
 					reportSuppressedResume(decision.report);
-					return;
+					// The resume did not go out. A caller that owns a
+					// recovery waits for it instead of losing it.
+					return { dispatched: false, reason: decision.reason };
 				}
 			}
 			// The resume is a message of the harness, not a message of the
@@ -14957,12 +15595,17 @@ issue is not authorized work of the current request).
 				// "Trigger: Context compacted", never as "Error: ...".
 				trigger: reason,
 			});
+			return { dispatched: true };
 		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
 			logToFile(
 				"[pi-harness]",
 				`Failed to queue ${reason} auto-resume:`,
-				error instanceof Error ? error.message : String(error),
+				message,
 			);
+			// The resume did not go out. A caller that owns a recovery waits
+			// for it instead of losing it.
+			return { dispatched: false, reason: message };
 		}
 	}
 
@@ -15233,6 +15876,16 @@ issue is not authorized work of the current request).
 				proactiveCompactInFlight = false;
 				consecutiveCompactFailures += 1;
 				logToFile("[pi-harness]", "Proactive compact failed:", error.message);
+				// The compaction is a boundary of the harness: the core
+				// hands over a real Error, so the stack of the failure
+				// exists here. The estimator of the compaction is one of
+				// the places where a malformed answer of the provider
+				// throws, so the record may name the component that
+				// failed.
+				recordHarnessFailureDiagnostic({
+					sessionId: activeSessionId || `pi-${process.pid}`,
+					error,
+				});
 			},
 		};
 		ctx.compact(compactOptions);
@@ -15342,10 +15995,78 @@ async function setWorkspaceEnvStatus(setStatus: (key: string, value: string) => 
 		const { getWorkspaceEnv, formatEnvStatusLine } = await import("./packages/contracts/dist/workspace-env.js");
 		const workspacePath = _piSessionCwd || process.cwd();
 		const env = getWorkspaceEnv(workspacePath);
-		const statusLine = formatEnvStatusLine(env);
+		// The disk is a live measurement, so it is attached here and never
+		// stored in the cache of the environment: the cache would keep a
+		// number that is minutes old and call it the current state.
+		const statusLine = formatEnvStatusLine({
+			...env,
+			disk: workspaceDiskSampler?.current ?? undefined,
+		});
+		// The setter is kept, so a new measurement of the disk can publish
+		// the row again without waiting for the next event of the session.
+		workspaceEnvStatusSetter = setStatus;
 		setStatus("harness-workspace", statusLine);
 	} catch (err) {
 		// Workspace env detection failed - don't show status line
 		logToFile("[WorkspaceEnv]", "Status line failed:", String(err));
+	}
+}
+
+/**
+ * Start the sampler of the disk of the workspace.
+ *
+ * The sampler reads the statistics of the filesystem of the workspace in
+ * the background: the startup of Pi never waits for it, and a filesystem
+ * that is slow or gone never blocks the row.
+ */
+function startWorkspaceDiskSampler(): void {
+	try {
+		workspaceDiskSampler?.dispose();
+		const sampler = new WorkspaceDiskSampler({
+			onUpdate: () => {
+				publishWorkspaceEnvStatus();
+			},
+		});
+		workspaceDiskSampler = sampler;
+		sampler.start(_piSessionCwd || process.cwd());
+	} catch (error) {
+		workspaceDiskSampler = null;
+		logToFile(
+			"[workspace-disk]",
+			"the sampler of the disk could not be started:",
+			oneLineError(error),
+		);
+	}
+}
+
+/**
+ * Stop the sampler of the disk of the workspace.
+ *
+ * The sampler belongs to the session: a session that is ending must not
+ * keep a timer alive.
+ */
+function stopWorkspaceDiskSampler(): void {
+	workspaceDiskSampler?.dispose();
+	workspaceDiskSampler = null;
+	workspaceEnvStatusSetter = null;
+}
+
+/**
+ * Publish the row of the workspace again.
+ *
+ * A new measurement of the disk changes the row, and the row is the only
+ * place where the free space of the workspace is visible.
+ */
+function publishWorkspaceEnvStatus(): void {
+	const setter = workspaceEnvStatusSetter;
+	if (!setter) return;
+	try {
+		void setWorkspaceEnvStatus(setter);
+	} catch (error) {
+		logToFile(
+			"[workspace-disk]",
+			"the row of the workspace could not be published:",
+			oneLineError(error),
+		);
 	}
 }

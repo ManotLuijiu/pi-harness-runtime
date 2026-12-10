@@ -78,10 +78,6 @@ const NOT_NODE_COMPATIBLE = new Map([
 		"reaches a root-level module that imports siblings with the compiled '.js' convention, and the published package ships the root sources as TypeScript",
 	],
 	[
-		"test/session-diagnostics-installation-id.test.mjs",
-		"reaches a harness module that imports siblings with the compiled '.js' convention, and the repository does not compile the harness",
-	],
-	[
 		"test/tracker.test.mjs",
 		"reaches a root-level module that imports siblings with the compiled '.js' convention, and the published package ships the root sources as TypeScript",
 	],

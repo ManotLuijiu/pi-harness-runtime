@@ -1,0 +1,202 @@
+/**
+ * The guard of a malformed provider framing in the answer of a model.
+ *
+ * The tests use the shape of the leak that was measured: the provider
+ * delivered the frame of its own tool invocation as text, the turn ended
+ * without an error, and the work of the request was stranded.
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+	MalformedFramingGuard,
+	MALFORMED_FRAMING_MARKER,
+	MALFORMED_FRAMING_MAX_RECOVERIES,
+	decideMalformedFramingRecovery,
+	detectMalformedFraming,
+} from "../harness/malformed-framing.ts";
+
+/**
+ * The answer of the provider that carried the framing as text.
+ */
+const LEAKED_ANSWER = `${MALFORMED_FRAMING_MARKER}\n<invoke name="bash">ls -la</invoke>`;
+
+/**
+ * The facts of a session that may continue.
+ */
+function facts(overrides = {}) {
+	return {
+		detected: true,
+		recoveryTried: false,
+		requestMatches: true,
+		work: "unfinished",
+		paused: false,
+		questionOpen: false,
+		budgetSpent: false,
+		abortedByHuman: false,
+		...overrides,
+	};
+}
+
+test("the frame of an invocation that arrived as text is found", () => {
+	const finding = detectMalformedFraming({
+		text: LEAKED_ANSWER,
+		hadToolCall: false,
+	});
+	assert.equal(finding.detected, true);
+	assert.equal(finding.frame, true);
+	assert.equal(finding.marker, true);
+	assert.match(finding.reason ?? "", /frame of an invocation/);
+});
+
+test("the marker of the provider that arrived as text is found", () => {
+	const finding = detectMalformedFraming({
+		text: "Continue the review.]<]minimax[>[]<]minimax[>[Record the result.",
+		hadToolCall: false,
+	});
+	assert.equal(finding.detected, true);
+	assert.equal(finding.marker, true);
+	assert.equal(finding.frame, false);
+});
+
+test("an answer that called a tool is not a failure", () => {
+	// The work ran: the framing beside it is at most noise.
+	const finding = detectMalformedFraming({
+		text: LEAKED_ANSWER,
+		hadToolCall: true,
+	});
+	assert.equal(finding.detected, false);
+});
+
+test("an ordinary answer does not fire the guard", () => {
+	const finding = detectMalformedFraming({
+		text: "The parser is fixed and the tests pass.",
+		hadToolCall: false,
+	});
+	assert.equal(finding.detected, false);
+});
+
+test("an answer without text does not fire the guard", () => {
+	const finding = detectMalformedFraming({ text: undefined, hadToolCall: false });
+	assert.equal(finding.detected, false);
+});
+
+test("a continuation is allowed for an unfinished request", () => {
+	const decision = decideMalformedFramingRecovery(facts());
+	assert.equal(decision.action, "recover");
+});
+
+test("the stop of the human is never overridden", () => {
+	const decision = decideMalformedFramingRecovery(facts({ abortedByHuman: true }));
+	assert.equal(decision.action, "skip");
+	assert.match(decision.reason, /human stopped the run/);
+});
+
+test("a request that the human replaced is not continued", () => {
+	const decision = decideMalformedFramingRecovery(facts({ requestMatches: false }));
+	assert.equal(decision.action, "skip");
+	assert.match(decision.reason, /replaced by a newer request/);
+});
+
+test("a framing that came back after the continuation is blocked", () => {
+	const decision = decideMalformedFramingRecovery(facts({ recoveryTried: true }));
+	assert.equal(decision.action, "block");
+	assert.match(decision.reason, /came back after the continuation/);
+});
+
+test("the paused work is not continued", () => {
+	const decision = decideMalformedFramingRecovery(facts({ paused: true }));
+	assert.equal(decision.action, "skip");
+	assert.match(decision.reason, /paused/);
+});
+
+test("a question of the human holds the continuation back", () => {
+	const decision = decideMalformedFramingRecovery(facts({ questionOpen: true }));
+	assert.equal(decision.action, "skip");
+	assert.match(decision.reason, /question of the human/);
+});
+
+test("the spent budget of the continuations is respected", () => {
+	const decision = decideMalformedFramingRecovery(facts({ budgetSpent: true }));
+	assert.equal(decision.action, "skip");
+	assert.match(decision.reason, /budget/);
+});
+
+test("the complete work of the request is not continued", () => {
+	const decision = decideMalformedFramingRecovery(facts({ work: "complete" }));
+	assert.equal(decision.action, "skip");
+	assert.match(decision.reason, /work of the request is complete/);
+});
+
+test("a request that waits for its review phase is continued", () => {
+	// The request waits for the review phase of its workflow, and the
+	// framing is the reason why its work was never done: the continuation
+	// is what lets the agent record the work and do it.
+	const decision = decideMalformedFramingRecovery(facts({ work: "pending" }));
+	assert.equal(decision.action, "recover");
+	assert.match(decision.reason, /review phase/);
+});
+
+test("an unknown state of the work is not a completion", () => {
+	const decision = decideMalformedFramingRecovery(facts({ work: "unknown" }));
+	assert.equal(decision.action, "recover");
+	assert.match(decision.reason, /unknown/);
+});
+
+test("the state of the run is consumed by the decision", () => {
+	const guard = new MalformedFramingGuard();
+	guard.mark({
+		sessionId: "session-1",
+		requestGeneration: 3,
+		reason: "the frame of an invocation of the provider arrived as text",
+	});
+	const state = guard.takeState();
+	assert.ok(state);
+	assert.equal(state?.requestGeneration, 3);
+	assert.equal(guard.takeState(), undefined);
+});
+
+test("one continuation is claimed per run", () => {
+	const guard = new MalformedFramingGuard();
+	guard.mark({
+		sessionId: "session-1",
+		requestGeneration: 3,
+		reason: "the marker of the provider arrived as text",
+	});
+	assert.equal(guard.claimRecovery(3), true);
+	assert.equal(guard.claimRecovery(3), false);
+	assert.equal(guard.recoveryTried(), true);
+});
+
+test("the budget of the continuations belongs to the request", () => {
+	const guard = new MalformedFramingGuard();
+	// The cap is a deliberate number: a change of it is a change of the
+	// guard, not a detail of the test.
+	assert.equal(MALFORMED_FRAMING_MAX_RECOVERIES, 2);
+	for (let attempt = 0; attempt < MALFORMED_FRAMING_MAX_RECOVERIES; attempt += 1) {
+		guard.mark({
+			sessionId: "session-1",
+			requestGeneration: 3,
+			reason: "the marker of the provider arrived as text",
+		});
+		guard.claimRecovery(3);
+		// A new message does not drop the claim: the framing that comes back
+		// after the continuation is the state of the loop.
+		guard.resetRun();
+	}
+	assert.equal(guard.budgetSpent(3), true);
+	assert.equal(guard.budgetSpent(4), false);
+});
+
+test("a new request starts with a clean claim and a clean budget", () => {
+	const guard = new MalformedFramingGuard();
+	guard.mark({
+		sessionId: "session-1",
+		requestGeneration: 3,
+		reason: "the marker of the provider arrived as text",
+	});
+	guard.claimRecovery(3);
+	guard.resetRun();
+	assert.equal(guard.recoveryTried(), false);
+	assert.equal(guard.budgetSpent(3), false);
+});

@@ -109,11 +109,24 @@ test("the exhausted budget is visible as a blocked action", () => {
 	);
 });
 
-test("the countdown of the recovery is removed when the attempt runs", () => {
+test("the countdown of the recovery leaves when the decision is made", () => {
+	// The pending action survives the timer: a deadline is an event and not
+	// a permission, so the row of the recovery stays until the runtime
+	// decides to dispatch it, to defer it or to cancel it.
 	assert.match(
 		runtimeSource,
-		/this\.recoveryTimer = this\.setTimer\(\(\) => \{[\s\S]{0,300}?this\.options\.actions\.remove\(this\.options\.recoveryActionId\)/,
-		"a fired attempt leaves the countdown",
+		/this\.recoveryTimer = this\.setTimer\(async \(\) => \{[\s\S]{0,900}?decision\.action === "cancel"[\s\S]{0,300}?this\.options\.actions\.remove\(this\.options\.recoveryActionId\)/,
+		"a cancelled recovery leaves the countdown",
+	);
+	assert.match(
+		runtimeSource,
+		/decision\.action === "defer"[\s\S]{0,300}?this\.deferQuotaRecovery\(/,
+		"a deferred recovery keeps the row of the pending action",
+	);
+	assert.match(
+		runtimeSource,
+		/this\.options\.actions\.remove\(this\.options\.recoveryActionId\);[\s\S]{0,200}?await this\.dispatchQuotaRecovery\(/,
+		"a dispatched recovery leaves the countdown",
 	);
 });
 
@@ -200,12 +213,12 @@ test("an overload keeps its own executor", () => {
 test("the recovery starts at the settled boundary, not at the failed attempt", () => {
 	assert.match(
 		indexSource,
-		/pi\.on\("agent_settled",[\s\S]{0,1600}?providerRecoveryRuntime\?\.noteSettled\(\)/,
+		/pi\.on\("agent_settled",[\s\S]{0,1800}?providerRecoveryRuntime\?\.noteSettled\(\)/,
 		"the recovery starts when the run settles",
 	);
 	assert.match(
 		indexSource,
-		/pi\.on\("agent_settled",[\s\S]{0,1600}?activeRunAbortSignal\?\.aborted === true[\s\S]{0,900}?providerRecoveryRuntime\?\.cancel\(\)[\s\S]{0,900}?providerRecoveryRuntime\?\.noteSettled\(\)/,
+		/pi\.on\("agent_settled",[\s\S]{0,1800}?activeRunAbortSignal\?\.aborted === true[\s\S]{0,900}?providerRecoveryRuntime\?\.cancel\(\)[\s\S]{0,900}?providerRecoveryRuntime\?\.noteSettled\(\)/,
 		"an aborted run is read before the recovery starts",
 	);
 	assert.match(
@@ -287,7 +300,7 @@ test("the abort of the user is read from the signal of the run", () => {
 	);
 	assert.match(
 		indexSource,
-		/classifyRunStop\(\{[\s\S]{0,300}?signalAborted: ctx\.signal\?\.aborted === true/,
+		/classifyRunStop\(\{[\s\S]{0,450}?signalAborted: ctx\.signal\?\.aborted === true/,
 		"an aborted turn is a decision of the user, not a failure",
 	);
 	assert.match(
@@ -374,8 +387,8 @@ test("the dispatch checks that the session is idle", () => {
 	);
 	assert.match(
 		indexSource,
-		/if \(activeExtensionContext\?\.isIdle\?\.\(\) === false\)[\s\S]{0,200}?return;/,
-		"the dispatch of the executor asks the same question",
+		/if \(activeExtensionContext\?\.isIdle\?\.\(\) === false\)[\s\S]{0,300}?return \{ dispatched: false/,
+		"the dispatch of the executor asks the same question and reports the refusal",
 	);
 });
 

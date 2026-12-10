@@ -16,6 +16,9 @@
  *   server or for evidence about the workspace mode.
  */
 
+import { formatDisk } from "./workspace-disk.js";
+import type { DiskSnapshot } from "./workspace-disk.js";
+
 /**
  * Workspace mode with explicit states
  */
@@ -71,6 +74,14 @@ export interface WorkspaceEnvResult {
 	lowRamWarning: boolean;
 	buildAllowed: boolean;
 	detectedAt: number;
+	/**
+	 * The disk of the workspace.
+	 *
+	 * The field is optional: a session that has not measured the disk yet
+	 * has no disk in the row, and a measurement that failed carries the
+	 * availability "unavailable" - never a healthy value.
+	 */
+	disk?: DiskSnapshot;
 }
 
 /**
@@ -265,6 +276,8 @@ export const MASKED_MODE_VALUE = "<set>";
  * the name of an environment before its value may decide the mode.
  */
 export function isEnvShapedKey(key: string): boolean {
+	// OmniGraph selects a skill source independently of the workspace mode.
+	if (key.toUpperCase() === "OMNIGRAPH_SOURCE_MODE") return false;
 	return /(^|_)(ENV|ENVIRONMENT|MODE|STAGE)$/i.test(key);
 }
 
@@ -947,6 +960,11 @@ export function formatEnvStatusLine(env: WorkspaceEnvResult): string {
 	const ramStr = formatRam(env);
 	if (ramStr) {
 		status += ` | RAM: ${ramStr}`;
+	}
+	// The disk stands beside the RAM: both are the headroom of the
+	// machine, and a full disk blocks a build as surely as a full memory.
+	if (env.disk) {
+		status += ` | Disk: ${formatDisk(env.disk)}`;
 	}
 
 	return status;

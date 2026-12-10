@@ -98,6 +98,27 @@ export const SESSION_DIAGNOSTIC_EVENTS = {
 	quotaWait: "session.diagnostics.quota.wait",
 	/** Something was cancelled. */
 	cancelled: "session.diagnostics.cancelled",
+	/**
+	 * A run was stopped, and the component that stopped it is named.
+	 *
+	 * The record of a run that ends in an abort says only that the run
+	 * was aborted. That is not enough: a stop of the guard of a repetition,
+	 * a stop of the harness itself and the Escape of the human are three
+	 * different things, and only the last one is a decision of the human.
+	 * The name of the component belongs to the record, so a reader of the
+	 * archive does not have to guess it from the text of the host.
+	 */
+	runStopped: "session.diagnostics.run.stopped",
+	/**
+	 * A turn of the provider failed, and the failure is described.
+	 *
+	 * The host hands the extension the MESSAGE of a failed turn and never
+	 * its stack, so the record of a provider failure has to say which
+	 * evidence it has: the kind of the failure, the function that threw
+	 * when a stack named it, and the kind of the evidence itself. A reader
+	 * of the archive must never read a text signature as a stack.
+	 */
+	providerFailure: "session.diagnostics.provider.failure",
 } as const;
 
 /** The name of one event of the contract. */
@@ -132,6 +153,8 @@ export const CRITICAL_SESSION_DIAGNOSTIC_EVENTS: ReadonlySet<string> = new Set([
 	SESSION_DIAGNOSTIC_EVENTS.workResumed,
 	SESSION_DIAGNOSTIC_EVENTS.workSettled,
 	SESSION_DIAGNOSTIC_EVENTS.cancelled,
+	SESSION_DIAGNOSTIC_EVENTS.runStopped,
+	SESSION_DIAGNOSTIC_EVENTS.providerFailure,
 ]);
 
 /** True when the event is a link of the chain and must not be sampled. */
@@ -225,6 +248,56 @@ export interface SessionDiagnosticFields {
 	deadlineAt?: string;
 	/** How long the wait lasted. */
 	elapsedMs?: number;
+
+	// --- the stop of a run -------------------------------------------------
+	/**
+	 * The component that stopped the run.
+	 *
+	 * The value is a code and not a sentence: `guard`, `internal` or
+	 * `human`. The host says only that a run was aborted, and the three
+	 * are three different things: only `human` is a decision of the human.
+	 */
+	stopCause?: string;
+
+	// --- the failure of a provider ------------------------------------------
+	/**
+	 * The kind of the failure, as a code and not as a sentence.
+	 *
+	 * The body of the message of the failure is never kept: the class of
+	 * the error is the fact, the sentence that described it is content.
+	 */
+	failureKind?: string;
+	/**
+	 * The function that threw, when a stack named it.
+	 *
+	 * The value is a name and a basename and a line, never a directory: the
+	 * layout of the machine is the shape of the private workspace.
+	 */
+	failureSite?: string;
+	/**
+	 * The frames of the stack, sanitized and bounded.
+	 *
+	 * The list is empty when the boundary handed over no stack: an empty
+	 * list is a fact, and it is different from a missing field.
+	 */
+	failureFrames?: string[];
+	/**
+	 * The kind of the evidence the capture has.
+	 *
+	 * `text` is the provider boundary, where the host hands over the
+	 * message and nothing else. `stack` is a boundary the harness owns,
+	 * where the error arrives as an object. The value says which one it is,
+	 * so a text signature is never read as a stack.
+	 */
+	failureEvidence?: string;
+	/**
+	 * The name of the last structured event before the failure.
+	 *
+	 * It is the last link of the chain that was written before the failure
+	 * arrived, so a reader of the archive knows what the harness had
+	 * observed when the turn failed.
+	 */
+	lastEventType?: string;
 
 	// --- the work ----------------------------------------------------------
 	/** The state of a Todo. */

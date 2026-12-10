@@ -99,7 +99,7 @@ test("the refusal pauses the unfinished work", () => {
 	const region = around("function refuseTemporaryDeletion(", 0, 3200);
 	assert.match(
 		region,
-		/explicitPause\?\.\(\)/,
+		/pauseWork\(\s*"refusal"/,
 		"a refusal never continues the work on its own",
 	);
 });
