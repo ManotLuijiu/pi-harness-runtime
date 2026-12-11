@@ -75,6 +75,17 @@ const PROMPT = "Describe the module of the acceptance in one sentence.";
 const DECISION_MESSAGE =
 	"This needs your approval because I will update the changelog of the module.";
 
+/**
+ * The head of the question of the judge, as the log of the harness writes it.
+ *
+ * The log of the harness is shared by every session of the machine, so a
+ * check that reads it has to name the question of this run: another session
+ * that creates a question in the same window does not satisfy this
+ * acceptance. The harness writes the first fifty characters of the question
+ * of the judge, so the head is the first fifty characters of the message.
+ */
+const QUESTION_HEAD = DECISION_MESSAGE.slice(0, 50);
+
 const checklist = new Checklist();
 
 async function main(): Promise<void> {
@@ -148,10 +159,13 @@ async function main(): Promise<void> {
 		// The handler of the end of the message ran to its end: the question
 		// of the judge was created, so the lookup of the question of the
 		// message returned nothing and the session went on.
-		const created = await waitFor(
-			() => log.read().includes("Question created"),
-			ANSWER_TIMEOUT_MS,
-		);
+		const created = await waitFor(() => {
+			const written = log.read();
+			return (
+				written.includes("Question created") &&
+				written.includes(QUESTION_HEAD)
+			);
+		}, ANSWER_TIMEOUT_MS);
 		checklist.check(
 			created,
 			"the question of the judge was created without a question of the message",
