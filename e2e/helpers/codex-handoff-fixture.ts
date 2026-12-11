@@ -21,6 +21,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { writeAnthropicMessage } from "./anthropic-message.ts";
 
 /** The budget of a wait for the state of a store. */
 export const DEFAULT_WAIT_MS = 120_000;
@@ -116,74 +117,83 @@ export class SyntheticModelProvider {
 		tool: { id: string; name: string; input: Record<string, unknown> } | null,
 		text?: string,
 	): void {
-		const content = tool
-			? [{ type: "tool_use", id: tool.id, name: tool.name, input: tool.input }]
-			: [{ type: "text", text: text ?? "" }];
-		const message = {
-			id: "msg_synthetic",
-			type: "message",
-			role: "assistant",
-			model: "MiniMax-M2.7-local",
-			content,
-			stop_reason: tool ? "tool_use" : "end_turn",
-			stop_sequence: null,
-			usage: { input_tokens: 1, output_tokens: 1 },
-		};
-		res.writeHead(200, {
-			"content-type": "text/event-stream",
-			"cache-control": "no-cache",
-			connection: "keep-alive",
+		writeAnthropicMessage(res, { tool, text });
+	}
+
+	async start(): Promise<void> {
+		await new Promise<void>((resolve) => {
+			this.server.listen(0, "127.0.0.1", resolve);
 		});
-		const events = [
-			{ type: "message_start", message: { ...message, content: [] } },
-			tool
-				? {
-						type: "content_block_start",
-						index: 0,
-						content_block: {
-							type: "tool_use",
-							id: tool.id,
-							name: tool.name,
-							input: {},
-						},
-					}
-				: {
-						type: "content_block_start",
-						index: 0,
-						content_block: { type: "text", text: "" },
-					},
-			tool
-				? {
-						type: "content_block_delta",
-						index: 0,
-						delta: {
-							type: "input_json_delta",
-							partial_json: JSON.stringify(tool.input),
-						},
-					}
-				: {
-						type: "content_block_delta",
-						index: 0,
-						delta: {
-							type: "text_delta",
-							text: text ?? "",
-						},
-					},
-			{ type: "content_block_stop", index: 0 },
-			{
-				type: "message_delta",
-				delta: {
-					stop_reason: tool ? "tool_use" : "end_turn",
-					stop_sequence: null,
-				},
-				usage: { output_tokens: 1 },
-			},
-			{ type: "message_stop" },
-		];
-		for (const event of events) {
-			res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
-		}
-		res.end();
+		this.port = (this.server.address() as AddressInfo).port;
+	}
+
+	async stop(): Promise<void> {
+		await new Promise<void>((resolve) => {
+			this.server.close(() => resolve());
+		});
+	}
+
+	get baseUrl(): string {
+		return `http://127.0.0.1:${this.port}`;
+	}
+}
+
+/**
+ * The provider that answers with a text.
+ *
+ * The provider serves the script of an acceptance that needs one answer of
+ * the model and nothing else: the first request whose body carries the marker
+ * of the script is answered with the answer of the script, and every other
+ * request is answered with a plain text.
+ *
+ * The script fires once. The context of a session holds the prompt of the
+ * first turn, so a later request carries the marker too: a script that fired
+ * on every request would answer the second turn with the answer of the
+ * first.
+ *
+ * The bodies of the requests that were served are kept, so the script of a
+ * run can be read afterwards: an acceptance that waits for an answer has to
+ * know which request carried it.
+ */
+export class ScriptedTextProvider {
+	private readonly server: Server;
+	/** The number of the requests that were served. */
+	requests = 0;
+	/** The bodies of the requests that were served, in the order they arrived. */
+	readonly bodies: string[] = [];
+	/** Was the answer of the script already served? */
+	private served = false;
+	port = 0;
+
+	constructor(
+		private readonly script: {
+			/** The marker that names the request of the script. */
+			marker: string;
+			/** The answer of the request of the script. */
+			answer: string;
+			/** The answer of every other request. */
+			otherwise: string;
+		},
+	) {
+		this.server = createServer((req, res) => this.handle(req, res));
+	}
+
+	private handle(req: IncomingMessage, res: ServerResponse): void {
+		let body = "";
+		req.on("data", (chunk) => {
+			body += chunk;
+		});
+		req.on("end", () => {
+			this.requests += 1;
+			this.bodies.push(body);
+			const scripted =
+				!this.served && body.includes(this.script.marker);
+			if (scripted) this.served = true;
+			writeAnthropicMessage(res, {
+				tool: null,
+				text: scripted ? this.script.answer : this.script.otherwise,
+			});
+		});
 	}
 
 	async start(): Promise<void> {
@@ -231,7 +241,7 @@ export function handoffIdOfRequest(body: string): string | undefined {
  */
 export function writeAgentProfile(
 	agentDir: string,
-	provider: SyntheticModelProvider,
+	provider: { baseUrl: string },
 ): void {
 	mkdirSync(agentDir, { recursive: true });
 	writeFileSync(

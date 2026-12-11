@@ -117,6 +117,16 @@ export class PiRpcHost {
 	readonly notes: string[] = [];
 	/** The types of the events of the session, with a short preview. */
 	readonly events: string[] = [];
+	/**
+	 * The errors of the extensions, in the order they arrived.
+	 *
+	 * The protocol of the host reports an error of an extension as an event
+	 * of its own: the name of the event that threw, the message of the error
+	 * and the stack. An acceptance that proves that the harness does not
+	 * crash reads them here: the stderr of the host carries no error of an
+	 * event handler.
+	 */
+	readonly extensionErrors: string[] = [];
 	/** The rows of the footer of the session, in the order they arrived. */
 	readonly statusRows: string[] = [];
 	/**
@@ -198,6 +208,16 @@ export class PiRpcHost {
 	private recordEvent(event: any): void {
 		this.recordCounters(event);
 		this.recordRows(event);
+		// The error of an extension is the crash of a handler of the
+		// session, and the protocol of the host is the only place that
+		// carries it.
+		if (event?.type === "extension_error") {
+			this.extensionErrors.push(
+				`${event?.event ?? "unknown"}: ${event?.error ?? ""} ${
+					event?.stack ?? ""
+				}`.trim(),
+			);
+		}
 		this.events.push(
 			`${event?.type ?? "unknown"}: ${JSON.stringify(
 				event?.message?.content ?? event?.content ?? event?.reason ?? "",
