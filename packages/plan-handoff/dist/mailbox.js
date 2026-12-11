@@ -43,7 +43,7 @@ export function isStoreName(value) {
  * resolves under the root of the store. The second check holds even when
  * the root of the store is a link.
  */
-function storePath(root, name) {
+export function storePath(root, name) {
     if (!isStoreName(name))
         return null;
     const base = resolve(root);

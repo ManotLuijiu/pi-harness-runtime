@@ -20,6 +20,7 @@ import {
 import { join } from "node:path";
 import type { AgentRegistration } from "./registry.js";
 import type { PlanHandoffScope } from "./message.js";
+import { storePath } from "./mailbox.js";
 import { canonicalizePath } from "./workspace.js";
 
 /**
@@ -157,8 +158,16 @@ export class PendingHandoffStore {
 	 * Retain a handoff.
 	 */
 	retain(handoff: PendingHandoff): void {
+		// The store holds a name, never a path: an identity that carries a
+		// separator would write a record that cannot be read again, and it
+		// would write it outside the store.
+		const target = storePath(this.directory, `${handoff.id}.json`);
+		if (!target) {
+			throw new Error(
+				"the handoff carries an identity that is not a name: it cannot be written into the store",
+			);
+		}
 		mkdirSync(this.directory, { recursive: true });
-		const target = join(this.directory, `${handoff.id}.json`);
 		const temporary = `${target}.${process.pid}.tmp`;
 		writeFileSync(temporary, `${JSON.stringify(handoff, null, 2)}\n`, {
 			mode: 0o600,
@@ -239,8 +248,10 @@ export class PendingHandoffStore {
 		let removed = 0;
 		for (const handoff of this.list()) {
 			if (handoff.expiresAt > now) continue;
+			const file = storePath(this.directory, `${handoff.id}.json`);
+			if (!file) continue;
 			try {
-				unlinkSync(join(this.directory, `${handoff.id}.json`));
+				unlinkSync(file);
 				removed += 1;
 			} catch {
 				continue;
@@ -253,10 +264,11 @@ export class PendingHandoffStore {
 	 * Read one handoff.
 	 */
 	read(id: string): PendingHandoff | undefined {
+		// An identity that is not a name names no record of this store.
+		const file = storePath(this.directory, `${id}.json`);
+		if (!file) return undefined;
 		try {
-			const parsed: unknown = JSON.parse(
-				readFileSync(join(this.directory, `${id}.json`), "utf8"),
-			);
+			const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
 			return isPendingHandoff(parsed) ? parsed : undefined;
 		} catch {
 			return undefined;

@@ -19,9 +19,9 @@
  * receiver may do, and "inform" and "review" ask for nothing but an answer.
  */
 
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import {
 	canonicalizePath,
 	detectWorkspace,
@@ -109,6 +109,29 @@ function summaryOf(content: string): string {
 	return (line ?? "the published document").slice(0, 200);
 }
 
+/**
+ * The scope of the publication, resolved against the workspace.
+ *
+ * A path is resolved the way the document is resolved, so a path that is
+ * relative to another base names a different file. A path that leaves the
+ * workspace is refused.
+ */
+function resolveScope(root: string, paths: readonly string[]): string[] {
+	const scope: string[] = [];
+	for (const path of paths) {
+		const absolute = isAbsolute(path) ? resolve(path) : resolve(root, path);
+		const inside = isInsideWorkspace(absolute, root)
+			? relative(root, absolute)
+			: "";
+		if (!inside || inside.startsWith("..")) {
+			console.error(`the scope is outside the workspace ${root}: ${path}`);
+			process.exit(1);
+		}
+		scope.push(inside);
+	}
+	return scope;
+}
+
 function main(): void {
 	const options = parseArgs(process.argv.slice(2));
 	const workspace = detectWorkspace(process.cwd());
@@ -130,6 +153,10 @@ function main(): void {
 		console.error(`the document is outside the workspace ${root}`);
 		process.exit(1);
 	}
+
+	// The scope is resolved against the workspace of the sender, the same
+	// way the document is.
+	const scope = resolveScope(root, options.scope ?? []);
 
 	let content: string;
 	let revision: string;
@@ -157,9 +184,7 @@ function main(): void {
 				reference,
 				payload: content,
 			},
-			...(options.scope && options.scope.length > 0
-				? { scope: { paths: options.scope } }
-				: {}),
+			...(scope.length > 0 ? { scope: { paths: scope } } : {}),
 		},
 		sender: {
 			agentId: "codex",
@@ -226,10 +251,29 @@ function main(): void {
 	}
 }
 
+/**
+ * Is this file the entry point of the process?
+ *
+ * The command is published in the npm package and npm links it into
+ * node_modules/.bin, so the path the runner was handed and the path of the
+ * module can differ. The runtime that knows the entry point says it, and
+ * the real paths are compared when it does not.
+ */
+function isEntryPoint(): boolean {
+	const meta = import.meta as { main?: boolean } | undefined;
+	if (meta && meta.main === true) return true;
+	const entry = process.argv[1];
+	if (!entry) return false;
+	try {
+		return realpathSync(entry) === fileURLToPath(import.meta.url);
+	} catch {
+		return false;
+	}
+}
+
 // The program runs only when the file is the entry point. The command is
 // published in the npm package, so a consumer may import it: an import
 // must not publish a plan and it must not end the importing process.
-const entry = process.argv[1];
-if (entry && pathToFileURL(entry).href === import.meta.url) {
+if (isEntryPoint()) {
 	main();
 }

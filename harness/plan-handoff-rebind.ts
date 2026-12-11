@@ -145,6 +145,10 @@ export function rebindRetainedHandoffs(options: RebindOptions): RebindResult {
 			options.mailbox(registration.agentId).publish(message);
 			rebound.push(claimed);
 		} catch {
+			// The publication failed: the handoff goes back into the state
+			// it was in, so a later round hands it over again. A failure of
+			// one round does not lose the work.
+			options.retained.retain({ ...handoff });
 			waiting.push({
 				handoff,
 				reason: "the handoff could not be published into the mailbox",

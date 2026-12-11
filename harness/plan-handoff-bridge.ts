@@ -11,6 +11,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { readdirSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import {
@@ -125,6 +126,15 @@ export interface BridgePublishOptions {
 	pairing?: RecipientPairing;
 	/** The clock of the publication. */
 	now?: () => number;
+	/**
+	 * The mailboxes of the deployment.
+	 *
+	 * The identity of an assignment is refused when another store of the
+	 * deployment holds it under another assignment, so the check has to
+	 * look at every mailbox and not only at the mailbox of the recipient.
+	 * The default is the mailboxes of the user.
+	 */
+	mailboxes?: readonly Mailbox[];
 }
 
 /**
@@ -317,6 +327,90 @@ function allocateIdentity(
 }
 
 /**
+ * The mailboxes of the deployment.
+ *
+ * Every agent of the user has a mailbox, and the directory of the
+ * mailboxes names them. The set of the mailboxes is therefore known
+ * without a second index, so a conflict of an identity is found in every
+ * store of the deployment and not only in the store that is written.
+ */
+function mailboxesOfDeployment(): Mailbox[] {
+	let agents: string[];
+	try {
+		agents = readdirSync(PLAN_HANDOFF_MAILBOX_DIR);
+	} catch {
+		return [];
+	}
+	return agents
+		.filter((agent) => isStoreName(agent))
+		.map((agent) => planHandoffMailbox(agent));
+}
+
+/**
+ * The assignment that a store of the deployment holds under an identity.
+ *
+ * The identity of an assignment names one work across the whole
+ * deployment: the store of the retained handoffs and the mailboxes of the
+ * agents are two places of one state. A check that looks at one place
+ * only lets the same name carry two assignments.
+ */
+function assignmentHeldElsewhere(
+	options: BridgePublishOptions,
+	handoffId: string,
+	mailbox?: Mailbox,
+): { assignment: PlanHandoffAssignment; place: string } | undefined {
+	const mailboxes = options.mailboxes ?? mailboxesOfDeployment();
+	for (const candidate of mailboxes) {
+		const entry = candidate.read(handoffId);
+		if (entry) {
+			return {
+				assignment: assignmentOfMessage(entry.message),
+				place: "a mailbox of the deployment",
+			};
+		}
+	}
+	if (mailbox) {
+		const entry = mailbox.read(handoffId);
+		if (entry) {
+			return {
+				assignment: assignmentOfMessage(entry.message),
+				place: "a mailbox of the deployment",
+			};
+		}
+	}
+	const retained = planHandoffRetained().read(handoffId);
+	if (retained) {
+		return {
+			assignment: assignmentOfHandoff(retained),
+			place: "the store of the retained handoffs",
+		};
+	}
+	return undefined;
+}
+
+/**
+ * The refusal of a publication whose identity names another assignment.
+ *
+ * The identity of an assignment names one work across the deployment: a
+ * name that is taken under another artifact, another intent or another
+ * scope is refused, so the same identity never carries two works.
+ */
+function conflictRefusal(
+	taken: { assignment: PlanHandoffAssignment; place: string } | undefined,
+	assignment: PlanHandoffAssignment,
+	handoffId: string,
+	correlationId: string,
+): BridgePublishResult | undefined {
+	if (!taken) return undefined;
+	if (samePlanHandoffAssignment(taken.assignment, assignment)) return undefined;
+	return refusalFor(
+		handoffId,
+		correlationId,
+		`the identity of the handoff names another assignment in ${taken.place}`,
+	);
+}
+
+/**
  * The refusal of a publication.
  */
 function refusalFor(
@@ -351,6 +445,17 @@ function retainHandoff(
 	const now = options.now ? options.now() : Date.now();
 	const retained = planHandoffRetained();
 	const existing = retained.read(handoffId);
+	// The identity names one work across the deployment: a name that is
+	// taken in another store under another assignment is refused, so the
+	// same identity never carries two works.
+	const taken = assignmentHeldElsewhere(options, handoffId);
+	const conflict = conflictRefusal(
+		taken,
+		assignment,
+		handoffId,
+		correlationId,
+	);
+	if (conflict) return conflict;
 	if (existing) {
 		if (
 			!samePlanHandoffAssignment(
@@ -369,8 +474,13 @@ function retainHandoff(
 			handoffId: existing.id,
 			correlationId: existing.correlationId,
 			candidates: [],
+			// The report names the state that was found: a handoff that
+			// waits for a recipient waits, and a handoff that was claimed
+			// or cancelled says so.
 			reason:
-				"the handoff is already retained and waits for a recipient",
+				existing.state === "awaiting-recipient"
+					? "the handoff is already retained and waits for a recipient"
+					: `the handoff is already retained and its state is ${existing.state}`,
 		};
 	}
 
@@ -399,8 +509,10 @@ function retainHandoff(
 	if (options.plan.plan.payload) record.payload = options.plan.plan.payload;
 	// The scope and the hold survive the retention: a plan that waits for
 	// an instance keeps the paths it may touch and the hold of the human.
+	// The hold travels as it was decided, so a released hold stays
+	// released when the plan is handed over later.
 	if (options.plan.scope) record.scope = options.plan.scope;
-	if (held) record.held = true;
+	record.held = held;
 
 	retained.retainWithExpiry(record, now);
 
@@ -435,37 +547,37 @@ interface AddressedPublication {
  * never run.
  */
 function addressHandoff(
+	options: BridgePublishOptions,
 	publication: AddressedPublication,
 	handoffId: string,
 	correlationId: string,
 	assignment: PlanHandoffAssignment,
 ): BridgePublishResult {
 	const mailbox = planHandoffMailbox(publication.recipient.agentId);
-	const existing = mailbox.read(publication.message.id);
-	if (
-		existing &&
-		!samePlanHandoffAssignment(
-			assignmentOfMessage(existing.message),
-			assignment,
-		)
-	) {
-		return refusalFor(
-			handoffId,
-			correlationId,
-			"the identity of the handoff names another assignment",
-		);
-	}
+	// The identity names one work across the deployment: a name that is
+	// taken in another store under another assignment is refused.
+	const taken = assignmentHeldElsewhere(options, handoffId, mailbox);
+	const conflict = conflictRefusal(
+		taken,
+		assignment,
+		handoffId,
+		correlationId,
+	);
+	if (conflict) return conflict;
 
-	mailbox.publish(publication.message);
+	// The mailbox keeps the message it already holds under this identity:
+	// a retry names the exchange of the first publication, so the caller
+	// and the receiver talk about the same correlation.
+	const entry = mailbox.publish(publication.message);
 
 	return {
 		outcome: "addressed",
-		handoffId,
-		correlationId,
+		handoffId: entry.message.id,
+		correlationId: entry.message.correlationId,
 		recipient: publication.recipient,
 		candidates: publication.candidates,
 		reason: publication.reason,
-		message: publication.message,
+		message: entry.message,
 	};
 }
 
@@ -513,6 +625,7 @@ export function publishPlanThroughBridge(
 
 	if (result.outcome === "addressed" && result.message && result.recipient) {
 		return addressHandoff(
+			options,
 			{
 				message: result.message,
 				recipient: result.recipient,
@@ -555,18 +668,30 @@ export interface BridgeReleaseHoldOptions {
 export function releasePlanHold(
 	options: BridgeReleaseHoldOptions,
 ): { released: boolean; reason: string } {
-	let released = false;
-	const retained = planHandoffRetained().releaseHold(options.handoffId);
-	if (retained && retained.held === false) released = true;
+	const retained = planHandoffRetained();
+	// The report names what was found: a handoff that was held is
+	// released, a handoff that was not held is not released, and a
+	// handoff that no store knows is not known at all.
+	const before = retained.read(options.handoffId);
+	let known = before !== undefined;
+	let wasHeld = before?.held === true;
+	retained.releaseHold(options.handoffId);
 	for (const mailbox of options.mailboxes ?? []) {
-		const entry = mailbox.releaseHold(options.handoffId);
-		if (entry && entry.message.held === false) released = true;
+		const entry = mailbox.read(options.handoffId);
+		if (!entry) continue;
+		known = true;
+		if (entry.message.held === true) wasHeld = true;
+		mailbox.releaseHold(options.handoffId);
+	}
+	let reason = "the handoff is not known";
+	if (wasHeld) {
+		reason = "the hold of the handoff is released";
+	} else if (known) {
+		reason = "the handoff is not held";
 	}
 	return {
-		released,
-		reason: released
-			? "the hold of the handoff is released"
-			: "the handoff is not held",
+		released: wasHeld,
+		reason,
 	};
 }
 

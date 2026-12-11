@@ -16,7 +16,8 @@
  * the state it had, never a false result.
  */
 
-import { pathToFileURL } from "node:url";
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import {
 	planHandoffMailbox,
 	planHandoffRegistry,
@@ -224,10 +225,29 @@ async function main(): Promise<void> {
 	process.exit(state === "completed" ? 0 : 1);
 }
 
+/**
+ * Is this file the entry point of the process?
+ *
+ * The command is published in the npm package and npm links it into
+ * node_modules/.bin, so the path the runner was handed and the path of the
+ * module can differ. The runtime that knows the entry point says it, and
+ * the real paths are compared when it does not.
+ */
+function isEntryPoint(): boolean {
+	const meta = import.meta as { main?: boolean } | undefined;
+	if (meta && meta.main === true) return true;
+	const entry = process.argv[1];
+	if (!entry) return false;
+	try {
+		return realpathSync(entry) === fileURLToPath(import.meta.url);
+	} catch {
+		return false;
+	}
+}
+
 // The program runs only when the file is the entry point. The command is
 // published in the npm package, so a consumer may import it: an import
 // must not read a result and it must not end the importing process.
-const entry = process.argv[1];
-if (entry && pathToFileURL(entry).href === import.meta.url) {
+if (isEntryPoint()) {
 	await main();
 }

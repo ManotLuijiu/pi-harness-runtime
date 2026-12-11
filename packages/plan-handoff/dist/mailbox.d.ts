@@ -23,6 +23,14 @@ import type { PlanHandoffMessage } from "./message.js";
  */
 export declare function isStoreName(value: unknown): value is string;
 /**
+ * The path of a name inside a store, when the name stays inside it.
+ *
+ * The name is checked twice: once as a name, and once as a path that
+ * resolves under the root of the store. The second check holds even when
+ * the root of the store is a link.
+ */
+export declare function storePath(root: string, name: string): string | null;
+/**
  * The state of a message in the mailbox.
  */
 export type MailboxState = 

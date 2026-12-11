@@ -39,6 +39,28 @@ import {
 export type PlanArtifactSource = "payload" | "reference";
 
 /**
+ * Whether the hash of the message is a hash of the content of the artifact.
+ *
+ * A message that travels with its content hashes the content. A message
+ * that names only a path carries the hash of that path, because the
+ * publisher had no content to hash: such a hash says nothing about the
+ * document, so it cannot refuse a readable file. The behavior of the
+ * watcher is kept: the plan names a file that the session opens, and the
+ * plan is delivered.
+ *
+ * A publisher that names a path and gives the hash of the content itself
+ * is honoured: the hash is a hash of the content, so a changed file is
+ * refused.
+ */
+function isHashOfTheContent(
+	message: PlanHandoffMessage,
+	reference: string,
+): boolean {
+	if (message.plan.payload !== undefined) return true;
+	return message.plan.hash !== hashPlanPayload(reference);
+}
+
+/**
  * What the validation decided.
  */
 export interface PlanArtifactValidation {
@@ -157,7 +179,11 @@ export function validatePlanArtifact(
 	}
 
 	const hash = message.plan.hash;
-	if (hash && hash !== hashPlanPayload(content)) {
+	if (
+		hash &&
+		isHashOfTheContent(message, reference) &&
+		hash !== hashPlanPayload(content)
+	) {
 		return {
 			ok: false,
 			reason: `the artifact ${reference} changed since it was published`,

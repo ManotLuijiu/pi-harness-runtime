@@ -10,6 +10,7 @@
  */
 import { mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync, } from "node:fs";
 import { join } from "node:path";
+import { storePath } from "./mailbox.js";
 import { canonicalizePath } from "./workspace.js";
 /**
  * How long a retained handoff waits for a recipient.
@@ -65,8 +66,14 @@ export class PendingHandoffStore {
      * Retain a handoff.
      */
     retain(handoff) {
+        // The store holds a name, never a path: an identity that carries a
+        // separator would write a record that cannot be read again, and it
+        // would write it outside the store.
+        const target = storePath(this.directory, `${handoff.id}.json`);
+        if (!target) {
+            throw new Error("the handoff carries an identity that is not a name: it cannot be written into the store");
+        }
         mkdirSync(this.directory, { recursive: true });
-        const target = join(this.directory, `${handoff.id}.json`);
         const temporary = `${target}.${process.pid}.tmp`;
         writeFileSync(temporary, `${JSON.stringify(handoff, null, 2)}\n`, {
             mode: 0o600,
@@ -145,8 +152,11 @@ export class PendingHandoffStore {
         for (const handoff of this.list()) {
             if (handoff.expiresAt > now)
                 continue;
+            const file = storePath(this.directory, `${handoff.id}.json`);
+            if (!file)
+                continue;
             try {
-                unlinkSync(join(this.directory, `${handoff.id}.json`));
+                unlinkSync(file);
                 removed += 1;
             }
             catch {
@@ -159,8 +169,12 @@ export class PendingHandoffStore {
      * Read one handoff.
      */
     read(id) {
+        // An identity that is not a name names no record of this store.
+        const file = storePath(this.directory, `${id}.json`);
+        if (!file)
+            return undefined;
         try {
-            const parsed = JSON.parse(readFileSync(join(this.directory, `${id}.json`), "utf8"));
+            const parsed = JSON.parse(readFileSync(file, "utf8"));
             return isPendingHandoff(parsed) ? parsed : undefined;
         }
         catch {
