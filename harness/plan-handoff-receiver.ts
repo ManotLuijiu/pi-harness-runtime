@@ -385,11 +385,14 @@ export function planDeliveryText(message: PlanHandoffMessage): string {
 		lines.push("", "The plan:", message.plan.payload, "");
 	}
 	// The scope travels with the plan: the session knows the paths the
-	// work may touch, so a rebind or a retry never widens them.
+	// work stays inside, so a rebind or a retry never widens them. The
+	// scope is the guidance of the sender and not a limit that the
+	// session enforces, so the text says so: a session that has to leave
+	// the scope asks the owner instead of pretending that it may not.
 	const scopePaths = message.scope?.paths ?? [];
 	if (scopePaths.length > 0) {
 		lines.push(
-			`Scope: the work stays inside ${scopePaths.join(", ")}.`,
+			`Scope: the work stays inside ${scopePaths.join(", ")}. That is the guidance of the sender, not a limit this session enforces.`,
 		);
 	}
 	switch (message.action) {

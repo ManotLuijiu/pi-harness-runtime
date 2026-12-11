@@ -69,10 +69,15 @@ export interface PlanHandoffPlan {
     source?: "payload" | "reference";
 }
 /**
- * The scope a message is authorized for.
+ * The paths a message asks the work to stay inside.
+ *
+ * The scope is the guidance of the sender: it names the paths the work
+ * of the handoff touches. It is not a limit that the receiving session
+ * enforces, and the approval of the harness for a privileged action stays
+ * authoritative.
  */
 export interface PlanHandoffScope {
-    /** The paths inside the workspace the action may touch. */
+    /** The paths inside the workspace the work stays inside. */
     paths?: string[];
 }
 /**
@@ -90,7 +95,7 @@ export interface PlanHandoffAssignment {
     hash?: string;
     /** The action the plan asks for. */
     action?: PlanHandoffAction;
-    /** The scope the action is authorized for. */
+    /** The paths the work of the action stays inside. */
     scope?: PlanHandoffScope;
 }
 /**
@@ -122,7 +127,7 @@ export interface PlanHandoffMessage {
     plan: PlanHandoffPlan;
     /** The action the message asks for. */
     action: PlanHandoffAction;
-    /** The scope the action is authorized for. */
+    /** The paths the work of the action stays inside. */
     scope?: PlanHandoffScope;
     /**
      * The hold of the human.

@@ -488,6 +488,10 @@ publication never names a file of another project.
 
 - The intent decides what the receiver may do: `inform` and `review` ask
   for an answer, `implement` asks for the work.
+- The scope names the paths the work of the handoff stays inside. It is
+  the guidance of the sender, not a limit that the receiving session
+  enforces: the approval of the harness for a privileged action stays
+  authoritative.
 - A publication that no instance can receive waits: it is retained, and it
   is rebound when an instance of the workspace comes online.
 - A publication is idempotent: the same handoff id publishes the same

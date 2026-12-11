@@ -46,6 +46,9 @@ function usage(): never {
 	console.error(
 		"usage: bun scripts/codex-publish.ts --file <relative path> --intent inform|review|implement [--handoff-id <id>] [--correlation <id>] [--session <id>] [--scope <path>] [--json]",
 	);
+	console.error(
+		"The scope names the paths the work of the handoff stays inside. It is the guidance of the sender, not a limit that the receiving session enforces.",
+	);
 	process.exit(2);
 }
 
