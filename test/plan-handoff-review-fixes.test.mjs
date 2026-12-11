@@ -527,8 +527,11 @@ test("the reports name the state that was found", () => {
 	];
 	publish(args, state);
 
-	// The handoff was claimed by an instance: the retry says so instead of
-	// claiming that it waits for a recipient.
+	// The handoff was claimed by an instance whose mailbox cannot be read:
+	// the claim cannot be reconciled, so the retry says that the handoff is
+	// claimed instead of claiming that it waits for a recipient.
+	mkdirSync(join(state.base, "mailboxes"), { recursive: true });
+	writeFileSync(join(state.base, "mailboxes", "agent-a"), "not a mailbox");
 	state.retained.claim(
 		"state-1",
 		registration("agent-a", "session-a", state.workspace),

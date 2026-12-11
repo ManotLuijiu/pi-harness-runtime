@@ -21,14 +21,16 @@
 
 import {
 	canonicalizePath,
-	createPlanHandoffMessage,
 	type AgentRegistration,
 	type Mailbox,
 	type PendingHandoff,
 	type PendingHandoffStore,
-	type PlanHandoffAction,
-	type PlanHandoffMessage,
 } from "../packages/plan-handoff/dist/index.js";
+import {
+	messageOfClaimed,
+	reconcileInterruptedClaims,
+	type ClaimReconciliationResult,
+} from "./plan-handoff-claims.ts";
 import { resolveMigrations } from "./plan-handoff-migration.ts";
 
 /**
@@ -39,6 +41,14 @@ export interface RebindResult {
 	rebound: PendingHandoff[];
 	/** The handoffs that waited, with the reason. */
 	waiting: { handoff: PendingHandoff; reason: string }[];
+	/**
+	 * What the reconciliation of the interrupted claims decided.
+	 *
+	 * The reconciliation runs before the rebind, so a handoff that a
+	 * round claimed and never published is delivered before the normal
+	 * routing looks for work.
+	 */
+	reconciled: ClaimReconciliationResult;
 }
 
 /**
@@ -87,6 +97,29 @@ export function rebindRetainedHandoffs(options: RebindOptions): RebindResult {
 		// that carry the marker of a move keep it, and they wait below.
 	}
 
+	// A claim that a round interrupted is reconciled before the normal
+	// routing looks for work: a record that was claimed and never
+	// published would wait in the dark otherwise, because the store hands
+	// out the records that await a recipient.
+	let reconciled: ClaimReconciliationResult = {
+		delivered: [],
+		resumed: [],
+		released: [],
+		cancelled: [],
+		unresolved: [],
+	};
+	try {
+		reconciled = reconcileInterruptedClaims({
+			retained: options.retained,
+			registrations: options.registrations,
+			mailbox: options.mailbox,
+			now: options.now,
+		});
+	} catch {
+		// The reconciliation failed: the claims wait for the next round,
+		// and the rebind never throws.
+	}
+
 	const candidates = options.registrations.filter((registration) => {
 		if (!registration.workspace) return false;
 		return canonicalizePath(registration.workspace) === root;
@@ -103,7 +136,7 @@ export function rebindRetainedHandoffs(options: RebindOptions): RebindResult {
 		else waiting.push({ handoff, reason: outcome.reason ?? "the handoff waits" });
 	}
 
-	return { rebound, waiting };
+	return { rebound, waiting, reconciled };
 }
 
 /**
@@ -169,45 +202,4 @@ function rebindOneHandoff(
 		options.retained.retain({ ...handoff });
 		return { reason: "the handoff could not be published into the mailbox" };
 	}
-}
-
-/**
- * The message of a claimed handoff.
- *
- * The identity of the work, its exchange, its scope and its hold travel
- * with the message: a rebind never widens the scope of the work and never
- * hands over a plan that the human holds.
- */
-function messageOfClaimed(
-	claimed: PendingHandoff,
-	registration: AgentRegistration,
-	now: number,
-): PlanHandoffMessage {
-	return createPlanHandoffMessage({
-		id: claimed.id,
-		correlationId: claimed.correlationId,
-		sender: {
-			agentId: claimed.sender?.agentId ?? "codex",
-			sessionId: claimed.sender?.sessionId ?? "unknown",
-			workspace: claimed.workspace,
-			...(claimed.sender?.label ? { label: claimed.sender.label } : {}),
-		},
-		recipient: {
-			agentId: registration.agentId,
-			sessionId: registration.sessionId,
-			generation: registration.generation,
-			workspace: registration.workspace,
-		},
-		plan: {
-			revision: claimed.revision ?? "rebound-1",
-			hash: claimed.hash ?? "",
-			summary: claimed.summary,
-			...(claimed.reference ? { reference: claimed.reference } : {}),
-			...(claimed.payload ? { payload: claimed.payload } : {}),
-		},
-		action: (claimed.action ?? "inform") as PlanHandoffAction,
-		...(claimed.scope ? { scope: claimed.scope } : {}),
-		...(claimed.held !== undefined ? { held: claimed.held } : {}),
-		now: () => now,
-	});
 }

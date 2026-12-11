@@ -1,0 +1,305 @@
+/**
+ * The reconciliation of the claims that a round interrupted.
+ *
+ * A retained handoff is claimed before it is published into the mailbox
+ * of the instance that takes it: the claim is what keeps two instances
+ * from taking the same work. The claim is durable, and the publication
+ * that follows it is durable, but a process that exits between the two
+ * leaves a record that is claimed and a mailbox that holds nothing.
+ *
+ * Such a record waits in the dark: the store hands out the records that
+ * await a recipient, and a claimed record is none of them. The work is
+ * neither in a mailbox nor in the queue of the work that waits, so the
+ * handoff is stranded.
+ *
+ * The reconciliation reads the claim and looks at the mailbox the claim
+ * names:
+ *
+ * - the mailbox holds the handoff: the publication happened, and the
+ *   state of the mailbox is preserved,
+ * - the mailbox definitively misses the handoff: the publication never
+ *   happened, so it is resumed for the instance that is live now, or the
+ *   claim is released when that instance is gone and the work waits for
+ *   a recipient once more,
+ * - the mailbox cannot be read: nothing is proven, so the claim stays
+ *   and the work waits.
+ *
+ * The identity of the work, its exchange, its hold and its scope survive
+ * the reconciliation: a resumed publication delivers the same handoff
+ * under the same identity. A cancellation of the user is final and ends
+ * the work with it.
+ */
+
+import {
+	createPlanHandoffMessage,
+	type AgentRegistration,
+	type Mailbox,
+	type MailboxEntry,
+	type PendingHandoff,
+	type PendingHandoffStore,
+	type PlanHandoffAction,
+	type PlanHandoffMessage,
+} from "../packages/plan-handoff/dist/index.js";
+
+/**
+ * The options of the reconciliation of the interrupted claims.
+ */
+export interface ClaimReconciliationOptions {
+	/** The store of the retained handoffs. */
+	retained: PendingHandoffStore;
+	/** The live registrations of the instances. */
+	registrations: readonly AgentRegistration[];
+	/** The mailbox of an instance. */
+	mailbox: (agentId: string) => Mailbox;
+	/** The clock. */
+	now?: () => number;
+}
+
+/**
+ * What the reconciliation decided.
+ */
+export interface ClaimReconciliationResult {
+	/** The records whose publication was already in the mailbox. */
+	delivered: string[];
+	/** The records whose publication was resumed. */
+	resumed: string[];
+	/** The records whose claim was released for a new routing. */
+	released: string[];
+	/** The records the user cancelled. */
+	cancelled: string[];
+	/** The records that stay unresolved, with the reason. */
+	unresolved: { id: string; reason: string }[];
+}
+
+/**
+ * The destination of a claim.
+ */
+interface ClaimDestination {
+	/** The agent the claim was made for. */
+	agentId: string;
+	/** The session the claim was made for. */
+	sessionId: string;
+	/** The generation of that session, when the claim names it. */
+	generation?: number;
+}
+
+/**
+ * Reconcile the claims that a round interrupted.
+ *
+ * The reconciliation never throws: a claim that cannot be resolved stays
+ * unresolved, and the reason says why.
+ */
+export function reconcileInterruptedClaims(
+	options: ClaimReconciliationOptions,
+): ClaimReconciliationResult {
+	const now = options.now ? options.now() : Date.now();
+	const result: ClaimReconciliationResult = {
+		delivered: [],
+		resumed: [],
+		released: [],
+		cancelled: [],
+		unresolved: [],
+	};
+	for (const record of options.retained.list()) {
+		if (record.state !== "claimed") continue;
+		try {
+			reconcileOneClaim(options, record, result, now);
+		} catch (error) {
+			// A claim that cannot be read stays unresolved: the work waits,
+			// and nothing that is not proven is handed over.
+			result.unresolved.push({
+				id: record.id,
+				reason: `the interrupted claim could not be reconciled: ${messageOfError(error)}`,
+			});
+		}
+	}
+	return result;
+}
+
+/**
+ * Reconcile the claim of one record.
+ */
+function reconcileOneClaim(
+	options: ClaimReconciliationOptions,
+	record: PendingHandoff,
+	result: ClaimReconciliationResult,
+	now: number,
+): void {
+	if (record.expiresAt <= now) {
+		// The work expired: it is not handed over any more, and it is not
+		// a claim that waits for a recipient.
+		result.unresolved.push({
+			id: record.id,
+			reason: "the handoff expired before the interrupted claim was reconciled",
+		});
+		return;
+	}
+	const destination = destinationOf(record);
+	if (!destination) {
+		result.unresolved.push({
+			id: record.id,
+			reason: "the claim of the handoff names no destination",
+		});
+		return;
+	}
+	const mailbox = options.mailbox(destination.agentId);
+	if (!mailbox.readable()) {
+		// The mailbox cannot be read: a missing entry is not a proof that
+		// the publication never happened.
+		result.unresolved.push({
+			id: record.id,
+			reason: "the mailbox of the destination of the claim cannot be read",
+		});
+		return;
+	}
+	let entry: MailboxEntry | undefined;
+	try {
+		entry = mailbox.read(record.id);
+	} catch {
+		result.unresolved.push({
+			id: record.id,
+			reason: "the mailbox of the destination of the claim could not be read",
+		});
+		return;
+	}
+	if (entry) {
+		reconcilePublishedClaim(options, record, entry, result);
+		return;
+	}
+	// The mailbox definitively misses the handoff: the publication never
+	// happened.
+	if (record.held === true) {
+		// The human holds this handoff: the claim is released and the work
+		// waits for the human, and it is never published automatically.
+		options.retained.releaseClaim(record.id);
+		result.released.push(record.id);
+		return;
+	}
+	const registration = options.registrations.find(
+		(candidate) => candidate.agentId === destination.agentId,
+	);
+	if (!registration) {
+		// The instance the claim names runs no more: the work waits for a
+		// recipient once more, and the routing starts again.
+		options.retained.releaseClaim(record.id);
+		result.released.push(record.id);
+		return;
+	}
+	try {
+		mailbox.publish(messageOfClaimed(record, registration, now));
+	} catch {
+		result.unresolved.push({
+			id: record.id,
+			reason: "the publication into the mailbox of the destination failed",
+		});
+		return;
+	}
+	result.resumed.push(record.id);
+}
+
+/**
+ * Reconcile a claim whose publication is in the mailbox.
+ *
+ * The state of the mailbox is the truth about the delivery: a handoff
+ * that the recipient refused is not published again, and a handoff the
+ * user cancelled is never handed over.
+ */
+function reconcilePublishedClaim(
+	options: ClaimReconciliationOptions,
+	record: PendingHandoff,
+	entry: MailboxEntry,
+	result: ClaimReconciliationResult,
+): void {
+	if (entry.state === "cancelled") {
+		if (entry.cancelledBy === "migration") {
+			// The copy was invalidated by a move of the work: the record
+			// owns the work, and the claim is released so that the work
+			// can be routed again.
+			options.retained.releaseClaim(record.id);
+			result.released.push(record.id);
+			return;
+		}
+		// The user cancelled the work: the cancellation is final, and the
+		// record goes with it.
+		options.retained.cancel(record.id);
+		result.cancelled.push(record.id);
+		return;
+	}
+	// The publication happened: the state of the mailbox is preserved, and
+	// the claim stays as it is.
+	result.delivered.push(record.id);
+}
+
+/**
+ * The message of an error.
+ */
+function messageOfError(error: unknown): string {
+	if (error instanceof Error) return error.message;
+	return String(error);
+}
+
+/**
+ * The destination a claim names.
+ *
+ * A claim of an earlier version names the agent and the session of the
+ * destination in the requested fields of the record: the destination is
+ * read from there when the claim itself does not name it.
+ */
+function destinationOf(record: PendingHandoff): ClaimDestination | undefined {
+	const claim = record.claim;
+	if (claim) {
+		return {
+			agentId: claim.agentId,
+			sessionId: claim.sessionId,
+			generation: claim.generation,
+		};
+	}
+	if (record.requestedAgentId) {
+		return {
+			agentId: record.requestedAgentId,
+			sessionId: record.requestedSessionId ?? "",
+		};
+	}
+	return undefined;
+}
+
+/**
+ * The message of a claimed handoff.
+ *
+ * The identity of the work, its exchange, its scope and its hold travel
+ * with the message: a rebind and a reconciliation never widen the scope
+ * of the work and never hand over a plan that the human holds.
+ */
+export function messageOfClaimed(
+	claimed: PendingHandoff,
+	registration: AgentRegistration,
+	now: number,
+): PlanHandoffMessage {
+	return createPlanHandoffMessage({
+		id: claimed.id,
+		correlationId: claimed.correlationId,
+		sender: {
+			agentId: claimed.sender?.agentId ?? "codex",
+			sessionId: claimed.sender?.sessionId ?? "unknown",
+			workspace: claimed.workspace,
+			...(claimed.sender?.label ? { label: claimed.sender.label } : {}),
+		},
+		recipient: {
+			agentId: registration.agentId,
+			sessionId: registration.sessionId,
+			generation: registration.generation,
+			workspace: registration.workspace,
+		},
+		plan: {
+			revision: claimed.revision ?? "rebound-1",
+			hash: claimed.hash ?? "",
+			summary: claimed.summary,
+			...(claimed.reference ? { reference: claimed.reference } : {}),
+			...(claimed.payload ? { payload: claimed.payload } : {}),
+		},
+		action: (claimed.action ?? "inform") as PlanHandoffAction,
+		...(claimed.scope ? { scope: claimed.scope } : {}),
+		...(claimed.held !== undefined ? { held: claimed.held } : {}),
+		now: () => now,
+	});
+}

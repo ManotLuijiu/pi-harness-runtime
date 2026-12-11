@@ -134,6 +134,16 @@ export declare class Mailbox {
      */
     publish(message: PlanHandoffMessage): MailboxEntry;
     /**
+     * Whether the mailbox can be read.
+     *
+     * A mailbox that cannot be read is not an empty mailbox: a caller
+     * that reconciles a delivery has to tell the two apart, so a mailbox
+     * that cannot be read never becomes a proof that a message is
+     * missing. A mailbox that does not exist yet is readable: it holds
+     * nothing yet.
+     */
+    readable(): boolean;
+    /**
      * The messages that nobody claimed, oldest first.
      */
     pending(): MailboxEntry[];

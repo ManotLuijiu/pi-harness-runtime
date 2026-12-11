@@ -98,6 +98,22 @@ export interface PendingHandoff {
         messageId: string;
         agentId: string;
     };
+    /**
+     * The instance a handoff was claimed for.
+     *
+     * The claim names the destination of the handoff with the generation
+     * of its session: a restart of the session raises the generation, so
+     * a claim of an earlier generation names a run that is gone. The claim
+     * is what a round that starts after an interrupted publication reads:
+     * it names the mailbox the publication was headed for, so the round
+     * can tell whether the publication happened.
+     */
+    claim?: {
+        agentId: string;
+        sessionId: string;
+        generation: number;
+        claimedAt: number;
+    };
 }
 /**
  * The store of the retained handoffs.
@@ -138,6 +154,15 @@ export declare class PendingHandoffStore {
      * to, and the state of the handoff records it.
      */
     claim(id: string, registration: AgentRegistration, now?: number): PendingHandoff | undefined;
+    /**
+     * Release the claim of a handoff.
+     *
+     * A claim that was made for an instance that runs no more is
+     * released: the handoff waits for a recipient once more, and the
+     * routing starts again. The identity of the work, its exchange and
+     * its hold survive the release: only the destination is given up.
+     */
+    releaseClaim(id: string): PendingHandoff | undefined;
     /**
      * Cancel a retained handoff.
      *

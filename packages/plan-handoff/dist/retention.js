@@ -114,9 +114,38 @@ export class PendingHandoffStore {
             state: "claimed",
             requestedAgentId: registration.agentId,
             requestedSessionId: registration.sessionId,
+            claim: {
+                agentId: registration.agentId,
+                sessionId: registration.sessionId,
+                generation: registration.generation,
+                claimedAt: now,
+            },
         };
         this.retain(claimed);
         return claimed;
+    }
+    /**
+     * Release the claim of a handoff.
+     *
+     * A claim that was made for an instance that runs no more is
+     * released: the handoff waits for a recipient once more, and the
+     * routing starts again. The identity of the work, its exchange and
+     * its hold survive the release: only the destination is given up.
+     */
+    releaseClaim(id) {
+        const handoff = this.read(id);
+        if (!handoff)
+            return undefined;
+        if (handoff.state !== "claimed")
+            return handoff;
+        const { claim: _claim, ...rest } = handoff;
+        const { requestedAgentId: _agentId, requestedSessionId: _sessionId, ...withoutDestination } = rest;
+        const released = {
+            ...withoutDestination,
+            state: "awaiting-recipient",
+        };
+        this.retain(released);
+        return released;
     }
     /**
      * Cancel a retained handoff.

@@ -110,6 +110,22 @@ export interface PendingHandoff {
 	 * carries it is never dispatched.
 	 */
 	migration?: { messageId: string; agentId: string };
+	/**
+	 * The instance a handoff was claimed for.
+	 *
+	 * The claim names the destination of the handoff with the generation
+	 * of its session: a restart of the session raises the generation, so
+	 * a claim of an earlier generation names a run that is gone. The claim
+	 * is what a round that starts after an interrupted publication reads:
+	 * it names the mailbox the publication was headed for, so the round
+	 * can tell whether the publication happened.
+	 */
+	claim?: {
+		agentId: string;
+		sessionId: string;
+		generation: number;
+		claimedAt: number;
+	};
 }
 
 /**
@@ -222,9 +238,41 @@ export class PendingHandoffStore {
 			state: "claimed",
 			requestedAgentId: registration.agentId,
 			requestedSessionId: registration.sessionId,
+			claim: {
+				agentId: registration.agentId,
+				sessionId: registration.sessionId,
+				generation: registration.generation,
+				claimedAt: now,
+			},
 		};
 		this.retain(claimed);
 		return claimed;
+	}
+
+	/**
+	 * Release the claim of a handoff.
+	 *
+	 * A claim that was made for an instance that runs no more is
+	 * released: the handoff waits for a recipient once more, and the
+	 * routing starts again. The identity of the work, its exchange and
+	 * its hold survive the release: only the destination is given up.
+	 */
+	releaseClaim(id: string): PendingHandoff | undefined {
+		const handoff = this.read(id);
+		if (!handoff) return undefined;
+		if (handoff.state !== "claimed") return handoff;
+		const { claim: _claim, ...rest } = handoff;
+		const {
+			requestedAgentId: _agentId,
+			requestedSessionId: _sessionId,
+			...withoutDestination
+		} = rest;
+		const released: PendingHandoff = {
+			...withoutDestination,
+			state: "awaiting-recipient",
+		};
+		this.retain(released);
+		return released;
 	}
 
 	/**

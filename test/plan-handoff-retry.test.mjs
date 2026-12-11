@@ -568,6 +568,44 @@ test("a record whose move cannot be finished is never dispatched", () => {
 	assert.match(rebound.waiting[0].reason, /not finished/);
 });
 
+test("a record whose move cannot be read is never dispatched", () => {
+	const state = fixture();
+
+	// A record that carries the marker of a move, and a mailbox that cannot
+	// be listed: a copy that is not found is not a proof that the copy is
+	// gone, so the move cannot be finished and the work is not handed over.
+	state.retained.retain({
+		id: "retry-10",
+		correlationId: "exchange-10",
+		workspace: state.workspace,
+		state: "awaiting-recipient",
+		createdAt: Date.now(),
+		expiresAt: Date.now() + 60_000,
+		summary: "the plan of the fixture",
+		migration: { messageId: "retry-10", agentId: "agent-a" },
+	});
+
+	const rebound = rebindRetainedHandoffs({
+		retained: state.retained,
+		registrations: [registration("agent-b", "session-b", state.workspace)],
+		mailbox: () => ({
+			readable: () => false,
+			read() {
+				return undefined;
+			},
+		}),
+		workspace: state.workspace,
+	});
+
+	assert.equal(rebound.rebound.length, 0, "a record with an unfinished move was dispatched");
+	assert.equal(rebound.waiting.length, 1);
+	assert.match(rebound.waiting[0].reason, /not finished/);
+	assert.ok(
+		state.retained.read("retry-10").migration,
+		"the move of the record is finished",
+	);
+});
+
 test("the row of the retained store shows a handoff whose copy was moved", () => {
 	const state = fixture();
 

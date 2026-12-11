@@ -120,9 +120,16 @@ function resolveMigration(
 ): MigrationState {
 	const marker = handoff.migration;
 	if (!marker) return "finished";
+	let mailbox: Mailbox;
 	let copy: MailboxEntry | undefined;
 	try {
-		copy = options.mailbox(marker.agentId).read(marker.messageId);
+		mailbox = options.mailbox(marker.agentId);
+		if (!mailbox.readable()) {
+			// The mailbox cannot be read: a copy that is not found is not
+			// a proof that the copy is gone, so the move waits.
+			return "unfinished";
+		}
+		copy = mailbox.read(marker.messageId);
 	} catch {
 		// The mailbox cannot be read: the move waits, and nothing is
 		// dispatched that is not proven.
