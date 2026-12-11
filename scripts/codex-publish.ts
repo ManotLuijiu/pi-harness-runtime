@@ -252,6 +252,20 @@ function main(): void {
 		console.error(`the publication was refused: ${result.reason}`);
 		process.exit(1);
 	}
+	// A cancelled handoff is never handed over: the work of a handoff that
+	// the user cancelled is gone, and a handoff whose copy was invalidated
+	// by a move waits in the store of the retained handoffs. Neither of
+	// them is addressed, so the caller is told so.
+	if (result.outcome === "cancelled") {
+		console.error(`the handoff was cancelled: ${result.reason}`);
+		process.exit(1);
+	}
+	// A publication that failed published nothing: the store of the
+	// handoff could not be written, and the work waits where it is.
+	if (result.outcome === "failed") {
+		console.error(`the publication failed: ${result.reason}`);
+		process.exit(1);
+	}
 }
 
 /**

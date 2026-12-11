@@ -56,6 +56,15 @@ export interface MailboxEntry {
     claimedAt?: number;
     /** When the message was delivered. */
     deliveredAt?: number;
+    /**
+     * Why the message was cancelled.
+     *
+     * A cancellation by the user is a decision and it is final. A
+     * cancellation that a move of the work caused is not a decision: the
+     * work waits in the store of the retained handoffs, and the copy that
+     * was invalidated is only a copy of it.
+     */
+    cancelledBy?: "user" | "migration";
     /** The message itself. */
     message: PlanHandoffMessage;
 }
@@ -163,8 +172,16 @@ export declare class Mailbox {
     acknowledge(id: string): MailboxEntry | undefined;
     /**
      * Cancel a message.
+     *
+     * The reason of the cancellation is recorded: a cancellation by the
+     * user is final, and a cancellation that a move of the work caused
+     * tells a later round that the work waits elsewhere.
+     *
+     * The first reason is the one that counts: a message that is
+     * cancelled already keeps its reason, so the decision of the user is
+     * never turned into the intermediate state of a move.
      */
-    cancel(id: string): MailboxEntry | undefined;
+    cancel(id: string, reason?: "user" | "migration"): MailboxEntry | undefined;
     /**
      * Refuse a message.
      *

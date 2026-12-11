@@ -17,6 +17,16 @@
  *   explicit release clears that hold,
  * - the idle receiver: a plan that the human holds never reaches a
  *   session before the release.
+ *
+ * What the move of the work has to keep:
+ *
+ * - the work: a write of the retained store that fails leaves the copy of
+ *   the work in the mailbox, and a retry moves it again,
+ * - one delivery: a move that a crash left unfinished is finished before
+ *   the work is handed over, and a record that carries the marker of a move
+ *   is never dispatched,
+ * - the truth: a cancelled handoff is never reported as addressed, and the
+ *   cancellation of the user stays final.
  */
 
 import { test } from "node:test";
@@ -25,6 +35,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import {
 	mkdtempSync,
 	mkdirSync,
+	rmSync,
 	writeFileSync,
 	realpathSync,
 } from "node:fs";
@@ -36,7 +47,10 @@ import {
 	PendingHandoffStore,
 	RegistrationStore,
 	ReplyStore,
+	createPlanHandoffMessage,
 } from "../packages/plan-handoff/dist/index.js";
+import { rebindRetainedHandoffs } from "../harness/plan-handoff-rebind.ts";
+import { handoffStatus } from "../harness/plan-handoff-status.ts";
 
 const repoRoot = resolve(import.meta.dirname, "..");
 const TEST_TIMEOUT_MS = 120_000;
@@ -123,6 +137,51 @@ function status(args, state, env = {}) {
 			timeout: TEST_TIMEOUT_MS - 10_000,
 		},
 	);
+}
+
+/**
+ * Run the publish command and read the report and the exit code.
+ *
+ * A publication that fails or that is cancelled exits with 1, so the
+ * report is read from its output and the exit code is read with it.
+ */
+function publishRaw(args, state, env = {}) {
+	const outcome = spawnSync(
+		"bun",
+		[join(repoRoot, "scripts", "codex-publish.ts"), ...args],
+		{
+			cwd: state.workspace,
+			env: { ...process.env, HOME: state.home, ...env },
+			encoding: "utf8",
+			timeout: TEST_TIMEOUT_MS - 10_000,
+		},
+	);
+	let report;
+	try {
+		report = JSON.parse(outcome.stdout);
+	} catch {
+		report = undefined;
+	}
+	return { report, status: outcome.status, stderr: outcome.stderr };
+}
+
+/**
+ * Break the store of the retained handoffs.
+ *
+ * The store creates its directory when it writes a record, so a file that
+ * carries the path of the directory makes every write of the store fail.
+ */
+function breakRetainedStore(state) {
+	const directory = join(state.base, "retained");
+	rmSync(directory, { recursive: true, force: true });
+	writeFileSync(directory, "the retained store is not a directory\n");
+}
+
+/**
+ * Let the store of the retained handoffs write again.
+ */
+function restoreRetainedStore(state) {
+	rmSync(join(state.base, "retained"), { force: true });
 }
 
 /**
@@ -326,5 +385,230 @@ test("the retry of a delivered handoff does not deliver it again", () => {
 		state.mailbox("agent-a").read("retry-5").state,
 		"delivered",
 		"the retry changed the state of the delivery",
+	);
+});
+
+test("the move of a handoff survives a failed write of the retained store", () => {
+	const state = fixture();
+
+	// The publication reaches an instance of the workspace.
+	state.registry.upsert(registration("agent-a", "session-a", state.workspace));
+	const first = publish(publication("retry-6", "exchange-6"), state);
+	assert.equal(first.outcome, "addressed");
+	assert.equal(entriesOf(state, "agent-a", "retry-6").length, 1);
+
+	// The instance ends, and the store of the retained handoffs cannot be
+	// written any more.
+	state.registry.remove("agent-a");
+	breakRetainedStore(state);
+
+	// The retry fails, and it fails truthfully: the work was not published,
+	// and the copy of the work is still there.
+	const failed = publishRaw(publication("retry-6", "exchange-6"), state);
+	assert.equal(
+		failed.status,
+		1,
+		"a failed publication has to be told to the caller",
+	);
+	assert.equal(failed.report?.outcome, "failed");
+	assert.equal(
+		state.mailbox("agent-a").read("retry-6").state,
+		"pending",
+		"the work was lost with the failed write",
+	);
+	assert.equal(
+		state.retained.read("retry-6"),
+		undefined,
+		"the failed write queued a record of the work",
+	);
+
+	// The store writes again and the same publication is sent once more.
+	restoreRetainedStore(state);
+	const retry = publishRaw(publication("retry-6", "exchange-6"), state);
+	assert.equal(retry.report?.outcome, "retained");
+	const record = state.retained.read("retry-6");
+	assert.ok(record, "the work of the recipient that ended was lost");
+	assert.equal(record.correlationId, "exchange-6");
+	assert.equal(record.migration, undefined, "the move was left unfinished");
+
+	// An instance of the workspace comes online: the work is handed over
+	// once, under the identity of the first publication.
+	state.registry.upsert(registration("agent-b", "session-b", state.workspace));
+	const after = publish(publication("retry-6", "exchange-6"), state);
+	assert.equal(after.outcome, "addressed");
+	assert.equal(after.handoffId, "retry-6");
+	assert.equal(after.correlationId, "exchange-6");
+
+	// The copy of the recipient that ended is not claimable any more, and
+	// the mailbox of the new instance holds one entry under the original
+	// identity: the work waits in exactly one place.
+	const old = state.mailbox("agent-a").read("retry-6");
+	assert.equal(old.state, "cancelled");
+	assert.equal(old.cancelledBy, "migration");
+	const delivered = entriesOf(state, "agent-b", "retry-6");
+	assert.equal(delivered.length, 1, "the work was handed over twice");
+	assert.equal(delivered[0].message.correlationId, "exchange-6");
+	const claimable = [state.mailbox("agent-a"), state.mailbox("agent-b")]
+		.flatMap((mailbox) => mailbox.claimable())
+		.filter((entry) => entry.message.id === "retry-6");
+	assert.equal(claimable.length, 1, "the work waits in two mailboxes");
+});
+
+test("the retry of a cancelled handoff is not addressed", () => {
+	const state = fixture();
+
+	state.registry.upsert(registration("agent-a", "session-a", state.workspace));
+	const first = publish(publication("retry-7", "exchange-7"), state);
+	assert.equal(first.outcome, "addressed");
+
+	// The user cancels the handoff.
+	state.mailbox("agent-a").cancel("retry-7");
+	const cancelled = state.mailbox("agent-a").read("retry-7");
+	assert.equal(cancelled.state, "cancelled");
+	assert.equal(cancelled.cancelledBy, "user");
+
+	// The same publication is sent again: the cancellation of the user is
+	// final, and the retry never reports the handoff as addressed.
+	const retry = publishRaw(publication("retry-7", "exchange-7"), state);
+	assert.equal(retry.status, 1, "a cancelled handoff has to be told to the caller");
+	assert.equal(retry.report?.outcome, "cancelled");
+	const entry = state.mailbox("agent-a").read("retry-7");
+	assert.equal(entry.state, "cancelled", "the retry re-armed the cancelled handoff");
+	assert.equal(
+		entry.cancelledBy,
+		"user",
+		"the retry changed the reason of the cancellation",
+	);
+});
+
+test("a move that a crash left unfinished is finished and handed over once", () => {
+	const state = fixture();
+
+	// The publication reaches an instance of the workspace.
+	state.registry.upsert(registration("agent-a", "session-a", state.workspace));
+	publish(publication("retry-8", "exchange-8"), state);
+
+	// The instance ends, and the process dies between the durable write of
+	// the record and the invalidation of the copy in the mailbox.
+	state.registry.remove("agent-a");
+	const message = state.mailbox("agent-a").read("retry-8").message;
+	state.retained.retain({
+		id: message.id,
+		correlationId: message.correlationId,
+		workspace: state.workspace,
+		state: "awaiting-recipient",
+		createdAt: Date.now(),
+		expiresAt: Date.now() + 60_000,
+		summary: message.plan.summary,
+		reference: message.plan.reference,
+		action: message.action,
+		revision: message.plan.revision,
+		hash: message.plan.hash,
+		payload: message.plan.payload,
+		migration: { messageId: message.id, agentId: "agent-a" },
+	});
+
+	// An instance of the workspace comes online and the same publication is
+	// sent again: the move is finished and the work is handed over once.
+	state.registry.upsert(registration("agent-b", "session-b", state.workspace));
+	const retry = publish(publication("retry-8", "exchange-8"), state);
+	assert.equal(retry.outcome, "addressed");
+	assert.equal(retry.handoffId, "retry-8");
+	assert.equal(retry.correlationId, "exchange-8");
+
+	const old = state.mailbox("agent-a").read("retry-8");
+	assert.equal(
+		old.state,
+		"cancelled",
+		"the copy of the recipient that ended is still there",
+	);
+	assert.equal(old.cancelledBy, "migration");
+	assert.equal(
+		state.retained.read("retry-8").migration,
+		undefined,
+		"the move is still unfinished",
+	);
+	const delivered = entriesOf(state, "agent-b", "retry-8");
+	assert.equal(delivered.length, 1, "the work was handed over twice");
+	const claimable = [state.mailbox("agent-a"), state.mailbox("agent-b")]
+		.flatMap((mailbox) => mailbox.claimable())
+		.filter((entry) => entry.message.id === "retry-8");
+	assert.equal(claimable.length, 1, "the work waits in two mailboxes");
+});
+
+test("a record whose move cannot be finished is never dispatched", () => {
+	const state = fixture();
+
+	// A record that carries the marker of a move, and a mailbox that cannot
+	// be read: the move cannot be finished, so the work is not handed over.
+	state.retained.retain({
+		id: "retry-9",
+		correlationId: "exchange-9",
+		workspace: state.workspace,
+		state: "awaiting-recipient",
+		createdAt: Date.now(),
+		expiresAt: Date.now() + 60_000,
+		summary: "the plan of the fixture",
+		migration: { messageId: "retry-9", agentId: "agent-a" },
+	});
+
+	const rebound = rebindRetainedHandoffs({
+		retained: state.retained,
+		registrations: [registration("agent-b", "session-b", state.workspace)],
+		mailbox: () => ({
+			read() {
+				throw new Error("the mailbox cannot be read");
+			},
+		}),
+		workspace: state.workspace,
+	});
+
+	assert.equal(rebound.rebound.length, 0, "a record with an unfinished move was dispatched");
+	assert.equal(rebound.waiting.length, 1);
+	assert.match(rebound.waiting[0].reason, /not finished/);
+});
+
+test("the row of the retained store shows a handoff whose copy was moved", () => {
+	const state = fixture();
+
+	// A copy that a move invalidated, and the record of the work that waits
+	// in the store of the retained handoffs.
+	const message = createPlanHandoffMessage({
+		id: "retry-10",
+		correlationId: "exchange-10",
+		sender: { agentId: "codex", sessionId: "codex-cli", workspace: state.workspace },
+		recipient: {
+			agentId: "agent-a",
+			sessionId: "session-a",
+			generation: 1,
+			workspace: state.workspace,
+		},
+		plan: { revision: "1", summary: "the plan of the fixture", payload: "the plan" },
+		action: "review",
+	});
+	state.mailbox("agent-a").publish(message);
+	state.mailbox("agent-a").cancel(message.id, "migration");
+	state.retained.retain({
+		id: message.id,
+		correlationId: message.correlationId,
+		workspace: state.workspace,
+		state: "awaiting-recipient",
+		createdAt: Date.now(),
+		expiresAt: Date.now() + 60_000,
+		summary: "the plan of the fixture",
+	});
+
+	const rows = handoffStatus({
+		mailboxes: [state.mailbox("agent-a")],
+		replies: state.replies,
+		retained: state.retained,
+		workspace: state.workspace,
+	});
+	const row = rows.find((entry) => entry.id === message.id);
+	assert.ok(row, "the moved handoff is not in the status");
+	assert.equal(
+		row.state,
+		"pending",
+		"the row of the retained store was hidden by the moved copy",
 	);
 });

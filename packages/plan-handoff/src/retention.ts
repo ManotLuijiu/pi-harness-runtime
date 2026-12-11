@@ -98,6 +98,18 @@ export interface PendingHandoff {
 	 * the work it delivers.
 	 */
 	scope?: PlanHandoffScope;
+	/**
+	 * The move of the work that is not finished.
+	 *
+	 * A handoff that returns from a mailbox into the store of the retained
+	 * handoffs moves in two steps: the durable record is written first
+	 * and the copy that waits in the mailbox is invalidated afterwards.
+	 * The marker names the copy that is still there and the mailbox that
+	 * holds it, so a round that finds the marker finishes the move
+	 * instead of handing the work over a second time, and a record that
+	 * carries it is never dispatched.
+	 */
+	migration?: { messageId: string; agentId: string };
 }
 
 /**
@@ -217,12 +229,33 @@ export class PendingHandoffStore {
 
 	/**
 	 * Cancel a retained handoff.
+	 *
+	 * A cancelled handoff is final: the move that was in flight is gone
+	 * with it, so no round finishes that move later.
 	 */
 	cancel(id: string): boolean {
 		const handoff = this.read(id);
 		if (!handoff) return false;
-		this.retain({ ...handoff, state: "cancelled" });
+		const { migration: _migration, ...rest } = handoff;
+		this.retain({ ...rest, state: "cancelled" });
 		return true;
+	}
+
+	/**
+	 * Finish the move of a handoff.
+	 *
+	 * The marker of the move is removed once the copy that waited in the
+	 * mailbox is gone: a record without the marker may be dispatched, and
+	 * a record that carries it is never dispatched.
+	 */
+	clearMigration(id: string): PendingHandoff | undefined {
+		const handoff = this.read(id);
+		if (!handoff) return undefined;
+		if (!handoff.migration) return handoff;
+		const { migration: _migration, ...rest } = handoff;
+		const cleared: PendingHandoff = { ...rest };
+		this.retain(cleared);
+		return cleared;
 	}
 
 	/**

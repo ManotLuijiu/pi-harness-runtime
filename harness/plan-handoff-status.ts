@@ -37,6 +37,7 @@ export type HandoffStatusState =
 	| "needs_review"
 	| "pending"
 	| "held"
+	| "cancelled"
 	| "unknown";
 
 /**
@@ -123,7 +124,9 @@ export function blockerOfReplies(
  * The state of a message in a mailbox.
  *
  * A message that nobody claimed is pending. A message that was claimed
- * but not delivered is accepted: the receiver took the work.
+ * but not delivered is accepted: the receiver took the work. A cancelled
+ * message is cancelled: the work is gone, and the row says so instead of
+ * hiding it as a state that cannot be read.
  */
 export function stateOfEntry(entry: MailboxEntry): HandoffStatusState {
 	if (entry.state === "delivered") return "accepted";
@@ -131,7 +134,7 @@ export function stateOfEntry(entry: MailboxEntry): HandoffStatusState {
 	// A refused plan is blocked: the recipient will not hand it over, and
 	// the sender decides what happens next.
 	if (entry.state === "refused") return "blocked";
-	if (entry.state === "cancelled") return "unknown";
+	if (entry.state === "cancelled") return "cancelled";
 	return "pending";
 }
 
@@ -140,12 +143,15 @@ export function stateOfEntry(entry: MailboxEntry): HandoffStatusState {
  *
  * The rows are the handoffs of the mailboxes and of the retained store.
  * A handoff that appears in both is reported once: the mailbox row wins,
- * because it is the state of the work itself.
+ * because it is the state of the work itself. A copy that a move of the
+ * work invalidated is the exception: it is only a copy, and the row of
+ * the retained store is the truth about the work that waits there.
  */
 export function handoffStatus(
 	options: HandoffStatusOptions,
 ): HandoffStatusRow[] {
 	const rows = new Map<string, HandoffStatusRow>();
+	const moved = new Set<string>();
 	const root = options.workspace
 		? canonicalizePath(options.workspace)
 		: undefined;
@@ -154,13 +160,19 @@ export function handoffStatus(
 		for (const entry of mailbox.entries()) {
 			const row = mailboxRow(entry, options);
 			rows.set(row.id, row);
+			// The copy of a work that was moved into the retained store is
+			// not the work any more: the row of the store tells where the
+			// work waits.
+			if (entry.state === "cancelled" && entry.cancelledBy === "migration") {
+				moved.add(row.id);
+			}
 		}
 	}
 
 	if (options.retained) {
 		for (const handoff of options.retained.list()) {
 			if (root && canonicalizePath(handoff.workspace) !== root) continue;
-			if (rows.has(handoff.id)) continue;
+			if (rows.has(handoff.id) && !moved.has(handoff.id)) continue;
 			rows.set(handoff.id, retainedRow(handoff));
 		}
 	}
@@ -213,8 +225,10 @@ function retainedRow(handoff: PendingHandoff): HandoffStatusRow {
 		correlationId: handoff.correlationId,
 		// A held handoff waits for the human: it is never dispatched
 		// automatically, so it is named apart from the work that waits for
-		// an instance.
-		state: handoff.held ? "held" : "pending",
+		// an instance. A cancelled handoff is not work any more: it is
+		// named as the cancellation it is.
+		state:
+			handoff.state === "cancelled" ? "cancelled" : handoff.held ? "held" : "pending",
 		...(handoff.summary ? { summary: handoff.summary } : {}),
 		...(handoff.requestedAgentId
 			? { waitingFor: handoff.requestedAgentId }

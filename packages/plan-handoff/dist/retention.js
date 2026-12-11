@@ -120,13 +120,35 @@ export class PendingHandoffStore {
     }
     /**
      * Cancel a retained handoff.
+     *
+     * A cancelled handoff is final: the move that was in flight is gone
+     * with it, so no round finishes that move later.
      */
     cancel(id) {
         const handoff = this.read(id);
         if (!handoff)
             return false;
-        this.retain({ ...handoff, state: "cancelled" });
+        const { migration: _migration, ...rest } = handoff;
+        this.retain({ ...rest, state: "cancelled" });
         return true;
+    }
+    /**
+     * Finish the move of a handoff.
+     *
+     * The marker of the move is removed once the copy that waited in the
+     * mailbox is gone: a record without the marker may be dispatched, and
+     * a record that carries it is never dispatched.
+     */
+    clearMigration(id) {
+        const handoff = this.read(id);
+        if (!handoff)
+            return undefined;
+        if (!handoff.migration)
+            return handoff;
+        const { migration: _migration, ...rest } = handoff;
+        const cleared = { ...rest };
+        this.retain(cleared);
+        return cleared;
     }
     /**
      * Release the hold of a retained handoff.

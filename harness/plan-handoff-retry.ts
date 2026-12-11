@@ -32,6 +32,7 @@ import {
 	type PlanHandoffAssignment,
 	type PlanHandoffMessage,
 } from "../packages/plan-handoff/dist/index.js";
+import { MIGRATION_CANCEL_REASON } from "./plan-handoff-migration.ts";
 import { rebindRetainedHandoffs } from "./plan-handoff-rebind.ts";
 
 /**
@@ -50,6 +51,13 @@ export interface StoredHandoff {
 	held: boolean | undefined;
 	/** The state of the copy in its mailbox. */
 	state?: MailboxState;
+	/**
+	 * Why the copy was cancelled.
+	 *
+	 * The cancellation of the user is final. The cancellation of a move is
+	 * not a decision: the work waits in the store of the retained handoffs.
+	 */
+	cancelledBy?: "user" | "migration";
 	/** The retained record, when the copy waits for a recipient. */
 	handoff?: PendingHandoff;
 	/** The message, when the copy is addressed in a mailbox. */
@@ -79,7 +87,7 @@ export interface RetryOptions {
  */
 export interface RetryOutcome {
 	/** What the retry decided. */
-	outcome: "addressed" | "retained";
+	outcome: "addressed" | "retained" | "cancelled";
 	/** The identity of the assignment. */
 	handoffId: string;
 	/** The correlation of the exchange. */
@@ -181,14 +189,41 @@ export function reuseStoredHandoff(
 	if (stored.place === "the store of the retained handoffs") {
 		return reuseRetainedHandoff(options, stored);
 	}
+	if (stored.state === "cancelled") {
+		// The copy of the work is cancelled and no copy of it waits anywhere
+		// else: the retry never hands a cancelled handoff over, and it never
+		// reports it as addressed.
+		return cancelledOutcome(stored);
+	}
 	return reuseAddressedHandoff(options, stored);
+}
+
+/**
+ * The result of a retry that found a cancelled handoff.
+ *
+ * The cancellation of the user is a decision and it is final. The
+ * cancellation of a move is not a decision: the work waits in the store of
+ * the retained handoffs, and a copy that waits nowhere is not work that is
+ * addressed.
+ */
+function cancelledOutcome(stored: StoredHandoff): RetryOutcome {
+	const handoffId = stored.message?.id ?? stored.handoff?.id ?? "";
+	return {
+		outcome: "cancelled",
+		handoffId,
+		correlationId: stored.correlationId,
+		reason:
+			stored.cancelledBy === "migration"
+				? "the copy of the handoff was invalidated by a move of the work and no copy of it waits for a recipient"
+				: "the handoff was cancelled by the user and the cancellation is final",
+	};
 }
 
 /**
  * The copy of a message in a mailbox.
  */
 function mailboxCopy(entry: MailboxEntry, mailbox: Mailbox): StoredHandoff {
-	return {
+	const copy: StoredHandoff = {
 		place: "a mailbox of the deployment",
 		assignment: assignmentOfMessage(entry.message),
 		correlationId: entry.message.correlationId,
@@ -197,6 +232,10 @@ function mailboxCopy(entry: MailboxEntry, mailbox: Mailbox): StoredHandoff {
 		message: entry.message,
 		mailbox,
 	};
+	// The reason of the cancellation travels with the copy: the
+	// cancellation of the user is final, the cancellation of a move is not.
+	if (entry.cancelledBy) copy.cancelledBy = entry.cancelledBy;
+	return copy;
 }
 
 /**
@@ -223,21 +262,58 @@ function returnUndeliveredWork(
 			registration.sessionId === message.recipient.sessionId,
 	);
 	if (runs) return undefined;
-	// The entry is cancelled, so the work is not delivered twice, and the
-	// record keeps the exchange, the hold and the scope of the work.
-	mailbox.cancel(message.id);
 	const now = options.now ? options.now() : Date.now();
+	// The durable record is written first. A write that fails leaves the
+	// copy in the mailbox, so the work is never lost and a later round can
+	// move it again. The record carries the marker of the move, so a round
+	// that finds it finishes the move instead of handing the work over a
+	// second time.
 	const record = options.retained.retainWithExpiry(
-		recordOfMessage(message, now),
+		{
+			...recordOfMessage(message, now),
+			migration: {
+				messageId: message.id,
+				agentId: message.recipient.agentId,
+			},
+		},
 		now,
 	);
+	// The copy that waits in the mailbox is invalidated afterwards.
+	const entry = mailbox.read(message.id);
+	if (entry?.state === "cancelled" && entry.cancelledBy === "user") {
+		// The user cancelled the work while the move ran: the cancellation
+		// is final, and the record goes with it.
+		options.retained.cancel(record.id);
+		return {
+			outcome: "cancelled",
+			handoffId: record.id,
+			correlationId: record.correlationId,
+			reason: "the handoff was cancelled by the user and the cancellation is final",
+		};
+	}
+	if (entry?.state === "claimed" || entry?.state === "delivered") {
+		// The session that took the work holds it: the record is never
+		// dispatched a second time.
+		options.retained.cancel(record.id);
+		return {
+			outcome: "addressed",
+			handoffId: record.id,
+			correlationId: record.correlationId,
+			message,
+			reason:
+				"the handoff was already taken by the recipient of the first publication",
+		};
+	}
+	mailbox.cancel(message.id, MIGRATION_CANCEL_REASON);
+	// The move is finished: the record may be dispatched.
+	const cleared = options.retained.clearMigration(record.id) ?? record;
 	return reuseRetainedHandoff(options, {
 		...stored,
 		place: "the store of the retained handoffs",
-		assignment: assignmentOfHandoff(record),
-		correlationId: record.correlationId,
-		held: record.held,
-		handoff: record,
+		assignment: assignmentOfHandoff(cleared),
+		correlationId: cleared.correlationId,
+		held: cleared.held,
+		handoff: cleared,
 	});
 }
 
@@ -284,6 +360,16 @@ function reuseRetainedHandoff(
 	stored: StoredHandoff,
 ): RetryOutcome {
 	const record = stored.handoff as PendingHandoff;
+	if (record.state === "cancelled") {
+		// The work of the handoff is cancelled: it is never handed over, and
+		// it is never reported as addressed.
+		return {
+			outcome: "cancelled",
+			handoffId: record.id,
+			correlationId: record.correlationId,
+			reason: "the handoff was cancelled and it will never be handed over",
+		};
+	}
 	// The hold belongs to the handoff: only the explicit release clears
 	// it, so a retry never hands over a plan that the human holds.
 	if (record.held === true) {

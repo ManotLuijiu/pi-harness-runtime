@@ -37,6 +37,7 @@ import {
 	storedHandoff,
 	type RetryOptions,
 } from "./plan-handoff-retry.ts";
+import { resolveMigrations } from "./plan-handoff-migration.ts";
 
 /**
  * The directory of the handoff state of the user.
@@ -146,8 +147,20 @@ export interface BridgePublishOptions {
  * The result of a publication through the bridge.
  */
 export interface BridgePublishResult {
-	/** What the publication decided. */
-	outcome: "addressed" | "needs-recipient" | "retained" | "refused";
+	/**
+	 * What the publication decided.
+	 *
+	 * A cancelled handoff is not addressed: the work of a cancelled
+	 * handoff is never handed over, and a publication that failed is not a
+	 * publication at all.
+	 */
+	outcome:
+		| "addressed"
+		| "needs-recipient"
+		| "retained"
+		| "refused"
+		| "cancelled"
+		| "failed";
 	/**
 	 * The identity of the assignment.
 	 *
@@ -465,8 +478,40 @@ export function publishPlanThroughBridge(
 	if (allocation.ok === false) return allocation.refusal;
 	const { handoffId, correlationId } = allocation.identity;
 
+	try {
+		return publishThroughBridge(options, handoffId, correlationId);
+	} catch (error) {
+		// The publication failed: the work was not published, and the
+		// caller has to be told so instead of finding an unhandled error.
+		return {
+			outcome: "failed",
+			handoffId,
+			correlationId,
+			candidates: [],
+			reason: `the publication failed: ${(error as Error).message}`,
+		};
+	}
+}
+
+/**
+ * Publish a plan through the bridge.
+ *
+ * The identity of the assignment is allocated once, before the route is
+ * chosen, and it is stored: a publication that is retried names the same
+ * assignment, so a retry never creates a second one.
+ */
+function publishThroughBridge(
+	options: BridgePublishOptions,
+	handoffId: string,
+	correlationId: string,
+): BridgePublishResult {
 	const assignment = assignmentOfPublication(options);
 	const stores = storesOfDeployment(options);
+
+	// A move that a crash left unfinished is finished before the lookup:
+	// the deployment holds one truth about the work, and the lookup sees
+	// it.
+	resolveMigrations(stores);
 
 	// What does the deployment already hold under this identity? The
 	// identity names one work across the deployment, so a publication

@@ -247,12 +247,26 @@ export class Mailbox {
     }
     /**
      * Cancel a message.
+     *
+     * The reason of the cancellation is recorded: a cancellation by the
+     * user is final, and a cancellation that a move of the work caused
+     * tells a later round that the work waits elsewhere.
+     *
+     * The first reason is the one that counts: a message that is
+     * cancelled already keeps its reason, so the decision of the user is
+     * never turned into the intermediate state of a move.
      */
-    cancel(id) {
+    cancel(id, reason = "user") {
         const entry = this.read(id);
         if (!entry)
             return undefined;
-        const cancelled = { ...entry, state: "cancelled" };
+        if (entry.state === "cancelled")
+            return entry;
+        const cancelled = {
+            ...entry,
+            state: "cancelled",
+            cancelledBy: reason,
+        };
         this.write(cancelled);
         return cancelled;
     }

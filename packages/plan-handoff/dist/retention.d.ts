@@ -83,6 +83,21 @@ export interface PendingHandoff {
      * the work it delivers.
      */
     scope?: PlanHandoffScope;
+    /**
+     * The move of the work that is not finished.
+     *
+     * A handoff that returns from a mailbox into the store of the retained
+     * handoffs moves in two steps: the durable record is written first
+     * and the copy that waits in the mailbox is invalidated afterwards.
+     * The marker names the copy that is still there and the mailbox that
+     * holds it, so a round that finds the marker finishes the move
+     * instead of handing the work over a second time, and a record that
+     * carries it is never dispatched.
+     */
+    migration?: {
+        messageId: string;
+        agentId: string;
+    };
 }
 /**
  * The store of the retained handoffs.
@@ -125,8 +140,19 @@ export declare class PendingHandoffStore {
     claim(id: string, registration: AgentRegistration, now?: number): PendingHandoff | undefined;
     /**
      * Cancel a retained handoff.
+     *
+     * A cancelled handoff is final: the move that was in flight is gone
+     * with it, so no round finishes that move later.
      */
     cancel(id: string): boolean;
+    /**
+     * Finish the move of a handoff.
+     *
+     * The marker of the move is removed once the copy that waited in the
+     * mailbox is gone: a record without the marker may be dispatched, and
+     * a record that carries it is never dispatched.
+     */
+    clearMigration(id: string): PendingHandoff | undefined;
     /**
      * Release the hold of a retained handoff.
      *

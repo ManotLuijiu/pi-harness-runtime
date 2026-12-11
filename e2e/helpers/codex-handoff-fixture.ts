@@ -297,7 +297,14 @@ export interface PublicationResult {
 	ok: boolean;
 	/** The reason of the outcome, in the words of the command. */
 	reason: string;
-	/** The outcome of the command: addressed, retained or needs-recipient. */
+	/**
+	 * The outcome of the command: addressed, retained, needs-recipient,
+	 * cancelled or failed.
+	 *
+	 * A handoff that the user cancelled and a publication that failed are
+	 * not addressed: only the outcome "addressed" means that a live
+	 * instance took the plan.
+	 */
 	outcome: string;
 	/** The identity of the handoff. */
 	handoffId?: string;

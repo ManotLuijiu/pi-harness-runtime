@@ -89,6 +89,44 @@ test("a delivered message is accepted", () => {
 	assert.equal(rows[0].state, "accepted");
 });
 
+test("a cancelled handoff is cancelled and is not work that waits", () => {
+	const fixture = stores();
+	fixture.mailbox.publish(message("h1", "e1"));
+	fixture.mailbox.cancel("h1");
+
+	const rows = handoffStatus({
+		mailboxes: [fixture.mailbox],
+		replies: fixture.replies,
+	});
+
+	assert.equal(rows[0].state, "cancelled");
+	assert.match(handoffStatusText(rows), /cancelled/);
+});
+
+test("a handoff that the user cancelled in the retained store is cancelled", () => {
+	const fixture = stores();
+	fixture.retained.retainWithExpiry(
+		{
+			id: "h3",
+			correlationId: "e3",
+			workspace: "/tmp/workspace",
+			state: "awaiting-recipient",
+			createdAt: 1_000,
+			summary: "The plan",
+		},
+		1_000,
+	);
+	fixture.retained.cancel("h3");
+
+	const rows = handoffStatus({
+		mailboxes: [],
+		replies: fixture.replies,
+		retained: fixture.retained,
+	});
+
+	assert.equal(rows[0].state, "cancelled");
+});
+
 test("the reply wins over the state of the mailbox", () => {
 	const fixture = stores();
 	fixture.mailbox.publish(message("h1", "e1"));
