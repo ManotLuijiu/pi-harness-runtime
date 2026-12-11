@@ -280,3 +280,21 @@ export function claimPlan(
 	const claimed = (mailbox ?? planHandoffMailbox(agentId)).claim(messageId);
 	return claimed?.state === "claimed";
 }
+
+/**
+ * Refuse a plan for this instance.
+ *
+ * The refusal says that the recipient will not hand the plan over: the
+ * artifact of the plan was not the one that was published. The refused
+ * plan leaves the claimable set, so the round does not refuse it again and
+ * again, and an explicit publication of the same plan hands it over once
+ * more.
+ */
+export function refusePlan(
+	agentId: string,
+	messageId: string,
+	mailbox?: Mailbox,
+): boolean {
+	const refused = (mailbox ?? planHandoffMailbox(agentId)).refuse(messageId);
+	return refused?.state === "refused";
+}

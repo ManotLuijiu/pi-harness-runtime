@@ -108,6 +108,48 @@ describe("the mailbox of a plan", () => {
 		expect(mailbox.pending()).toHaveLength(0);
 	});
 
+	it("refuses a message and does not hand it over again", () => {
+		const mailbox = new Mailbox(join(temporary("plan-handoff-mailbox-"), "inbox"));
+		const built = message();
+		mailbox.publish(built);
+		mailbox.claim(built.id);
+		expect(mailbox.refuse(built.id)?.state).toBe("refused");
+		// The refused message leaves the claimable set: the round does not
+		// hand it over again and does not refuse it again.
+		expect(mailbox.claimable()).toHaveLength(0);
+		expect(mailbox.pending()).toHaveLength(0);
+	});
+
+	it("does not claim a refused message again", () => {
+		const mailbox = new Mailbox(join(temporary("plan-handoff-mailbox-"), "inbox"));
+		const built = message();
+		mailbox.publish(built);
+		mailbox.refuse(built.id);
+		// A claim is a delivery attempt: the refusal waits for an explicit
+		// publication of the message.
+		expect(mailbox.claim(built.id)?.state).toBe("refused");
+	});
+
+	it("hands a refused message over again after an explicit publication", () => {
+		const mailbox = new Mailbox(join(temporary("plan-handoff-mailbox-"), "inbox"));
+		const built = message();
+		mailbox.publish(built);
+		mailbox.refuse(built.id);
+		const published = mailbox.publish(built);
+		expect(published.state).toBe("pending");
+		expect(mailbox.claimable()).toHaveLength(1);
+	});
+
+	it("does not hand a cancelled message over again", () => {
+		const mailbox = new Mailbox(join(temporary("plan-handoff-mailbox-"), "inbox"));
+		const built = message();
+		mailbox.publish(built);
+		mailbox.cancel(built.id);
+		// A cancellation is final: a publication never re-arms it.
+		expect(mailbox.publish(built).state).toBe("cancelled");
+		expect(mailbox.claimable()).toHaveLength(0);
+	});
+
 	it("prunes the messages that were delivered", () => {
 		const mailbox = new Mailbox(join(temporary("plan-handoff-mailbox-"), "inbox"));
 		const first = message();

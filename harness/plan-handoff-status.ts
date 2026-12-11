@@ -127,6 +127,9 @@ export function blockerOfReplies(
 export function stateOfEntry(entry: MailboxEntry): HandoffStatusState {
 	if (entry.state === "delivered") return "accepted";
 	if (entry.state === "claimed") return "accepted";
+	// A refused plan is blocked: the recipient will not hand it over, and
+	// the sender decides what happens next.
+	if (entry.state === "refused") return "blocked";
 	if (entry.state === "cancelled") return "unknown";
 	return "pending";
 }

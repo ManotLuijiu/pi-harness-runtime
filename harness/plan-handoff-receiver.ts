@@ -20,6 +20,7 @@ import {
 	claimPlan,
 	planHandoffReplies,
 	receivePlans,
+	refusePlan,
 } from "./plan-handoff-bridge.ts";
 import { validatePlanArtifact } from "./plan-handoff-artifact.ts";
 import { HANDOFF_TODO_METADATA_KEY } from "./plan-handoff-todo-link.ts";
@@ -47,6 +48,14 @@ export interface PlanReceiverBridge {
 	claim(agentId: string, messageId: string, mailbox?: Mailbox): boolean;
 	/** Acknowledge the delivery of a plan. */
 	acknowledge(agentId: string, messageId: string, mailbox?: Mailbox): boolean;
+	/**
+	 * Refuse a plan for this instance.
+	 *
+	 * The refusal is optional: a receiver without it writes the reply of
+	 * the blocker and gives the lease back, and the plan waits in the
+	 * mailbox until the lease of the other path runs out.
+	 */
+	refuse?(agentId: string, messageId: string, mailbox?: Mailbox): boolean;
 	/**
 	 * Write the reply of an intake into the store of the replies.
 	 *
@@ -291,6 +300,8 @@ const realBridge: PlanReceiverBridge = {
 		claimPlan(agentId, messageId, mailbox),
 	acknowledge: (agentId, messageId, mailbox) =>
 		acknowledgePlan(agentId, messageId, mailbox),
+	refuse: (agentId, messageId, mailbox) =>
+		refusePlan(agentId, messageId, mailbox),
 	reply: (message, event, detail) => {
 		const correlationId = message.correlationId;
 		if (!correlationId) return;
@@ -444,6 +455,21 @@ function refuseChangedArtifact(context: {
 	const { options, bridge, message, leased, dropLease, reason } = context;
 	options.log?.(`The plan ${message.id} was not delivered: ${reason}`);
 	writeReply(bridge, message, "blocked", reason);
+	// The plan leaves the claimable set: a plan whose artifact was not the
+	// one that was published is not handed over again in every round. The
+	// sender decides what happens next: an explicit publication hands the
+	// plan over once more, and the reason of the refusal waits in the
+	// reply of the exchange.
+	try {
+		bridge.refuse?.(
+			options.registration.agentId,
+			message.id,
+			options.mailbox,
+		);
+	} catch {
+		// The refusal could not be written: the plan stays in the mailbox
+		// and the lease runs out on its own.
+	}
 	if (leased) dropLease(message);
 }
 

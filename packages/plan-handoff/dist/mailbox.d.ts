@@ -32,6 +32,8 @@ export type MailboxState =
  | "claimed"
 /** The recipient delivered the message to its model. */
  | "delivered"
+/** The recipient refused the message: its artifact was not the one that was published. */
+ | "refused"
 /** The message was cancelled. */
  | "cancelled";
 /**
@@ -107,6 +109,11 @@ export declare class Mailbox {
      *
      * The handling is idempotent by the message id: publishing the same
      * message again keeps the state it already has.
+     *
+     * A refused message is the one exception: the refusal was a decision
+     * about the artifact of the plan, and a publication of the same message
+     * is an explicit instruction to hand it over again. A cancelled message
+     * keeps its state, because a cancellation is final.
      */
     publish(message: PlanHandoffMessage): MailboxEntry;
     /**
@@ -118,6 +125,10 @@ export declare class Mailbox {
      *
      * A message that was claimed but not acknowledged stays here: a crash
      * between the claim and the acknowledgement must not lose the plan.
+     *
+     * A refused message does not stay here: the recipient refused it, and
+     * the plan waits for an explicit decision of the sender instead of
+     * being handed over again in every round.
      */
     claimable(): MailboxEntry[];
     /**
@@ -133,6 +144,9 @@ export declare class Mailbox {
      * The claim is idempotent: a message that is already claimed by this
      * recipient is returned as it is, so a crash between the claim and the
      * acknowledgement does not lose the message.
+     *
+     * A refused message is not claimed: the refusal waits for an explicit
+     * publication of the message, and a claim is a delivery attempt.
      */
     claim(id: string): MailboxEntry | undefined;
     /**
@@ -143,6 +157,16 @@ export declare class Mailbox {
      * Cancel a message.
      */
     cancel(id: string): MailboxEntry | undefined;
+    /**
+     * Refuse a message.
+     *
+     * The refusal says that the recipient will not hand the plan over: the
+     * artifact of the plan was not the one that was published. The message
+     * leaves the claimable set, so the round does not refuse it again and
+     * again, and an explicit publication of the same message hands it over
+     * once more.
+     */
+    refuse(id: string): MailboxEntry | undefined;
     /**
      * Every message of the mailbox.
      */
