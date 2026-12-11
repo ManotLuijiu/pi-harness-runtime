@@ -41,10 +41,28 @@ import {
 } from "./harness/plan-handoff-registration.ts";
 import { deliverPlanToWorkspace } from "./harness/plan-handoff-delivery.ts";
 import {
+	planHandoffMailbox,
+	planHandoffRegistry,
+	planHandoffReplies,
+	planHandoffRetained,
+} from "./harness/plan-handoff-bridge.ts";
+import {
 	planDeliveryText,
 	startPlanReceiver,
 	type PlanReceiver,
 } from "./harness/plan-handoff-receiver.ts";
+import { handoffAlreadyRecorded } from "./harness/plan-handoff-todo-link.ts";
+import {
+	findTodoForHandoff,
+	type HandoffTodoLike,
+} from "./harness/plan-handoff-todo-link.ts";
+import type { HandoffLifecycleTodo } from "./harness/plan-handoff-completion.ts";
+import { rebindRetainedHandoffs } from "./harness/plan-handoff-rebind.ts";
+import {
+	handoffStatus,
+	handoffStatusLine,
+} from "./harness/plan-handoff-status.ts";
+import { watchHandoffLifecycles } from "./harness/plan-handoff-lifecycle-watcher.ts";
 import {
 	offerRecipientSelection,
 	resolveRecipientSelection,
@@ -2612,6 +2630,65 @@ async function readTaskValidation(
 		// about it rather than guessing.
 		return { pending: false, failed: false };
 	}
+}
+
+/**
+ * The checks that the work of a handoff required.
+ *
+ * The report of a completion comes from the task result and its required
+ * checks, so the checks are read before the work is reported as done:
+ *
+ * - a work that declares no validation has no required check, and nothing
+ *   blocks its report,
+ * - a work that declares one is reported only when the ledger says that
+ *   the tier passed,
+ * - a ledger that cannot be read leaves the work uncertain: the report
+ *   says that the checks are unknown instead of claiming a completion.
+ */
+async function handoffChecks(
+	handoffId: string,
+	items: TwoPhaseTodoLike[],
+): Promise<{ passed: boolean; detail?: string } | undefined> {
+	const todo = findTodoForHandoff(
+		items as unknown as HandoffTodoLike[],
+		handoffId,
+	);
+	if (!todo) return undefined;
+	const plan = todo.metadata?.validationPlan;
+	if (!plan) {
+		// The work requires no check: there is nothing that could block
+		// the report.
+		return { passed: true };
+	}
+	const reader = sharedState.validationReader;
+	if (!reader) {
+		return {
+			passed: false,
+			detail: "the validation of the work could not be read",
+		};
+	}
+	let state: { pending: boolean; failed: boolean };
+	try {
+		state = await reader([todo]);
+	} catch {
+		return {
+			passed: false,
+			detail: "the validation of the work could not be read",
+		};
+	}
+	if (state.failed) {
+		return {
+			passed: false,
+			detail: "the final tier of the work failed",
+		};
+	}
+	if (state.pending) {
+		return {
+			passed: false,
+			detail: "the final tier of the work is still pending",
+		};
+	}
+	return { passed: true };
 }
 
 /**
@@ -5298,6 +5375,92 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 								?.isExplicitlyPaused?.() === true ||
 							!ctx.isIdle() ||
 							ctx.hasPendingMessages(),
+						// The handoffs that wait for this instance are claimed
+						// by it and published into its mailbox, so a plan
+						// that was published while no instance ran in the
+						// workspace reaches the session that registers there.
+						rebind: () => {
+							rebindRetainedHandoffs({
+								retained: planHandoffRetained(),
+								registrations: planHandoffRegistry().live(),
+								mailbox: planHandoffMailbox,
+								workspace: planHandoffAgent.registration.workspace,
+							});
+						},
+						// The result of the handoffs is reported back to the
+						// sender: the work that is recorded in the local Todo
+						// list becomes a durable reply of the exchange, so
+						// the sender can read the result even when it exited
+						// in between.
+						reportLifecycle: async () => {
+							const controller = sharedState.todoContinuationController as {
+								getSnapshot?: () => Promise<{ items?: unknown[] }>;
+								lastError?: string | null;
+							} | null;
+							if (!controller?.getSnapshot) return;
+							let items: unknown[];
+							try {
+								items = (await controller.getSnapshot())?.items ?? [];
+							} catch {
+								// The list could not be read: the result of the
+								// work is unknown, so nothing is reported.
+								return;
+							}
+							if (todoReadFailure(controller.lastError)) return;
+							await watchHandoffLifecycles({
+								mailbox: planHandoffMailbox(
+									planHandoffAgent.registration.agentId,
+								),
+								replies: planHandoffReplies(),
+								readTodos: () =>
+									items as unknown as readonly HandoffLifecycleTodo[],
+								checksOf: (handoffId) =>
+									handoffChecks(handoffId, items as unknown as TwoPhaseTodoLike[]),
+								log: (message) =>
+									logToFile("[plan-handoff]", message),
+							});
+						},
+						// The compact status of the handoffs is published as a
+						// row of the session: the identity of the handoffs
+						// that wait, their state and the blocker a human can
+						// act on, without a notification of its own.
+						publishStatus: () => {
+							const rows = handoffStatus({
+								mailboxes: [planHandoffMailbox(planHandoffAgent.registration.agentId)],
+								replies: planHandoffReplies(),
+								retained: planHandoffRetained(),
+								workspace: planHandoffAgent.registration.workspace,
+								held: (candidate) =>
+									process.env.CODEX_MANUAL_MODE === "true" &&
+									candidate.sender.agentId === "codex",
+							});
+							const line = handoffStatusLine(rows);
+							ctx.ui.setStatus?.("harness-handoff", line);
+						},
+						// The work of a handoff that is already recorded in the
+						// list of the session is not started again: the plan is
+						// acknowledged, so a retry of a delivery or a crash
+						// between the delivery and the acknowledgement
+						// reconciles instead of duplicating the work. A list
+						// that could not be read is not an answer.
+						alreadyRecorded: async (message) => {
+							const controller = sharedState.todoContinuationController as {
+								getSnapshot?: () => Promise<{ items?: unknown[] }>;
+								lastError?: string | null;
+							} | null;
+							if (!controller?.getSnapshot) return false;
+							let snapshot: { items?: unknown[] };
+							try {
+								snapshot = await controller.getSnapshot();
+							} catch {
+								return false;
+							}
+							if (todoReadFailure(controller.lastError)) return false;
+							return handoffAlreadyRecorded(
+								(snapshot?.items ?? []) as HandoffTodoLike[],
+								message.id,
+							);
+						},
 						// The lease of the handoff is shared with the path of
 						// the store: the work of one handoff runs once, and
 						// the two paths meet on the correlation of the

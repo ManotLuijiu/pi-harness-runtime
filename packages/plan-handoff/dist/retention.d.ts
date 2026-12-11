@@ -41,6 +41,39 @@ export interface PendingHandoff {
     summary: string;
     /** The path of the plan, when it is a file. */
     reference?: string;
+    /**
+     * The sender of the handoff.
+     *
+     * The sender survives the retention: a handoff that waits for an
+     * instance keeps the hand it came from, so the receiver of the plan
+     * knows who sent it.
+     */
+    sender?: {
+        agentId: string;
+        sessionId: string;
+        label?: string;
+    };
+    /**
+     * The intent of the handoff.
+     *
+     * The intent survives the retention: a plan that waits for an instance
+     * keeps what it asked for, so it is never delivered as another kind of
+     * work than the one that was published.
+     */
+    action?: "inform" | "review" | "implement";
+    /** The revision of the plan, so a rebind delivers the same revision. */
+    revision?: string;
+    /** The hash of the plan, so a rebind delivers the same content. */
+    hash?: string;
+    /** The plan itself, when it is small enough to travel in the message. */
+    payload?: string;
+    /**
+     * The hold of the handoff.
+     *
+     * A handoff that the human holds stays held when it is rebound: the
+     * hold belongs to the handoff and not to the moment of the retention.
+     */
+    held?: boolean;
 }
 /**
  * The store of the retained handoffs.

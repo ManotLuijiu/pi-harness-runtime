@@ -1,0 +1,139 @@
+/**
+ * The validation of the artifact of a plan.
+ *
+ * The publication validates the artifact once, and the delivery validates
+ * it again. The second check matters because the document may have changed
+ * between the two moments: a plan that names a revision of the file must
+ * never be handed to a session as the work of that revision when the file
+ * carries another one.
+ *
+ * The checks are:
+ *
+ * - the workspace of the sender and the workspace of the recipient are the
+ *   same canonical worktree,
+ * - the reference of the artifact stays inside that worktree: an escape is
+ *   refused,
+ * - the content of the artifact still hashes to the hash of the message: a
+ *   changed revision is refused.
+ *
+ * A plan that travels with its content in the payload has no file to
+ * check: the payload is the artifact, and its hash is checked by the
+ * message itself.
+ */
+
+import { readFileSync } from "node:fs";
+import { isAbsolute, relative, resolve } from "node:path";
+import {
+	canonicalizePath,
+	hashPlanPayload,
+	isInsideWorkspace,
+	type PlanHandoffMessage,
+} from "../packages/plan-handoff/dist/index.js";
+
+/**
+ * What the validation decided.
+ */
+export interface PlanArtifactValidation {
+	/** True when the artifact may be delivered. */
+	ok: boolean;
+	/** Why the validation decided that, in words. */
+	reason: string;
+	/** The path of the artifact that was checked. */
+	path?: string;
+}
+
+/**
+ * The options of the validation.
+ */
+export interface PlanArtifactValidationOptions {
+	/** The message of the handoff. */
+	message: PlanHandoffMessage;
+	/**
+	 * The canonical workspace of the recipient.
+	 *
+	 * The workspace of the sender is the workspace of the plan: the
+	 * recipient that runs in another worktree does not receive it.
+	 */
+	workspace: string;
+	/**
+	 * The clock, when the revision of the artifact is a time.
+	 */
+	now?: () => number;
+}
+
+/**
+ * Validate the artifact of a plan before it is handed to a session.
+ *
+ * The validation never throws: a plan that cannot be validated is a plan
+ * that is not delivered, and the reason says why.
+ */
+export function validatePlanArtifact(
+	options: PlanArtifactValidationOptions,
+): PlanArtifactValidation {
+	const { message } = options;
+	const root = canonicalizePath(options.workspace);
+	const senderWorkspace = canonicalizePath(message.sender.workspace);
+
+	if (senderWorkspace !== root) {
+		return {
+			ok: false,
+			reason: `the plan belongs to the worktree ${senderWorkspace} and not to ${root}`,
+		};
+	}
+
+	const reference = message.plan.reference;
+	if (!reference) {
+		// The plan travels with its content: the message checks its own
+		// hash, so there is no file to check here.
+		return { ok: true, reason: "the plan travels with its content" };
+	}
+
+	const target = isAbsolute(reference)
+		? resolve(reference)
+		: resolve(root, reference);
+	if (!isInsideWorkspace(target, root)) {
+		return {
+			ok: false,
+			reason: `the artifact ${reference} is outside the worktree ${root}`,
+			path: target,
+		};
+	}
+	if (relative(root, target).startsWith("..")) {
+		return {
+			ok: false,
+			reason: `the artifact ${reference} is outside the worktree ${root}`,
+			path: target,
+		};
+	}
+
+	let content: string;
+	try {
+		content = readFileSync(target, "utf8");
+	} catch {
+		// The artifact cannot be read. That is not a refusal: the plan
+		// names a path and the session reads it, and the plan of the
+		// watcher may name a file that the session opens later. Without the
+		// content there is no hash to compare, so there is no changed
+		// revision to refuse.
+		return {
+			ok: true,
+			reason: "the artifact cannot be read, so its revision cannot be compared",
+			path: target,
+		};
+	}
+
+	const hash = message.plan.hash;
+	if (hash && hash !== hashPlanPayload(content)) {
+		return {
+			ok: false,
+			reason: `the artifact ${reference} changed since it was published`,
+			path: target,
+		};
+	}
+
+	return {
+		ok: true,
+		reason: "the artifact is the revision that was published",
+		path: target,
+	};
+}

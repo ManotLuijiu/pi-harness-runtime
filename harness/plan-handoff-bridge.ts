@@ -178,6 +178,20 @@ export function publishPlanThroughBridge(
 				...(options.plan.plan.reference
 					? { reference: options.plan.plan.reference }
 					: {}),
+				// The handoff keeps the hand it came from, what it asked for
+				// and the revision it was published with: a rebind delivers
+				// the same work, not another one.
+				sender: {
+					agentId: options.sender.agentId,
+					sessionId: options.sender.sessionId,
+					...(options.sender.label ? { label: options.sender.label } : {}),
+				},
+				action: options.plan.action,
+				revision: options.plan.plan.revision,
+				hash: options.plan.plan.hash,
+				...(options.plan.plan.payload
+					? { payload: options.plan.plan.payload }
+					: {}),
 			}, now);
 		}
 		return {

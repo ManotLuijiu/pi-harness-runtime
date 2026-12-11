@@ -105,6 +105,14 @@ export declare function hashPlanPayload(payload: string): string;
  * The input of a new message.
  */
 export interface CreatePlanHandoffMessage {
+    /**
+     * The stable identity of the handoff.
+     *
+     * A producer that retries a publication sends the same id, so the
+     * mailbox treats the retry as the same message and the work is not
+     * started twice. Without it the identity is generated.
+     */
+    id?: string;
     sender: PlanHandoffIdentity;
     recipient: PlanHandoffRecipientIdentity;
     plan: Omit<PlanHandoffPlan, "hash"> & {

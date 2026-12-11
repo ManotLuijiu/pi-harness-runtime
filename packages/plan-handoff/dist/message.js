@@ -46,7 +46,7 @@ export function createPlanHandoffMessage(input) {
             : hashPlanPayload(input.plan.payload));
     const message = {
         schemaVersion: PLAN_HANDOFF_SCHEMA_VERSION,
-        id: randomUUID(),
+        id: input.id ?? randomUUID(),
         correlationId: input.correlationId ?? randomUUID(),
         createdAt: input.createdAt ?? new Date(now()).toISOString(),
         sender: { ...input.sender },
