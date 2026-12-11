@@ -21,6 +21,7 @@
 
 import { readFileSync, statSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
 	canonicalizePath,
 	detectWorkspace,
@@ -176,8 +177,11 @@ function main(): void {
 		reference,
 		revision,
 		intent: options.intent,
-		handoffId: result.message?.id ?? options.handoffId ?? null,
-		correlationId: result.message?.correlationId ?? options.correlationId ?? null,
+		// The identity of the assignment is the one that was stored: the
+		// caller names the exact handoff it published, so a retry and a
+		// later query speak about the same work.
+		handoffId: result.handoffId,
+		correlationId: result.correlationId,
 		recipient: result.recipient
 			? {
 					agentId: result.recipient.agentId,
@@ -213,6 +217,19 @@ function main(): void {
 	// A publication that could not be addressed is not a failure of the
 	// publisher: the handoff is retained and the receiver is asked for the
 	// next step. The exit code stays 0 so a retry is not triggered by it.
+	if (result.outcome === "refused") {
+		// A refused publication is a failure: the identity names another
+		// assignment, or it is not a name a store may hold. The work was
+		// not published, so the caller has to decide.
+		console.error(`the publication was refused: ${result.reason}`);
+		process.exit(1);
+	}
 }
 
-main();
+// The program runs only when the file is the entry point. The command is
+// published in the npm package, so a consumer may import it: an import
+// must not publish a plan and it must not end the importing process.
+const entry = process.argv[1];
+if (entry && pathToFileURL(entry).href === import.meta.url) {
+	main();
+}

@@ -122,6 +122,22 @@ export class PendingHandoffStore {
         return true;
     }
     /**
+     * Release the hold of a retained handoff.
+     *
+     * The human releases the hold: the handoff waits for a recipient once
+     * more. The release is recorded, so a rebind hands the handoff over
+     * even to a receiver whose own manual mode is on. A handoff that is
+     * gone releases nothing.
+     */
+    releaseHold(id) {
+        const handoff = this.read(id);
+        if (!handoff)
+            return undefined;
+        const released = { ...handoff, held: false };
+        this.retain(released);
+        return released;
+    }
+    /**
      * Remove the handoffs that expired.
      */
     prune(now = Date.now()) {

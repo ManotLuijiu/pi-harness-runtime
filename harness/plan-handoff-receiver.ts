@@ -18,11 +18,15 @@
 import {
 	acknowledgePlan,
 	claimPlan,
+	isMessageHeld,
 	planHandoffReplies,
 	receivePlans,
 	refusePlan,
 } from "./plan-handoff-bridge.ts";
-import { validatePlanArtifact } from "./plan-handoff-artifact.ts";
+import {
+	validatePlanArtifact,
+	type PlanArtifactValidation,
+} from "./plan-handoff-artifact.ts";
 import { HANDOFF_TODO_METADATA_KEY } from "./plan-handoff-todo-link.ts";
 import type {
 	AgentRegistration,
@@ -324,6 +328,26 @@ const realBridge: PlanReceiverBridge = {
 };
 
 /**
+ * The message with the decision of the artifact validation.
+ *
+ * A plan whose file cannot be read any more is delivered as the verified
+ * copy that travels with the message: the decision travels with the
+ * message, so the text that hands the plan to the session and the session
+ * itself read the same copy.
+ */
+export function withArtifactSource(
+	message: PlanHandoffMessage,
+	artifact: PlanArtifactValidation,
+): PlanHandoffMessage {
+	if (artifact.source !== "payload") return message;
+	if (message.plan.payload === undefined) return message;
+	return {
+		...message,
+		plan: { ...message.plan, source: "payload" },
+	};
+}
+
+/**
  * The text that hands a plan to a session.
  *
  * The text says what the plan is and where it lives. It never tells the
@@ -344,13 +368,29 @@ export function planDeliveryText(message: PlanHandoffMessage): string {
 	// delivery or a crash between the delivery and the acknowledgement
 	// reconciles instead of starting the work a second time.
 	lines.push(`Handoff ID: ${message.id}`);
-	if (message.plan.reference) {
-		lines.push("", `Read the plan at: ${message.plan.reference}`, "");
-	} else if (message.plan.payload) {
+	// The copy of the plan that the session reads is the copy the
+	// receiver decided on: the file of the worktree when it is the
+	// revision that was published, the verified copy that travels with the
+	// message when the file cannot be read any more.
+	const source =
+		message.plan.source ?? (message.plan.reference ? "reference" : "payload");
+	if (source === "payload" && message.plan.payload !== undefined) {
 		// The plan travels with the message: the session gets the plan
 		// itself and not a path to it. A plan that is only a path would
 		// arrive without its content.
 		lines.push("", "The plan:", message.plan.payload, "");
+	} else if (message.plan.reference) {
+		lines.push("", `Read the plan at: ${message.plan.reference}`, "");
+	} else if (message.plan.payload !== undefined) {
+		lines.push("", "The plan:", message.plan.payload, "");
+	}
+	// The scope travels with the plan: the session knows the paths the
+	// work may touch, so a rebind or a retry never widens them.
+	const scopePaths = message.scope?.paths ?? [];
+	if (scopePaths.length > 0) {
+		lines.push(
+			`Scope: the work stays inside ${scopePaths.join(", ")}.`,
+		);
 	}
 	switch (message.action) {
 		case "review":
@@ -680,15 +720,12 @@ export function startPlanReceiver(
 			// The callbacks of the session decide whether the plan waits.
 			// A callback that throws must not take the round and the
 			// session with it: the plan waits for the next round.
-			let held = false;
-			try {
-				held = options.hold?.(message) === true;
-			} catch {
-				// The callback could not answer: the plan waits. A plan
-				// that is delivered on a broken callback would reach a
-				// session that cannot receive it.
-				held = true;
-			}
+			//
+			// The hold of the message wins over the environment of the
+			// receiver: a plan that was published under the manual mode
+			// waits even here, and a plan whose hold was released is
+			// handed over even here.
+			const held = isMessageHeld(message, options.hold);
 			if (held) {
 				// The plan waits for the human: it stays pending and is
 				// never claimed.
@@ -802,7 +839,8 @@ export function startPlanReceiver(
 			// flight until the attempt settles: a second round must not
 			// hand the same plan over a second time.
 			let settled = false;
-			const attempt = (async () => options.deliver(message))();
+			const attempt = (async () =>
+				options.deliver(withArtifactSource(message, artifact)))();
 			const finish = (handedOver: boolean) => {
 				if (settled) return;
 				settled = true;

@@ -16,6 +16,7 @@
  * failure is worse than a status that names it.
  */
 
+import { isMessageHeld } from "./plan-handoff-bridge.ts";
 import {
 	canonicalizePath,
 	type HandoffReply,
@@ -183,7 +184,10 @@ function mailboxRow(
 	// The reply is the truth about the work: the state of the mailbox
 	// alone does not say whether the work went on.
 	const state = replyState === "pending" ? entryState : replyState;
-	const held = isHeld(options.held, message);
+	// The hold of the message wins over the environment of the reader:
+	// the row of the session and the receiver never disagree about a
+	// handoff that waits for the human.
+	const held = isMessageHeld(message, options.held);
 	const blocker = blockerOfReplies(replies);
 	return {
 		id: message.id,
@@ -198,25 +202,6 @@ function mailboxRow(
 			? { blocker: "the plan waits for the human" }
 			: {}),
 	};
-}
-
-/**
- * Whether a message waits for the human.
- *
- * A predicate that cannot answer does not hold the plan: the receiver
- * holds it in that case, because a plan that is delivered on a broken
- * predicate reaches a session that cannot receive it.
- */
-function isHeld(
-	held: HandoffStatusOptions["held"],
-	message: { id: string; sender: { agentId: string } },
-): boolean {
-	if (!held) return false;
-	try {
-		return held(message) === true;
-	} catch {
-		return true;
-	}
 }
 
 /**

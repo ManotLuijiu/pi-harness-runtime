@@ -168,6 +168,15 @@ export declare class Mailbox {
      */
     refuse(id: string): MailboxEntry | undefined;
     /**
+     * Release the hold of a message.
+     *
+     * The human releases the hold: the message waits for a recipient once
+     * more. The release marks the message as released, so a receiver whose
+     * own manual mode is on hands it over as well. The release never
+     * claims the message: the receiver claims it when it hands it over.
+     */
+    releaseHold(id: string): MailboxEntry | undefined;
+    /**
      * Every message of the mailbox.
      */
     entries(): MailboxEntry[];

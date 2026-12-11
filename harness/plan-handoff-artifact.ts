@@ -31,6 +31,14 @@ import {
 } from "../packages/plan-handoff/dist/index.js";
 
 /**
+ * Which copy of the plan the delivery uses.
+ *
+ * The verified copy travels with the message, so a file that was removed
+ * after the publication does not cost the work.
+ */
+export type PlanArtifactSource = "payload" | "reference";
+
+/**
  * What the validation decided.
  */
 export interface PlanArtifactValidation {
@@ -40,6 +48,13 @@ export interface PlanArtifactValidation {
 	reason: string;
 	/** The path of the artifact that was checked. */
 	path?: string;
+	/**
+	 * Which copy of the plan the delivery uses.
+	 *
+	 * The copy is the payload when the message carries the verified content
+	 * and the artifact cannot be read, and the reference otherwise.
+	 */
+	source?: PlanArtifactSource;
 }
 
 /**
@@ -85,7 +100,11 @@ export function validatePlanArtifact(
 	if (!reference) {
 		// The plan travels with its content: the message checks its own
 		// hash, so there is no file to check here.
-		return { ok: true, reason: "the plan travels with its content" };
+		return {
+			ok: true,
+			reason: "the plan travels with its content",
+			source: "payload",
+		};
 	}
 
 	const target = isAbsolute(reference)
@@ -110,15 +129,30 @@ export function validatePlanArtifact(
 	try {
 		content = readFileSync(target, "utf8");
 	} catch {
-		// The artifact cannot be read. That is not a refusal: the plan
-		// names a path and the session reads it, and the plan of the
-		// watcher may name a file that the session opens later. Without the
-		// content there is no hash to compare, so there is no changed
-		// revision to refuse.
+		// The artifact cannot be read.
+		//
+		// An explicit handoff that carries its content delivers the
+		// verified copy: the content is the artifact of that revision, its
+		// hash is the hash of the message, and a file that was removed
+		// after the publication does not cost the work.
+		//
+		// A handoff that names only a path keeps the behavior of the
+		// watcher: the plan of the watcher may name a file that the session
+		// opens later, so the plan is delivered and the session reads it.
+		if (message.plan.payload !== undefined) {
+			return {
+				ok: true,
+				reason:
+					"the artifact cannot be read, so the verified copy of the plan is delivered",
+				path: target,
+				source: "payload",
+			};
+		}
 		return {
 			ok: true,
 			reason: "the artifact cannot be read, so its revision cannot be compared",
 			path: target,
+			source: "reference",
 		};
 	}
 
@@ -135,5 +169,6 @@ export function validatePlanArtifact(
 		ok: true,
 		reason: "the artifact is the revision that was published",
 		path: target,
+		source: "reference",
 	};
 }

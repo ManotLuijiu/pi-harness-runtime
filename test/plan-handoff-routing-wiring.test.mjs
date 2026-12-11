@@ -23,6 +23,14 @@ const receiverSource = readFileSync(
 	new URL("../harness/plan-handoff-receiver.ts", import.meta.url),
 	"utf8",
 );
+const bridgeSource = readFileSync(
+	new URL("../harness/plan-handoff-bridge.ts", import.meta.url),
+	"utf8",
+);
+const statusSource = readFileSync(
+	new URL("../harness/plan-handoff-status.ts", import.meta.url),
+	"utf8",
+);
 
 /**
  * The body of a function of the harness, from its name to the next function
@@ -117,12 +125,18 @@ test("the receiver hands the plan over and acknowledges it", () => {
 	// The delivery is awaited: a plan that was not handed over stays
 	// claimed and is delivered again in the next round. The wait is
 	// bounded, so a delivery that never settles does not keep the mailbox.
-	assert.ok(receiverSource.includes("options.deliver(message)"));
+	assert.ok(
+		receiverSource.includes(
+			"options.deliver(withArtifactSource(message, artifact))",
+		),
+	);
 	assert.ok(receiverSource.includes("await withTimeout("));
 });
 
 test("a plan that the human holds is never claimed", () => {
-	assert.ok(receiverSource.includes("options.hold?.(message)"));
+	// The hold of the message wins over the environment of the receiver,
+	// so a plan that the human holds is never claimed.
+	assert.ok(receiverSource.includes("isMessageHeld(message, options.hold)"));
 });
 
 test("the manual mode holds the handoffs of Codex", () => {
@@ -146,4 +160,35 @@ test("the status and the receiver agree on the manual mode", () => {
 	assert.ok(held, "the held predicate of the status reads no manual mode");
 	assert.equal(held.variable, hold.variable);
 	assert.equal(held.sender, hold.sender);
+});
+
+test("the publication and the receiver agree on the manual mode", () => {
+	// The hold of the publication uses the same rule as the receiver: a
+	// plan that was published under the manual mode waits even when the
+	// receiver of the instance comes up with the manual mode off.
+	const hold = manualRuleOf(predicateOf(indexSource, "hold: (message) =>"));
+	const published = manualRuleOf(
+		predicateOf(bridgeSource, "export function isHeldByTheHuman", 400),
+	);
+	assert.ok(hold, "the hold of the receiver reads no manual mode");
+	assert.ok(
+		published,
+		"the hold of the publication reads no manual mode",
+	);
+	assert.equal(published.variable, hold.variable);
+	assert.equal(published.sender, hold.sender);
+});
+
+test("the receiver and the status read the hold of the message", () => {
+	// The hold of the message wins over the environment of the reader:
+	// the receiver and the status never disagree about a handoff that
+	// waits for the human.
+	assert.ok(
+		receiverSource.includes("isMessageHeld(message, options.hold)"),
+		"the receiver does not read the hold of the message",
+	);
+	assert.ok(
+		statusSource.includes("isMessageHeld(message, options.held)"),
+		"the status does not read the hold of the message",
+	);
 });

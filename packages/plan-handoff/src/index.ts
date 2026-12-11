@@ -60,12 +60,14 @@ export {
 	MAX_PLAN_PAYLOAD_BYTES,
 	MAX_PLAN_SUMMARY_LENGTH,
 	PLAN_HANDOFF_SCHEMA_VERSION,
+	samePlanHandoffAssignment,
 	validatePlanHandoffMessage,
 	validateRecipientIdentity,
 } from "./message.js";
 export type {
 	CreatePlanHandoffMessage,
 	PlanHandoffAction,
+	PlanHandoffAssignment,
 	PlanHandoffIdentity,
 	PlanHandoffMessage,
 	PlanHandoffPlan,

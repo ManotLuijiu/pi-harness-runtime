@@ -274,6 +274,25 @@ export class Mailbox {
         return refused;
     }
     /**
+     * Release the hold of a message.
+     *
+     * The human releases the hold: the message waits for a recipient once
+     * more. The release marks the message as released, so a receiver whose
+     * own manual mode is on hands it over as well. The release never
+     * claims the message: the receiver claims it when it hands it over.
+     */
+    releaseHold(id) {
+        const entry = this.read(id);
+        if (!entry)
+            return undefined;
+        const released = {
+            ...entry,
+            message: { ...entry.message, held: false },
+        };
+        this.write(released);
+        return released;
+    }
+    /**
      * Every message of the mailbox.
      */
     entries() {

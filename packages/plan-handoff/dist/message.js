@@ -27,6 +27,35 @@ export const MAX_PLAN_SUMMARY_LENGTH = 2_000;
  */
 const ACTIONS = new Set(["inform", "review", "implement"]);
 /**
+ * The scope of an assignment, as a sorted list of its paths.
+ *
+ * The order of the paths does not make a different scope: a scope is a
+ * set of paths, so the comparison sorts them.
+ */
+function scopePathsOf(scope) {
+    return [...new Set(scope?.paths ?? [])].sort((left, right) => left.localeCompare(right));
+}
+/**
+ * Do two assignments name the same work?
+ *
+ * The comparison is exact: an artifact, an intent or a scope that differs
+ * is another work, and a name that is already taken by another work is
+ * not reused.
+ */
+export function samePlanHandoffAssignment(left, right) {
+    if ((left.reference ?? undefined) !== (right.reference ?? undefined)) {
+        return false;
+    }
+    if ((left.hash ?? undefined) !== (right.hash ?? undefined))
+        return false;
+    if ((left.action ?? undefined) !== (right.action ?? undefined))
+        return false;
+    const leftPaths = scopePathsOf(left.scope);
+    const rightPaths = scopePathsOf(right.scope);
+    return (leftPaths.length === rightPaths.length &&
+        leftPaths.every((path, index) => path === rightPaths[index]));
+}
+/**
  * The hash of a payload.
  */
 export function hashPlanPayload(payload) {
@@ -56,6 +85,12 @@ export function createPlanHandoffMessage(input) {
         action: input.action,
         scope: input.scope,
     };
+    // The hold travels with the message, so it survives the retention, the
+    // rebind and a receiver whose manual mode is off. A released hold
+    // travels as well: the human decided, so the receiver does not hold
+    // the plan again.
+    if (input.held !== undefined)
+        message.held = input.held;
     return message;
 }
 /**

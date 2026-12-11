@@ -42,12 +42,14 @@ mkdir -p ~/.pi-harness-runtime/diagnostics-receiver
 cp receiver.ts lib.sh start.sh stop.sh acceptance.ts verify-final.sh \
    verify-client.sh verify-outage.sh verify-lost-ack.sh drop-ack-proxy.ts \
    verify-diagnostics-final.sh verify-repaired-client.sh probe-client.mjs \
+   verify-reboot.sh verify-post-reboot.sh \
    ~/.pi-harness-runtime/diagnostics-receiver/
 cd ~/.pi-harness-runtime/diagnostics-receiver
 mkdir -p vendor
 cp -r <the built packages/logging> vendor/logging
 chmod 700 start.sh stop.sh verify-final.sh verify-client.sh verify-outage.sh \
-   verify-lost-ack.sh verify-diagnostics-final.sh verify-repaired-client.sh
+   verify-lost-ack.sh verify-diagnostics-final.sh verify-repaired-client.sh \
+   verify-reboot.sh verify-post-reboot.sh
 chmod 600 receiver.ts drop-ack-proxy.ts probe-client.mjs
 ```
 

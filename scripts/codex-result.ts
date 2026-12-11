@@ -16,6 +16,7 @@
  * the state it had, never a false result.
  */
 
+import { pathToFileURL } from "node:url";
 import {
 	planHandoffMailbox,
 	planHandoffRegistry,
@@ -223,6 +224,10 @@ async function main(): Promise<void> {
 	process.exit(state === "completed" ? 0 : 1);
 }
 
-if (import.meta.main) {
+// The program runs only when the file is the entry point. The command is
+// published in the npm package, so a consumer may import it: an import
+// must not read a result and it must not end the importing process.
+const entry = process.argv[1];
+if (entry && pathToFileURL(entry).href === import.meta.url) {
 	await main();
 }

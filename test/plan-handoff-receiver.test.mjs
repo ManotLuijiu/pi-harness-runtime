@@ -22,6 +22,7 @@ import {
 	startPlanReceiver,
 } from "../harness/plan-handoff-receiver.ts";
 import {
+	createPlanHandoffMessage,
 	Mailbox,
 	PairingStore,
 	PendingHandoffStore,
@@ -485,6 +486,70 @@ test("a held plan stays pending and is never claimed", async () => {
 	assert.equal(delivered.length, 0);
 	assert.equal(fixture.mailbox("agent-a").pending().length, 1);
 	assert.equal(fixture.mailbox("agent-a").pending()[0].state, "pending");
+});
+
+/**
+ * Publish a plan into the mailbox of an instance, with a hold of its own.
+ */
+function publishHeld(fixture, reg, { held }) {
+	const message = createPlanHandoffMessage({
+		id: `held-${held ? "true" : "false"}`,
+		sender: {
+			agentId: "codex",
+			sessionId: "codex-1",
+			workspace: reg.workspace,
+		},
+		recipient: {
+			agentId: reg.agentId,
+			sessionId: reg.sessionId,
+			generation: reg.generation,
+			workspace: reg.workspace,
+		},
+		plan: {
+			revision: "1",
+			summary: "The plan",
+			reference: join(reg.workspace, "plan.md"),
+		},
+		action: "review",
+		held,
+	});
+	fixture.mailbox(reg.agentId).publish(message);
+	return message;
+}
+
+test("a plan whose message holds it waits even when the receiver would not hold it", async () => {
+	const fixture = stores();
+	const workspace = temporary();
+	const reg = registration("agent-a", "session-a", workspace);
+
+	publishHeld(fixture, reg, { held: true });
+
+	// The receiver of this instance would not hold the plan on its own:
+	// the hold of the message is the one that waits.
+	const { receiver, delivered } = receiverFor(fixture, reg, {
+		hold: () => false,
+	});
+
+	assert.equal(await receiver.poll(), 0);
+	assert.equal(delivered.length, 0);
+	assert.equal(fixture.mailbox("agent-a").pending().length, 1);
+});
+
+test("a released plan is handed over even when the receiver would hold it", async () => {
+	const fixture = stores();
+	const workspace = temporary();
+	const reg = registration("agent-a", "session-a", workspace);
+
+	publishHeld(fixture, reg, { held: false });
+
+	// The manual mode of this receiver holds the plans of Codex, but the
+	// human released this one.
+	const { receiver, delivered } = receiverFor(fixture, reg, {
+		hold: () => true,
+	});
+
+	assert.equal(await receiver.poll(), 1);
+	assert.equal(delivered.length, 1);
 });
 
 test("the delivery text names the plan and its reference", () => {

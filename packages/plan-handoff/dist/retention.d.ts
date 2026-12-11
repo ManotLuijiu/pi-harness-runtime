@@ -9,6 +9,7 @@
  * recorded: the agent id of the recipient is never substituted silently.
  */
 import type { AgentRegistration } from "./registry.js";
+import type { PlanHandoffScope } from "./message.js";
 /**
  * How long a retained handoff waits for a recipient.
  */
@@ -74,6 +75,14 @@ export interface PendingHandoff {
      * hold belongs to the handoff and not to the moment of the retention.
      */
     held?: boolean;
+    /**
+     * The scope the action is authorized for.
+     *
+     * The scope survives the retention: a plan that waits for an instance
+     * keeps the paths it may touch, so a rebind never widens the scope of
+     * the work it delivers.
+     */
+    scope?: PlanHandoffScope;
 }
 /**
  * The store of the retained handoffs.
@@ -118,6 +127,15 @@ export declare class PendingHandoffStore {
      * Cancel a retained handoff.
      */
     cancel(id: string): boolean;
+    /**
+     * Release the hold of a retained handoff.
+     *
+     * The human releases the hold: the handoff waits for a recipient once
+     * more. The release is recorded, so a rebind hands the handoff over
+     * even to a receiver whose own manual mode is on. A handoff that is
+     * gone releases nothing.
+     */
+    releaseHold(id: string): PendingHandoff | undefined;
     /**
      * Remove the handoffs that expired.
      */

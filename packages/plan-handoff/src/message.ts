@@ -74,6 +74,14 @@ export interface PlanHandoffPlan {
 	payload?: string;
 	/** A reference to the plan inside the workspace, when it is a file. */
 	reference?: string;
+	/**
+	 * Which copy of the plan is authoritative.
+	 *
+	 * The receiver decides at the delivery: a plan whose file cannot be
+	 * read any more is delivered as the verified copy that travels with
+	 * the message, so the work of the handoff is not lost with the file.
+	 */
+	source?: "payload" | "reference";
 }
 
 /**
@@ -82,6 +90,61 @@ export interface PlanHandoffPlan {
 export interface PlanHandoffScope {
 	/** The paths inside the workspace the action may touch. */
 	paths?: string[];
+}
+
+/**
+ * The parts of a handoff that make it the same assignment.
+ *
+ * A publication that names an identity that is already known is a retry of
+ * that assignment, and a retry is idempotent. A publication that names the
+ * same identity with another artifact, another intent or another scope is
+ * another work under a name that is already taken, so it is refused.
+ */
+export interface PlanHandoffAssignment {
+	/** The path of the plan, when it is a file. */
+	reference?: string;
+	/** The hash of the content of the plan. */
+	hash?: string;
+	/** The action the plan asks for. */
+	action?: PlanHandoffAction;
+	/** The scope the action is authorized for. */
+	scope?: PlanHandoffScope;
+}
+
+/**
+ * The scope of an assignment, as a sorted list of its paths.
+ *
+ * The order of the paths does not make a different scope: a scope is a
+ * set of paths, so the comparison sorts them.
+ */
+function scopePathsOf(scope?: PlanHandoffScope): string[] {
+	return [...new Set(scope?.paths ?? [])].sort((left, right) =>
+		left.localeCompare(right),
+	);
+}
+
+/**
+ * Do two assignments name the same work?
+ *
+ * The comparison is exact: an artifact, an intent or a scope that differs
+ * is another work, and a name that is already taken by another work is
+ * not reused.
+ */
+export function samePlanHandoffAssignment(
+	left: PlanHandoffAssignment,
+	right: PlanHandoffAssignment,
+): boolean {
+	if ((left.reference ?? undefined) !== (right.reference ?? undefined)) {
+		return false;
+	}
+	if ((left.hash ?? undefined) !== (right.hash ?? undefined)) return false;
+	if ((left.action ?? undefined) !== (right.action ?? undefined)) return false;
+	const leftPaths = scopePathsOf(left.scope);
+	const rightPaths = scopePathsOf(right.scope);
+	return (
+		leftPaths.length === rightPaths.length &&
+		leftPaths.every((path, index) => path === rightPaths[index])
+	);
 }
 
 /**
@@ -107,6 +170,14 @@ export interface PlanHandoffMessage {
 	action: PlanHandoffAction;
 	/** The scope the action is authorized for. */
 	scope?: PlanHandoffScope;
+	/**
+	 * The hold of the human.
+	 *
+	 * The hold is decided when the plan is published, and it travels with
+	 * the message: a receiver whose own manual mode is off still holds a
+	 * plan that was published under the manual mode.
+	 */
+	held?: boolean;
 	/** Where the reply goes. */
 	replyRef?: {
 		agentId: string;
@@ -139,6 +210,13 @@ export interface CreatePlanHandoffMessage {
 	plan: Omit<PlanHandoffPlan, "hash"> & { hash?: string };
 	action: PlanHandoffAction;
 	scope?: PlanHandoffScope;
+	/**
+	 * The hold of the human, decided at the publication.
+	 *
+	 * The hold travels with the message, so it survives the retention, the
+	 * rebind and a receiver whose manual mode is off.
+	 */
+	held?: boolean;
 	correlationId?: string;
 	createdAt?: string;
 	now?: () => number;
@@ -171,6 +249,11 @@ export function createPlanHandoffMessage(
 		action: input.action,
 		scope: input.scope,
 	};
+	// The hold travels with the message, so it survives the retention, the
+	// rebind and a receiver whose manual mode is off. A released hold
+	// travels as well: the human decided, so the receiver does not hold
+	// the plan again.
+	if (input.held !== undefined) message.held = input.held;
 	return message;
 }
 

@@ -19,5 +19,5 @@ export { awaitingInWorkspace, DEFAULT_HANDOFF_RETENTION_MS, PendingHandoffStore,
 export { describeCandidates, publishPlan, recipientIdentity } from "./publish.js";
 export { Mailbox, ReplyStore, isStoreName } from "./mailbox.js";
 export { PairingStore } from "./pairing.js";
-export { createPlanHandoffMessage, hashPlanPayload, MAX_PLAN_PAYLOAD_BYTES, MAX_PLAN_SUMMARY_LENGTH, PLAN_HANDOFF_SCHEMA_VERSION, validatePlanHandoffMessage, validateRecipientIdentity, } from "./message.js";
+export { createPlanHandoffMessage, hashPlanPayload, MAX_PLAN_PAYLOAD_BYTES, MAX_PLAN_SUMMARY_LENGTH, PLAN_HANDOFF_SCHEMA_VERSION, samePlanHandoffAssignment, validatePlanHandoffMessage, validateRecipientIdentity, } from "./message.js";
 //# sourceMappingURL=index.js.map

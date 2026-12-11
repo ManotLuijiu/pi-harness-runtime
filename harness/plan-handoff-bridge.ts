@@ -19,8 +19,13 @@ import {
 	PendingHandoffStore,
 	RegistrationStore,
 	ReplyStore,
+	hashPlanPayload,
+	isStoreName,
 	publishPlan,
+	samePlanHandoffAssignment,
 	type AgentRegistration,
+	type PendingHandoff,
+	type PlanHandoffAssignment,
 	type PlanHandoffMessage,
 	type PublicationResult,
 	type PublishPlanContent,
@@ -127,7 +132,17 @@ export interface BridgePublishOptions {
  */
 export interface BridgePublishResult {
 	/** What the publication decided. */
-	outcome: "addressed" | "needs-recipient" | "retained";
+	outcome: "addressed" | "needs-recipient" | "retained" | "refused";
+	/**
+	 * The identity of the assignment.
+	 *
+	 * The identity is allocated once, before the route is chosen, and it
+	 * is stored: the caller names the exact assignment it published, so a
+	 * retry of the same publication names the same work.
+	 */
+	handoffId: string;
+	/** The correlation of the exchange. */
+	correlationId: string;
 	/** The instance the plan was addressed to. */
 	recipient?: AgentRegistration;
 	/** The instances that matched, for a selection by the user. */
@@ -139,76 +154,419 @@ export interface BridgePublishResult {
 }
 
 /**
+ * Does the human hold the handoff of this sender?
+ *
+ * The manual mode holds the handoffs of Codex: the plan waits instead of
+ * being handed over. The hold is decided when the plan is published, so
+ * it travels with the plan and a receiver whose own manual mode is off
+ * still holds a plan that was published under the manual mode.
+ *
+ * The rule is the rule of the receiver (`index.ts`), and the wiring test
+ * binds the two to the same variable and the same sender.
+ */
+export function isHeldByTheHuman(message: {
+	sender: { agentId: string };
+}): boolean {
+	return (
+		process.env.CODEX_MANUAL_MODE === "true" &&
+		message.sender.agentId === "codex"
+	);
+}
+
+/**
+ * Does the message wait for the human?
+ *
+ * The hold of the message wins over the environment of the receiver: a
+ * plan that was published under the manual mode is held even by a
+ * receiver whose manual mode is off, and a plan whose hold was released
+ * is handed over even by a receiver whose manual mode is on.
+ *
+ * A predicate that cannot answer holds the plan: a plan that is delivered
+ * on a broken predicate reaches a session that cannot receive it.
+ */
+export function isMessageHeld<
+	T extends { held?: boolean; id: string; sender: { agentId: string } },
+>(
+	message: T,
+	hold?: (message: T) => boolean,
+): boolean {
+	if (message.held === true) return true;
+	if (message.held === false) return false;
+	if (!hold) return false;
+	try {
+		return hold(message) === true;
+	} catch {
+		return true;
+	}
+}
+
+/**
+ * The hash of the plan of a publication.
+ *
+ * The hash is the one the package computes, so a comparison of two
+ * assignments never compares a computed hash with an absent one.
+ */
+function hashOfPlan(plan: PublishPlanContent["plan"]): string {
+	if (plan.hash) return plan.hash;
+	return hashPlanPayload(
+		plan.payload === undefined ? (plan.reference ?? "") : plan.payload,
+	);
+}
+
+/**
+ * The assignment of a message.
+ */
+function assignmentOfMessage(
+	message: PlanHandoffMessage,
+): PlanHandoffAssignment {
+	const assignment: PlanHandoffAssignment = {
+		hash: message.plan.hash,
+		action: message.action,
+	};
+	if (message.plan.reference) assignment.reference = message.plan.reference;
+	if (message.scope) assignment.scope = message.scope;
+	return assignment;
+}
+
+/**
+ * The assignment of a retained handoff.
+ *
+ * The hash of a record that was written without one is computed the way
+ * the package computes it, so a retry of an older record is compared with
+ * the same value and not with an absent one.
+ */
+function assignmentOfHandoff(
+	handoff: PendingHandoff,
+): PlanHandoffAssignment {
+	const assignment: PlanHandoffAssignment = { action: handoff.action };
+	if (handoff.reference) assignment.reference = handoff.reference;
+	if (handoff.hash) {
+		assignment.hash = handoff.hash;
+	} else if (handoff.payload !== undefined || handoff.reference) {
+		const content =
+			handoff.payload === undefined
+				? (handoff.reference ?? "")
+				: handoff.payload;
+		assignment.hash = hashPlanPayload(content);
+	}
+	if (handoff.scope) assignment.scope = handoff.scope;
+	return assignment;
+}
+
+/**
+ * The assignment of a publication.
+ */
+function assignmentOfPublication(
+	options: BridgePublishOptions,
+): PlanHandoffAssignment {
+	const assignment: PlanHandoffAssignment = {
+		hash: hashOfPlan(options.plan.plan),
+		action: options.plan.action,
+	};
+	if (options.plan.plan.reference) {
+		assignment.reference = options.plan.plan.reference;
+	}
+	if (options.plan.scope) assignment.scope = options.plan.scope;
+	return assignment;
+}
+
+/**
+ * The identity of an assignment.
+ */
+interface AssignmentIdentity {
+	/** The identity of the handoff. */
+	handoffId: string;
+	/** The correlation of the exchange. */
+	correlationId: string;
+}
+
+/**
+ * The allocation of the identity of an assignment.
+ */
+type IdentityAllocation =
+	| { ok: true; identity: AssignmentIdentity }
+	| { ok: false; refusal: BridgePublishResult };
+
+/**
+ * Allocate the identity of the assignment once.
+ *
+ * The identity is allocated before the route is chosen, so a publication
+ * that is retried names the same assignment. An identity that a store of
+ * the handoff cannot hold is refused: a name that is not a name would
+ * write a record that cannot be read again.
+ */
+function allocateIdentity(
+	options: BridgePublishOptions,
+): IdentityAllocation {
+	const handoffId = options.plan.id ?? randomUUID();
+	const correlationId = options.plan.correlationId ?? randomUUID();
+	if (!isStoreName(handoffId) || !isStoreName(correlationId)) {
+		return {
+			ok: false,
+			refusal: {
+				outcome: "refused",
+				handoffId,
+				correlationId,
+				candidates: [],
+				reason:
+					"the identity of the handoff is not a name that a store of the handoff may hold",
+			},
+		};
+	}
+	return { ok: true, identity: { handoffId, correlationId } };
+}
+
+/**
+ * The refusal of a publication.
+ */
+function refusalFor(
+	handoffId: string,
+	correlationId: string,
+	reason: string,
+): BridgePublishResult {
+	return {
+		outcome: "refused",
+		handoffId,
+		correlationId,
+		candidates: [],
+		reason,
+	};
+}
+
+/**
+ * Retain a handoff that waits for a recipient.
+ *
+ * The retained handoff keeps the identity of the assignment, so a retry
+ * of the same publication names the same record. A retry that carries
+ * another artifact, another intent or another scope is another work under
+ * a name that is taken, so it is refused.
+ */
+function retainHandoff(
+	options: BridgePublishOptions,
+	handoffId: string,
+	correlationId: string,
+	held: boolean,
+	assignment: PlanHandoffAssignment,
+): BridgePublishResult {
+	const now = options.now ? options.now() : Date.now();
+	const retained = planHandoffRetained();
+	const existing = retained.read(handoffId);
+	if (existing) {
+		if (
+			!samePlanHandoffAssignment(
+				assignmentOfHandoff(existing),
+				assignment,
+			)
+		) {
+			return refusalFor(
+				handoffId,
+				correlationId,
+				"the identity of the handoff names another assignment",
+			);
+		}
+		return {
+			outcome: "retained",
+			handoffId: existing.id,
+			correlationId: existing.correlationId,
+			candidates: [],
+			reason:
+				"the handoff is already retained and waits for a recipient",
+		};
+	}
+
+	const sender: PendingHandoff["sender"] = {
+		agentId: options.sender.agentId,
+		sessionId: options.sender.sessionId,
+	};
+	if (options.sender.label) sender.label = options.sender.label;
+
+	const record: Omit<PendingHandoff, "expiresAt"> = {
+		id: handoffId,
+		correlationId,
+		workspace:
+			options.sender.workspace ?? options.cwd ?? process.cwd(),
+		state: "awaiting-recipient",
+		createdAt: now,
+		sender,
+		action: options.plan.action,
+		hash: hashOfPlan(options.plan.plan),
+		summary: options.plan.plan.summary ?? "",
+	};
+	if (options.plan.plan.reference) {
+		record.reference = options.plan.plan.reference;
+	}
+	if (options.plan.plan.revision) record.revision = options.plan.plan.revision;
+	if (options.plan.plan.payload) record.payload = options.plan.plan.payload;
+	// The scope and the hold survive the retention: a plan that waits for
+	// an instance keeps the paths it may touch and the hold of the human.
+	if (options.plan.scope) record.scope = options.plan.scope;
+	if (held) record.held = true;
+
+	retained.retainWithExpiry(record, now);
+
+	return {
+		outcome: "retained",
+		handoffId,
+		correlationId,
+		candidates: [],
+		reason: "the handoff waits for a recipient of the workspace",
+	};
+}
+
+/**
+ * The publication that was addressed to an instance.
+ */
+interface AddressedPublication {
+	/** The message of the handoff. */
+	message: PlanHandoffMessage;
+	/** The instance the plan was addressed to. */
+	recipient: AgentRegistration;
+	/** The instances that matched. */
+	candidates: AgentRegistration[];
+	/** Why the publication decided that, in words. */
+	reason: string;
+}
+
+/**
+ * Write an addressed handoff into the mailbox of its recipient.
+ *
+ * The mailbox is idempotent by the identity of the message, but a name
+ * that is already taken by another work is refused: the second work would
+ * never run.
+ */
+function addressHandoff(
+	publication: AddressedPublication,
+	handoffId: string,
+	correlationId: string,
+	assignment: PlanHandoffAssignment,
+): BridgePublishResult {
+	const mailbox = planHandoffMailbox(publication.recipient.agentId);
+	const existing = mailbox.read(publication.message.id);
+	if (
+		existing &&
+		!samePlanHandoffAssignment(
+			assignmentOfMessage(existing.message),
+			assignment,
+		)
+	) {
+		return refusalFor(
+			handoffId,
+			correlationId,
+			"the identity of the handoff names another assignment",
+		);
+	}
+
+	mailbox.publish(publication.message);
+
+	return {
+		outcome: "addressed",
+		handoffId,
+		correlationId,
+		recipient: publication.recipient,
+		candidates: publication.candidates,
+		reason: publication.reason,
+		message: publication.message,
+	};
+}
+
+/**
  * Publish a plan into the mailbox of the selected instance.
  *
  * A plan without a recipient is retained: it waits for an instance of the
  * workspace, and it is never delivered to an instance of another project.
+ *
+ * The identity of the assignment is allocated once, before the route is
+ * chosen, and it is stored: a publication that is retried names the same
+ * assignment, so a retry never creates a second one.
  */
 export function publishPlanThroughBridge(
 	options: BridgePublishOptions,
 ): BridgePublishResult {
-	const registry = planHandoffRegistry();
+	const allocation = allocateIdentity(options);
+	if (allocation.ok === false) return allocation.refusal;
+	const { handoffId, correlationId } = allocation.identity;
+
+	// The hold is decided when the plan is published, so it travels with
+	// the plan and survives the retention and the rebind.
+	const held = isHeldByTheHuman({ sender: options.sender });
+	const assignment = assignmentOfPublication(options);
+
 	const result: PublicationResult = publishPlan({
-		plan: options.plan,
+		plan: { ...options.plan, id: handoffId, correlationId, held },
 		sender: options.sender,
-		registrations: registry.live(),
+		registrations: planHandoffRegistry().live(),
 		host: options.host ?? hostname(),
 		pairing: options.pairing,
 		cwd: options.cwd,
 		now: options.now,
 	});
 
-	if (result.outcome !== "addressed" || !result.message || !result.recipient) {
-		if (result.outcome === "retained") {
-			// The plan waits for a recipient of its workspace. It keeps its own
-			// identity, so a later claim of the retained handoff names the
-			// exact plan that was published.
-			const now = options.now ? options.now() : Date.now();
-			const id = randomUUID();
-			planHandoffRetained().retainWithExpiry({
-				id,
-				correlationId: id,
-				workspace:
-					options.sender.workspace ??
-					options.cwd ??
-					process.cwd(),
-				state: "awaiting-recipient",
-				createdAt: now,
-				summary: options.plan.plan.summary,
-				...(options.plan.plan.reference
-					? { reference: options.plan.plan.reference }
-					: {}),
-				// The handoff keeps the hand it came from, what it asked for
-				// and the revision it was published with: a rebind delivers
-				// the same work, not another one.
-				sender: {
-					agentId: options.sender.agentId,
-					sessionId: options.sender.sessionId,
-					...(options.sender.label ? { label: options.sender.label } : {}),
-				},
-				action: options.plan.action,
-				revision: options.plan.plan.revision,
-				hash: options.plan.plan.hash,
-				...(options.plan.plan.payload
-					? { payload: options.plan.plan.payload }
-					: {}),
-			}, now);
-		}
-		return {
-			outcome: result.outcome,
-			candidates: result.candidates,
-			reason: result.reason,
-		};
+	if (result.outcome === "retained") {
+		return retainHandoff(
+			options,
+			handoffId,
+			correlationId,
+			held,
+			assignment,
+		);
 	}
 
-	planHandoffMailbox(result.recipient.agentId).publish(result.message);
+	if (result.outcome === "addressed" && result.message && result.recipient) {
+		return addressHandoff(
+			{
+				message: result.message,
+				recipient: result.recipient,
+				candidates: result.candidates,
+				reason: result.reason,
+			},
+			handoffId,
+			correlationId,
+			assignment,
+		);
+	}
 
 	return {
-		outcome: "addressed",
-		recipient: result.recipient,
+		outcome: result.outcome,
+		handoffId,
+		correlationId,
 		candidates: result.candidates,
 		reason: result.reason,
-		message: result.message,
+	};
+}
+
+/**
+ * The options of the release of a hold.
+ */
+export interface BridgeReleaseHoldOptions {
+	/** The identity of the handoff. */
+	handoffId: string;
+	/** The mailboxes that may hold the handoff. */
+	mailboxes?: readonly Mailbox[];
+}
+
+/**
+ * Release the hold of a handoff.
+ *
+ * The human releases the hold: the plan waits for a recipient once more.
+ * The release touches the retained handoff and every mailbox that holds
+ * it, so a plan that waits in the mailbox and a plan that waits for an
+ * instance are both released.
+ */
+export function releasePlanHold(
+	options: BridgeReleaseHoldOptions,
+): { released: boolean; reason: string } {
+	let released = false;
+	const retained = planHandoffRetained().releaseHold(options.handoffId);
+	if (retained && retained.held === false) released = true;
+	for (const mailbox of options.mailboxes ?? []) {
+		const entry = mailbox.releaseHold(options.handoffId);
+		if (entry && entry.message.held === false) released = true;
+	}
+	return {
+		released,
+		reason: released
+			? "the hold of the handoff is released"
+			: "the handoff is not held",
 	};
 }
 

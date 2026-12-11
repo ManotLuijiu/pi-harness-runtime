@@ -135,6 +135,11 @@ export function rebindRetainedHandoffs(options: RebindOptions): RebindResult {
 					...(claimed.payload ? { payload: claimed.payload } : {}),
 				},
 				action: (claimed.action ?? "inform") as PlanHandoffAction,
+				// The scope and the hold of the record travel with the
+				// message: a rebind never widens the scope of the work and
+				// never hands over a plan that the human holds.
+				...(claimed.scope ? { scope: claimed.scope } : {}),
+				...(claimed.held !== undefined ? { held: claimed.held } : {}),
 				now: () => now,
 			});
 			options.mailbox(registration.agentId).publish(message);

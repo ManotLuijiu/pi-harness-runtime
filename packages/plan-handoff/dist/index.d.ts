@@ -26,6 +26,6 @@ export { Mailbox, ReplyStore, isStoreName } from "./mailbox.js";
 export type { HandoffReply, MailboxEntry, MailboxState } from "./mailbox.js";
 export { PairingStore } from "./pairing.js";
 export type { Pairing } from "./pairing.js";
-export { createPlanHandoffMessage, hashPlanPayload, MAX_PLAN_PAYLOAD_BYTES, MAX_PLAN_SUMMARY_LENGTH, PLAN_HANDOFF_SCHEMA_VERSION, validatePlanHandoffMessage, validateRecipientIdentity, } from "./message.js";
-export type { CreatePlanHandoffMessage, PlanHandoffAction, PlanHandoffIdentity, PlanHandoffMessage, PlanHandoffPlan, PlanHandoffRecipientIdentity, PlanHandoffScope, ValidationResult, } from "./message.js";
+export { createPlanHandoffMessage, hashPlanPayload, MAX_PLAN_PAYLOAD_BYTES, MAX_PLAN_SUMMARY_LENGTH, PLAN_HANDOFF_SCHEMA_VERSION, samePlanHandoffAssignment, validatePlanHandoffMessage, validateRecipientIdentity, } from "./message.js";
+export type { CreatePlanHandoffMessage, PlanHandoffAction, PlanHandoffAssignment, PlanHandoffIdentity, PlanHandoffMessage, PlanHandoffPlan, PlanHandoffRecipientIdentity, PlanHandoffScope, ValidationResult, } from "./message.js";
 //# sourceMappingURL=index.d.ts.map

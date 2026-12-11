@@ -19,6 +19,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import type { AgentRegistration } from "./registry.js";
+import type { PlanHandoffScope } from "./message.js";
 import { canonicalizePath } from "./workspace.js";
 
 /**
@@ -88,6 +89,14 @@ export interface PendingHandoff {
 	 * hold belongs to the handoff and not to the moment of the retention.
 	 */
 	held?: boolean;
+	/**
+	 * The scope the action is authorized for.
+	 *
+	 * The scope survives the retention: a plan that waits for an instance
+	 * keeps the paths it may touch, so a rebind never widens the scope of
+	 * the work it delivers.
+	 */
+	scope?: PlanHandoffScope;
 }
 
 /**
@@ -205,6 +214,22 @@ export class PendingHandoffStore {
 		if (!handoff) return false;
 		this.retain({ ...handoff, state: "cancelled" });
 		return true;
+	}
+
+	/**
+	 * Release the hold of a retained handoff.
+	 *
+	 * The human releases the hold: the handoff waits for a recipient once
+	 * more. The release is recorded, so a rebind hands the handoff over
+	 * even to a receiver whose own manual mode is on. A handoff that is
+	 * gone releases nothing.
+	 */
+	releaseHold(id: string): PendingHandoff | undefined {
+		const handoff = this.read(id);
+		if (!handoff) return undefined;
+		const released: PendingHandoff = { ...handoff, held: false };
+		this.retain(released);
+		return released;
 	}
 
 	/**
