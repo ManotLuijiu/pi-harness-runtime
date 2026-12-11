@@ -32,6 +32,11 @@ import {
 	type PublishPlanContent,
 	type RecipientPairing,
 } from "../packages/plan-handoff/dist/index.js";
+import {
+	reuseStoredHandoff,
+	storedHandoff,
+	type RetryOptions,
+} from "./plan-handoff-retry.ts";
 
 /**
  * The directory of the handoff state of the user.
@@ -223,45 +228,7 @@ function hashOfPlan(plan: PublishPlanContent["plan"]): string {
 	);
 }
 
-/**
- * The assignment of a message.
- */
-function assignmentOfMessage(
-	message: PlanHandoffMessage,
-): PlanHandoffAssignment {
-	const assignment: PlanHandoffAssignment = {
-		hash: message.plan.hash,
-		action: message.action,
-	};
-	if (message.plan.reference) assignment.reference = message.plan.reference;
-	if (message.scope) assignment.scope = message.scope;
-	return assignment;
-}
 
-/**
- * The assignment of a retained handoff.
- *
- * The hash of a record that was written without one is computed the way
- * the package computes it, so a retry of an older record is compared with
- * the same value and not with an absent one.
- */
-function assignmentOfHandoff(
-	handoff: PendingHandoff,
-): PlanHandoffAssignment {
-	const assignment: PlanHandoffAssignment = { action: handoff.action };
-	if (handoff.reference) assignment.reference = handoff.reference;
-	if (handoff.hash) {
-		assignment.hash = handoff.hash;
-	} else if (handoff.payload !== undefined || handoff.reference) {
-		const content =
-			handoff.payload === undefined
-				? (handoff.reference ?? "")
-				: handoff.payload;
-		assignment.hash = hashPlanPayload(content);
-	}
-	if (handoff.scope) assignment.scope = handoff.scope;
-	return assignment;
-}
 
 /**
  * The assignment of a publication.
@@ -347,67 +314,21 @@ function mailboxesOfDeployment(): Mailbox[] {
 }
 
 /**
- * The assignment that a store of the deployment holds under an identity.
+ * The stores of the deployment.
  *
  * The identity of an assignment names one work across the whole
  * deployment: the store of the retained handoffs and the mailboxes of the
- * agents are two places of one state. A check that looks at one place
- * only lets the same name carry two assignments.
+ * agents are two places of one state. A lookup or a check that looks at
+ * one place only lets the same name carry two assignments.
  */
-function assignmentHeldElsewhere(
-	options: BridgePublishOptions,
-	handoffId: string,
-	mailbox?: Mailbox,
-): { assignment: PlanHandoffAssignment; place: string } | undefined {
-	const mailboxes = options.mailboxes ?? mailboxesOfDeployment();
-	for (const candidate of mailboxes) {
-		const entry = candidate.read(handoffId);
-		if (entry) {
-			return {
-				assignment: assignmentOfMessage(entry.message),
-				place: "a mailbox of the deployment",
-			};
-		}
-	}
-	if (mailbox) {
-		const entry = mailbox.read(handoffId);
-		if (entry) {
-			return {
-				assignment: assignmentOfMessage(entry.message),
-				place: "a mailbox of the deployment",
-			};
-		}
-	}
-	const retained = planHandoffRetained().read(handoffId);
-	if (retained) {
-		return {
-			assignment: assignmentOfHandoff(retained),
-			place: "the store of the retained handoffs",
-		};
-	}
-	return undefined;
-}
-
-/**
- * The refusal of a publication whose identity names another assignment.
- *
- * The identity of an assignment names one work across the deployment: a
- * name that is taken under another artifact, another intent or another
- * scope is refused, so the same identity never carries two works.
- */
-function conflictRefusal(
-	taken: { assignment: PlanHandoffAssignment; place: string } | undefined,
-	assignment: PlanHandoffAssignment,
-	handoffId: string,
-	correlationId: string,
-): BridgePublishResult | undefined {
-	if (!taken) return undefined;
-	if (samePlanHandoffAssignment(taken.assignment, assignment)) return undefined;
-	return refusalFor(
-		handoffId,
-		correlationId,
-		`the identity of the handoff names another assignment in ${taken.place}`,
-	);
+function storesOfDeployment(options: BridgePublishOptions): RetryOptions {
+	return {
+		retained: planHandoffRetained(),
+		registrations: planHandoffRegistry().live(),
+		mailbox: (agentId) => planHandoffMailbox(agentId),
+		mailboxes: options.mailboxes ?? mailboxesOfDeployment(),
+		now: options.now,
+	};
 }
 
 /**
@@ -440,49 +361,9 @@ function retainHandoff(
 	handoffId: string,
 	correlationId: string,
 	held: boolean,
-	assignment: PlanHandoffAssignment,
 ): BridgePublishResult {
 	const now = options.now ? options.now() : Date.now();
 	const retained = planHandoffRetained();
-	const existing = retained.read(handoffId);
-	// The identity names one work across the deployment: a name that is
-	// taken in another store under another assignment is refused, so the
-	// same identity never carries two works.
-	const taken = assignmentHeldElsewhere(options, handoffId);
-	const conflict = conflictRefusal(
-		taken,
-		assignment,
-		handoffId,
-		correlationId,
-	);
-	if (conflict) return conflict;
-	if (existing) {
-		if (
-			!samePlanHandoffAssignment(
-				assignmentOfHandoff(existing),
-				assignment,
-			)
-		) {
-			return refusalFor(
-				handoffId,
-				correlationId,
-				"the identity of the handoff names another assignment",
-			);
-		}
-		return {
-			outcome: "retained",
-			handoffId: existing.id,
-			correlationId: existing.correlationId,
-			candidates: [],
-			// The report names the state that was found: a handoff that
-			// waits for a recipient waits, and a handoff that was claimed
-			// or cancelled says so.
-			reason:
-				existing.state === "awaiting-recipient"
-					? "the handoff is already retained and waits for a recipient"
-					: `the handoff is already retained and its state is ${existing.state}`,
-		};
-	}
 
 	const sender: PendingHandoff["sender"] = {
 		agentId: options.sender.agentId,
@@ -547,23 +428,9 @@ interface AddressedPublication {
  * never run.
  */
 function addressHandoff(
-	options: BridgePublishOptions,
 	publication: AddressedPublication,
-	handoffId: string,
-	correlationId: string,
-	assignment: PlanHandoffAssignment,
 ): BridgePublishResult {
 	const mailbox = planHandoffMailbox(publication.recipient.agentId);
-	// The identity names one work across the deployment: a name that is
-	// taken in another store under another assignment is refused.
-	const taken = assignmentHeldElsewhere(options, handoffId, mailbox);
-	const conflict = conflictRefusal(
-		taken,
-		assignment,
-		handoffId,
-		correlationId,
-	);
-	if (conflict) return conflict;
 
 	// The mailbox keeps the message it already holds under this identity:
 	// a retry names the exchange of the first publication, so the caller
@@ -598,15 +465,52 @@ export function publishPlanThroughBridge(
 	if (allocation.ok === false) return allocation.refusal;
 	const { handoffId, correlationId } = allocation.identity;
 
+	const assignment = assignmentOfPublication(options);
+	const stores = storesOfDeployment(options);
+
+	// What does the deployment already hold under this identity? The
+	// identity names one work across the deployment, so a publication
+	// that names an identity that is already known is a retry of that
+	// assignment.
+	const stored = storedHandoff(stores, handoffId);
+
+	// A name that is taken under another artifact, another intent or
+	// another scope is refused: the same identity never carries two
+	// works.
+	if (stored && !samePlanHandoffAssignment(stored.assignment, assignment)) {
+		return refusalFor(
+			handoffId,
+			correlationId,
+			`the identity of the handoff names another assignment in ${stored.place}`,
+		);
+	}
+
+	// A retry reuses the copy that is there: its exchange, its hold and
+	// its work. A retry never writes a second work, and the environment
+	// of the retry never decides about a hold that the human already
+	// decided.
+	if (stored) {
+		const reused = reuseStoredHandoff(stores, stored);
+		const reused_result: BridgePublishResult = {
+			outcome: reused.outcome,
+			handoffId: reused.handoffId,
+			correlationId: reused.correlationId,
+			candidates: [],
+			reason: reused.reason,
+		};
+		if (reused.recipient) reused_result.recipient = reused.recipient;
+		if (reused.message) reused_result.message = reused.message;
+		return reused_result;
+	}
+
 	// The hold is decided when the plan is published, so it travels with
 	// the plan and survives the retention and the rebind.
 	const held = isHeldByTheHuman({ sender: options.sender });
-	const assignment = assignmentOfPublication(options);
 
 	const result: PublicationResult = publishPlan({
 		plan: { ...options.plan, id: handoffId, correlationId, held },
 		sender: options.sender,
-		registrations: planHandoffRegistry().live(),
+		registrations: stores.registrations,
 		host: options.host ?? hostname(),
 		pairing: options.pairing,
 		cwd: options.cwd,
@@ -614,28 +518,16 @@ export function publishPlanThroughBridge(
 	});
 
 	if (result.outcome === "retained") {
-		return retainHandoff(
-			options,
-			handoffId,
-			correlationId,
-			held,
-			assignment,
-		);
+		return retainHandoff(options, handoffId, correlationId, held);
 	}
 
 	if (result.outcome === "addressed" && result.message && result.recipient) {
-		return addressHandoff(
-			options,
-			{
-				message: result.message,
-				recipient: result.recipient,
-				candidates: result.candidates,
-				reason: result.reason,
-			},
-			handoffId,
-			correlationId,
-			assignment,
-		);
+		return addressHandoff({
+			message: result.message,
+			recipient: result.recipient,
+			candidates: result.candidates,
+			reason: result.reason,
+		});
 	}
 
 	return {
