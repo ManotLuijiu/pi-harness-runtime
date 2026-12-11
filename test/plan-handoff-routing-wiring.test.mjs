@@ -34,6 +34,27 @@ function bodyOf(source, marker, length = 4000) {
 	return source.slice(start, start + length);
 }
 
+/**
+ * A predicate of the harness, flattened so that the line breaks of the
+ * source do not matter.
+ */
+function predicateOf(source, marker, length = 200) {
+	return bodyOf(source, marker, length).replace(/\s+/g, " ");
+}
+
+/**
+ * The manual mode a predicate reads, and the sender it requires.
+ *
+ * The value names the variable and the sender of the handoff, so that two
+ * predicates of the same rule can be compared with each other.
+ */
+function manualRuleOf(flattened) {
+	const variable = flattened.match(/process\.env\.([A-Z_]+) === "true"/);
+	const sender = flattened.match(/([A-Za-z]+)\.sender\.agentId === "([^"]+)"/);
+	if (!variable || !sender) return undefined;
+	return { variable: variable[1], sender: sender[2] };
+}
+
 test("the receiver of the mailbox belongs to the session", () => {
 	assert.ok(indexSource.includes("startPlanReceiver("));
 	assert.ok(indexSource.includes("planHandoffAgent.registration"));
@@ -102,4 +123,27 @@ test("the receiver hands the plan over and acknowledges it", () => {
 
 test("a plan that the human holds is never claimed", () => {
 	assert.ok(receiverSource.includes("options.hold?.(message)"));
+});
+
+test("the manual mode holds the handoffs of Codex", () => {
+	// The receiver holds a plan while the manual mode is on and the sender
+	// is Codex: the plan waits in the mailbox instead of being handed
+	// over.
+	const hold = predicateOf(indexSource, "hold: (message) =>");
+	const rule = manualRuleOf(hold);
+	assert.ok(rule, `the hold of the receiver reads no manual mode: ${hold}`);
+	assert.equal(rule.variable, "CODEX_MANUAL_MODE");
+	assert.equal(rule.sender, "codex");
+});
+
+test("the status and the receiver agree on the manual mode", () => {
+	// The status names a held plan with the same rule the receiver uses:
+	// the row of the session and the receiver never disagree about which
+	// handoff waits for the human.
+	const hold = manualRuleOf(predicateOf(indexSource, "hold: (message) =>"));
+	const held = manualRuleOf(predicateOf(indexSource, "held: (candidate) =>"));
+	assert.ok(hold, "the hold of the receiver reads no manual mode");
+	assert.ok(held, "the held predicate of the status reads no manual mode");
+	assert.equal(held.variable, hold.variable);
+	assert.equal(held.sender, hold.sender);
 });
