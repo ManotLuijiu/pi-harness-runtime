@@ -67,18 +67,19 @@ export function storePath(root: string, name: string): string | null {
 
 /**
  * The state of a message in the mailbox.
+ *
+ * - "pending": the message is there and nobody claimed it.
+ * - "claimed": the recipient claimed the message and works on it.
+ * - "delivered": the recipient delivered the message to its model.
+ * - "refused": the recipient refused the message, because its artifact
+ *   was not the one that was published.
+ * - "cancelled": the message was cancelled.
+ *
+ * The states are written on one line, so the declaration of the package
+ * that the compiler writes carries no trailing whitespace.
  */
 export type MailboxState =
-	/** The message is there and nobody claimed it. */
-	| "pending"
-	/** The recipient claimed the message and works on it. */
-	| "claimed"
-	/** The recipient delivered the message to its model. */
-	| "delivered"
-	/** The recipient refused the message: its artifact was not the one that was published. */
-	| "refused"
-	/** The message was cancelled. */
-	| "cancelled";
+	"pending" | "claimed" | "delivered" | "refused" | "cancelled";
 
 /**
  * One message in the mailbox.
@@ -113,13 +114,35 @@ export interface MailboxEntry {
  * cancellation, and a recovery that reads it as a missing message
  * requeues work whose delivery state is unknown.
  */
-export type MailboxLookup =
-	/** The message is there and it was decoded. */
-	| { outcome: "found"; entry: MailboxEntry }
-	/** The message is not there. */
-	| { outcome: "absent" }
-	/** The message is there, but it cannot be read or decoded. */
-	| { outcome: "unreadable"; reason: string };
+export type MailboxLookup = MailboxFound | MailboxAbsent | MailboxUnreadable;
+
+/**
+ * The message is there and it was decoded.
+ */
+export interface MailboxFound {
+	/** The outcome of the lookup. */
+	outcome: "found";
+	/** The entry of the mailbox. */
+	entry: MailboxEntry;
+}
+
+/**
+ * The message is not there.
+ */
+export interface MailboxAbsent {
+	/** The outcome of the lookup. */
+	outcome: "absent";
+}
+
+/**
+ * The message is there, but it cannot be read or decoded.
+ */
+export interface MailboxUnreadable {
+	/** The outcome of the lookup. */
+	outcome: "unreadable";
+	/** Why the message cannot be read. */
+	reason: string;
+}
 
 /**
  * The reply of a recipient.
@@ -216,10 +239,21 @@ export class ReplyStore {
 export class Mailbox {
 	private readonly directory: string;
 	private readonly now: () => number;
+	/**
+	 * The agent whose mailbox this is, when the caller named it.
+	 *
+	 * The name tells the owner which mailbox cannot be read, so a blocker
+	 * that names the mailbox can be acted on.
+	 */
+	readonly agentId?: string;
 
-	constructor(directory: string, options: { now?: () => number } = {}) {
+	constructor(
+		directory: string,
+		options: { now?: () => number; agentId?: string } = {},
+	) {
 		this.directory = directory;
 		this.now = options.now ?? (() => Date.now());
+		this.agentId = options.agentId;
 	}
 
 	/**

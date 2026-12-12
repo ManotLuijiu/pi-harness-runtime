@@ -129,6 +129,44 @@ export interface PendingHandoff {
 }
 
 /**
+ * The state of a record of the store of the retained handoffs.
+ *
+ * A record that is there and cannot be decoded is not a record that is
+ * gone: the state of the work it names is unknown, and a caller that
+ * reads it as absent hands the work over a second time.
+ */
+export type PendingHandoffLookup =
+	PendingHandoffFound | PendingHandoffAbsent | PendingHandoffUnreadable;
+
+/**
+ * The record is there and it was decoded.
+ */
+export interface PendingHandoffFound {
+	/** The outcome of the lookup. */
+	outcome: "found";
+	/** The record of the store. */
+	handoff: PendingHandoff;
+}
+
+/**
+ * The store holds no record under this identity.
+ */
+export interface PendingHandoffAbsent {
+	/** The outcome of the lookup. */
+	outcome: "absent";
+}
+
+/**
+ * The record is there and it cannot be decoded.
+ */
+export interface PendingHandoffUnreadable {
+	/** The outcome of the lookup. */
+	outcome: "unreadable";
+	/** Why the record cannot be read. */
+	reason: string;
+}
+
+/**
  * The store of the retained handoffs.
  *
  * Every handoff owns one file of the store, so two senders never overwrite
@@ -354,6 +392,53 @@ export class PendingHandoffStore {
 		} catch {
 			return undefined;
 		}
+	}
+
+	/**
+	 * The record of this store under an identity, with its state named.
+	 *
+	 * A record that is there and cannot be decoded is not a record that is
+	 * gone: the state of the work it names is unknown, and a caller that
+	 * reads it as absent would hand the work over a second time. The
+	 * lookup tells the three states apart, so a caller can tell a proven
+	 * absence from an unknown state.
+	 */
+	lookup(id: string): PendingHandoffLookup {
+		// An identity that is not a name names no record of this store.
+		const file = storePath(this.directory, `${id}.json`);
+		if (!file) {
+			return {
+				outcome: "unreadable",
+				reason: "the identity of the handoff is not a name",
+			};
+		}
+		let raw: string;
+		try {
+			raw = readFileSync(file, "utf8");
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException | undefined)?.code;
+			if (code === "ENOENT") return { outcome: "absent" };
+			return {
+				outcome: "unreadable",
+				reason: `the handoff could not be read (${code ?? "an unknown error"})`,
+			};
+		}
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(raw);
+		} catch {
+			return {
+				outcome: "unreadable",
+				reason: "the handoff is not valid JSON",
+			};
+		}
+		if (!isPendingHandoff(parsed)) {
+			return {
+				outcome: "unreadable",
+				reason: "the handoff does not carry the shape of a retained handoff",
+			};
+		}
+		return { outcome: "found", handoff: parsed };
 	}
 }
 

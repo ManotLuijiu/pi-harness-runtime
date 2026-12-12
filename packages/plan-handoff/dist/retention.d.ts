@@ -116,6 +116,39 @@ export interface PendingHandoff {
     };
 }
 /**
+ * The state of a record of the store of the retained handoffs.
+ *
+ * A record that is there and cannot be decoded is not a record that is
+ * gone: the state of the work it names is unknown, and a caller that
+ * reads it as absent hands the work over a second time.
+ */
+export type PendingHandoffLookup = PendingHandoffFound | PendingHandoffAbsent | PendingHandoffUnreadable;
+/**
+ * The record is there and it was decoded.
+ */
+export interface PendingHandoffFound {
+    /** The outcome of the lookup. */
+    outcome: "found";
+    /** The record of the store. */
+    handoff: PendingHandoff;
+}
+/**
+ * The store holds no record under this identity.
+ */
+export interface PendingHandoffAbsent {
+    /** The outcome of the lookup. */
+    outcome: "absent";
+}
+/**
+ * The record is there and it cannot be decoded.
+ */
+export interface PendingHandoffUnreadable {
+    /** The outcome of the lookup. */
+    outcome: "unreadable";
+    /** Why the record cannot be read. */
+    reason: string;
+}
+/**
  * The store of the retained handoffs.
  *
  * Every handoff owns one file of the store, so two senders never overwrite
@@ -195,6 +228,16 @@ export declare class PendingHandoffStore {
      * Read one handoff.
      */
     read(id: string): PendingHandoff | undefined;
+    /**
+     * The record of this store under an identity, with its state named.
+     *
+     * A record that is there and cannot be decoded is not a record that is
+     * gone: the state of the work it names is unknown, and a caller that
+     * reads it as absent would hand the work over a second time. The
+     * lookup tells the three states apart, so a caller can tell a proven
+     * absence from an unknown state.
+     */
+    lookup(id: string): PendingHandoffLookup;
 }
 /**
  * The handoffs of a workspace that wait for a recipient.

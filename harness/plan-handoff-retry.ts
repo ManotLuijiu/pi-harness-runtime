@@ -78,9 +78,33 @@ export interface RetryOptions {
 	mailbox: (agentId: string) => Mailbox;
 	/** Every mailbox of the deployment. */
 	mailboxes: readonly Mailbox[];
+	/**
+	 * Why the mailboxes of the deployment could not be enumerated.
+	 *
+	 * A deployment whose mailboxes cannot be listed is a deployment whose
+	 * copies are unknown: the search cannot tell that a store holds no
+	 * copy of an identity, so it never reads that as an absence.
+	 */
+	mailboxEnumerationError?: string;
 	/** The clock. */
 	now?: () => number;
 }
+
+/**
+ * The result of the deployment-wide search for a copy of an assignment.
+ *
+ * A store that holds the identity of the work and cannot be decoded is
+ * not a store that holds no copy of it: the delivery state of the work
+ * is unknown, and a caller that reads it as an absence hands the work
+ * over a second time, under a new correlation.
+ */
+export type StoredHandoffSearch =
+	/** The deployment holds a copy of the assignment. */
+	| { outcome: "found"; stored: StoredHandoff }
+	/** The deployment holds no copy of the assignment. */
+	| { outcome: "absent" }
+	/** The state of a copy of the assignment is unknown. */
+	| { outcome: "unknown"; reason: string };
 
 /**
  * What a retry decided.
@@ -147,33 +171,123 @@ export function assignmentOfHandoff(
  * about it, and the record of the retained store stays behind a rebind
  * that claimed it. A cancelled entry is a final decision, so it is
  * returned only when the work is nowhere else.
+ *
+ * A copy that is there and cannot be decoded is not a copy that is gone:
+ * the search stops and names the store whose state is unknown, so the
+ * caller never hands the work over a second time.
  */
 export function storedHandoff(
 	options: RetryOptions,
 	handoffId: string,
-): StoredHandoff | undefined {
+): StoredHandoffSearch {
+	if (options.mailboxEnumerationError) {
+		return {
+			outcome: "unknown",
+			reason: options.mailboxEnumerationError,
+		};
+	}
 	const cancelled: StoredHandoff[] = [];
+	// The mailboxes that cannot answer about this identity. The work is
+	// not known there, so the search may not route it again.
+	const unreadable: { mailbox: Mailbox; reason: string }[] = [];
 	for (const candidate of options.mailboxes) {
-		const entry = candidate.read(handoffId);
-		if (!entry) continue;
+		const found = candidate.lookup(handoffId);
+		if (found.outcome === "unreadable") {
+			unreadable.push({ mailbox: candidate, reason: found.reason });
+			continue;
+		}
+		if (found.outcome === "absent") continue;
+		const entry = found.entry;
 		const copy = mailboxCopy(entry, candidate);
 		if (entry.state === "cancelled") {
 			cancelled.push(copy);
 			continue;
 		}
-		return copy;
+		return { outcome: "found", stored: copy };
 	}
-	const retained = options.retained.read(handoffId);
-	if (retained) {
+	const retained = options.retained.lookup(handoffId);
+	if (retained.outcome === "unreadable") {
 		return {
-			place: "the store of the retained handoffs",
-			assignment: assignmentOfHandoff(retained),
-			correlationId: retained.correlationId,
-			held: retained.held,
-			handoff: retained,
+			outcome: "unknown",
+			reason: `the store of the retained handoffs holds the handoff and cannot be read: ${retained.reason}`,
 		};
 	}
-	return cancelled[0];
+	if (retained.outcome === "found") {
+		const record = retained.handoff;
+		// A record that the work does not wait in is not free to be
+		// dispatched: a claim parks the work and the reconciliation of the
+		// claim resolves it, a hold keeps the work with the human and a
+		// cancellation is final. The state that the record states is the
+		// state of the work, so a copy of a mailbox that cannot be read
+		// does not make it unknown.
+		//
+		// A record that waits for a recipient is free to be dispatched:
+		// the rebind hands it to an instance that runs. A copy of a
+		// mailbox that cannot be read may be the copy that was delivered
+		// already, so the search stops there.
+		if (unreadable.length > 0 && isFreeToDispatch(record)) {
+			return { outcome: "unknown", reason: unreadableReason(unreadable) };
+		}
+		return {
+			outcome: "found",
+			stored: {
+				place: "the store of the retained handoffs",
+				assignment: assignmentOfHandoff(record),
+				correlationId: record.correlationId,
+				held: record.held,
+				handoff: record,
+			},
+		};
+	}
+	// The store holds no record of the work. A cancellation of the user is
+	// a decision about the work and it is final, so it is the state of the
+	// work even when a mailbox cannot be read. The cancellation of a move
+	// is not a decision: the work waits in the store of the retained
+	// handoffs, and the store holds no record of it, so the state of the
+	// work is unknown.
+	const cancelledByUser = cancelled.find(
+		(copy) => copy.cancelledBy === "user",
+	);
+	if (cancelledByUser && unreadable.length === 0) {
+		return { outcome: "found", stored: cancelledByUser };
+	}
+	if (unreadable.length > 0) {
+		return { outcome: "unknown", reason: unreadableReason(unreadable) };
+	}
+	if (cancelled.length > 0) return { outcome: "found", stored: cancelled[0] };
+	return { outcome: "absent" };
+}
+
+/**
+ * Can the work of this record be dispatched again?
+ *
+ * A record that waits for a recipient is free to be dispatched: the
+ * rebind hands it to an instance that runs. A record that is claimed is
+ * parked, and the reconciliation of the claim resolves it against the
+ * mailbox that the claim names. A record that the human holds stays with
+ * the human, and a cancelled record is final.
+ */
+function isFreeToDispatch(record: PendingHandoff): boolean {
+	return record.state === "awaiting-recipient" && record.held !== true;
+}
+
+/**
+ * Why the state of the copies of the work is unknown.
+ *
+ * The reason names the mailboxes that cannot be read, so the owner of the
+ * flow knows which mailbox to repair.
+ */
+function unreadableReason(
+	unreadable: { mailbox: Mailbox; reason: string }[],
+): string {
+	return unreadable
+		.map((entry) => {
+			const name = entry.mailbox.agentId
+				? `the mailbox of ${entry.mailbox.agentId}`
+				: "a mailbox of the deployment";
+			return `${name} holds the handoff and cannot be read: ${entry.reason}`;
+		})
+		.join("; ");
 }
 
 /**

@@ -108,7 +108,7 @@ export function planHandoffReplies(): ReplyStore {
  * The mailbox of one agent.
  */
 export function planHandoffMailbox(agentId: string): Mailbox {
-	return new Mailbox(join(PLAN_HANDOFF_MAILBOX_DIR, agentId));
+	return new Mailbox(join(PLAN_HANDOFF_MAILBOX_DIR, agentId), { agentId });
 }
 
 /**
@@ -314,16 +314,36 @@ function allocateIdentity(
  * without a second index, so a conflict of an identity is found in every
  * store of the deployment and not only in the store that is written.
  */
-function mailboxesOfDeployment(): Mailbox[] {
+/**
+ * The mailboxes of the deployment.
+ *
+ * The directory that holds them names the agents of the deployment. A
+ * directory that does not exist is a deployment without mailboxes, and
+ * that is a proven absence. A directory that cannot be listed is a
+ * deployment whose copies are unknown: the search must not read that as
+ * a deployment without mailboxes, because a copy of the work may be in
+ * one of them.
+ */
+function mailboxesOfDeployment(): {
+	mailboxes: Mailbox[];
+	error?: string;
+} {
 	let agents: string[];
 	try {
 		agents = readdirSync(PLAN_HANDOFF_MAILBOX_DIR);
-	} catch {
-		return [];
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException | undefined)?.code;
+		if (code === "ENOENT") return { mailboxes: [] };
+		return {
+			mailboxes: [],
+			error: `the mailboxes of the deployment could not be enumerated (${code ?? "an unknown error"})`,
+		};
 	}
-	return agents
-		.filter((agent) => isStoreName(agent))
-		.map((agent) => planHandoffMailbox(agent));
+	return {
+		mailboxes: agents
+			.filter((agent) => isStoreName(agent))
+			.map((agent) => planHandoffMailbox(agent)),
+	};
 }
 
 /**
@@ -335,11 +355,18 @@ function mailboxesOfDeployment(): Mailbox[] {
  * one place only lets the same name carry two assignments.
  */
 function storesOfDeployment(options: BridgePublishOptions): RetryOptions {
+	const enumeration: {
+		mailboxes: readonly Mailbox[];
+		error?: string;
+	} = options.mailboxes
+		? { mailboxes: options.mailboxes }
+		: mailboxesOfDeployment();
 	return {
 		retained: planHandoffRetained(),
 		registrations: planHandoffRegistry().live(),
 		mailbox: (agentId) => planHandoffMailbox(agentId),
-		mailboxes: options.mailboxes ?? mailboxesOfDeployment(),
+		mailboxes: enumeration.mailboxes,
+		mailboxEnumerationError: enumeration.error,
 		now: options.now,
 	};
 }
@@ -517,7 +544,21 @@ function publishThroughBridge(
 	// identity names one work across the deployment, so a publication
 	// that names an identity that is already known is a retry of that
 	// assignment.
-	const stored = storedHandoff(stores, handoffId);
+	//
+	// A copy that is there and cannot be decoded is not a copy that is
+	// gone: the delivery state of the work is unknown, so the publication
+	// stops before it writes a new assignment for another session.
+	const search = storedHandoff(stores, handoffId);
+	if (search.outcome === "unknown") {
+		return {
+			outcome: "failed",
+			handoffId,
+			correlationId,
+			candidates: [],
+			reason: `the delivery state of the handoff is unknown: ${search.reason}`,
+		};
+	}
+	const stored = search.outcome === "found" ? search.stored : undefined;
 
 	// A name that is taken under another artifact, another intent or
 	// another scope is refused: the same identity never carries two

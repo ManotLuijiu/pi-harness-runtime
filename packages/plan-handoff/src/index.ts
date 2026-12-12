@@ -38,7 +38,14 @@ export {
 	DEFAULT_HANDOFF_RETENTION_MS,
 	PendingHandoffStore,
 } from "./retention.js";
-export type { HandoffState, PendingHandoff } from "./retention.js";
+export type {
+	HandoffState,
+	PendingHandoff,
+	PendingHandoffAbsent,
+	PendingHandoffFound,
+	PendingHandoffLookup,
+	PendingHandoffUnreadable,
+} from "./retention.js";
 
 export { describeCandidates, publishPlan, recipientIdentity } from "./publish.js";
 export type {
@@ -51,9 +58,12 @@ export type {
 export { Mailbox, ReplyStore, isStoreName } from "./mailbox.js";
 export type {
 	HandoffReply,
+	MailboxAbsent,
 	MailboxEntry,
+	MailboxFound,
 	MailboxLookup,
 	MailboxState,
+	MailboxUnreadable,
 } from "./mailbox.js";
 
 export { PairingStore } from "./pairing.js";

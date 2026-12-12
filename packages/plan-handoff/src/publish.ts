@@ -31,13 +31,18 @@ import { detectWorkspace } from "./workspace.js";
 /**
  * The outcome of a publication.
  */
-export type PublicationOutcome =
-	/** The plan is addressed to an instance and may be delivered. */
-	| "addressed"
-	/** Several instances match: the user chooses the recipient. */
-	| "needs-recipient"
-	/** No instance matches: the plan waits for one. */
-	| "retained";
+/**
+ * The outcome of a publication.
+ *
+ * - "addressed": the plan is addressed to an instance and may be delivered.
+ * - "needs-recipient": several instances match, the user chooses the
+ *   recipient.
+ * - "retained": no instance matches, the plan waits for one.
+ *
+ * The outcomes are written on one line, so the declaration of the package
+ * that the compiler writes carries no trailing whitespace.
+ */
+export type PublicationOutcome = "addressed" | "needs-recipient" | "retained";
 
 /**
  * The result of a publication.

@@ -692,3 +692,146 @@ test("the row of the retained store shows a handoff whose copy was moved", () =>
 		"the row of the retained store was hidden by the moved copy",
 	);
 });
+test("the retry stops when the entry of the former recipient cannot be read", () => {
+	const state = fixture();
+
+	// The first publication reaches a live instance of the workspace.
+	state.registry.upsert(registration("agent-a", "session-a", state.workspace));
+	const first = publish(publication("unknown-1", "exchange-1"), state);
+	assert.equal(first.outcome, "addressed");
+	assert.equal(first.correlationId, "exchange-1");
+	assert.equal(entriesOf(state, "agent-a", "unknown-1").length, 1);
+
+	// The entry of the former recipient cannot be decoded any more: the
+	// delivery state of the work is unknown, and it is not gone.
+	const entry = join(state.base, "mailboxes", "agent-a", "unknown-1.json");
+	writeFileSync(entry, "{ this is not a mailbox entry\n");
+
+	// The former recipient is gone and another instance of the workspace
+	// is live.
+	state.registry.remove("agent-a");
+	state.registry.upsert(registration("agent-b", "session-b", state.workspace));
+
+	// The retry of the same handoff must not queue a new copy for the
+	// other instance: the state of the original entry is unknown.
+	const retry = publishRaw(publication("unknown-1", "exchange-1"), state);
+	assert.equal(retry.status, 1, "the retry of an unknown state did not fail");
+	assert.equal(retry.report.outcome, "failed");
+	assert.match(
+		retry.report.reason,
+		/delivery state of the handoff is unknown/,
+		"the reason does not name the unknown state",
+	);
+	assert.equal(
+		retry.report.correlationId,
+		"exchange-1",
+		"the retry named another correlation",
+	);
+	assert.equal(
+		entriesOf(state, "agent-b", "unknown-1").length,
+		0,
+		"the retry queued a second copy of the work",
+	);
+	assert.equal(
+		state.mailbox("agent-b").entries().length,
+		0,
+		"the retry queued work under another correlation",
+	);
+	assert.equal(
+		state.retained.read("unknown-1"),
+		undefined,
+		"the retry requeued the work in the store of the retained handoffs",
+	);
+	assert.equal(
+		readFileSync(entry, "utf8"),
+		"{ this is not a mailbox entry\n",
+		"the entry that cannot be read was replaced",
+	);
+});
+
+test("the retry stops when the mailboxes of the deployment cannot be enumerated", () => {
+	const state = fixture();
+
+	// A deployment whose mailboxes cannot be listed is a deployment whose
+	// copies are unknown: the retry cannot tell that no store holds the
+	// work.
+	const mailboxes = join(state.base, "mailboxes");
+	mkdirSync(mailboxes, { recursive: true });
+	rmSync(mailboxes, { recursive: true, force: true });
+	writeFileSync(mailboxes, "the mailboxes are not a directory\n");
+
+	state.registry.upsert(registration("agent-a", "session-a", state.workspace));
+	const retry = publishRaw(publication("unknown-2", "exchange-2"), state);
+	assert.equal(retry.status, 1, "the retry of an unknown state did not fail");
+	assert.equal(retry.report.outcome, "failed");
+	assert.match(
+		retry.report.reason,
+		/could not be enumerated/,
+		"the reason does not name the enumeration of the mailboxes",
+	);
+	assert.equal(
+		state.mailbox("agent-a").entries().length,
+		0,
+		"the retry queued work under another correlation",
+	);
+});
+
+test("the retry stops when the record of the retained store cannot be read", () => {
+	const state = fixture();
+
+	// The work waits for an instance, so the store of the retained
+	// handoffs holds the record of the work.
+	const first = publish(publication("unknown-3", "exchange-3"), state);
+	assert.equal(first.outcome, "retained");
+	const record = join(state.base, "retained", "unknown-3.json");
+	assert.ok(record && state.retained.read("unknown-3"));
+
+	// The record cannot be decoded any more: the state of the work is
+	// unknown, and it is not gone.
+	writeFileSync(record, "{ this is not a retained handoff\n");
+
+	state.registry.upsert(registration("agent-a", "session-a", state.workspace));
+	const retry = publishRaw(publication("unknown-3", "exchange-3"), state);
+	assert.equal(retry.status, 1, "the retry of an unknown state did not fail");
+	assert.equal(retry.report.outcome, "failed");
+	assert.match(
+		retry.report.reason,
+		/store of the retained handoffs holds the handoff and cannot be read/,
+		"the reason does not name the store that cannot be read",
+	);
+	assert.equal(
+		entriesOf(state, "agent-a", "unknown-3").length,
+		0,
+		"the retry queued a second copy of the work",
+	);
+});
+
+test("the retry stops when a mailbox cannot be read and the work waits for a recipient", () => {
+	const state = fixture();
+
+	// The work waits for an instance, so the store of the retained handoffs
+	// holds the record of the work and the record is free to be dispatched.
+	const first = publish(publication("unknown-4", "exchange-4"), state);
+	assert.equal(first.outcome, "retained");
+
+	// A copy of the work in another mailbox cannot be decoded: the work
+	// may have been delivered already, so it may not be dispatched again.
+	const directory = join(state.base, "mailboxes", "agent-a");
+	mkdirSync(directory, { recursive: true });
+	writeFileSync(join(directory, "unknown-4.json"), "{ this is not a mailbox entry\n");
+
+	state.registry.upsert(registration("agent-b", "session-b", state.workspace));
+	const retry = publishRaw(publication("unknown-4", "exchange-4"), state);
+	assert.equal(retry.status, 1, "the retry of an unknown state did not fail");
+	assert.equal(retry.report.outcome, "failed");
+	assert.match(
+		retry.report.reason,
+		/mailbox of agent-a holds the handoff and cannot be read/,
+		"the reason does not name the mailbox that cannot be read",
+	);
+	assert.equal(
+		entriesOf(state, "agent-b", "unknown-4").length,
+		0,
+		"the retry dispatched a work whose delivery state is unknown",
+	);
+});

@@ -232,6 +232,55 @@ export class PendingHandoffStore {
             return undefined;
         }
     }
+    /**
+     * The record of this store under an identity, with its state named.
+     *
+     * A record that is there and cannot be decoded is not a record that is
+     * gone: the state of the work it names is unknown, and a caller that
+     * reads it as absent would hand the work over a second time. The
+     * lookup tells the three states apart, so a caller can tell a proven
+     * absence from an unknown state.
+     */
+    lookup(id) {
+        // An identity that is not a name names no record of this store.
+        const file = storePath(this.directory, `${id}.json`);
+        if (!file) {
+            return {
+                outcome: "unreadable",
+                reason: "the identity of the handoff is not a name",
+            };
+        }
+        let raw;
+        try {
+            raw = readFileSync(file, "utf8");
+        }
+        catch (error) {
+            const code = error?.code;
+            if (code === "ENOENT")
+                return { outcome: "absent" };
+            return {
+                outcome: "unreadable",
+                reason: `the handoff could not be read (${code ?? "an unknown error"})`,
+            };
+        }
+        let parsed;
+        try {
+            parsed = JSON.parse(raw);
+        }
+        catch {
+            return {
+                outcome: "unreadable",
+                reason: "the handoff is not valid JSON",
+            };
+        }
+        if (!isPendingHandoff(parsed)) {
+            return {
+                outcome: "unreadable",
+                reason: "the handoff does not carry the shape of a retained handoff",
+            };
+        }
+        return { outcome: "found", handoff: parsed };
+    }
 }
 /**
  * Whether a value is a retained handoff.

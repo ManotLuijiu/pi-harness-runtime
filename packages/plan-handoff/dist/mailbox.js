@@ -129,9 +129,17 @@ export class ReplyStore {
 export class Mailbox {
     directory;
     now;
+    /**
+     * The agent whose mailbox this is, when the caller named it.
+     *
+     * The name tells the owner which mailbox cannot be read, so a blocker
+     * that names the mailbox can be acted on.
+     */
+    agentId;
     constructor(directory, options = {}) {
         this.directory = directory;
         this.now = options.now ?? (() => Date.now());
+        this.agentId = options.agentId;
     }
     /**
      * Publish a message.
