@@ -41,8 +41,26 @@ export declare class LogSpool {
     constructor(options: LogSpoolOptions);
     /** Append a batch to the spool. Returns the file that was written. */
     append(batch: LogBatch, now?: Date): string;
-    /** Spool files, oldest first. */
+    /**
+     * The spool files, oldest first.
+     *
+     * The order is the write order, not the name order: the active file of
+     * a day holds the newest records, so it comes last inside its day and
+     * the eviction of the retention acts on the oldest end of the list.
+     */
     list(): string[];
+    /**
+     * The generation of a spool file, or null when the name belongs to no
+     * spool file.
+     */
+    private generationOf;
+    /**
+     * Compare two spool files by their generation: the older one first.
+     *
+     * The index is compared as a number, so a suffix above nine keeps its
+     * order (`.10` is newer than `.9`).
+     */
+    private compareGenerations;
     /** Read the records of a spool file. */
     read(file: string): LogRecord[];
     /** Delete a spool file after it was shipped. */
@@ -51,6 +69,18 @@ export declare class LogSpool {
     private currentFile;
     private shouldRotate;
     private rotate;
+    /**
+     * Apply the retention of the spool.
+     *
+     * The retention runs before the replay as well: a file that expired
+     * during an outage must not be uploaded after the reconnect, even when
+     * nothing was written to the spool in between.
+     *
+     * The two limits mean one thing each: the retention days govern the
+     * age of a file (the moment it was written last), and the bound of the
+     * events governs the number of events of the spool.
+     */
+    prune(now?: Date): void;
     private enforceRetention;
     /**
      * Drop the files of the spool that waited longer than the retention.

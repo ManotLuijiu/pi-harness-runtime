@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LogShipper } from "../src/shipper.js";
 import { LogSpool } from "../src/spool.js";
-import type { LogBatch, LogTransport } from "../src/types.js";
+import type { LogBatch, LogRecord, LogTransport } from "../src/types.js";
+import { LOG_SCHEMA_VERSION } from "../src/types.js";
 
 const created: string[] = [];
 
@@ -28,6 +29,19 @@ function recorder(): { transport: LogTransport; batches: LogBatch[]; fail: boole
 		} as LogTransport,
 	};
 	return state;
+}
+
+/**
+ * A record as the spool holds it: one JSON object per line.
+ */
+function record(event: string): LogRecord {
+	return {
+		ts: new Date().toISOString(),
+		level: "info",
+		source: "test",
+		event,
+		schemaVersion: LOG_SCHEMA_VERSION,
+	};
 }
 
 afterEach(() => {
@@ -104,6 +118,37 @@ describe("LogShipper", () => {
 		expect(spool.list()).toHaveLength(0);
 		expect(failing.batches).toHaveLength(1);
 		expect(failing.batches[0].records[0].event).toBe("service.first");
+	});
+
+	test("does not upload a file that expired during the outage", async () => {
+		const transport = recorder();
+		const dir = tempDir();
+		const spool = new LogSpool({ dir, retentionDays: 14 });
+
+		const expired = join(dir, "logs-spool-2026-12-07.ndjson");
+		writeFileSync(expired, `${JSON.stringify(record("expired"))}\n`, "utf8");
+		const old = new Date(Date.now() - 20 * 24 * 60 * 60 * 1000);
+		utimesSync(expired, old, old);
+
+		const fresh = join(dir, "logs-spool-2026-12-11.ndjson");
+		writeFileSync(fresh, `${JSON.stringify(record("fresh"))}\n`, "utf8");
+
+		const shipper = new LogShipper({
+			transports: [transport.transport],
+			spool,
+			flushIntervalMs: 0,
+		});
+
+		// The reconnect: the transport works again, and nothing was written
+		// to the spool in between.
+		await shipper.flush();
+
+		const events = transport.batches.flatMap((batch) =>
+			batch.records.map((entry) => entry.event),
+		);
+		expect(events).not.toContain("expired");
+		expect(events).toContain("fresh");
+		expect(spool.list()).not.toContain(expired);
 	});
 
 	test("redacts secrets before shipping", async () => {

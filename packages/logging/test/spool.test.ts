@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { LogSpool } from "../src/spool.js";
 import type { LogBatch, LogRecord } from "../src/types.js";
 import { LOG_SCHEMA_VERSION } from "../src/types.js";
@@ -33,6 +33,17 @@ function batch(events: string[]): LogBatch {
 		sentAt: new Date().toISOString(),
 		records: events.map(record),
 	};
+}
+
+/**
+ * A batch whose records are big enough to fill a file, so that the next
+ * append rotates the file - even after the retention shrank the file to a
+ * single record.
+ */
+function bigBatch(count: number, tag: string): LogBatch {
+	return batch(
+		Array.from({ length: count }, (_, index) => `${tag}-${index}-${"x".repeat(600)}`),
+	);
 }
 
 afterEach(() => {
@@ -152,5 +163,65 @@ describe("LogSpool", () => {
 
 		const records = spool.list().flatMap((file) => spool.read(file));
 		expect(records.map((record) => record.event)).toEqual(["a", "b", "c", "d"]);
+	});
+
+	test("the event cap keeps the newest event after a same-day rotation", () => {
+		const dir = tempDir();
+		const spool = new LogSpool({ dir, maxFileBytes: 1024, maxEvents: 1 });
+		spool.append(bigBatch(10, "old"));
+		spool.append(bigBatch(1, "new"));
+
+		const records = spool.list().flatMap((file) => spool.read(file));
+		expect(records).toHaveLength(1);
+		expect(records[0].event.startsWith("new")).toBe(true);
+	});
+
+	test("the event cap keeps the newest events across several rotations", () => {
+		const dir = tempDir();
+		const spool = new LogSpool({ dir, maxFileBytes: 1024, maxEvents: 3 });
+		for (let round = 0; round < 4; round++) {
+			spool.append(bigBatch(4, `round-${round}`));
+		}
+
+		const records = spool.list().flatMap((file) => spool.read(file));
+		expect(records).toHaveLength(3);
+		expect(records[records.length - 1].event.startsWith("round-3")).toBe(true);
+	});
+
+	test("the rotation suffixes above nine keep their order", () => {
+		const dir = tempDir();
+		const spool = new LogSpool({ dir });
+		const day = "2026-12-12";
+		for (let index = 0; index <= 12; index++) {
+			const name =
+				index === 0
+					? `logs-spool-${day}.ndjson`
+					: `logs-spool-${day}.ndjson.${index}`;
+			writeFileSync(join(dir, name), `${JSON.stringify(record(`e-${index}`))}\n`, "utf8");
+		}
+
+		const names = spool.list().map((file) => basename(file));
+		expect(names[0]).toBe(`logs-spool-${day}.ndjson.12`);
+		expect(names[1]).toBe(`logs-spool-${day}.ndjson.11`);
+		expect(names[names.length - 1]).toBe(`logs-spool-${day}.ndjson`);
+	});
+
+	test("the file cap keeps the newest files", () => {
+		const dir = tempDir();
+		const spool = new LogSpool({ dir, maxFiles: 2 });
+		for (const day of ["2026-12-09", "2026-12-10", "2026-12-11"]) {
+			writeFileSync(
+				join(dir, `logs-spool-${day}.ndjson`),
+				`${JSON.stringify(record(day))}\n`,
+				"utf8",
+			);
+		}
+
+		spool.append(batch(["fresh"]));
+
+		const names = spool.list().map((file) => basename(file));
+		expect(names).toHaveLength(2);
+		expect(names.some((name) => name.includes("2026-12-09"))).toBe(false);
+		expect(names[names.length - 1]).toContain(new Date().toISOString().slice(0, 10));
 	});
 });
