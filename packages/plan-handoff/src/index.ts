@@ -36,9 +36,21 @@ export type {
 export {
 	awaitingInWorkspace,
 	DEFAULT_HANDOFF_RETENTION_MS,
+	isMoveUnfinished,
+	moveOf,
 	PendingHandoffStore,
 } from "./retention.js";
-export type { HandoffState, PendingHandoff } from "./retention.js";
+export type {
+	HandoffMove,
+	HandoffMoveEndpoint,
+	HandoffMoveStep,
+	HandoffState,
+	PendingHandoff,
+	PendingHandoffAbsent,
+	PendingHandoffFound,
+	PendingHandoffLookup,
+	PendingHandoffUnreadable,
+} from "./retention.js";
 
 export { describeCandidates, publishPlan, recipientIdentity } from "./publish.js";
 export type {
@@ -49,10 +61,26 @@ export type {
 } from "./publish.js";
 
 export { Mailbox, ReplyStore, isStoreName } from "./mailbox.js";
-export type { HandoffReply, MailboxEntry, MailboxState } from "./mailbox.js";
+export type {
+	HandoffReply,
+	InvalidationOutcome,
+	MailboxAbsent,
+	MailboxEntry,
+	MailboxFound,
+	MailboxLookup,
+	MailboxState,
+	MailboxUnreadable,
+} from "./mailbox.js";
 
 export { PairingStore } from "./pairing.js";
 export type { Pairing } from "./pairing.js";
+
+export { decideTransition } from "./transitions.js";
+export type {
+	MailboxTransition,
+	TransitionDecision,
+	TransitionInput,
+} from "./transitions.js";
 
 export {
 	createPlanHandoffMessage,
@@ -60,12 +88,14 @@ export {
 	MAX_PLAN_PAYLOAD_BYTES,
 	MAX_PLAN_SUMMARY_LENGTH,
 	PLAN_HANDOFF_SCHEMA_VERSION,
+	samePlanHandoffAssignment,
 	validatePlanHandoffMessage,
 	validateRecipientIdentity,
 } from "./message.js";
 export type {
 	CreatePlanHandoffMessage,
 	PlanHandoffAction,
+	PlanHandoffAssignment,
 	PlanHandoffIdentity,
 	PlanHandoffMessage,
 	PlanHandoffPlan,

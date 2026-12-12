@@ -459,6 +459,49 @@ of the MCP servers of the machine. The server speaks MCP over stdio
 - The workspace of the user is given to the bridge, not the copy of the
   workspace that the worker runs in.
 
+### The explicit commands
+
+The MCP tools need the bridge to be on. A standalone Codex that only wants
+to hand a document to a live Pi session uses the commands of the package
+instead: they need no bridge and no session of its own.
+
+```bash
+npm install pi-harness-runtime
+
+# Publish a document of this worktree to the live Pi session.
+harness-codex-publish --file wiki/plan.md --intent review
+
+# Publish without a live session: the handoff waits for one.
+harness-codex-publish --file wiki/plan.md --intent implement --scope src/agent.ts
+
+# Read the state of the handoffs, and release a handoff the human holds.
+harness-codex-status
+harness-codex-status --release <handoff id>
+
+# Read the result of one exchange, waiting at most ten seconds.
+harness-codex-result --handoff <handoff id> --wait 10000
+```
+
+The commands run in the worktree of the sender: the workspace, the
+relative path of the document and the scope are resolved there, so a
+publication never names a file of another project.
+
+- The intent decides what the receiver may do: `inform` and `review` ask
+  for an answer, `implement` asks for the work.
+- The scope names the paths the work of the handoff stays inside. It is
+  the guidance of the sender, not a limit that the receiving session
+  enforces: the approval of the harness for a privileged action stays
+  authoritative.
+- A publication that no instance can receive waits: it is retained, and it
+  is rebound when an instance of the workspace comes online.
+- A publication is idempotent: the same handoff id publishes the same
+  assignment, and a retry never starts the work twice. A reuse of that id
+  for another document or another scope is refused.
+- The manual mode holds the handoffs of Codex: the plan waits for the
+  human, and `--release` hands it over.
+- The result of an exchange is a durable reply: the next turn of Codex
+  reads it after Codex exited.
+
 ### What it does not do
 
 - It never reads or writes outside the store of the replies and the

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LogSpool } from "../src/spool.js";
@@ -92,5 +92,65 @@ describe("LogSpool", () => {
 		const spool = new LogSpool({ dir });
 		const file = spool.append(batch(["a"]));
 		expect(statSync(file).size).toBeGreaterThan(0);
+	});
+
+	test("drops a file that waited longer than the retention", () => {
+		const dir = tempDir();
+		const spool = new LogSpool({ dir, retentionDays: 14 });
+		const old = join(dir, "logs-spool-2026-01-01.ndjson");
+		writeFileSync(old, `${JSON.stringify(record("old"))}\n`, "utf8");
+		const oldTime = new Date(Date.now() - 20 * 24 * 60 * 60 * 1000);
+		utimesSync(old, oldTime, oldTime);
+
+		spool.append(batch(["fresh"]));
+
+		expect(spool.list()).not.toContain(old);
+	});
+
+	test("keeps a file that is inside the retention", () => {
+		const dir = tempDir();
+		const spool = new LogSpool({ dir, retentionDays: 14 });
+		const recent = join(dir, "logs-spool-2026-12-10.ndjson");
+		writeFileSync(recent, `${JSON.stringify(record("recent"))}\n`, "utf8");
+		const recentTime = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000);
+		utimesSync(recent, recentTime, recentTime);
+
+		spool.append(batch(["fresh"]));
+
+		expect(spool.list()).toContain(recent);
+	});
+
+	test("the default retention is 14 days", () => {
+		const dir = tempDir();
+		const spool = new LogSpool({ dir });
+		const old = join(dir, "logs-spool-2026-01-01.ndjson");
+		writeFileSync(old, `${JSON.stringify(record("old"))}\n`, "utf8");
+		const oldTime = new Date(Date.now() - 15 * 24 * 60 * 60 * 1000);
+		utimesSync(old, oldTime, oldTime);
+
+		spool.append(batch(["fresh"]));
+
+		expect(spool.list()).not.toContain(old);
+	});
+
+	test("drops the oldest events when the bound of the events is reached", () => {
+		const dir = tempDir();
+		const spool = new LogSpool({ dir, maxEvents: 3 });
+		spool.append(batch(["a", "b"]));
+		spool.append(batch(["c", "d"]));
+
+		const records = spool.list().flatMap((file) => spool.read(file));
+		expect(records).toHaveLength(3);
+		expect(records.map((record) => record.event)).toEqual(["b", "c", "d"]);
+	});
+
+	test("keeps every event when the bound is not reached", () => {
+		const dir = tempDir();
+		const spool = new LogSpool({ dir, maxEvents: 10 });
+		spool.append(batch(["a", "b"]));
+		spool.append(batch(["c", "d"]));
+
+		const records = spool.list().flatMap((file) => spool.read(file));
+		expect(records.map((record) => record.event)).toEqual(["a", "b", "c", "d"]);
 	});
 });

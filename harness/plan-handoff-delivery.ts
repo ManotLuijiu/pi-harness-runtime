@@ -179,6 +179,15 @@ export function deliverPlanToWorkspace(
 			createdAt: now(),
 			summary: options.summary,
 			...(options.reference ? { reference: options.reference } : {}),
+			// The handoff keeps the hand it came from and what it asked for:
+			// a rebind delivers the same work, not another one.
+			sender: {
+				agentId: options.sender.agentId,
+				sessionId: options.sender.sessionId,
+				...(options.sender.label ? { label: options.sender.label } : {}),
+			},
+			action: "inform",
+			revision: "1",
 		}, now());
 		return {
 			decision: "retained",

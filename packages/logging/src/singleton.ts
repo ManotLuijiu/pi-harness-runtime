@@ -43,7 +43,15 @@ export function initCentralLogging(
 
 		if (!resolved.enabled) return resolved;
 
-		const spool = resolved.spoolDir ? new LogSpool({ dir: resolved.spoolDir }) : undefined;
+		const spool = resolved.spoolDir
+			? new LogSpool({
+					dir: resolved.spoolDir,
+					maxFileBytes: resolved.spoolMaxFileBytes,
+					maxFiles: resolved.spoolMaxFiles,
+					retentionDays: resolved.spoolRetentionDays,
+					maxEvents: resolved.spoolMaxEvents,
+				})
+			: undefined;
 		shipper = new LogShipper({
 			app: resolved.app,
 			appVersion: resolved.appVersion,

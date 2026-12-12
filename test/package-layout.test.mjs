@@ -61,14 +61,19 @@ const REQUIRED_PLUGIN_FILES = [
  * A script is a program, and a program is only published when the runtime
  * needs it: the postinstall copies the plugin, the skills package spawns the
  * sync script, the skill hints name the qdrant sync, and the clipboard login
- * names the gist poller. The release orchestration, the npm cleanup tooling,
- * the type checker and the test and debug programs belong to the repository.
+ * names the gist poller. The three commands of the handoff are the entry
+ * points of a standalone Codex. The release orchestration, the npm cleanup
+ * tooling, the type checker and the test and debug programs belong to the
+ * repository.
  */
 const REQUIRED_RUNTIME_SCRIPTS = [
 	"scripts/copy-plugins.js",
 	"scripts/sync-skills.ts",
 	"scripts/sync-to-qdrant.ts",
 	"scripts/gist-poll.sh",
+	"scripts/codex-publish.ts",
+	"scripts/codex-result.ts",
+	"scripts/codex-status.ts",
 ];
 
 /**

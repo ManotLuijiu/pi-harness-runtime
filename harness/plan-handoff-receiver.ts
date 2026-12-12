@@ -18,10 +18,19 @@
 import {
 	acknowledgePlan,
 	claimPlan,
+	isMessageHeld,
+	planHandoffReplies,
 	receivePlans,
+	refusePlan,
 } from "./plan-handoff-bridge.ts";
+import {
+	validatePlanArtifact,
+	type PlanArtifactValidation,
+} from "./plan-handoff-artifact.ts";
+import { HANDOFF_TODO_METADATA_KEY } from "./plan-handoff-todo-link.ts";
 import type {
 	AgentRegistration,
+	HandoffReply,
 	Mailbox,
 	PlanHandoffMessage,
 } from "../packages/plan-handoff/dist/index.js";
@@ -43,6 +52,28 @@ export interface PlanReceiverBridge {
 	claim(agentId: string, messageId: string, mailbox?: Mailbox): boolean;
 	/** Acknowledge the delivery of a plan. */
 	acknowledge(agentId: string, messageId: string, mailbox?: Mailbox): boolean;
+	/**
+	 * Refuse a plan for this instance.
+	 *
+	 * The refusal is optional: a receiver without it writes the reply of
+	 * the blocker and gives the lease back, and the plan waits in the
+	 * mailbox until the lease of the other path runs out.
+	 */
+	refuse?(agentId: string, messageId: string, mailbox?: Mailbox): boolean;
+	/**
+	 * Write the reply of an intake into the store of the replies.
+	 *
+	 * The reply is the proof that the session took the work: without it
+	 * the exchange stays pending and the sender cannot tell an accepted
+	 * handoff from a lost one. The reply of an exchange without a
+	 * correlation id cannot be written, because the store of the replies
+	 * is keyed by the correlation id.
+	 */
+	reply?: (
+		message: PlanHandoffMessage,
+		event: HandoffReply["event"],
+		detail?: string,
+	) => void;
 }
 
 /**
@@ -114,6 +145,46 @@ export interface PlanReceiverOptions {
 	 * paused session does not act on it at all.
 	 */
 	defer?: (message: PlanHandoffMessage) => boolean;
+	/**
+	 * Is the work of this plan already recorded in the local Todo list?
+	 *
+	 * A plan whose work is already recorded is not handed to the session a
+	 * second time: it is acknowledged, so a retry of a delivery or a crash
+	 * between the delivery and the acknowledgement reconciles instead of
+	 * starting the work again. The list that could not be read is not an
+	 * answer, and the caller decides what it means.
+	 */
+	alreadyRecorded?: (message: PlanHandoffMessage) => boolean | Promise<boolean>;
+	/**
+	 * Rebind the handoffs that wait for this instance.
+	 *
+	 * A handoff that was published while no instance ran in its workspace
+	 * waits. When an instance registers there, the waiting handoffs are
+	 * claimed by it and published into its mailbox, so the work reaches a
+	 * session instead of waiting for a sender that never comes back.
+	 *
+	 * The rebind happens once per round, and a rebind that fails is not a
+	 * failure of the round: the handoffs wait for the next one.
+	 */
+	rebind?: () => void;
+	/**
+	 * Publish the compact status of the handoffs.
+	 *
+	 * The status is published once per round, after the mailbox was read:
+	 * the row of the session says which handoffs wait and why. The
+	 * publication never steers the session, and a status that cannot be
+	 * computed never fails the round.
+	 */
+	publishStatus?: () => void;
+	/**
+	 * Report the result of the handoffs of this instance.
+	 *
+	 * The result is reported once per round, after the mailbox was read:
+	 * the work of a handoff that is recorded in the local Todo list is
+	 * reported back to its sender, so the sender can read the result of
+	 * its own exchange.
+	 */
+	reportLifecycle?: () => void | Promise<void>;
 	/**
 	 * How long the delivery of a plan may take.
 	 *
@@ -233,7 +304,48 @@ const realBridge: PlanReceiverBridge = {
 		claimPlan(agentId, messageId, mailbox),
 	acknowledge: (agentId, messageId, mailbox) =>
 		acknowledgePlan(agentId, messageId, mailbox),
+	refuse: (agentId, messageId, mailbox) =>
+		refusePlan(agentId, messageId, mailbox),
+	reply: (message, event, detail) => {
+		const correlationId = message.correlationId;
+		if (!correlationId) return;
+		try {
+			planHandoffReplies().write({
+				// The identity of the reply is derived from the plan and from
+				// the event, so a receiver that is started again writes the
+				// same reply and the exchange never carries it twice.
+				id: `${message.id}-${event}`,
+				correlationId,
+				event,
+				createdAt: Date.now(),
+				...(detail ? { detail } : {}),
+			});
+		} catch {
+			// The reply could not be written: the exchange stays pending
+			// and the sender waits. The work itself is not affected.
+		}
+	},
 };
+
+/**
+ * The message with the decision of the artifact validation.
+ *
+ * A plan whose file cannot be read any more is delivered as the verified
+ * copy that travels with the message: the decision travels with the
+ * message, so the text that hands the plan to the session and the session
+ * itself read the same copy.
+ */
+export function withArtifactSource(
+	message: PlanHandoffMessage,
+	artifact: PlanArtifactValidation,
+): PlanHandoffMessage {
+	if (artifact.source !== "payload") return message;
+	if (message.plan.payload === undefined) return message;
+	return {
+		...message,
+		plan: { ...message.plan, source: "payload" },
+	};
+}
 
 /**
  * The text that hands a plan to a session.
@@ -251,13 +363,37 @@ export function planDeliveryText(message: PlanHandoffMessage): string {
 	if (message.plan.summary) {
 		lines.push(`Summary: ${message.plan.summary}`);
 	}
-	if (message.plan.reference) {
-		lines.push("", `Read the plan at: ${message.plan.reference}`, "");
-	} else if (message.plan.payload) {
+	// The identity of the handoff travels with the text: the session
+	// records the work as a Todo that carries this name, so a retry of the
+	// delivery or a crash between the delivery and the acknowledgement
+	// reconciles instead of starting the work a second time.
+	lines.push(`Handoff ID: ${message.id}`);
+	// The copy of the plan that the session reads is the copy the
+	// receiver decided on: the file of the worktree when it is the
+	// revision that was published, the verified copy that travels with the
+	// message when the file cannot be read any more.
+	const source =
+		message.plan.source ?? (message.plan.reference ? "reference" : "payload");
+	if (source === "payload" && message.plan.payload !== undefined) {
 		// The plan travels with the message: the session gets the plan
 		// itself and not a path to it. A plan that is only a path would
 		// arrive without its content.
 		lines.push("", "The plan:", message.plan.payload, "");
+	} else if (message.plan.reference) {
+		lines.push("", `Read the plan at: ${message.plan.reference}`, "");
+	} else if (message.plan.payload !== undefined) {
+		lines.push("", "The plan:", message.plan.payload, "");
+	}
+	// The scope travels with the plan: the session knows the paths the
+	// work stays inside, so a rebind or a retry never widens them. The
+	// scope is the guidance of the sender and not a limit that the
+	// session enforces, so the text says so: a session that has to leave
+	// the scope asks the owner instead of pretending that it may not.
+	const scopePaths = message.scope?.paths ?? [];
+	if (scopePaths.length > 0) {
+		lines.push(
+			`Scope: the work stays inside ${scopePaths.join(", ")}. That is the guidance of the sender, not a limit this session enforces.`,
+		);
 	}
 	switch (message.action) {
 		case "review":
@@ -276,7 +412,133 @@ export function planDeliveryText(message: PlanHandoffMessage): string {
 			);
 			break;
 	}
+	lines.push(
+		"",
+		`Record the work in the local todo list with the metadata key ${HANDOFF_TODO_METADATA_KEY} set to ${message.id}, so a retry of this delivery does not start the work again.`,
+	);
 	return lines.join("\n");
+}
+
+/**
+ * The reconciliation of a plan whose work is already recorded.
+ *
+ * The work of a handoff that is already recorded in the local Todo list is
+ * not started again: the plan is acknowledged, so a retry of a delivery or
+ * a crash between the delivery and the acknowledgement reconciles instead
+ * of duplicating the work.
+ *
+ * A list that could not be read is not an answer: the plan is delivered as
+ * it was before.
+ */
+function reconcileRecordedWork(context: {
+	options: PlanReceiverOptions;
+	bridge: PlanReceiverBridge;
+	message: PlanHandoffMessage;
+	leased: boolean;
+	dropLease: (message: PlanHandoffMessage) => void;
+}): boolean | Promise<boolean> {
+	const { options, bridge, message, leased, dropLease } = context;
+	const answer = (): boolean | Promise<boolean> => {
+		try {
+			return options.alreadyRecorded?.(message) === true;
+		} catch {
+			// The list could not be read: that is not an answer, and the plan
+			// is delivered as it was before.
+			return false;
+		}
+	};
+	const settle = (recorded: boolean): boolean => {
+		if (!recorded) return false;
+		options.log?.(
+			`The plan ${message.id} was already recorded in the list of the session - it is not handed over again.`,
+		);
+		writeReply(
+			bridge,
+			message,
+			"received",
+			"the work of this handoff is already recorded in the local todo list",
+		);
+		try {
+			bridge.acknowledge(
+				options.registration.agentId,
+				message.id,
+				options.mailbox,
+			);
+		} catch {
+			// The acknowledgement failed: the plan stays in the mailbox and is
+			// acknowledged in a later round.
+		}
+		if (leased) dropLease(message);
+		return true;
+	};
+	const answered = answer();
+	if (answered instanceof Promise) {
+		return answered.then(settle, () => false);
+	}
+	return settle(answered);
+}
+
+/**
+ * The refusal of a plan whose artifact is not the one that was published.
+ *
+ * The plan is not delivered: it stays in the mailbox and the sender is
+ * told why, so the publication can be repeated with the current revision.
+ *
+ * The check is repeated at the delivery because the document may have
+ * changed between the publication and the handover.
+ */
+function refuseChangedArtifact(context: {
+	options: PlanReceiverOptions;
+	bridge: PlanReceiverBridge;
+	message: PlanHandoffMessage;
+	leased: boolean;
+	dropLease: (message: PlanHandoffMessage) => void;
+	reason: string;
+}): void {
+	const { options, bridge, message, leased, dropLease, reason } = context;
+	options.log?.(`The plan ${message.id} was not delivered: ${reason}`);
+	writeReply(bridge, message, "blocked", reason);
+	// The plan leaves the claimable set: a plan whose artifact was not the
+	// one that was published is not handed over again in every round. The
+	// sender decides what happens next: an explicit publication hands the
+	// plan over once more, and the reason of the refusal waits in the
+	// reply of the exchange.
+	try {
+		bridge.refuse?.(
+			options.registration.agentId,
+			message.id,
+			options.mailbox,
+		);
+	} catch {
+		// The refusal could not be written: the plan stays in the mailbox
+		// and the lease runs out on its own.
+	}
+	if (leased) dropLease(message);
+}
+
+/**
+ * Write the reply of an event of the exchange into the store of the replies.
+ *
+ * The reply is the proof that the session took the work: without it the
+ * exchange stays pending and the sender cannot tell an accepted handoff
+ * from a lost one.
+ *
+ * A reply that cannot be written is not a failure of the round: the work
+ * is already handed over, and the exchange stays pending until the sender
+ * waits it out.
+ */
+function writeReply(
+	bridge: PlanReceiverBridge,
+	message: PlanHandoffMessage,
+	event: HandoffReply["event"],
+	detail?: string,
+): void {
+	try {
+		bridge.reply?.(message, event, detail);
+	} catch {
+		// The reply could not be written: the exchange stays pending and
+		// the sender waits.
+	}
 }
 
 /**
@@ -396,6 +658,36 @@ export function startPlanReceiver(
 	};
 
 	const runRound = async (): Promise<void> => {
+		// The handoffs that wait for this instance are rebound first: a
+		// plan that was published while no instance ran in the workspace
+		// reaches the session that registers there.
+		try {
+			options.rebind?.();
+		} catch {
+			// The rebind failed: the handoffs wait for the next round.
+		}
+		// The compact status is published at the end of the round, and also
+		// when the mailbox could not be read: a handoff that waits stays
+		// visible even when the round could not read its own mailbox.
+		const publish = (): void => {
+			try {
+				options.publishStatus?.();
+			} catch {
+				// The status could not be published: the round is not a
+				// failure of the session.
+			}
+		};
+		// The result of the handoffs is reported after the status: the
+		// row of the session says what waits, and the replies say what the
+		// work became.
+		const report = async (): Promise<void> => {
+			try {
+				await options.reportLifecycle?.();
+			} catch {
+				// The result could not be reported: the next round tries
+				// again, and nothing is lost.
+			}
+		};
 		let messages: PlanHandoffMessage[];
 		try {
 			messages = bridge.receive({
@@ -406,6 +698,8 @@ export function startPlanReceiver(
 		} catch {
 			// The mailbox could not be read: the round is skipped, never a
 			// failure of the session.
+			publish();
+			await report();
 			return;
 		}
 
@@ -429,15 +723,12 @@ export function startPlanReceiver(
 			// The callbacks of the session decide whether the plan waits.
 			// A callback that throws must not take the round and the
 			// session with it: the plan waits for the next round.
-			let held = false;
-			try {
-				held = options.hold?.(message) === true;
-			} catch {
-				// The callback could not answer: the plan waits. A plan
-				// that is delivered on a broken callback would reach a
-				// session that cannot receive it.
-				held = true;
-			}
+			//
+			// The hold of the message wins over the environment of the
+			// receiver: a plan that was published under the manual mode
+			// waits even here, and a plan whose hold was released is
+			// handed over even here.
+			const held = isMessageHeld(message, options.hold);
 			if (held) {
 				// The plan waits for the human: it stays pending and is
 				// never claimed.
@@ -504,6 +795,43 @@ export function startPlanReceiver(
 				continue;
 			}
 			inFlight.set(message.id, now());
+			// The work of a handoff that is already recorded in the local Todo
+			// list is not started again: the plan is acknowledged, so a retry
+			// of a delivery or a crash between the delivery and the
+			// acknowledgement reconciles instead of duplicating the work.
+			if (
+				await reconcileRecordedWork({
+					options,
+					bridge,
+					message,
+					leased,
+					dropLease,
+				})
+			) {
+				inFlight.delete(message.id);
+				continue;
+			}
+			// The artifact of the plan is validated again at the delivery:
+			// the document may have changed between the publication and the
+			// handover, and a plan that names a revision must never be
+			// delivered as the work of another revision.
+			const artifact = validatePlanArtifact({
+				message,
+				workspace: options.registration.workspace,
+				now,
+			});
+			if (!artifact.ok) {
+				refuseChangedArtifact({
+					options,
+					bridge,
+					message,
+					leased,
+					dropLease,
+					reason: artifact.reason,
+				});
+				inFlight.delete(message.id);
+				continue;
+			}
 			// The delivery is bounded: a delivery that never settles
 			// would keep the round and the mailbox of this session
 			// blocked for the rest of the process.
@@ -514,7 +842,8 @@ export function startPlanReceiver(
 			// flight until the attempt settles: a second round must not
 			// hand the same plan over a second time.
 			let settled = false;
-			const attempt = (async () => options.deliver(message))();
+			const attempt = (async () =>
+				options.deliver(withArtifactSource(message, artifact)))();
 			const finish = (handedOver: boolean) => {
 				if (settled) return;
 				settled = true;
@@ -527,6 +856,10 @@ export function startPlanReceiver(
 				}
 				delivered.add(message.id);
 				handoverCount += 1;
+				// The reply of the intake is the proof that the session took
+				// the work. It is written after the delivery settled, so an
+				// exchange never reports an acceptance that did not happen.
+				writeReply(bridge, message, "received");
 				try {
 					bridge.acknowledge(
 						options.registration.agentId,
@@ -561,6 +894,8 @@ export function startPlanReceiver(
 			// acknowledged above.
 			continue;
 		}
+		publish();
+		await report();
 	};
 
 	return {

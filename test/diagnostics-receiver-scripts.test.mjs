@@ -1716,3 +1716,46 @@ test("a port that is already in use fails visibly and leaves nothing behind", { 
 		cleanup(home);
 	}
 });
+
+/**
+ * A command of the deployment, with its continuation lines.
+ *
+ * A command of the document is written over several lines, and a name that
+ * is only on a continuation line is still part of the command.
+ */
+function commandOf(deployment, marker) {
+	const lines = deployment.split("\n");
+	const start = lines.findIndex((line) => line.includes(marker));
+	if (start < 0) return "";
+	const parts = [lines[start]];
+	for (let index = start + 1; index < lines.length; index += 1) {
+		const line = lines[index];
+		if (!/^\s+\S/.test(line)) break;
+		parts.push(line);
+	}
+	return parts.join(" ");
+}
+
+test("the documented deployment carries both scripts of the reboot", () => {
+	// The deployment path is the one the operator follows. When it leaves
+	// a script behind, the host cannot prove the acceptance it needs: the
+	// simulator and the read only acceptance of a real reboot are part of
+	// the deployment, not an extra step.
+	const readme = readFileSync(join(SCRIPTS, "README.md"), "utf8");
+	const start = readme.indexOf("## The deployment");
+	assert.ok(start >= 0, "the deployment has no section of its own");
+	const end = readme.indexOf("\n## ", start + 1);
+	const deployment = readme.slice(start, end < 0 ? undefined : end);
+	const copy = commandOf(deployment, "cp ");
+	const modes = commandOf(deployment, "chmod 700");
+	for (const script of ["verify-reboot.sh", "verify-post-reboot.sh"]) {
+		assert.ok(
+			copy.includes(script),
+			`the deployment does not copy ${script}`,
+		);
+		assert.ok(
+			modes.includes(script),
+			`the deployment does not make ${script} executable`,
+		);
+	}
+});

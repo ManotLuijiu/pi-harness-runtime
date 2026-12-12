@@ -1,6 +1,6 @@
 {
   "name": "pi-harness-runtime",
-  "version": "1.1.548",
+  "version": "1.1.549",
   "description": "[BETA] Codex-style /usage status + autonomous coding harness for pi. Not production ready — expect breaking changes.",
   "type": "module",
   "scripts": {
@@ -14,7 +14,10 @@
   },
   "bin": {
     "harness-auth": "packages/auth/src/run-minimax-auth.ts",
-    "harness-logs": "packages/logging/dist/run-logging.js"
+    "harness-logs": "packages/logging/dist/run-logging.js",
+    "harness-codex-publish": "scripts/codex-publish.ts",
+    "harness-codex-result": "scripts/codex-result.ts",
+    "harness-codex-status": "scripts/codex-status.ts"
   },
   "files": [
     "/index.ts",
@@ -172,7 +175,10 @@
     "/RULES.md",
     "/SECURITY.md",
     "/config.toml.example",
-    "/CHANGELOG.latest.md"
+    "/CHANGELOG.latest.md",
+    "/scripts/codex-publish.ts",
+    "/scripts/codex-result.ts",
+    "/scripts/codex-status.ts"
   ],
   "keywords": [
     "pi-package",

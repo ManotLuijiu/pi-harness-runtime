@@ -59,14 +59,53 @@ export interface PlanHandoffPlan {
     payload?: string;
     /** A reference to the plan inside the workspace, when it is a file. */
     reference?: string;
+    /**
+     * Which copy of the plan is authoritative.
+     *
+     * The receiver decides at the delivery: a plan whose file cannot be
+     * read any more is delivered as the verified copy that travels with
+     * the message, so the work of the handoff is not lost with the file.
+     */
+    source?: "payload" | "reference";
 }
 /**
- * The scope a message is authorized for.
+ * The paths a message asks the work to stay inside.
+ *
+ * The scope is the guidance of the sender: it names the paths the work
+ * of the handoff touches. It is not a limit that the receiving session
+ * enforces, and the approval of the harness for a privileged action stays
+ * authoritative.
  */
 export interface PlanHandoffScope {
-    /** The paths inside the workspace the action may touch. */
+    /** The paths inside the workspace the work stays inside. */
     paths?: string[];
 }
+/**
+ * The parts of a handoff that make it the same assignment.
+ *
+ * A publication that names an identity that is already known is a retry of
+ * that assignment, and a retry is idempotent. A publication that names the
+ * same identity with another artifact, another intent or another scope is
+ * another work under a name that is already taken, so it is refused.
+ */
+export interface PlanHandoffAssignment {
+    /** The path of the plan, when it is a file. */
+    reference?: string;
+    /** The hash of the content of the plan. */
+    hash?: string;
+    /** The action the plan asks for. */
+    action?: PlanHandoffAction;
+    /** The paths the work of the action stays inside. */
+    scope?: PlanHandoffScope;
+}
+/**
+ * Do two assignments name the same work?
+ *
+ * The comparison is exact: an artifact, an intent or a scope that differs
+ * is another work, and a name that is already taken by another work is
+ * not reused.
+ */
+export declare function samePlanHandoffAssignment(left: PlanHandoffAssignment, right: PlanHandoffAssignment): boolean;
 /**
  * A message of the plan handoff.
  */
@@ -88,8 +127,16 @@ export interface PlanHandoffMessage {
     plan: PlanHandoffPlan;
     /** The action the message asks for. */
     action: PlanHandoffAction;
-    /** The scope the action is authorized for. */
+    /** The paths the work of the action stays inside. */
     scope?: PlanHandoffScope;
+    /**
+     * The hold of the human.
+     *
+     * The hold is decided when the plan is published, and it travels with
+     * the message: a receiver whose own manual mode is off still holds a
+     * plan that was published under the manual mode.
+     */
+    held?: boolean;
     /** Where the reply goes. */
     replyRef?: {
         agentId: string;
@@ -105,6 +152,14 @@ export declare function hashPlanPayload(payload: string): string;
  * The input of a new message.
  */
 export interface CreatePlanHandoffMessage {
+    /**
+     * The stable identity of the handoff.
+     *
+     * A producer that retries a publication sends the same id, so the
+     * mailbox treats the retry as the same message and the work is not
+     * started twice. Without it the identity is generated.
+     */
+    id?: string;
     sender: PlanHandoffIdentity;
     recipient: PlanHandoffRecipientIdentity;
     plan: Omit<PlanHandoffPlan, "hash"> & {
@@ -112,6 +167,13 @@ export interface CreatePlanHandoffMessage {
     };
     action: PlanHandoffAction;
     scope?: PlanHandoffScope;
+    /**
+     * The hold of the human, decided at the publication.
+     *
+     * The hold travels with the message, so it survives the retention, the
+     * rebind and a receiver whose manual mode is off.
+     */
+    held?: boolean;
     correlationId?: string;
     createdAt?: string;
     now?: () => number;

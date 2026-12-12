@@ -140,9 +140,9 @@ export class DecisionRuntime {
 	 * question and the action of the decision are the two facts that
 	 * match them.
 	 */
-	entryFor(questionText: string): BundleEntry | undefined {
+	entryFor(questionText?: string): BundleEntry | undefined {
 		if (!this.plan) return undefined;
-		const question = questionText.trim();
+		const question = questionText?.trim();
 		if (!question) return undefined;
 		return this.plan.entries.find((entry) =>
 			questionIsAbout(question, entry.text ?? "", entry.action),
@@ -157,7 +157,7 @@ export class DecisionRuntime {
 	 * decision, the judge is not asked about it: the work continues through
 	 * the ordinary path.
 	 */
-	suppressedBy(questionText: string): BundleEntry | undefined {
+	suppressedBy(questionText?: string): BundleEntry | undefined {
 		const entry = this.entryFor(questionText);
 		return entry && entry.answer === "none" ? entry : undefined;
 	}

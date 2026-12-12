@@ -33,6 +33,40 @@ describe("resolveLogSinkConfig", () => {
 		expect(config.spoolDir).toBeTruthy();
 	});
 
+	test("the limits of the spool have the approved defaults", () => {
+		const config = resolveLogSinkConfig({ env: {}, keysDir: tempDir() });
+		expect(config.spoolMaxFileBytes).toBe(5 * 1024 * 1024);
+		expect(config.spoolMaxFiles).toBe(20);
+		expect(config.spoolRetentionDays).toBe(14);
+		expect(config.spoolMaxEvents).toBe(2000);
+	});
+
+	test("the limits of the spool can be overridden", () => {
+		const config = resolveLogSinkConfig({
+			env: {
+				PI_LOG_ARCHIVE_MAX_FILE_BYTES: "1048576",
+				PI_LOG_ARCHIVE_MAX_FILES: "5",
+				PI_LOG_ARCHIVE_RETENTION_DAYS: "7",
+				PI_LOG_SPOOL_MAX_EVENTS: "100",
+			},
+			keysDir: tempDir(),
+		});
+		expect(config.spoolMaxFileBytes).toBe(1_048_576);
+		expect(config.spoolMaxFiles).toBe(5);
+		expect(config.spoolRetentionDays).toBe(7);
+		expect(config.spoolMaxEvents).toBe(100);
+	});
+
+	test("the limits of the spool are known even when logging is off", () => {
+		const config = resolveLogSinkConfig({
+			env: { PI_LOG_SINK: "off", PI_LOG_ARCHIVE_RETENTION_DAYS: "3" },
+			keysDir: tempDir(),
+		});
+		expect(config.enabled).toBe(false);
+		expect(config.spoolRetentionDays).toBe(3);
+		expect(config.spoolMaxEvents).toBe(2000);
+	});
+
 	test("auto mode picks up R2 credentials from the key files", () => {
 		const keysDir = tempDir();
 		writeFileSync(join(keysDir, "r2-bucket-name.txt"), "logs-bucket\n");
