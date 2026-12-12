@@ -222,6 +222,30 @@ function publication(handoffId, correlationId) {
 	];
 }
 
+
+/**
+ * A message of a handoff that waits in the mailbox of a recipient.
+ */
+function messageOf(state, handoffId, correlationId, agentId, sessionId) {
+	return createPlanHandoffMessage({
+		id: handoffId,
+		correlationId,
+		sender: {
+			agentId: "codex",
+			sessionId: "codex-cli",
+			workspace: state.workspace,
+		},
+		recipient: {
+			agentId,
+			sessionId,
+			generation: 1,
+			workspace: state.workspace,
+		},
+		plan: { revision: "1", summary: "the plan of the fixture", payload: "the plan" },
+		action: "review",
+	});
+}
+
 /**
  * The entries of a mailbox that hold a handoff.
  */
@@ -945,5 +969,107 @@ test("the receiver of an instance does not pick up a work whose copy cannot be r
 		state.retained.read("unknown-5")?.state,
 		"claimed",
 		"the work was not claimed after the recovery",
+	);
+});
+
+test("the receiver of an instance does not pick up a work that an offline agent already took", async () => {
+	const state = fixture();
+
+	// Two works wait for a recipient, and the store of the retained
+	// handoffs holds the record of each of them.
+	const taken = publish(publication("offline-1", "exchange-1"), state);
+	assert.equal(taken.outcome, "retained");
+	const accepted = publish(publication("offline-2", "exchange-2"), state);
+	assert.equal(accepted.outcome, "retained");
+
+	// The copies of the works wait in the mailbox of a recipient that runs
+	// no more: the first one was taken by a session, the second one was
+	// delivered.
+	state
+		.mailbox("agent-a")
+		.publish(messageOf(state, "offline-1", "exchange-1", "agent-a", "session-a"));
+	state.mailbox("agent-a").claim("offline-1");
+	state
+		.mailbox("agent-a")
+		.publish(messageOf(state, "offline-2", "exchange-2", "agent-a", "session-a"));
+	state.mailbox("agent-a").claim("offline-2");
+	state.mailbox("agent-a").acknowledge("offline-2");
+
+	// The instance of the workspace comes online and its receiver picks the
+	// works up. The publish command is never run.
+	const live = registration("agent-b", "session-b", state.workspace);
+	const delivered = [];
+	const rounds = [];
+	const receiver = startPlanReceiver({
+		registration: live,
+		mailbox: state.mailbox("agent-b"),
+		deliver: (message) => {
+			delivered.push(message);
+		},
+		rebind: () => {
+			rounds.push(
+				rebindRetainedHandoffs({
+					retained: state.retained,
+					registrations: [live],
+					mailbox: (agentId) => state.mailbox(agentId),
+					mailboxes: [
+						state.mailbox("agent-a"),
+						state.mailbox("agent-b"),
+					],
+					workspace: state.workspace,
+					now: () => 2_000,
+				}),
+			);
+		},
+	});
+
+	await receiver.poll();
+
+	// The works are not handed over: one of them was taken by a session
+	// and the other one was delivered.
+	assert.equal(delivered.length, 0, "a work was handed over over a copy that was taken already");
+	assert.equal(
+		entriesOf(state, "agent-b", "offline-1").length,
+		0,
+		"a second copy of the taken work was queued",
+	);
+	assert.equal(
+		entriesOf(state, "agent-b", "offline-2").length,
+		0,
+		"a second copy of the delivered work was queued",
+	);
+	assert.equal(
+		state.retained.read("offline-1")?.state,
+		"awaiting-recipient",
+		"the work of the taken copy was claimed",
+	);
+	assert.equal(
+		state.retained.read("offline-2")?.state,
+		"awaiting-recipient",
+		"the work of the delivered copy was claimed",
+	);
+
+	// The copies keep their state: the evidence of the work is never
+	// touched.
+	assert.equal(
+		state.mailbox("agent-a").lookup("offline-1").entry.state,
+		"claimed",
+	);
+	assert.equal(
+		state.mailbox("agent-a").lookup("offline-2").entry.state,
+		"delivered",
+	);
+
+	// The reasons name the state of every copy.
+	const reasons = rounds[0].waiting.map((entry) => entry.reason);
+	assert.ok(
+		reasons.some((reason) => /was claimed in the mailbox of agent-a/.test(reason)),
+		"the reason does not name the taken copy",
+	);
+	assert.ok(
+		reasons.some((reason) =>
+			/was delivered in the mailbox of agent-a and stays accepted/.test(reason),
+		),
+		"the reason does not name the delivered copy",
 	);
 });

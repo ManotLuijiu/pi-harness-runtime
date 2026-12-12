@@ -267,6 +267,118 @@ test("a copy that waits in the mailbox of an agent that runs no more does not st
 	);
 	assert.equal(result.waiting.length, 0);
 	assert.equal(fixture.mailbox("agent-b").pending().length, 1);
+
+	// The copy that the work moved from is invalidated through the
+	// migration path: the old owner never delivers a work that moved
+	// elsewhere.
+	const moved = fixture.mailbox("agent-a").lookup("handoff-1");
+	assert.equal(moved.outcome, "found");
+	assert.equal(moved.entry.state, "cancelled");
+	assert.equal(
+		moved.entry.cancelledBy,
+		"migration",
+		"the copy that the work moved from was not invalidated through the migration path",
+	);
+});
+
+test("a claimed copy of an agent that runs no more keeps the work where it is", () => {
+	const fixture = stores();
+	const workspace = temporary();
+	fixture.retained.retainWithExpiry(retained({ workspace }), 1_000);
+
+	// The copy of the work was taken by a session that runs no more: the
+	// work was started, so it waits for a reconciliation before it can be
+	// rerouted. An agent that runs no more does not prove that the work
+	// was never started.
+	const message = messageOf(
+		"agent-a",
+		"session-a",
+		workspace,
+		"handoff-1",
+		"exchange-1",
+	);
+	fixture.mailbox("agent-a").publish(message);
+	fixture.mailbox("agent-a").claim(message.id);
+
+	const result = rebindRetainedHandoffs({
+		retained: fixture.retained,
+		registrations: [registration("agent-b", "session-b", workspace)],
+		mailbox: fixture.mailbox,
+		mailboxes: [fixture.mailbox("agent-a"), fixture.mailbox("agent-b")],
+		workspace,
+		now: () => 2_000,
+	});
+
+	assert.equal(
+		result.rebound.length,
+		0,
+		"the work was handed over while a claimed copy existed",
+	);
+	assert.equal(
+		fixture.mailbox("agent-b").pending().length,
+		0,
+		"a second copy of the work was queued",
+	);
+	assert.match(
+		result.waiting[0].reason,
+		/was claimed in the mailbox of agent-a/,
+		"the reason does not name the claimed copy",
+	);
+
+	// The state of the copy is the evidence of the work: it is never
+	// touched.
+	const copy = fixture.mailbox("agent-a").lookup("handoff-1");
+	assert.equal(copy.outcome, "found");
+	assert.equal(copy.entry.state, "claimed");
+});
+
+test("a delivered copy of an agent that runs no more stays accepted", () => {
+	const fixture = stores();
+	const workspace = temporary();
+	fixture.retained.retainWithExpiry(retained({ workspace }), 1_000);
+
+	// The delivery of the copy was acknowledged: the work is accepted, and
+	// an accepted work is never handed over again.
+	const message = messageOf(
+		"agent-a",
+		"session-a",
+		workspace,
+		"handoff-1",
+		"exchange-1",
+	);
+	fixture.mailbox("agent-a").publish(message);
+	fixture.mailbox("agent-a").claim(message.id);
+	fixture.mailbox("agent-a").acknowledge(message.id);
+
+	const result = rebindRetainedHandoffs({
+		retained: fixture.retained,
+		registrations: [registration("agent-b", "session-b", workspace)],
+		mailbox: fixture.mailbox,
+		mailboxes: [fixture.mailbox("agent-a"), fixture.mailbox("agent-b")],
+		workspace,
+		now: () => 2_000,
+	});
+
+	assert.equal(
+		result.rebound.length,
+		0,
+		"the work was handed over while a delivered copy existed",
+	);
+	assert.equal(
+		fixture.mailbox("agent-b").pending().length,
+		0,
+		"a second copy of the work was queued",
+	);
+	assert.match(
+		result.waiting[0].reason,
+		/was delivered in the mailbox of agent-a and stays accepted/,
+		"the reason does not name the delivered copy",
+	);
+
+	// The delivery stays what it is.
+	const copy = fixture.mailbox("agent-a").lookup("handoff-1");
+	assert.equal(copy.outcome, "found");
+	assert.equal(copy.entry.state, "delivered");
 });
 
 test("a copy that waits in the mailbox of a live agent keeps the work where it is", () => {
@@ -332,4 +444,53 @@ test("the rebind hands nothing over when the mailboxes of the deployment cannot 
 		/could not be enumerated/,
 		"the reason does not name the enumeration that failed",
 	);
+});
+
+test("the copy that the work moves from is invalidated even when the publication fails", () => {
+	const fixture = stores();
+	const workspace = temporary();
+	fixture.retained.retainWithExpiry(retained({ workspace }), 1_000);
+
+	// The copy of the work waits in the mailbox of an agent that runs no
+	// more, so the work moves to the instance that runs.
+	const message = messageOf(
+		"agent-a",
+		"session-a",
+		workspace,
+		"handoff-1",
+		"exchange-1",
+	);
+	fixture.mailbox("agent-a").publish(message);
+
+	const failing = {
+		publish() {
+			throw new Error("the mailbox is not writable");
+		},
+	};
+	const result = rebindRetainedHandoffs({
+		retained: fixture.retained,
+		registrations: [registration("agent-b", "session-b", workspace)],
+		mailbox: (agentId) =>
+			agentId === "agent-b" ? failing : fixture.mailbox(agentId),
+		mailboxes: [fixture.mailbox("agent-a"), fixture.mailbox("agent-b")],
+		workspace,
+		now: () => 2_000,
+	});
+
+	assert.equal(result.rebound.length, 0);
+	assert.equal(
+		result.waiting[0].reason,
+		"the handoff could not be published into the mailbox",
+	);
+
+	// The copy that the work moved from is invalidated before the
+	// publication: the work is neither lost nor delivered twice, and it
+	// waits for a recipient once more.
+	const moved = fixture.mailbox("agent-a").lookup("handoff-1");
+	assert.equal(moved.outcome, "found");
+	assert.equal(moved.entry.state, "cancelled");
+	assert.equal(moved.entry.cancelledBy, "migration");
+	const record = fixture.retained.read("handoff-1");
+	assert.ok(record, "the work was lost when the publication failed");
+	assert.equal(record.state, "awaiting-recipient");
 });

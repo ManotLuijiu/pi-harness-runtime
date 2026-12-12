@@ -34,8 +34,12 @@ import {
 import {
 	copiesOfIdentity,
 	unreadableCopiesReason,
+	type DeploymentCopies,
 } from "./plan-handoff-copies.ts";
-import { resolveMigrations } from "./plan-handoff-migration.ts";
+import {
+	MIGRATION_CANCEL_REASON,
+	resolveMigrations,
+} from "./plan-handoff-migration.ts";
 
 /**
  * What the rebind decided.
@@ -175,7 +179,9 @@ interface RebindOutcome {
 /**
  * Why the rebind must not hand the work over.
  *
- * The copies of the deployment are checked before the claim:
+ * The state of the copy decides, not the liveness of its owner: an
+ * agent that runs no more proves that the agent is gone, it does not
+ * prove that the work was never started.
  *
  * - a state that cannot be determined blocks the rebind: a copy that is
  *   there and cannot be decoded is not a copy that is gone, so the work
@@ -185,24 +191,25 @@ interface RebindOutcome {
  * - a copy that a move invalidated does not block the rebind: the
  *   tombstone of a move is not a decision, the record owns the work, and
  *   a valid move still finishes,
- * - a copy that is alive blocks the rebind when its owner runs: the work
- *   is addressed to a session that takes it, and a second copy would fork
- *   the work. A copy that waits in the mailbox of an agent that runs no
- *   more is stranded, and the work waits for a recipient once more.
+ * - a copy whose artifact was refused blocks the rebind: the refusal is
+ *   a decision about the work,
+ * - a delivered copy blocks the rebind: the delivery was acknowledged,
+ *   so the work is accepted and stays accepted,
+ * - a claimed copy blocks the rebind: the work was taken by a session,
+ *   and it needs an acknowledgement or an explicit recovery before it
+ *   can be rerouted,
+ * - an unclaimed pending copy is the only copy that may move: the work
+ *   was not started, so the move is safe. It moves when its owner runs
+ *   no more, because a copy that a live session waits for is addressed
+ *   and a second copy would fork the work.
  *
  * The evidence is never touched: the rebind only looks, so a copy that
  * cannot be read keeps its bytes for the owner of the flow to repair.
  */
 function blockedByCopies(
-	handoff: PendingHandoff,
+	copies: DeploymentCopies,
 	options: RebindOptions,
 ): string | undefined {
-	if (!options.mailboxes) {
-		// The mailboxes of the deployment are not known: the copies of the
-		// work are unknown, so the work waits.
-		return "the mailboxes of the deployment are unknown, so the copies of the handoff are unknown";
-	}
-	const copies = copiesOfIdentity(options, handoff.id);
 	if (copies.enumerationError) return copies.enumerationError;
 	if (copies.unreadable.length > 0) {
 		return unreadableCopiesReason(copies.unreadable);
@@ -222,11 +229,49 @@ function blockedByCopies(
 		if (entry.state === "refused") {
 			return `the artifact of the handoff was refused in ${where}`;
 		}
+		if (entry.state === "delivered") {
+			// The delivery was acknowledged: the work is accepted, and an
+			// accepted work is never handed over again.
+			return `the handoff was delivered in ${where} and stays accepted`;
+		}
+		if (entry.state === "claimed") {
+			// The work was taken by a session: it waits for a
+			// reconciliation before it can be rerouted.
+			return `the handoff was claimed in ${where} and waits for a reconciliation before it can be rerouted`;
+		}
 		if (runsSomewhere(copy.mailbox.agentId, options.registrations)) {
 			return `the handoff is already addressed in ${where} (${entry.state})`;
 		}
 	}
 	return undefined;
+}
+
+/**
+ * Invalidate the copy that the work moves from.
+ *
+ * Only an unclaimed copy moves, and the move invalidates it through the
+ * migration path: the copy of the owner that runs no more is a tombstone
+ * then, so that owner never delivers a work that moved elsewhere.
+ *
+ * The invalidation happens before the publication of the new copy: a
+ * crash between the two leaves the work in the record that claimed it,
+ * and the reconciliation of the claim resumes it. The other order would
+ * leave two copies of the work alive.
+ *
+ * The copy in the mailbox of the recipient itself is not invalidated: the
+ * publication of the same handoff refreshes that entry, and a cancelled
+ * entry would keep its state and hide the work.
+ */
+function invalidateMovedCopies(
+	copies: DeploymentCopies,
+	registration: AgentRegistration,
+): void {
+	for (const copy of copies.readable) {
+		const entry = copy.entry;
+		if (entry.state !== "pending") continue;
+		if (copy.mailbox.agentId === registration.agentId) continue;
+		copy.mailbox.cancel(entry.message.id, MIGRATION_CANCEL_REASON);
+	}
 }
 
 /**
@@ -283,7 +328,8 @@ function rebindOneHandoff(
 	}
 	// The copies of the deployment are checked before the claim: the work
 	// is never handed over a second time over a state that is unknown.
-	const blocked = blockedByCopies(handoff, options);
+	const copies = copiesOfIdentity(options, handoff.id);
+	const blocked = blockedByCopies(copies, options);
 	if (blocked) return { reason: blocked };
 	const claimed = options.retained.claim(handoff.id, registration, now);
 	if (!claimed) {
@@ -292,6 +338,11 @@ function rebindOneHandoff(
 		};
 	}
 	try {
+		// The copy that the work moves from is invalidated before the new
+		// copy is published: the old owner never delivers a work that
+		// moved elsewhere, and a crash between the two leaves the work in
+		// the record that claimed it.
+		invalidateMovedCopies(copies, registration);
 		options.mailbox(registration.agentId).publish(
 			messageOfClaimed(claimed, registration, now),
 		);
