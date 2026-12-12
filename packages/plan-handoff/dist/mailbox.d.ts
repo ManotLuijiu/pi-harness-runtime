@@ -14,6 +14,18 @@
  * conversation transcripts.
  */
 import type { PlanHandoffMessage } from "./message.js";
+import type { MailboxState } from "./transitions.js";
+/**
+ * Release the lock of a mailbox.
+ *
+ * Only the lock that the owner took is removed: the lock carries the nonce
+ * of its owner, and a process whose lock was taken over because it was gone
+ * never removes the lock of the process that took it over.
+ *
+ * The function is exported so that the fence can be tested: the release of
+ * an old owner must never delete the lock of a new owner.
+ */
+export declare function releaseLock(lock: string, nonce: string): void;
 /**
  * Is the value a name that may name a file or a folder of a store?
  *
@@ -43,7 +55,7 @@ export declare function storePath(root: string, name: string): string | null;
  * The states are written on one line, so the declaration of the package
  * that the compiler writes carries no trailing whitespace.
  */
-export type MailboxState = "pending" | "claimed" | "delivered" | "refused" | "cancelled";
+export type { MailboxState };
 /**
  * One message in the mailbox.
  */
@@ -143,6 +155,35 @@ export declare class ReplyStore {
     read(correlationId: string): HandoffReply[];
 }
 /**
+ * What a guarded invalidation did.
+ */
+export type InvalidationOutcome = {
+    /**
+     * The copy was invalidated by this transition: it is the tombstone
+     * of the move, and it proves that the work moved from it.
+     */
+    outcome: "invalidated";
+    entry: MailboxEntry;
+} | {
+    /**
+     * The copy keeps the state it has: a decision that arrived while
+     * the move was running is preserved, and the entry is that state.
+     */
+    outcome: "preserved";
+    entry: MailboxEntry;
+} | {
+    /**
+     * The copy is gone: there is nothing to invalidate.
+     */
+    outcome: "absent";
+} | {
+    /**
+     * The copy cannot be read: the state of the work is unknown.
+     */
+    outcome: "unreadable";
+    reason: string;
+};
+/**
  * The mailbox of the messages of one recipient.
  *
  * The mailbox of an agent is a directory of its own: the recipient reads
@@ -159,9 +200,33 @@ export declare class Mailbox {
      * that names the mailbox can be acted on.
      */
     readonly agentId?: string;
+    /**
+     * The seam of the regression of the invalidation.
+     *
+     * The seam runs right before a copy is invalidated, so a test can
+     * write the decision that arrives while the move is running. The
+     * decision is written before the lock of the transition is taken, so
+     * the boundary of the invalidation is deterministic.
+     */
+    private readonly beforeInvalidate?;
+    /**
+     * The longest a transition waits for the lock of the mailbox.
+     */
+    private readonly lockTimeoutMs;
     constructor(directory: string, options?: {
         now?: () => number;
         agentId?: string;
+        beforeInvalidate?: (id: string) => void;
+        /**
+         * The longest a transition waits for the lock of the mailbox.
+         *
+         * The wait is the same for every mailbox of a deployment: a
+         * process that holds the lock for longer than the wait is a
+         * process that runs, and its lock is never taken away from
+         * it. The value is an option so that the behaviour can be
+         * tested without waiting for the whole wait.
+         */
+        lockTimeoutMs?: number;
     });
     /**
      * Publish a message.
@@ -235,10 +300,29 @@ export declare class Mailbox {
      *
      * A refused message is not claimed: the refusal waits for an explicit
      * publication of the message, and a claim is a delivery attempt.
+     *
+     * A cancelled message is not claimed either. The cancellation of the
+     * user and the tombstone of a move are final decisions: a receiver
+     * that listed the message before the cancellation and claims it
+     * afterwards must not deliver a work that nobody wants any more. The
+     * entry is returned as it is, so the caller reads the decision instead
+     * of a claim.
      */
     claim(id: string): MailboxEntry | undefined;
     /**
      * Acknowledge the delivery of a message.
+     *
+     * The acknowledgement is idempotent: a message that is already
+     * delivered is delivered as it is.
+     *
+     * The acknowledgement needs the matching claim: the delivery is what
+     * the recipient did with the message that it claimed, so the
+     * acknowledgement of a message that nobody claimed does not describe a
+     * delivery that happened. The message keeps its state.
+     *
+     * A cancelled or refused message keeps its decision: the delivery that
+     * lost the race against the cancellation of the user (or against the
+     * tombstone of a move) never overwrites it.
      */
     acknowledge(id: string): MailboxEntry | undefined;
     /**
@@ -253,6 +337,35 @@ export declare class Mailbox {
      * never turned into the intermediate state of a move.
      */
     cancel(id: string, reason?: "user" | "migration"): MailboxEntry | undefined;
+    /**
+     * Invalidate a copy of a work with a guarded transition.
+     *
+     * The transition invalidates the entry only when it still is the
+     * expected one: a pending copy of the same exchange. A cancellation of
+     * the user, a claim, an acknowledgement, a refusal or a changed
+     * identity that arrived while the move was running is preserved, and
+     * the outcome tells the caller what the copy really is.
+     *
+     * A move that takes the work back from a recipient that runs no more
+     * may invalidate a refused copy as well: a refusal is not a decision
+     * of the user, it says that the artifact was not the one that was
+     * published, and the move replaces the copy with the tombstone of the
+     * move. The caller says so with `allowRefused`.
+     *
+     * The caller reads the outcome: only the tombstone of the move proves
+     * that this transition invalidated the copy, and only a tombstone lets
+     * the caller publish the work somewhere else.
+     *
+     * The expected copy carries the agent it has to be addressed to. A
+     * copy that waits in the mailbox of an agent but is addressed to
+     * another one is not the copy of that mailbox: its state says nothing
+     * about this work, and it is never invalidated.
+     */
+    invalidate(id: string, expected: {
+        correlationId: string;
+        allowRefused?: boolean;
+        recipientAgentId?: string;
+    }): InvalidationOutcome;
     /**
      * Refuse a message.
      *
@@ -280,6 +393,57 @@ export declare class Mailbox {
      * Remove the messages that were delivered or cancelled.
      */
     prune(): number;
+    /**
+     * Remove the messages that were delivered or cancelled.
+     *
+     * The removal takes the lock of the transitions: a prune that runs
+     * while a move invalidates a copy must not remove the tombstone of the
+     * move, or the copy of the work waits for a recipient again.
+     */
+    private removeSettled;
+    /**
+     * Run a change of an entry under the lock of the mailbox.
+     *
+     * The transitions of a deployment share the entries of a mailbox: the
+     * receiver claims and acknowledges a message while a move of the work
+     * invalidates the copy that the receiver waits for. The lock
+     * serializes them, so a decision that arrives while a transition runs
+     * is never lost: the transition reads the state that the other
+     * transition wrote, and it keeps it.
+     */
+    private transition;
+    /**
+     * Take the lock of the mailbox.
+     *
+     * The lock is a file of the mailbox, so the processes of a deployment
+     * share it: the receiver claims and acknowledges a message while a move of
+     * the work invalidates the copy that the receiver waits for.
+     *
+     * The lock carries the identity of its owner. A contender waits for the
+     * lock and never takes it away from a process that runs: the takeover
+     * happens only when the owner is proven to be gone. A lock of a process
+     * that ended is therefore taken over at once, and a mailbox of a
+     * deployment that crashed does not stay closed for good.
+     */
+    private acquire;
+    /**
+     * Create the lock of the mailbox with the identity of its owner.
+     *
+     * The lock is created with its content: the lock appears complete, so a
+     * contender never reads a half written owner and mistakes it for a
+     * lock without an owner. The content is written to a file of its own
+     * and linked into place, because a link fails when the lock is already
+     * there.
+     */
+    private createLock;
+    /**
+     * Release the lock of the mailbox.
+     *
+     * Only the lock that this process took is removed: the lock carries the
+     * nonce of its owner, and a process whose lock was taken over because it
+     * was gone never removes the lock of the process that took it over.
+     */
+    private release;
     /**
      * Write one message.
      *

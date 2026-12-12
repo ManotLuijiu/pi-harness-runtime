@@ -36,9 +36,14 @@ export type {
 export {
 	awaitingInWorkspace,
 	DEFAULT_HANDOFF_RETENTION_MS,
+	isMoveUnfinished,
+	moveOf,
 	PendingHandoffStore,
 } from "./retention.js";
 export type {
+	HandoffMove,
+	HandoffMoveEndpoint,
+	HandoffMoveStep,
 	HandoffState,
 	PendingHandoff,
 	PendingHandoffAbsent,
@@ -58,6 +63,7 @@ export type {
 export { Mailbox, ReplyStore, isStoreName } from "./mailbox.js";
 export type {
 	HandoffReply,
+	InvalidationOutcome,
 	MailboxAbsent,
 	MailboxEntry,
 	MailboxFound,
@@ -68,6 +74,13 @@ export type {
 
 export { PairingStore } from "./pairing.js";
 export type { Pairing } from "./pairing.js";
+
+export { decideTransition } from "./transitions.js";
+export type {
+	MailboxTransition,
+	TransitionDecision,
+	TransitionInput,
+} from "./transitions.js";
 
 export {
 	createPlanHandoffMessage,

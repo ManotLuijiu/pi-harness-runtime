@@ -35,7 +35,11 @@ import { join } from "node:path";
 
 import { rebindRetainedHandoffs } from "../harness/plan-handoff-rebind.ts";
 import { reconcileInterruptedClaims } from "../harness/plan-handoff-claims.ts";
-import { receivePlans, acknowledgePlan } from "../harness/plan-handoff-bridge.ts";
+import {
+	receivePlans,
+	acknowledgePlan,
+	claimPlan,
+} from "../harness/plan-handoff-bridge.ts";
 import {
 	createPlanHandoffMessage,
 	Mailbox,
@@ -74,7 +78,9 @@ function stores() {
 		base,
 		retained: new PendingHandoffStore(join(base, "retained")),
 		mailbox(agentId) {
-			return new Mailbox(join(base, "mailboxes", agentId));
+			// The mailbox names its owner, like the mailbox of the runtime:
+			// the check of the copies decides with the owner of a copy.
+			return new Mailbox(join(base, "mailboxes", agentId), { agentId });
 		},
 	};
 }
@@ -205,6 +211,12 @@ test("a process that exits after the claim delivers the handoff once", () => {
 	assert.equal(delivered.length, 1);
 	assert.equal(delivered[0].id, "handoff-1");
 	assert.equal(delivered[0].correlationId, "exchange-1");
+	// The delivery needs the matching claim: the recipient claims the plan
+	// it delivers and acknowledges it afterwards.
+	assert.equal(
+		claimPlan("agent-a", "handoff-1", fixture.mailbox("agent-a")),
+		true,
+	);
 	assert.equal(
 		acknowledgePlan("agent-a", "handoff-1", fixture.mailbox("agent-a")),
 		true,
@@ -269,6 +281,12 @@ test("a process that exits after the publication delivers the handoff once", () 
 	});
 	assert.equal(delivered.length, 1);
 	assert.equal(delivered[0].id, "handoff-1");
+	// The delivery needs the matching claim: the recipient claims the plan
+	// it delivers and acknowledges it afterwards.
+	assert.equal(
+		claimPlan("agent-a", "handoff-1", fixture.mailbox("agent-a")),
+		true,
+	);
 	assert.equal(
 		acknowledgePlan("agent-a", "handoff-1", fixture.mailbox("agent-a")),
 		true,
@@ -294,6 +312,7 @@ test("a mailbox that cannot be read leaves the claim unresolved", () => {
 		retained: fixture.retained,
 		registrations: [registration("agent-a", "session-a", workspace)],
 		mailbox: fixture.mailbox,
+		mailboxes: [fixture.mailbox("agent-a"), fixture.mailbox("agent-b")],
 		now: () => 2_000,
 	});
 
@@ -341,6 +360,7 @@ test("the cancellation of the user ends the work of an interrupted claim", () =>
 		retained: fixture.retained,
 		registrations: [registration("agent-a", "session-a", workspace)],
 		mailbox: fixture.mailbox,
+		mailboxes: [fixture.mailbox("agent-a"), fixture.mailbox("agent-b")],
 		now: () => 2_000,
 	});
 
@@ -359,6 +379,7 @@ test("a destination that runs no more releases the claim", () => {
 		retained: fixture.retained,
 		registrations: [],
 		mailbox: fixture.mailbox,
+		mailboxes: [fixture.mailbox("agent-a"), fixture.mailbox("agent-b")],
 		now: () => 2_000,
 	});
 
@@ -414,6 +435,7 @@ test("a held handoff is never published by the reconciliation", () => {
 		retained: fixture.retained,
 		registrations: [registration("agent-a", "session-a", workspace)],
 		mailbox: fixture.mailbox,
+		mailboxes: [fixture.mailbox("agent-a"), fixture.mailbox("agent-b")],
 		now: () => 2_000,
 	});
 
@@ -446,6 +468,7 @@ test("a claim of an earlier version names the agent of the record", () => {
 		retained: fixture.retained,
 		registrations: [registration("agent-a", "session-a", workspace)],
 		mailbox: fixture.mailbox,
+		mailboxes: [fixture.mailbox("agent-a"), fixture.mailbox("agent-b")],
 		now: () => 2_000,
 	});
 
@@ -470,6 +493,7 @@ test("an entry that cannot be decoded leaves the claim unresolved", () => {
 		retained: fixture.retained,
 		registrations: [registration("agent-a", "session-a", workspace)],
 		mailbox: fixture.mailbox,
+		mailboxes: [fixture.mailbox("agent-a"), fixture.mailbox("agent-b")],
 		now: () => 2_000,
 	});
 
@@ -504,6 +528,7 @@ test("an entry that cannot be read leaves the claim unresolved", () => {
 		retained: fixture.retained,
 		registrations: [registration("agent-a", "session-a", workspace)],
 		mailbox: fixture.mailbox,
+		mailboxes: [fixture.mailbox("agent-a"), fixture.mailbox("agent-b")],
 		now: () => 2_000,
 	});
 
@@ -529,6 +554,7 @@ test("a registration with another session is not published to directly", () => {
 		retained: fixture.retained,
 		registrations: [registration("agent-a", "session-b", workspace, 5)],
 		mailbox: fixture.mailbox,
+		mailboxes: [fixture.mailbox("agent-a"), fixture.mailbox("agent-b")],
 		now: () => 2_000,
 	});
 
@@ -572,6 +598,7 @@ test("a copy of another exchange does not settle the claim", () => {
 		retained: fixture.retained,
 		registrations: [registration("agent-a", "session-a", workspace)],
 		mailbox: fixture.mailbox,
+		mailboxes: [fixture.mailbox("agent-a"), fixture.mailbox("agent-b")],
 		now: () => 2_000,
 	});
 
@@ -606,6 +633,7 @@ test("a claim of an earlier version stays reconcilable", () => {
 		retained: fixture.retained,
 		registrations: [registration("agent-a", "session-a", workspace, 9)],
 		mailbox: fixture.mailbox,
+		mailboxes: [fixture.mailbox("agent-a"), fixture.mailbox("agent-b")],
 		now: () => 2_000,
 	});
 
@@ -613,4 +641,157 @@ test("a claim of an earlier version stays reconcilable", () => {
 	const entry = fixture.mailbox("agent-a").pending()[0];
 	assert.equal(entry?.message.id, "handoff-1");
 	assert.equal(entry?.message.recipient.generation, 9);
+});
+
+test("the cancellation of the user at the boundary of the invalidation ends the work", () => {
+	const fixture = stores();
+	const workspace = temporary();
+	claimedRecord(fixture, workspace);
+
+	// The copy of the work waits in the mailbox of Pi B, and Pi B runs no
+	// more: the copy is stranded and the work moves to the instance of the
+	// claim.
+	const message = createPlanHandoffMessage({
+		id: "handoff-1",
+		correlationId: "exchange-1",
+		sender: { agentId: "codex", sessionId: "codex-1", workspace },
+		recipient: {
+			agentId: "agent-b",
+			sessionId: "session-b",
+			generation: 1,
+			workspace,
+		},
+		plan: { revision: "rev-1", hash: "hash-1", summary: "The plan" },
+		action: "review",
+		now: () => 1_500,
+	});
+	fixture.mailbox("agent-b").publish(message);
+
+	// The user cancels the work right before the invalidation of the move:
+	// the decision arrives at the boundary of the transition.
+	let predecessor;
+	predecessor = new Mailbox(join(fixture.base, "mailboxes", "agent-b"), {
+		agentId: "agent-b",
+		beforeInvalidate: (id) => {
+			predecessor.cancel(id, "user");
+		},
+	});
+
+	const result = reconcileInterruptedClaims({
+		retained: fixture.retained,
+		registrations: [registration("agent-a", "session-a", workspace)],
+		mailbox: fixture.mailbox,
+		mailboxes: [fixture.mailbox("agent-a"), predecessor],
+		now: () => 2_000,
+	});
+
+	// The work is not handed over: the cancellation of the user arrives
+	// while the move runs, and it is never overwritten by the move.
+	assert.equal(result.resumed.length, 0);
+	assert.equal(result.cancelled.length, 1);
+	assert.equal(result.cancelled[0], "handoff-1");
+	assert.equal(fixture.mailbox("agent-a").pending().length, 0);
+	const record = fixture.retained.read("handoff-1");
+	assert.equal(record?.state, "cancelled");
+	const copy = predecessor.lookup("handoff-1");
+	assert.equal(copy.outcome, "found");
+	assert.equal(copy.entry.state, "cancelled");
+	assert.equal(copy.entry.cancelledBy, "user");
+});
+
+test("the acknowledgement at the boundary of the invalidation keeps the work accepted", () => {
+	const fixture = stores();
+	const workspace = temporary();
+	claimedRecord(fixture, workspace);
+
+	// The copy of the work waits in the mailbox of Pi B, and Pi B runs no
+	// more: the copy is stranded and the work moves to the instance of the
+	// claim.
+	const message = createPlanHandoffMessage({
+		id: "handoff-1",
+		correlationId: "exchange-1",
+		sender: { agentId: "codex", sessionId: "codex-1", workspace },
+		recipient: {
+			agentId: "agent-b",
+			sessionId: "session-b",
+			generation: 1,
+			workspace,
+		},
+		plan: { revision: "rev-1", hash: "hash-1", summary: "The plan" },
+		action: "review",
+		now: () => 1_500,
+	});
+	fixture.mailbox("agent-b").publish(message);
+
+	// The session of Pi B claims the copy and acknowledges it right before
+	// the invalidation of the move: the delivery arrives at the boundary of
+	// the transition. The acknowledgement needs the matching claim.
+	let predecessor;
+	predecessor = new Mailbox(join(fixture.base, "mailboxes", "agent-b"), {
+		agentId: "agent-b",
+		beforeInvalidate: (id) => {
+			predecessor.claim(id);
+			predecessor.acknowledge(id);
+		},
+	});
+
+	const result = reconcileInterruptedClaims({
+		retained: fixture.retained,
+		registrations: [registration("agent-a", "session-a", workspace)],
+		mailbox: fixture.mailbox,
+		mailboxes: [fixture.mailbox("agent-a"), predecessor],
+		now: () => 2_000,
+	});
+
+	// The work was accepted while the move ran: it stays accepted, and it
+	// is never handed over again.
+	assert.equal(result.resumed.length, 0);
+	assert.equal(result.owned.length, 1);
+	assert.equal(result.owned[0], "handoff-1");
+	assert.equal(fixture.mailbox("agent-a").pending().length, 0);
+	const copy = predecessor.lookup("handoff-1");
+	assert.equal(copy.outcome, "found");
+	assert.equal(copy.entry.state, "delivered");
+});
+
+test("the reconciliation invalidates the copy that the work moves from", () => {
+	const fixture = stores();
+	const workspace = temporary();
+	claimedRecord(fixture, workspace);
+
+	// The copy of the work waits in the mailbox of Pi B, and Pi B runs no
+	// more: the copy is stranded and the work moves to the instance of the
+	// claim.
+	const message = createPlanHandoffMessage({
+		id: "handoff-1",
+		correlationId: "exchange-1",
+		sender: { agentId: "codex", sessionId: "codex-1", workspace },
+		recipient: {
+			agentId: "agent-b",
+			sessionId: "session-b",
+			generation: 1,
+			workspace,
+		},
+		plan: { revision: "rev-1", hash: "hash-1", summary: "The plan" },
+		action: "review",
+		now: () => 1_500,
+	});
+	fixture.mailbox("agent-b").publish(message);
+
+	const result = reconcileInterruptedClaims({
+		retained: fixture.retained,
+		registrations: [registration("agent-a", "session-a", workspace)],
+		mailbox: fixture.mailbox,
+		mailboxes: [fixture.mailbox("agent-a"), fixture.mailbox("agent-b")],
+		now: () => 2_000,
+	});
+
+	// The publication is resumed, and the copy that the work moves from is
+	// invalidated before it: the deployment holds one copy of the work.
+	assert.equal(result.resumed.length, 1);
+	const moved = fixture.mailbox("agent-b").lookup("handoff-1");
+	assert.equal(moved.outcome, "found");
+	assert.equal(moved.entry.state, "cancelled");
+	assert.equal(moved.entry.cancelledBy, "migration");
+	assert.equal(fixture.mailbox("agent-a").pending().length, 1);
 });

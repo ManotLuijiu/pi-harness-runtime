@@ -19,6 +19,7 @@
 import { isMessageHeld } from "./plan-handoff-bridge.ts";
 import {
 	canonicalizePath,
+	isMoveUnfinished,
 	type HandoffReply,
 	type Mailbox,
 	type MailboxEntry,
@@ -58,6 +59,24 @@ export interface HandoffStatusRow {
 	state: HandoffStatusState;
 	/** The blocker a human can act on, when the work waits for one. */
 	blocker?: string;
+	/**
+	 * Who decided the state of the handoff.
+	 *
+	 * The decision is named, so a report never leaves the operator without
+	 * knowing whose decision they are looking at: the user, the human that
+	 * holds the plan, the recipient that took or refused the work, the
+	 * sender that handed it over, the owner of the work or the move that
+	 * carried the work out of a mailbox.
+	 */
+	decidedBy?: string;
+	/**
+	 * The next safe action of the handoff.
+	 *
+	 * A state without an action leaves the operator without a way forward.
+	 * The action names what is safe to do now, and it names the operator
+	 * when the recovery needs a human.
+	 */
+	nextSafeAction?: string;
 	/** The summary of the plan, when there is one. */
 	summary?: string;
 	/** The instance the handoff waits for, when it waits for one. */
@@ -162,16 +181,26 @@ export function handoffStatus(
 		? canonicalizePath(options.workspace)
 		: undefined;
 
+	// The records of the retained store are known first: a copy of another
+	// exchange never becomes the row of this work, and the record of this
+	// work is the row of its handoff.
+	const retained = new Map<string, PendingHandoff>();
+	if (options.retained) {
+		for (const handoff of options.retained.list()) {
+			if (root && canonicalizePath(handoff.workspace) !== root) continue;
+			retained.set(handoff.id, handoff);
+		}
+	}
+
 	for (const mailbox of options.mailboxes) {
 		for (const entry of mailbox.entries()) {
-			const row = mailboxRow(entry, options);
-			rows.set(row.id, row);
-			// The copy of a work that was moved into the retained store is
-			// not the work any more: the row of the store tells where the
-			// work waits.
-			if (entry.state === "cancelled" && entry.cancelledBy === "migration") {
-				moved.add(row.id);
-			}
+			mergeMailboxRow(
+				rows,
+				moved,
+				retained,
+				mailboxRow(entry, options),
+				entry,
+			);
 		}
 		// An entry that cannot be decoded is not an entry that is gone:
 		// the row names the handoff as unknown, because a status that
@@ -186,8 +215,7 @@ export function handoffStatus(
 	}
 
 	if (options.retained) {
-		for (const handoff of options.retained.list()) {
-			if (root && canonicalizePath(handoff.workspace) !== root) continue;
+		for (const handoff of retained.values()) {
 			if (rows.has(handoff.id) && !moved.has(handoff.id)) continue;
 			rows.set(handoff.id, retainedRow(handoff));
 		}
@@ -206,6 +234,51 @@ export function handoffStatus(
 }
 
 /**
+ * Add the row of a copy of a mailbox to the report.
+ *
+ * A copy that belongs to another exchange says nothing about this work:
+ * the state of that copy is never the state of this handoff. Two copies
+ * of one id that belong to different exchanges make the handoff unknown,
+ * and the operator decides which one owns the work.
+ */
+function mergeMailboxRow(
+	rows: Map<string, HandoffStatusRow>,
+	moved: Set<string>,
+	retained: Map<string, PendingHandoff>,
+	row: HandoffStatusRow,
+	entry: MailboxEntry,
+): void {
+	const record = retained.get(row.id);
+	if (record && record.correlationId !== row.correlationId) {
+		// The copy belongs to another exchange: the state of that copy
+		// says nothing about this work, so the row of the record is the
+		// row of this handoff.
+		return;
+	}
+	const known = rows.get(row.id);
+	if (known && known.correlationId !== row.correlationId) {
+		// Two copies of one id belong to different exchanges: nobody knows
+		// which one is the work, so the handoff is unknown and the operator
+		// decides.
+		rows.set(row.id, {
+			id: row.id,
+			state: "unknown",
+			blocker: "the copies of the handoff belong to different exchanges",
+			decidedBy: "the operator",
+			nextSafeAction:
+				"the operator decides which copy of the handoff owns the work",
+		});
+		return;
+	}
+	rows.set(row.id, row);
+	// The copy of a work that was moved into the retained store is not the
+	// work any more: the row of the store tells where the work waits.
+	if (entry.state === "cancelled" && entry.cancelledBy === "migration") {
+		moved.add(row.id);
+	}
+}
+
+/**
  * Add the rows of the entries that cannot be read.
  *
  * A handoff whose entry cannot be decoded is still a handoff that the
@@ -221,7 +294,13 @@ function addUnreadableRows(
 ): void {
 	for (const id of ids) {
 		if (rows.has(id)) continue;
-		rows.set(id, { id, state: "unknown", blocker });
+		rows.set(id, {
+			id,
+			state: "unknown",
+			blocker,
+			decidedBy: "the operator",
+			nextSafeAction: "the operator restores the source that cannot be read",
+		});
 	}
 }
 
@@ -244,6 +323,7 @@ function mailboxRow(
 	// handoff that waits for the human.
 	const held = isMessageHeld(message, options.held);
 	const blocker = blockerOfReplies(replies);
+	const decision = decisionOfEntry(entry, state, held);
 	return {
 		id: message.id,
 		correlationId: message.correlationId,
@@ -256,6 +336,74 @@ function mailboxRow(
 		...(held && !blocker
 			? { blocker: "the plan waits for the human" }
 			: {}),
+		...decision,
+	};
+}
+
+/**
+ * The decision behind the state of a copy of a mailbox, and the next safe
+ * action that follows from it.
+ *
+ * The state of a copy is the state of a decision: the user cancelled it,
+ * the recipient took it or refused it, the owner of the work went on with
+ * it, or nobody claimed it yet. The status names the decision and the
+ * action, so a report is never a state without a way forward.
+ */
+function decisionOfEntry(
+	entry: MailboxEntry,
+	state: HandoffStatusState,
+	held: boolean,
+): { decidedBy: string; nextSafeAction: string } {
+	if (held) {
+		return {
+			decidedBy: "the human",
+			nextSafeAction: "the human releases the hold",
+		};
+	}
+	if (state === "cancelled") {
+		if (entry.cancelledBy === "migration") {
+			return {
+				decidedBy: "the move of the work",
+				nextSafeAction: "the work waits in the store of the retained handoffs",
+			};
+		}
+		return {
+			decidedBy: "the user",
+			nextSafeAction: "none: the cancellation of the user is final",
+		};
+	}
+	if (state === "blocked") {
+		return {
+			decidedBy: "the recipient",
+			nextSafeAction: "the sender decides whether the work is handed over again",
+		};
+	}
+	if (state === "needs_review") {
+		return {
+			decidedBy: "the owner of the work",
+			nextSafeAction: "the owner answers the question",
+		};
+	}
+	if (state === "completed") {
+		return {
+			decidedBy: "the owner of the work",
+			nextSafeAction: "none: the work is done",
+		};
+	}
+	if (state === "accepted") {
+		return entry.state === "delivered"
+			? {
+					decidedBy: "the recipient",
+					nextSafeAction: "none: the work was delivered",
+				}
+			: {
+					decidedBy: "the recipient",
+					nextSafeAction: "the receiver delivers the work",
+				};
+	}
+	return {
+		decidedBy: "the sender",
+		nextSafeAction: "the recipient claims the work",
 	};
 }
 
@@ -263,19 +411,85 @@ function mailboxRow(
  * The row of a handoff that waits for an instance.
  */
 function retainedRow(handoff: PendingHandoff): HandoffStatusRow {
+	const unresolved = handoff.unresolved;
+	const state = unresolved
+		? "unknown"
+		: handoff.state === "cancelled"
+			? "cancelled"
+			: handoff.held
+				? "held"
+				: "pending";
 	return {
 		id: handoff.id,
 		correlationId: handoff.correlationId,
 		// A held handoff waits for the human: it is never dispatched
 		// automatically, so it is named apart from the work that waits for
 		// an instance. A cancelled handoff is not work any more: it is
-		// named as the cancellation it is.
-		state:
-			handoff.state === "cancelled" ? "cancelled" : handoff.held ? "held" : "pending",
+		// named as the cancellation it is. A handoff whose copies disagree
+		// is unknown: nobody knows which copy owns the work.
+		state,
 		...(handoff.summary ? { summary: handoff.summary } : {}),
+		...(unresolved ? { blocker: unresolved.reason } : {}),
 		...(handoff.requestedAgentId
 			? { waitingFor: handoff.requestedAgentId }
 			: {}),
+		...decisionOfRecord(handoff, state),
+	};
+}
+
+/**
+ * The decision behind the state of a record of the retained store, and the
+ * next safe action that follows from it.
+ *
+ * A record whose move is not finished waits for the round that finishes
+ * the move: the copy that the work moves from may still own the work, so
+ * nothing that is not proven is handed over.
+ */
+function decisionOfRecord(
+	handoff: PendingHandoff,
+	state: HandoffStatusState,
+): { decidedBy: string; nextSafeAction: string } {
+	if (handoff.unresolved) {
+		// The copies of the handoff disagree: nobody knows which copy owns
+		// the work, so the operator decides and the work is not handed
+		// over.
+		return {
+			decidedBy: "the operator",
+			nextSafeAction:
+				"the operator decides which copy of the handoff owns the work",
+		};
+	}
+	if (state === "cancelled") {
+		if (handoff.cancelledBy === "move") {
+			// The move of the work took it away: the mailbox that held it
+			// owns the work.
+			return {
+				decidedBy: "the move of the work",
+				nextSafeAction: "none: the mailbox that held the work owns it",
+			};
+		}
+		return {
+			decidedBy: "the user",
+			nextSafeAction: "none: the cancellation is final",
+		};
+	}
+	if (state === "held") {
+		return {
+			decidedBy: "the human",
+			nextSafeAction: "the human releases the hold",
+		};
+	}
+	if (isMoveUnfinished(handoff)) {
+		return {
+			decidedBy: "the move of the work",
+			nextSafeAction: "the next round finishes the move of the work",
+		};
+	}
+	return {
+		decidedBy: handoff.move ? "the move of the work" : "the sender",
+		nextSafeAction: handoff.requestedAgentId
+			? "the instance that was addressed takes the work"
+			: "an instance of the workspace takes the work",
 	};
 }
 
@@ -318,6 +532,8 @@ export function handoffStatusText(rows: readonly HandoffStatusRow[]): string {
 			const parts = [`[HANDOFF] ${row.id}`, row.state];
 			if (row.blocker) parts.push(`blocked: ${row.blocker}`);
 			if (row.waitingFor) parts.push(`waits for ${row.waitingFor}`);
+			if (row.decidedBy) parts.push(`by ${row.decidedBy}`);
+			if (row.nextSafeAction) parts.push(`next: ${row.nextSafeAction}`);
 			return parts.join(" | ");
 		})
 		.join("\n");

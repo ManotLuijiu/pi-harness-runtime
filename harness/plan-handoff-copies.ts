@@ -21,6 +21,59 @@ import type {
 } from "../packages/plan-handoff/dist/index.js";
 
 /**
+ * The identity of a work.
+ *
+ * One identity names one work across the whole deployment: the id names
+ * the work and the correlation names its exchange.
+ */
+export interface CopyIdentity {
+	/** The identity of the work. */
+	id: string;
+	/** The exchange of the work. */
+	correlationId: string;
+	/**
+	 * The agent the copy has to be addressed to.
+	 *
+	 * The recipient of a copy is part of its identity: a copy that waits
+	 * in the mailbox of an agent but is addressed to another one is not
+	 * the copy of that mailbox, and its state says nothing about the work
+	 * of the handoff. The check is optional, because a path that has no
+	 * recorded agent does not know one.
+	 */
+	recipientAgentId?: string;
+}
+
+/**
+ * Does the copy carry the identity of the work?
+ *
+ * A copy that carries another identity or another exchange is not a copy
+ * of this work: the state of the delivery of that copy says nothing about
+ * the state of this work, and the copy is never invalidated.
+ *
+ * Both paths that decide with the copies of the deployment use this rule,
+ * so a deployment whose state is inconsistent is decided the same way
+ * whether the work moves or whether a crash interrupted the move.
+ */
+export function mismatchOfCopy(
+	entry: MailboxEntry,
+	work: CopyIdentity,
+): string | undefined {
+	if (entry.message.id !== work.id) {
+		return "the copy of the handoff carries another identity";
+	}
+	if (entry.message.correlationId !== work.correlationId) {
+		return "the copy of the handoff carries another exchange";
+	}
+	if (
+		work.recipientAgentId !== undefined &&
+		entry.message.recipient?.agentId !== work.recipientAgentId
+	) {
+		return "the copy of the handoff is addressed to another agent";
+	}
+	return undefined;
+}
+
+/**
  * The options of a check of the copies.
  */
 export interface DeploymentCopyOptions {

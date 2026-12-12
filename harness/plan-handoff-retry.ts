@@ -32,12 +32,12 @@ import {
 	type PlanHandoffAssignment,
 	type PlanHandoffMessage,
 } from "../packages/plan-handoff/dist/index.js";
-import { MIGRATION_CANCEL_REASON } from "./plan-handoff-migration.ts";
 import { rebindRetainedHandoffs } from "./plan-handoff-rebind.ts";
 import {
 	copiesOfIdentity,
 	unreadableCopiesReason,
 } from "./plan-handoff-copies.ts";
+import { invalidateUnderGuard } from "./plan-handoff-invalidation.ts";
 
 /**
  * The copy of an assignment that the deployment holds under an identity.
@@ -356,8 +356,12 @@ function mailboxCopy(entry: MailboxEntry, mailbox: Mailbox): StoredHandoff {
  * and its hold, so that the rebind hands it over to an instance that
  * runs. A work that was claimed or delivered stays where it is: the
  * session that took it holds the work.
+ *
+ * The move is exported so that the boundary of the invalidation can be
+ * tested: the decision that arrives while the move runs must never be
+ * overwritten by the move.
  */
-function returnUndeliveredWork(
+export function returnUndeliveredWork(
 	options: RetryOptions,
 	stored: StoredHandoff,
 ): RetryOutcome | undefined {
@@ -374,47 +378,89 @@ function returnUndeliveredWork(
 	const now = options.now ? options.now() : Date.now();
 	// The durable record is written first. A write that fails leaves the
 	// copy in the mailbox, so the work is never lost and a later round can
-	// move it again. The record carries the marker of the move, so a round
-	// that finds it finishes the move instead of handing the work over a
-	// second time.
+	// move it again. The record names the copy that the work moves from,
+	// the place it moves to and the last durable step of the move, so a
+	// round that finds it finishes the move instead of handing the work
+	// over a second time.
 	const record = options.retained.retainWithExpiry(
 		{
 			...recordOfMessage(message, now),
-			migration: {
-				messageId: message.id,
-				agentId: message.recipient.agentId,
+			move: {
+				source: {
+					kind: "mailbox",
+					agentId: message.recipient.agentId,
+					messageId: message.id,
+				},
+				destination: { kind: "store" },
+				step: "copy-pending",
 			},
 		},
 		now,
 	);
-	// The copy that waits in the mailbox is invalidated afterwards.
-	const entry = mailbox.read(message.id);
-	if (entry?.state === "cancelled" && entry.cancelledBy === "user") {
-		// The user cancelled the work while the move ran: the cancellation
-		// is final, and the record goes with it.
-		options.retained.cancel(record.id);
+	// The copy that waits in the mailbox is invalidated afterwards. The
+	// invalidation is a guarded transition: a decision that arrived while
+	// the move was running is preserved, and only a proven tombstone lets
+	// the record own the work.
+	const guarded = invalidateUnderGuard(mailbox, message.id, {
+		correlationId: message.correlationId,
+		// A refusal is not a decision of the user: the move takes the work
+		// back, and the copy becomes the tombstone of the move.
+		allowRefused: true,
+	});
+	if (guarded.outcome === "preserved") {
+		if (guarded.state === "cancelled-by-the-user") {
+			// The user cancelled the work while the move ran: the
+			// cancellation is final, and the record goes with it.
+			options.retained.cancel(record.id);
+			return {
+				outcome: "cancelled",
+				handoffId: record.id,
+				correlationId: record.correlationId,
+				reason: "the handoff was cancelled by the user and the cancellation is final",
+			};
+		}
+		if (guarded.state === "claimed" || guarded.state === "delivered") {
+			// The session that took the work holds it: the record is never
+			// dispatched a second time.
+			options.retained.cancel(record.id, "move");
+			return {
+				outcome: "addressed",
+				handoffId: record.id,
+				correlationId: record.correlationId,
+				message,
+				reason:
+					"the handoff was already taken by the recipient of the first publication",
+			};
+		}
+		if (guarded.state === "waiting") {
+			// The copy says nothing about this work: the move waits, and
+			// the record keeps the step of a move that is not finished, so
+			// the work is never handed over twice.
+			return {
+				outcome: "retained",
+				handoffId: record.id,
+				correlationId: record.correlationId,
+				reason: "the copy of the handoff is another work, so the move waits",
+			};
+		}
+		// The copy is the tombstone of a move or it refused the artifact:
+		// the work moves back into the store.
+	}
+	if (guarded.outcome === "unreadable") {
+		// The mailbox cannot be read or written: the work waits, and the
+		// record keeps the step of a move that is not finished, so the work
+		// is never lost.
 		return {
-			outcome: "cancelled",
+			outcome: "retained",
 			handoffId: record.id,
 			correlationId: record.correlationId,
-			reason: "the handoff was cancelled by the user and the cancellation is final",
+			reason: "the copy of the handoff could not be invalidated",
 		};
 	}
-	if (entry?.state === "claimed" || entry?.state === "delivered") {
-		// The session that took the work holds it: the record is never
-		// dispatched a second time.
-		options.retained.cancel(record.id);
-		return {
-			outcome: "addressed",
-			handoffId: record.id,
-			correlationId: record.correlationId,
-			message,
-			reason:
-				"the handoff was already taken by the recipient of the first publication",
-		};
-	}
-	mailbox.cancel(message.id, MIGRATION_CANCEL_REASON);
-	// The move is finished: the record may be dispatched.
+	// The move is finished: the record owns the work. The step of the move
+	// is written now, after the invalidation proved the tombstone, so a
+	// round that starts after a restart knows that the copy does not own
+	// the work any more and does not have to read the source mailbox.
 	const cleared = options.retained.clearMigration(record.id) ?? record;
 	return reuseRetainedHandoff(options, {
 		...stored,

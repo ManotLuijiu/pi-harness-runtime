@@ -8,7 +8,13 @@
  */
 
 import { describe, expect, it } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -17,6 +23,7 @@ import {
 	ReplyStore,
 	type PlanHandoffMessage,
 } from "../src/index.js";
+import { releaseLock } from "../src/mailbox.js";
 
 /**
  * A temporary directory for a fixture.
@@ -156,6 +163,9 @@ describe("the mailbox of a plan", () => {
 		const second = message();
 		mailbox.publish(first);
 		mailbox.publish(second);
+		// The delivery needs the matching claim: the recipient claims the
+		// message and acknowledges it afterwards.
+		mailbox.claim(first.id);
 		mailbox.acknowledge(first.id);
 		expect(mailbox.prune()).toBe(1);
 		expect(mailbox.entries()).toHaveLength(1);
@@ -266,5 +276,177 @@ describe("the replies of an exchange", () => {
 			"utf8",
 		);
 		expect(store.read("correlation-1")).toHaveLength(0);
+	});
+});
+
+describe("the guarded invalidation of a copy", () => {
+	it("invalidates a pending copy of the same exchange", () => {
+		const mailbox = new Mailbox(join(temporary("plan-handoff-mailbox-"), "inbox"));
+		const built = message();
+		mailbox.publish(built);
+		const outcome = mailbox.invalidate(built.id, {
+			correlationId: built.correlationId,
+		});
+		expect(outcome.outcome).toBe("invalidated");
+		const entry = mailbox.lookup(built.id);
+		expect(entry.outcome).toBe("found");
+		if (entry.outcome !== "found") throw new Error("the copy is gone");
+		expect(entry.entry.state).toBe("cancelled");
+		expect(entry.entry.cancelledBy).toBe("migration");
+	});
+
+	it("preserves the cancellation of the user", () => {
+		const mailbox = new Mailbox(join(temporary("plan-handoff-mailbox-"), "inbox"));
+		const built = message();
+		mailbox.publish(built);
+		mailbox.cancel(built.id, "user");
+		const outcome = mailbox.invalidate(built.id, {
+			correlationId: built.correlationId,
+		});
+		expect(outcome.outcome).toBe("preserved");
+		if (outcome.outcome !== "preserved") throw new Error("the copy is gone");
+		expect(outcome.entry.state).toBe("cancelled");
+		expect(outcome.entry.cancelledBy).toBe("user");
+	});
+
+	it("preserves a refused copy", () => {
+		const mailbox = new Mailbox(join(temporary("plan-handoff-mailbox-"), "inbox"));
+		const built = message();
+		mailbox.publish(built);
+		mailbox.refuse(built.id);
+		const outcome = mailbox.invalidate(built.id, {
+			correlationId: built.correlationId,
+		});
+		expect(outcome.outcome).toBe("preserved");
+		if (outcome.outcome !== "preserved") throw new Error("the copy is gone");
+		expect(outcome.entry.state).toBe("refused");
+	});
+
+	it("invalidates a refused copy when the caller allows it", () => {
+		const mailbox = new Mailbox(join(temporary("plan-handoff-mailbox-"), "inbox"));
+		const built = message();
+		mailbox.publish(built);
+		mailbox.refuse(built.id);
+		// A move that takes the work back from a recipient that runs no
+		// more replaces the refusal with the tombstone of the move.
+		const outcome = mailbox.invalidate(built.id, {
+			correlationId: built.correlationId,
+			allowRefused: true,
+		});
+		expect(outcome.outcome).toBe("invalidated");
+		const entry = mailbox.lookup(built.id);
+		expect(entry.outcome).toBe("found");
+		if (entry.outcome !== "found") throw new Error("the copy is gone");
+		expect(entry.entry.state).toBe("cancelled");
+		expect(entry.entry.cancelledBy).toBe("migration");
+	});
+
+	it("preserves a copy of another exchange", () => {
+		const mailbox = new Mailbox(join(temporary("plan-handoff-mailbox-"), "inbox"));
+		const built = message();
+		mailbox.publish(built);
+		const outcome = mailbox.invalidate(built.id, {
+			correlationId: "exchange-other",
+		});
+		expect(outcome.outcome).toBe("preserved");
+		if (outcome.outcome !== "preserved") throw new Error("the copy is gone");
+		expect(outcome.entry.state).toBe("pending");
+	});
+});
+
+describe("the claim of a cancelled message", () => {
+	it("does not claim a cancelled message again", () => {
+		const mailbox = new Mailbox(join(temporary("plan-handoff-mailbox-"), "inbox"));
+		const built = message();
+		mailbox.publish(built);
+		mailbox.cancel(built.id, "user");
+		// A receiver that listed the message before the cancellation and
+		// claims it afterwards must not deliver a work that nobody wants
+		// any more.
+		const claimed = mailbox.claim(built.id);
+		expect(claimed?.state).toBe("cancelled");
+		expect(claimed?.cancelledBy).toBe("user");
+		const entry = mailbox.lookup(built.id);
+		expect(entry.outcome).toBe("found");
+		if (entry.outcome !== "found") throw new Error("the copy is gone");
+		expect(entry.entry.state).toBe("cancelled");
+	});
+
+	it("does not acknowledge a cancelled message", () => {
+		const mailbox = new Mailbox(join(temporary("plan-handoff-mailbox-"), "inbox"));
+		const built = message();
+		mailbox.publish(built);
+		mailbox.claim(built.id);
+		mailbox.cancel(built.id, "user");
+		// The delivery that lost the race against the cancellation of the
+		// user never overwrites the cancellation.
+		const delivered = mailbox.acknowledge(built.id);
+		expect(delivered?.state).toBe("cancelled");
+		expect(delivered?.cancelledBy).toBe("user");
+		const entry = mailbox.lookup(built.id);
+		expect(entry.outcome).toBe("found");
+		if (entry.outcome !== "found") throw new Error("the copy is gone");
+		expect(entry.entry.state).toBe("cancelled");
+	});
+});
+
+describe("the lock of a mailbox", () => {
+	/**
+	 * The lock of a mailbox, written by hand.
+	 */
+	function lockOf(directory: string, owner: {
+		pid: number;
+		nonce: string;
+	}): string {
+		mkdirSync(directory, { recursive: true });
+		const lock = join(directory, ".lock");
+		writeFileSync(lock, `${owner.pid} - ${owner.nonce}\n`, { mode: 0o600 });
+		return lock;
+	}
+
+	it("never takes the lock of a live owner away", () => {
+		const directory = join(temporary("plan-handoff-mailbox-"), "inbox");
+		const mailbox = new Mailbox(directory, { lockTimeoutMs: 300 });
+		const built = message();
+		mailbox.publish(built);
+		// A process of this machine holds the lock: the process of the test
+		// itself runs, so the lock is not stale.
+		const lock = lockOf(directory, { pid: process.pid, nonce: "live-owner" });
+
+		// The transition waits for the lock and gives up: it never removes
+		// the lock of a process that runs.
+		expect(() => mailbox.claim(built.id)).toThrow(/locked by another process/);
+		expect(existsSync(lock)).toBe(true);
+		expect(readFileSync(lock, "utf8")).toContain("live-owner");
+	});
+
+	it("takes the lock of an owner that is gone over", () => {
+		const directory = join(temporary("plan-handoff-mailbox-"), "inbox");
+		const mailbox = new Mailbox(directory, { lockTimeoutMs: 300 });
+		const built = message();
+		mailbox.publish(built);
+		// A process that ended leaves its lock behind: the pid is gone, so
+		// the lock is stale and the transition takes it over.
+		lockOf(directory, { pid: 2147483646, nonce: "gone-owner" });
+
+		const claimed = mailbox.claim(built.id);
+		expect(claimed?.state).toBe("claimed");
+		// The lock of the new owner is released with the transition.
+		expect(existsSync(join(directory, ".lock"))).toBe(false);
+	});
+
+	it("never removes the lock of a new owner when an old owner releases", () => {
+		const directory = join(temporary("plan-handoff-mailbox-"), "inbox");
+		const lock = lockOf(directory, { pid: process.pid, nonce: "new-owner" });
+
+		// The release of an owner whose lock was taken over never removes
+		// the lock of the owner that took it over.
+		releaseLock(lock, "old-owner");
+		expect(existsSync(lock)).toBe(true);
+		expect(readFileSync(lock, "utf8")).toContain("new-owner");
+
+		// The release of the owner removes its own lock.
+		releaseLock(lock, "new-owner");
+		expect(existsSync(lock)).toBe(false);
 	});
 });

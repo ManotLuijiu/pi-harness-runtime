@@ -180,31 +180,141 @@ export class PendingHandoffStore {
      * A cancelled handoff is final: the move that was in flight is gone
      * with it, so no round finishes that move later.
      */
-    cancel(id) {
+    cancel(id, reason = "user") {
         const handoff = this.read(id);
         if (!handoff)
             return false;
-        const { migration: _migration, ...rest } = handoff;
-        this.retain({ ...rest, state: "cancelled" });
+        const { migration: _migration, move: _move, unresolved: _unresolved, ...rest } = handoff;
+        this.retain({ ...rest, state: "cancelled", cancelledBy: reason });
         return true;
+    }
+    /**
+     * Mark a handoff as unresolved.
+     *
+     * The copies of a handoff can disagree: a copy that belongs to another
+     * exchange says nothing about this work, and a copy that was cancelled
+     * without naming a reason is not a proven tombstone of a move. Both
+     * records are preserved then, and the marker names the disagreement.
+     *
+     * The marker never changes the state of the record and never changes
+     * the step of its move: a record that carries it keeps waiting for the
+     * operator, and it is never dispatched. A record whose reason is
+     * already the marked one is not written again.
+     */
+    markUnresolved(id, reason, decidedAt = Date.now()) {
+        const handoff = this.read(id);
+        if (!handoff)
+            return undefined;
+        if (handoff.unresolved?.reason === reason)
+            return handoff;
+        const marked = {
+            ...handoff,
+            unresolved: { reason, decidedAt },
+        };
+        this.retain(marked);
+        return marked;
+    }
+    /**
+     * Remove the marker of an unresolved handoff.
+     *
+     * The copies of the handoff agree again, or the work left the state
+     * that was unknown: the marker is gone, and the record is dispatched
+     * by the rules that hold it. A record that carries no marker is not
+     * written again.
+     */
+    clearUnresolved(id) {
+        const handoff = this.read(id);
+        if (!handoff)
+            return undefined;
+        if (!handoff.unresolved)
+            return handoff;
+        const { unresolved: _unresolved, ...rest } = handoff;
+        this.retain(rest);
+        return rest;
+    }
+    /**
+     * Write the durable record of the move of a handoff.
+     *
+     * The record names the copy that the work moves from, the place that
+     * the work moves to and the step of the move. A handoff that is gone
+     * moves nothing.
+     *
+     * The step of a move never moves backwards: a move that continues keeps
+     * the strongest step it has, so a writer that names an older step
+     * cannot unprove a step that was proven. A move that names other ends
+     * is a new move, and it takes the step the caller names.
+     */
+    setMove(id, move) {
+        const handoff = this.read(id);
+        if (!handoff)
+            return undefined;
+        const existing = handoff.move;
+        const step = existing && sameMoveEnds(existing, move)
+            ? strongestStep(existing.step, move.step)
+            : move.step;
+        const moved = { ...handoff, move: { ...move, step } };
+        this.retain(moved);
+        return moved;
+    }
+    /**
+     * Advance the durable step of the move of a handoff.
+     *
+     * The step only moves forward. A step that goes back would make a
+     * record dispatchable that was not proven to be safe, so it is ignored
+     * and the record keeps the step it has.
+     */
+    advanceMove(id, step) {
+        const handoff = this.read(id);
+        if (!handoff)
+            return undefined;
+        const move = handoff.move;
+        if (!move)
+            return handoff;
+        if (moveStepRank(step) <= moveStepRank(move.step))
+            return handoff;
+        const advanced = {
+            ...handoff,
+            move: { ...move, step },
+        };
+        this.retain(advanced);
+        return advanced;
+    }
+    /**
+     * Finish the move of a handoff.
+     *
+     * The marker of the move is removed and the durable record of the move
+     * is written in one write, so a round that reads the record either sees
+     * a move in flight or sees a finished move, never a state in between.
+     * The step that is written is the last durable step of the move, and it
+     * never moves backwards: a step that was proven is not unproven by the
+     * completion of the move.
+     */
+    completeMove(id, step) {
+        const handoff = this.read(id);
+        if (!handoff)
+            return undefined;
+        const move = moveOf(handoff);
+        if (!move)
+            return handoff;
+        const { migration: _migration, unresolved: _unresolved, ...rest } = handoff;
+        const finished = {
+            ...rest,
+            move: { ...move, step: strongestStep(move.step, step) },
+        };
+        this.retain(finished);
+        return finished;
     }
     /**
      * Finish the move of a handoff.
      *
      * The marker of the move is removed once the copy that waited in the
      * mailbox is gone: a record without the marker may be dispatched, and
-     * a record that carries it is never dispatched.
+     * a record that carries it is never dispatched. The durable record of
+     * the move is written in the same write, so the record names the last
+     * durable step of the move once the move is done.
      */
-    clearMigration(id) {
-        const handoff = this.read(id);
-        if (!handoff)
-            return undefined;
-        if (!handoff.migration)
-            return handoff;
-        const { migration: _migration, ...rest } = handoff;
-        const cleared = { ...rest };
-        this.retain(cleared);
-        return cleared;
+    clearMigration(id, step = "copy-invalidated") {
+        return this.completeMove(id, step);
     }
     /**
      * Release the hold of a retained handoff.
@@ -310,18 +420,143 @@ export class PendingHandoffStore {
     }
 }
 /**
+ * The move of the work of a handoff.
+ *
+ * A record that carries the legacy marker of a move is a move that is in
+ * flight: the copy that the work moves from waits in the mailbox that the
+ * marker names, and the step of that move is "copy-pending", because
+ * nothing durable was written about it. The marker is read as a move, so a
+ * record of an earlier version is resumed like a record of this one.
+ */
+export function moveOf(handoff) {
+    if (handoff.move)
+        return handoff.move;
+    const marker = handoff.migration;
+    if (!marker)
+        return undefined;
+    if (typeof marker.agentId !== "string")
+        return undefined;
+    if (typeof marker.messageId !== "string")
+        return undefined;
+    return {
+        source: {
+            kind: "mailbox",
+            agentId: marker.agentId,
+            messageId: marker.messageId,
+        },
+        destination: { kind: "store" },
+        step: "copy-pending",
+    };
+}
+/**
+ * Whether the move of the work of a handoff is not finished.
+ *
+ * A record whose move is not finished is never dispatched: the copy that
+ * the work moves from may still own the work.
+ */
+export function isMoveUnfinished(handoff) {
+    if (handoff.migration)
+        return true;
+    const move = handoff.move;
+    if (!move)
+        return false;
+    return move.step === "copy-pending";
+}
+/**
+ * The order of the durable steps of a move.
+ *
+ * The step only moves forward: a record that was proven to be safe is
+ * never unproven.
+ */
+function moveStepRank(step) {
+    switch (step) {
+        case "copy-pending":
+            return 0;
+        case "copy-invalidated":
+            return 1;
+        case "published":
+            return 2;
+    }
+}
+/**
+ * The strongest of two durable steps of a move.
+ *
+ * The store owns the rule: a step that was proven is never unproven by a
+ * writer that names an older step.
+ */
+function strongestStep(current, named) {
+    return moveStepRank(named) > moveStepRank(current) ? named : current;
+}
+/**
+ * Do two moves of the work end at the same places?
+ *
+ * A move that continues has the same ends, and it keeps the step it has.
+ * A move that names other ends is a new move of the work, and it starts
+ * where the caller says it starts.
+ */
+function sameMoveEnds(left, right) {
+    return (sameEndpoint(left.source, right.source) &&
+        sameEndpoint(left.destination, right.destination));
+}
+/**
+ * Do two ends of a move name the same place?
+ */
+function sameEndpoint(left, right) {
+    if (left.kind === "store" || right.kind === "store") {
+        return left.kind === "store" && right.kind === "store";
+    }
+    return (left.agentId === right.agentId && left.messageId === right.messageId);
+}
+/**
+ * Whether a value is the durable record of a move.
+ */
+function isHandoffMove(value) {
+    if (typeof value !== "object" || value === null)
+        return false;
+    const candidate = value;
+    if (!isHandoffMoveEndpoint(candidate.source))
+        return false;
+    if (!isHandoffMoveEndpoint(candidate.destination))
+        return false;
+    return (candidate.step === "copy-pending" ||
+        candidate.step === "copy-invalidated" ||
+        candidate.step === "published");
+}
+/**
+ * Whether a value is one end of a move.
+ */
+function isHandoffMoveEndpoint(value) {
+    if (typeof value !== "object" || value === null)
+        return false;
+    const candidate = value;
+    if (candidate.kind === "store")
+        return true;
+    return (candidate.kind === "mailbox" &&
+        typeof candidate.agentId === "string" &&
+        typeof candidate.messageId === "string");
+}
+/**
  * Whether a value is a retained handoff.
  */
 function isPendingHandoff(value) {
     if (typeof value !== "object" || value === null)
         return false;
     const candidate = value;
-    return (typeof candidate.id === "string" &&
-        typeof candidate.correlationId === "string" &&
-        typeof candidate.workspace === "string" &&
-        typeof candidate.state === "string" &&
-        typeof candidate.createdAt === "number" &&
-        typeof candidate.expiresAt === "number");
+    if (typeof candidate.id !== "string" ||
+        typeof candidate.correlationId !== "string" ||
+        typeof candidate.workspace !== "string" ||
+        typeof candidate.state !== "string" ||
+        typeof candidate.createdAt !== "number" ||
+        typeof candidate.expiresAt !== "number") {
+        return false;
+    }
+    // A record that carries a move that cannot be decoded is a record that
+    // cannot be read: the state of the work it names is unknown, and a
+    // caller that reads it as absent hands the work over a second time.
+    if (candidate.move !== undefined && !isHandoffMove(candidate.move)) {
+        return false;
+    }
+    return true;
 }
 /**
  * The handoffs of a workspace that wait for a recipient.

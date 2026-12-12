@@ -21,10 +21,13 @@
 
 import {
 	canonicalizePath,
+	isMoveUnfinished,
 	type AgentRegistration,
 	type Mailbox,
+	type MailboxEntry,
 	type PendingHandoff,
 	type PendingHandoffStore,
+	type InvalidationOutcome,
 } from "../packages/plan-handoff/dist/index.js";
 import {
 	messageOfClaimed,
@@ -33,7 +36,9 @@ import {
 } from "./plan-handoff-claims.ts";
 import {
 	copiesOfIdentity,
+	mismatchOfCopy,
 	unreadableCopiesReason,
+	type CopyIdentity,
 	type DeploymentCopies,
 } from "./plan-handoff-copies.ts";
 import {
@@ -133,6 +138,7 @@ export function rebindRetainedHandoffs(options: RebindOptions): RebindResult {
 		resumed: [],
 		released: [],
 		cancelled: [],
+		owned: [],
 		unresolved: [],
 	};
 	try {
@@ -140,6 +146,11 @@ export function rebindRetainedHandoffs(options: RebindOptions): RebindResult {
 			retained: options.retained,
 			registrations: options.registrations,
 			mailbox: options.mailbox,
+			// The resumption of an interrupted publication checks the copies
+			// of the whole deployment before it publishes: the same check
+			// that the normal path of the rebind makes.
+			mailboxes: options.mailboxes,
+			mailboxEnumerationError: options.mailboxEnumerationError,
 			now: options.now,
 		});
 	} catch {
@@ -186,6 +197,9 @@ interface RebindOutcome {
  * - a state that cannot be determined blocks the rebind: a copy that is
  *   there and cannot be decoded is not a copy that is gone, so the work
  *   waits instead of being handed over over a state that is unknown,
+ * - a copy that carries another identity or another exchange blocks the
+ *   rebind: the state of that copy says nothing about this work, so the
+ *   work waits instead of being moved over a state that is unknown,
  * - a copy that the user cancelled blocks the rebind: the cancellation
  *   is final,
  * - a copy that a move invalidated does not block the rebind: the
@@ -209,6 +223,7 @@ interface RebindOutcome {
 function blockedByCopies(
 	copies: DeploymentCopies,
 	options: RebindOptions,
+	work: CopyIdentity,
 ): string | undefined {
 	if (copies.enumerationError) return copies.enumerationError;
 	if (copies.unreadable.length > 0) {
@@ -219,6 +234,12 @@ function blockedByCopies(
 		const where = copy.mailbox.agentId
 			? `the mailbox of ${copy.mailbox.agentId}`
 			: "a mailbox of the deployment";
+		const mismatch = mismatchOfCopy(entry, work);
+		if (mismatch) {
+			// The copy is not a copy of this work: its state says nothing
+			// about this work, so the work waits.
+			return `${mismatch} in ${where}`;
+		}
 		if (entry.state === "cancelled") {
 			if (entry.cancelledBy === "migration") {
 				// The tombstone of a move: the record owns the work.
@@ -247,6 +268,23 @@ function blockedByCopies(
 }
 
 /**
+ * What the invalidation of the copies that the work moves from decided.
+ */
+type MovedCopies =
+	/**
+	 * Every copy that the work moves from is the tombstone of the move: the
+	 * work may be published into the mailbox of the recipient.
+	 */
+	| { moved: true }
+	/**
+	 * A copy of the work is not the tombstone of the move: a decision that
+	 * arrived while the move was running is preserved, and the work is not
+	 * published. The reason says what the copy really is, and whether the
+	 * cancellation of the user ended the work.
+	 */
+	| { moved: false; reason: string; cancelled: boolean };
+
+/**
  * Invalidate the copy that the work moves from.
  *
  * Only an unclaimed copy moves, and the move invalidates it through the
@@ -258,6 +296,12 @@ function blockedByCopies(
  * and the reconciliation of the claim resumes it. The other order would
  * leave two copies of the work alive.
  *
+ * The invalidation is a guarded transition: the mailbox reads the copy and
+ * writes the tombstone of the move as one operation under the lock of the
+ * mailbox, so a decision that arrives while the move runs is never
+ * overwritten. Only a copy that is proven to be the tombstone of the move
+ * lets the work be published.
+ *
  * The copy in the mailbox of the recipient itself is not invalidated: the
  * publication of the same handoff refreshes that entry, and a cancelled
  * entry would keep its state and hide the work.
@@ -265,13 +309,125 @@ function blockedByCopies(
 function invalidateMovedCopies(
 	copies: DeploymentCopies,
 	registration: AgentRegistration,
-): void {
+	work: CopyIdentity,
+): MovedCopies {
 	for (const copy of copies.readable) {
 		const entry = copy.entry;
 		if (entry.state !== "pending") continue;
 		if (copy.mailbox.agentId === registration.agentId) continue;
-		copy.mailbox.cancel(entry.message.id, MIGRATION_CANCEL_REASON);
+		if (mismatchOfCopy(entry, work)) {
+			// The copy is not a copy of this work: it is never touched.
+			continue;
+		}
+		const moved = invalidateCopy(copy, work);
+		if (moved.moved) continue;
+		return moved;
 	}
+	return { moved: true };
+}
+
+/**
+ * Invalidate one copy of the work with the guarded transition of the
+ * mailbox.
+ *
+ * The copy is invalidated only when it still is the expected one: a
+ * pending copy of the same exchange. A decision that arrived while the
+ * move was running is preserved, and it decides what happens to the work.
+ */
+function invalidateCopy(
+	copy: { mailbox: Mailbox; entry: MailboxEntry },
+	work: CopyIdentity,
+): MovedCopies {
+	const where = copy.mailbox.agentId
+		? `the mailbox of ${copy.mailbox.agentId}`
+		: "a mailbox of the deployment";
+	let outcome: InvalidationOutcome;
+	try {
+		outcome = copy.mailbox.invalidate(copy.entry.message.id, {
+			correlationId: work.correlationId,
+		});
+	} catch {
+		return {
+			moved: false,
+			cancelled: false,
+			reason: `the copy of the handoff in ${where} could not be invalidated`,
+		};
+	}
+	if (outcome.outcome === "unreadable") {
+		return {
+			moved: false,
+			cancelled: false,
+			reason: `the copy of the handoff in ${where} cannot be decoded: ${outcome.reason}`,
+		};
+	}
+	if (outcome.outcome === "absent") {
+		// The copy is gone: there is nothing to invalidate.
+		return { moved: true };
+	}
+	if (outcome.outcome === "invalidated") {
+		// The copy is the tombstone of this move.
+		return { moved: true };
+	}
+	return preservedCopy(outcome.entry, work, where);
+}
+
+/**
+ * What a copy that kept its state means for the work that moves.
+ *
+ * The copy is not the tombstone of the move, so the work is not published.
+ * A cancellation of the user ends the work, and every other state waits.
+ */
+function preservedCopy(
+	entry: MailboxEntry,
+	work: CopyIdentity,
+	where: string,
+): MovedCopies {
+	if (entry.state === "cancelled") {
+		if (entry.cancelledBy === MIGRATION_CANCEL_REASON) {
+			// The tombstone of an earlier move: the work moves on.
+			return { moved: true };
+		}
+		// The user cancelled the work: the cancellation is final, and the
+		// work ends with it.
+		return {
+			moved: false,
+			cancelled: true,
+			reason: `the handoff was cancelled in ${where} and it is never handed over`,
+		};
+	}
+	if (entry.state === "delivered") {
+		// The delivery was acknowledged: the work is accepted, and an
+		// accepted work is never handed over again.
+		return {
+			moved: false,
+			cancelled: false,
+			reason: `the handoff was delivered in ${where} and stays accepted`,
+		};
+	}
+	if (entry.state === "claimed") {
+		// The work was taken by a session: it waits for a reconciliation
+		// before it can be rerouted.
+		return {
+			moved: false,
+			cancelled: false,
+			reason: `the handoff was claimed in ${where} and waits for a reconciliation before it can be rerouted`,
+		};
+	}
+	if (entry.state === "refused") {
+		return {
+			moved: false,
+			cancelled: false,
+			reason: `the artifact of the handoff was refused in ${where}`,
+		};
+	}
+	// The copy waits for a recipient and it is another work: its state
+	// says nothing about this work.
+	const mismatch = mismatchOfCopy(entry, work);
+	return {
+		moved: false,
+		cancelled: false,
+		reason: `${mismatch ?? "the copy of the handoff changed"} in ${where}`,
+	};
 }
 
 /**
@@ -303,7 +459,7 @@ function rebindOneHandoff(
 	candidates: readonly AgentRegistration[],
 	now: number,
 ): RebindOutcome {
-	if (handoff.migration) {
+	if (isMoveUnfinished(handoff)) {
 		// The move of the work is not finished: the work is not handed
 		// over a second time.
 		return {
@@ -329,7 +485,11 @@ function rebindOneHandoff(
 	// The copies of the deployment are checked before the claim: the work
 	// is never handed over a second time over a state that is unknown.
 	const copies = copiesOfIdentity(options, handoff.id);
-	const blocked = blockedByCopies(copies, options);
+	const work: CopyIdentity = {
+		id: handoff.id,
+		correlationId: handoff.correlationId,
+	};
+	const blocked = blockedByCopies(copies, options, work);
 	if (blocked) return { reason: blocked };
 	const claimed = options.retained.claim(handoff.id, registration, now);
 	if (!claimed) {
@@ -342,7 +502,22 @@ function rebindOneHandoff(
 		// copy is published: the old owner never delivers a work that
 		// moved elsewhere, and a crash between the two leaves the work in
 		// the record that claimed it.
-		invalidateMovedCopies(copies, registration);
+		const moved = invalidateMovedCopies(copies, registration, work);
+		if (!moved.moved) {
+			// A copy of the work is not the tombstone of the move: a
+			// decision that arrived while the move ran is preserved, and
+			// the work is not published.
+			if (moved.cancelled) {
+				// The user cancelled the work: the cancellation is final,
+				// and the record ends with it.
+				options.retained.cancel(handoff.id);
+			} else {
+				// The claim of the record is given up, so a later round
+				// decides the work again.
+				options.retained.retain({ ...handoff });
+			}
+			return { reason: moved.reason };
+		}
 		options.mailbox(registration.agentId).publish(
 			messageOfClaimed(claimed, registration, now),
 		);

@@ -41,6 +41,10 @@ import {
 	type PlanHandoffAction,
 	type PlanHandoffMessage,
 } from "../packages/plan-handoff/dist/index.js";
+import {
+	prepareInterruptedMove,
+	type InterruptedMove,
+} from "./plan-handoff-move.ts";
 
 /**
  * The options of the reconciliation of the interrupted claims.
@@ -52,6 +56,22 @@ export interface ClaimReconciliationOptions {
 	registrations: readonly AgentRegistration[];
 	/** The mailbox of an instance. */
 	mailbox: (agentId: string) => Mailbox;
+	/**
+	 * Every mailbox of the deployment, including the mailboxes of the
+	 * agents that run no more.
+	 *
+	 * A resumption that does not see the copies of the deployment cannot
+	 * know whether it hands the work over a second time, so the option is
+	 * required.
+	 */
+	mailboxes: readonly Mailbox[];
+	/**
+	 * Why the mailboxes of the deployment could not be enumerated.
+	 *
+	 * A deployment whose mailboxes cannot be listed is a deployment whose
+	 * copies are unknown, so the resumption hands nothing over.
+	 */
+	mailboxEnumerationError?: string;
 	/** The clock. */
 	now?: () => number;
 }
@@ -68,6 +88,13 @@ export interface ClaimReconciliationResult {
 	released: string[];
 	/** The records the user cancelled. */
 	cancelled: string[];
+	/**
+	 * The records whose work another copy of the deployment owns.
+	 *
+	 * The claim of such a record is released: the work is addressed or it
+	 * was accepted, and the normal routing decides with the same checks.
+	 */
+	owned: string[];
 	/** The records that stay unresolved, with the reason. */
 	unresolved: { id: string; reason: string }[];
 }
@@ -99,6 +126,7 @@ export function reconcileInterruptedClaims(
 		resumed: [],
 		released: [],
 		cancelled: [],
+		owned: [],
 		unresolved: [],
 	};
 	for (const record of options.retained.list()) {
@@ -197,6 +225,24 @@ function reconcileOneClaim(
 		result.released.push(record.id);
 		return;
 	}
+	// The copies of the deployment are checked before the publication is
+	// resumed: a resumption that looks at the mailbox of the destination
+	// alone hands the work over a second time, and the copy that the work
+	// moves from is invalidated before the new copy is published.
+	const move = prepareInterruptedMove({
+		mailboxes: options.mailboxes,
+		...(options.mailboxEnumerationError
+			? { mailboxEnumerationError: options.mailboxEnumerationError }
+			: {}),
+		registrations: options.registrations,
+		destinationAgentId: destination.agentId,
+		handoffId: record.id,
+		correlationId: record.correlationId,
+	});
+	if (move.outcome !== "moved") {
+		settleInterruptedMove(options, record, move, result);
+		return;
+	}
 	try {
 		mailbox.publish(messageOfClaimed(record, registration, now));
 	} catch {
@@ -207,6 +253,39 @@ function reconcileOneClaim(
 		return;
 	}
 	result.resumed.push(record.id);
+}
+
+/**
+ * Settle a claim whose interrupted move cannot be finished.
+ *
+ * The claim of a work that another copy owns is released, so the normal
+ * routing decides with the same checks. The claim of a work whose state is
+ * unknown stays, so the work waits for a round that knows more.
+ */
+function settleInterruptedMove(
+	options: ClaimReconciliationOptions,
+	record: PendingHandoff,
+	move: InterruptedMove,
+	result: ClaimReconciliationResult,
+): void {
+	if (move.outcome === "waiting") {
+		// Nothing is proven, so nothing is handed over: the claim stays and
+		// the work waits for a round that knows more.
+		result.unresolved.push({ id: record.id, reason: move.reason });
+		return;
+	}
+	if (move.outcome === "cancelled") {
+		// The user cancelled the work while the move was interrupted: the
+		// cancellation is final, and the work ends with it.
+		options.retained.cancel(record.id);
+		result.cancelled.push(record.id);
+		return;
+	}
+	// Another copy of the deployment owns the work: it was accepted or it
+	// is addressed. The claim is released, and the normal routing decides
+	// with the same checks.
+	options.retained.releaseClaim(record.id);
+	result.owned.push(record.id);
 }
 
 /**
@@ -246,7 +325,28 @@ function reconcilePublishedClaim(
 		return;
 	}
 	// The publication happened: the state of the mailbox is preserved, and
-	// the claim stays as it is.
+	// the claim stays as it is. The durable record of the move names the
+	// destination and the last durable step of the move, so a report can
+	// say where the work went. A write that fails does not undo the
+	// publication: the copy in the mailbox of the destination is the
+	// evidence of it.
+	const destination = destinationOf(record);
+	if (destination && record.move?.step !== "published") {
+		try {
+			options.retained.setMove(record.id, {
+				source: { kind: "store" },
+				destination: {
+					kind: "mailbox",
+					agentId: destination.agentId,
+					messageId: record.id,
+				},
+				step: "published",
+			});
+		} catch {
+			// The record keeps the claim, and the claim names the
+			// destination: the work is not handed over a second time.
+		}
+	}
 	result.delivered.push(record.id);
 }
 

@@ -13,12 +13,130 @@
  * The mailbox holds nothing but the plan. It never holds cookies, keys or
  * conversation transcripts.
  */
-import { mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync, } from "node:fs";
+import { closeSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync, } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { join, resolve, sep } from "node:path";
+import { decideTransition } from "./transitions.js";
 /**
  * The longest name a store may hold.
  */
 const MAX_NAME_LENGTH = 128;
+/**
+ * The name of the lock of a mailbox.
+ *
+ * The lock is a file of the mailbox, so the processes of a deployment
+ * share it: the receiver claims and acknowledges a message while a move of
+ * the work invalidates the copy that the receiver waits for.
+ */
+const LOCK_NAME = ".lock";
+/**
+ * The longest a transition waits for the lock of a mailbox.
+ */
+const LOCK_TIMEOUT_MS = 10_000;
+/**
+ * The pause between two attempts at the lock.
+ */
+const LOCK_POLL_MS = 25;
+/**
+ * The start time of a process, where the system can be asked for it.
+ *
+ * The start time tells a reused process id from the process that holds
+ * the lock: the kernel keeps the start time of every process, so a pid
+ * that was reused belongs to another process. A system that cannot be
+ * asked returns null, and the process id is then the only evidence.
+ */
+function processStartTime(pid) {
+    try {
+        const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+        // The command of the process may hold spaces and parentheses, so
+        // the fields are counted from the last parenthesis.
+        const tail = stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/);
+        // The start time is the 22nd field of the line, and the command is
+        // the second one: 19 fields follow it.
+        return tail[19] ?? null;
+    }
+    catch {
+        return null;
+    }
+}
+/**
+ * The owner of a lock, when the lock carries one.
+ *
+ * The lock carries one line: the process, the start time of the process
+ * (where the system can be asked for it) and the nonce of the owner.
+ *
+ * A lock that cannot be read carries no owner: the caller treats it as
+ * unknown and never takes it over on the strength of a timeout.
+ */
+function readLockOwner(lock) {
+    try {
+        const [pid, startedAt, nonce] = readFileSync(lock, "utf8").trim().split(" ");
+        if (!pid || !nonce)
+            return null;
+        const parsed = Number.parseInt(pid, 10);
+        if (!Number.isInteger(parsed))
+            return null;
+        return {
+            pid: parsed,
+            startedAt: startedAt && startedAt !== "-" ? startedAt : null,
+            nonce,
+        };
+    }
+    catch {
+        return null;
+    }
+}
+/**
+ * Release the lock of a mailbox.
+ *
+ * Only the lock that the owner took is removed: the lock carries the nonce
+ * of its owner, and a process whose lock was taken over because it was gone
+ * never removes the lock of the process that took it over.
+ *
+ * The function is exported so that the fence can be tested: the release of
+ * an old owner must never delete the lock of a new owner.
+ */
+export function releaseLock(lock, nonce) {
+    const current = readLockOwner(lock);
+    if (!current || current.nonce !== nonce)
+        return;
+    try {
+        unlinkSync(lock);
+    }
+    catch {
+        // The lock is gone: another process took it over.
+    }
+}
+/**
+ * Is the owner of a lock still alive?
+ *
+ * A process that is gone leaves a lock behind, and that lock must not
+ * close the mailbox of a deployment forever. A process that runs must
+ * keep its lock: the lock is what keeps two processes from writing the
+ * same mailbox at the same time.
+ *
+ * The process id alone is not enough: the system reuses the ids of the
+ * processes that ended, so the start time decides whether the pid still
+ * belongs to the process that took the lock.
+ */
+function ownerIsAlive(owner) {
+    try {
+        process.kill(owner.pid, 0);
+    }
+    catch (error) {
+        const code = error?.code;
+        // ESRCH: the process is gone. EPERM: the process runs, but it
+        // belongs to another user.
+        if (code === "ESRCH")
+            return false;
+    }
+    const startedAt = processStartTime(owner.pid);
+    if (owner.startedAt && startedAt && owner.startedAt !== startedAt) {
+        // The pid was reused: another process holds the name now.
+        return false;
+    }
+    return true;
+}
 /**
  * Is the value a name that may name a file or a folder of a store?
  *
@@ -136,10 +254,25 @@ export class Mailbox {
      * that names the mailbox can be acted on.
      */
     agentId;
+    /**
+     * The seam of the regression of the invalidation.
+     *
+     * The seam runs right before a copy is invalidated, so a test can
+     * write the decision that arrives while the move is running. The
+     * decision is written before the lock of the transition is taken, so
+     * the boundary of the invalidation is deterministic.
+     */
+    beforeInvalidate;
+    /**
+     * The longest a transition waits for the lock of the mailbox.
+     */
+    lockTimeoutMs;
     constructor(directory, options = {}) {
         this.directory = directory;
         this.now = options.now ?? (() => Date.now());
         this.agentId = options.agentId;
+        this.beforeInvalidate = options.beforeInvalidate;
+        this.lockTimeoutMs = options.lockTimeoutMs ?? LOCK_TIMEOUT_MS;
     }
     /**
      * Publish a message.
@@ -153,33 +286,46 @@ export class Mailbox {
      * keeps its state, because a cancellation is final.
      */
     publish(message) {
-        const found = this.lookup(message.id);
-        if (found.outcome === "unreadable") {
-            // The message is there and cannot be decoded: the evidence of a
-            // prior delivery or of a cancellation is never replaced.
-            throw new Error(`the message cannot be published: ${found.reason}`);
-        }
-        if (found.outcome === "found") {
+        return this.transition(() => {
+            const found = this.lookup(message.id);
+            if (found.outcome === "unreadable") {
+                // The message is there and cannot be decoded: the evidence of a
+                // prior delivery or of a cancellation is never replaced.
+                throw new Error(`the message cannot be published: ${found.reason}`);
+            }
+            if (found.outcome === "absent") {
+                const decision = decideTransition({
+                    transition: "publish",
+                    state: null,
+                });
+                if (decision.outcome !== "changed") {
+                    throw new Error(`the message cannot be published: ${decision.reason}`);
+                }
+                const entry = {
+                    state: decision.state,
+                    publishedAt: this.now(),
+                    message,
+                };
+                this.write(entry);
+                return entry;
+            }
             const existing = found.entry;
-            if (existing.state !== "refused")
+            const decision = decideTransition({
+                transition: "publish",
+                state: existing.state,
+            });
+            if (decision.outcome !== "changed")
                 return existing;
             // The handoff is handed over again: the entry waits for a
             // recipient once more.
             const rearmed = {
                 ...existing,
-                state: "pending",
+                state: decision.state,
                 claimedAt: undefined,
             };
             this.write(rearmed);
             return rearmed;
-        }
-        const entry = {
-            state: "pending",
-            publishedAt: this.now(),
-            message,
-        };
-        this.write(entry);
-        return entry;
+        });
     }
     /**
      * Whether the mailbox can be read.
@@ -322,37 +468,68 @@ export class Mailbox {
      *
      * A refused message is not claimed: the refusal waits for an explicit
      * publication of the message, and a claim is a delivery attempt.
+     *
+     * A cancelled message is not claimed either. The cancellation of the
+     * user and the tombstone of a move are final decisions: a receiver
+     * that listed the message before the cancellation and claims it
+     * afterwards must not deliver a work that nobody wants any more. The
+     * entry is returned as it is, so the caller reads the decision instead
+     * of a claim.
      */
     claim(id) {
-        const entry = this.read(id);
-        if (!entry)
-            return undefined;
-        if (entry.state === "claimed" || entry.state === "delivered")
-            return entry;
-        if (entry.state === "refused")
-            return entry;
-        const claimed = {
-            ...entry,
-            state: "claimed",
-            claimedAt: this.now(),
-        };
-        this.write(claimed);
-        return claimed;
+        return this.transition(() => {
+            const entry = this.read(id);
+            if (!entry)
+                return undefined;
+            const decision = decideTransition({
+                transition: "claim",
+                state: entry.state,
+            });
+            if (decision.outcome !== "changed")
+                return entry;
+            const claimed = {
+                ...entry,
+                state: decision.state,
+                claimedAt: this.now(),
+            };
+            this.write(claimed);
+            return claimed;
+        });
     }
     /**
      * Acknowledge the delivery of a message.
+     *
+     * The acknowledgement is idempotent: a message that is already
+     * delivered is delivered as it is.
+     *
+     * The acknowledgement needs the matching claim: the delivery is what
+     * the recipient did with the message that it claimed, so the
+     * acknowledgement of a message that nobody claimed does not describe a
+     * delivery that happened. The message keeps its state.
+     *
+     * A cancelled or refused message keeps its decision: the delivery that
+     * lost the race against the cancellation of the user (or against the
+     * tombstone of a move) never overwrites it.
      */
     acknowledge(id) {
-        const entry = this.read(id);
-        if (!entry)
-            return undefined;
-        const delivered = {
-            ...entry,
-            state: "delivered",
-            deliveredAt: this.now(),
-        };
-        this.write(delivered);
-        return delivered;
+        return this.transition(() => {
+            const entry = this.read(id);
+            if (!entry)
+                return undefined;
+            const decision = decideTransition({
+                transition: "acknowledge",
+                state: entry.state,
+            });
+            if (decision.outcome !== "changed")
+                return entry;
+            const delivered = {
+                ...entry,
+                state: decision.state,
+                deliveredAt: this.now(),
+            };
+            this.write(delivered);
+            return delivered;
+        });
     }
     /**
      * Cancel a message.
@@ -366,18 +543,94 @@ export class Mailbox {
      * never turned into the intermediate state of a move.
      */
     cancel(id, reason = "user") {
-        const entry = this.read(id);
-        if (!entry)
-            return undefined;
-        if (entry.state === "cancelled")
-            return entry;
-        const cancelled = {
-            ...entry,
-            state: "cancelled",
-            cancelledBy: reason,
-        };
-        this.write(cancelled);
-        return cancelled;
+        return this.transition(() => {
+            const entry = this.read(id);
+            if (!entry)
+                return undefined;
+            const decision = decideTransition({
+                transition: "cancel",
+                state: entry.state,
+                cancelledBy: reason,
+            });
+            if (decision.outcome !== "changed")
+                return entry;
+            const cancelled = {
+                ...entry,
+                state: decision.state,
+                cancelledBy: reason,
+            };
+            this.write(cancelled);
+            return cancelled;
+        });
+    }
+    /**
+     * Invalidate a copy of a work with a guarded transition.
+     *
+     * The transition invalidates the entry only when it still is the
+     * expected one: a pending copy of the same exchange. A cancellation of
+     * the user, a claim, an acknowledgement, a refusal or a changed
+     * identity that arrived while the move was running is preserved, and
+     * the outcome tells the caller what the copy really is.
+     *
+     * A move that takes the work back from a recipient that runs no more
+     * may invalidate a refused copy as well: a refusal is not a decision
+     * of the user, it says that the artifact was not the one that was
+     * published, and the move replaces the copy with the tombstone of the
+     * move. The caller says so with `allowRefused`.
+     *
+     * The caller reads the outcome: only the tombstone of the move proves
+     * that this transition invalidated the copy, and only a tombstone lets
+     * the caller publish the work somewhere else.
+     *
+     * The expected copy carries the agent it has to be addressed to. A
+     * copy that waits in the mailbox of an agent but is addressed to
+     * another one is not the copy of that mailbox: its state says nothing
+     * about this work, and it is never invalidated.
+     */
+    invalidate(id, expected) {
+        this.beforeInvalidate?.(id);
+        return this.transition(() => {
+            const found = this.lookup(id);
+            if (found.outcome === "absent")
+                return { outcome: "absent" };
+            if (found.outcome === "unreadable") {
+                return { outcome: "unreadable", reason: found.reason };
+            }
+            const entry = found.entry;
+            if (entry.message.id !== id) {
+                // The file holds another message: it is never invalidated.
+                return { outcome: "preserved", entry };
+            }
+            if (entry.message.correlationId !== expected.correlationId) {
+                // The copy is another exchange: its state says nothing about
+                // this work, and it is never invalidated.
+                return { outcome: "preserved", entry };
+            }
+            if (expected.recipientAgentId !== undefined &&
+                entry.message.recipient?.agentId !== expected.recipientAgentId) {
+                // The copy is addressed to another agent: it is not the copy
+                // that this mailbox holds, and it is never invalidated.
+                return { outcome: "preserved", entry };
+            }
+            const refusable = expected.allowRefused === true;
+            const decision = decideTransition({
+                transition: "invalidate",
+                state: entry.state,
+                allowRefused: refusable,
+            });
+            if (decision.outcome !== "changed") {
+                // The decision that arrived is preserved: the copy is not
+                // waiting for a recipient any more.
+                return { outcome: "preserved", entry };
+            }
+            const cancelled = {
+                ...entry,
+                state: decision.state,
+                cancelledBy: "migration",
+            };
+            this.write(cancelled);
+            return { outcome: "invalidated", entry: cancelled };
+        });
     }
     /**
      * Refuse a message.
@@ -389,12 +642,20 @@ export class Mailbox {
      * once more.
      */
     refuse(id) {
-        const entry = this.read(id);
-        if (!entry)
-            return undefined;
-        const refused = { ...entry, state: "refused" };
-        this.write(refused);
-        return refused;
+        return this.transition(() => {
+            const entry = this.read(id);
+            if (!entry)
+                return undefined;
+            const decision = decideTransition({
+                transition: "refuse",
+                state: entry.state,
+            });
+            if (decision.outcome !== "changed")
+                return entry;
+            const refused = { ...entry, state: decision.state };
+            this.write(refused);
+            return refused;
+        });
     }
     /**
      * Release the hold of a message.
@@ -405,15 +666,25 @@ export class Mailbox {
      * claims the message: the receiver claims it when it hands it over.
      */
     releaseHold(id) {
-        const entry = this.read(id);
-        if (!entry)
-            return undefined;
-        const released = {
-            ...entry,
-            message: { ...entry.message, held: false },
-        };
-        this.write(released);
-        return released;
+        return this.transition(() => {
+            const entry = this.read(id);
+            if (!entry)
+                return undefined;
+            // The hold is not a state of the message: the release clears it and
+            // leaves the state of the message alone.
+            const decision = decideTransition({
+                transition: "releaseHold",
+                state: entry.state,
+            });
+            if (decision.outcome === "absent")
+                return undefined;
+            const released = {
+                ...entry,
+                message: { ...entry.message, held: false },
+            };
+            this.write(released);
+            return released;
+        });
     }
     /**
      * Every message of the mailbox.
@@ -440,6 +711,16 @@ export class Mailbox {
      * Remove the messages that were delivered or cancelled.
      */
     prune() {
+        return this.transition(() => this.removeSettled());
+    }
+    /**
+     * Remove the messages that were delivered or cancelled.
+     *
+     * The removal takes the lock of the transitions: a prune that runs
+     * while a move invalidates a copy must not remove the tombstone of the
+     * move, or the copy of the work waits for a recipient again.
+     */
+    removeSettled() {
         let removed = 0;
         for (const entry of this.entries()) {
             if (entry.state !== "delivered" && entry.state !== "cancelled")
@@ -456,6 +737,134 @@ export class Mailbox {
             }
         }
         return removed;
+    }
+    /**
+     * Run a change of an entry under the lock of the mailbox.
+     *
+     * The transitions of a deployment share the entries of a mailbox: the
+     * receiver claims and acknowledges a message while a move of the work
+     * invalidates the copy that the receiver waits for. The lock
+     * serializes them, so a decision that arrives while a transition runs
+     * is never lost: the transition reads the state that the other
+     * transition wrote, and it keeps it.
+     */
+    transition(fn) {
+        const release = this.acquire();
+        try {
+            return fn();
+        }
+        finally {
+            release();
+        }
+    }
+    /**
+     * Take the lock of the mailbox.
+     *
+     * The lock is a file of the mailbox, so the processes of a deployment
+     * share it: the receiver claims and acknowledges a message while a move of
+     * the work invalidates the copy that the receiver waits for.
+     *
+     * The lock carries the identity of its owner. A contender waits for the
+     * lock and never takes it away from a process that runs: the takeover
+     * happens only when the owner is proven to be gone. A lock of a process
+     * that ended is therefore taken over at once, and a mailbox of a
+     * deployment that crashed does not stay closed for good.
+     */
+    acquire() {
+        mkdirSync(this.directory, { recursive: true });
+        const lock = join(this.directory, LOCK_NAME);
+        const deadline = Date.now() + this.lockTimeoutMs;
+        const owner = {
+            pid: process.pid,
+            startedAt: processStartTime(process.pid),
+            nonce: randomBytes(16).toString("hex"),
+        };
+        for (;;) {
+            const taken = this.createLock(lock, owner);
+            if (taken)
+                return () => this.release(lock, owner.nonce);
+            const current = readLockOwner(lock);
+            if (current && !ownerIsAlive(current)) {
+                // The owner is gone: the lock is taken over. The nonce is
+                // read again, so a lock that another process took over in
+                // the meantime is never removed.
+                if (readLockOwner(lock)?.nonce === current.nonce) {
+                    try {
+                        unlinkSync(lock);
+                    }
+                    catch {
+                        // Another process took the lock over.
+                    }
+                }
+                continue;
+            }
+            if (Date.now() >= deadline) {
+                throw new Error(`the mailbox ${this.directory} is locked by another process`);
+            }
+            sleep(LOCK_POLL_MS);
+        }
+    }
+    /**
+     * Create the lock of the mailbox with the identity of its owner.
+     *
+     * The lock is created with its content: the lock appears complete, so a
+     * contender never reads a half written owner and mistakes it for a
+     * lock without an owner. The content is written to a file of its own
+     * and linked into place, because a link fails when the lock is already
+     * there.
+     */
+    createLock(lock, owner) {
+        const content = `${owner.pid} ${owner.startedAt ?? "-"} ${owner.nonce}\n`;
+        const staging = join(this.directory, `${LOCK_NAME}.${owner.nonce}.tmp`);
+        try {
+            writeFileSync(staging, content, { mode: 0o600 });
+            try {
+                linkSync(staging, lock);
+                return true;
+            }
+            finally {
+                try {
+                    unlinkSync(staging);
+                }
+                catch {
+                    // The staging file is gone already.
+                }
+            }
+        }
+        catch (error) {
+            const code = error?.code;
+            if (code === "EEXIST")
+                return false;
+            // A filesystem that cannot link the lock into place still
+            // creates it exclusively, and the content follows at once.
+            try {
+                const handle = openSync(lock, "wx", 0o600);
+                try {
+                    writeFileSync(handle, content);
+                }
+                finally {
+                    closeSync(handle);
+                }
+                return true;
+            }
+            catch (fallback) {
+                const fallbackCode = fallback
+                    ?.code;
+                if (fallbackCode === "EEXIST")
+                    return false;
+                throw error;
+            }
+        }
+    }
+    /**
+     * Release the lock of the mailbox.
+     *
+     * Only the lock that this process took is removed: the lock carries the
+     * nonce of its owner, and a process whose lock was taken over because it
+     * was gone never removes the lock of the process that took it over.
+     */
+    release(lock, nonce) {
+        releaseLock(lock, nonce);
     }
     /**
      * Write one message.
@@ -475,6 +884,15 @@ export class Mailbox {
         });
         renameSync(temporary, file);
     }
+}
+/**
+ * Wait without giving the event loop of the process to another task.
+ *
+ * The wait of the lock is short and rare, and the transitions of the
+ * mailbox are synchronous.
+ */
+function sleep(milliseconds) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
 }
 /**
  * Whether a value is a message of the mailbox.

@@ -19,6 +19,54 @@ export declare const DEFAULT_HANDOFF_RETENTION_MS: number;
  */
 export type HandoffState = "awaiting-recipient" | "claimed" | "cancelled";
 /**
+ * Who cancelled a handoff.
+ *
+ * - "user": the user cancelled the work. The cancellation is final.
+ * - "move": the move of the work took it away, because the mailbox that
+ *   held it owns the work (a session that took it, a delivery that was
+ *   acknowledged or a recipient that still runs).
+ */
+export type HandoffCancelReason = "user" | "move";
+/**
+ * The last durable step of a move of the work of a handoff.
+ *
+ * - "copy-pending": the copy that the work moves from is not proven to be
+ *   gone. The record does not own the work yet, and it is never dispatched.
+ * - "copy-invalidated": the copy that the work moves from does not own the
+ *   work any more. It was invalidated under the guard of the mailbox, it is
+ *   gone, or it released the work: the record owns the work.
+ * - "published": the work was published into the mailbox of the destination.
+ */
+export type HandoffMoveStep = "copy-pending" | "copy-invalidated" | "published";
+/**
+ * One end of a move of the work of a handoff.
+ *
+ * The store of the retained handoffs is one end, and the mailbox of an
+ * instance of the deployment is the other.
+ */
+export type HandoffMoveEndpoint = {
+    kind: "store";
+} | {
+    kind: "mailbox";
+    agentId: string;
+    messageId: string;
+};
+/**
+ * The durable record of a move of the work of a handoff.
+ *
+ * The record names the copy that the work moves from, the place that the
+ * work moves to and the last durable step of the move, so a round that
+ * starts after a restart knows what is proven and what is not.
+ */
+export interface HandoffMove {
+    /** The end that the work moves from. */
+    source: HandoffMoveEndpoint;
+    /** The end that the work moves to. */
+    destination: HandoffMoveEndpoint;
+    /** The last durable step of the move. */
+    step: HandoffMoveStep;
+}
+/**
  * A handoff that waits for its recipient.
  */
 export interface PendingHandoff {
@@ -99,6 +147,24 @@ export interface PendingHandoff {
         agentId: string;
     };
     /**
+     * The durable record of the move of the work.
+     *
+     * The record names the copy that the work moves from, the place that
+     * the work moves to and the last durable step of the move. A record
+     * whose move is not finished is never dispatched, so the old path and
+     * the new path never own the work at the same time. The record survives
+     * the completion of the move, so the state of the work is named after
+     * the move is done.
+     */
+    move?: HandoffMove;
+    /**
+     * Who cancelled the handoff.
+     *
+     * The reason is kept, so a report names the decision that ended the
+     * work instead of naming the user for every cancellation.
+     */
+    cancelledBy?: HandoffCancelReason;
+    /**
      * The instance a handoff was claimed for.
      *
      * The claim names the destination of the handoff with the generation
@@ -113,6 +179,25 @@ export interface PendingHandoff {
         sessionId: string;
         generation: number;
         claimedAt: number;
+    };
+    /**
+     * The disagreement of the copies of the handoff.
+     *
+     * A copy that belongs to another exchange says nothing about this
+     * work, and a copy that names no reason of its cancellation is not a
+     * proven tombstone of a move. Both records are preserved in that case,
+     * and this marker names the reason, so the operator sees which copy
+     * disagrees and decides which one owns the work.
+     *
+     * The marker never changes the state of the record, and a record that
+     * carries it is never dispatched: a handoff whose ownership is unknown
+     * is not handed over.
+     */
+    unresolved?: {
+        /** Why the copies of the handoff disagree. */
+        reason: string;
+        /** When the disagreement was noticed. */
+        decidedAt: number;
     };
 }
 /**
@@ -210,15 +295,72 @@ export declare class PendingHandoffStore {
      * A cancelled handoff is final: the move that was in flight is gone
      * with it, so no round finishes that move later.
      */
-    cancel(id: string): boolean;
+    cancel(id: string, reason?: HandoffCancelReason): boolean;
+    /**
+     * Mark a handoff as unresolved.
+     *
+     * The copies of a handoff can disagree: a copy that belongs to another
+     * exchange says nothing about this work, and a copy that was cancelled
+     * without naming a reason is not a proven tombstone of a move. Both
+     * records are preserved then, and the marker names the disagreement.
+     *
+     * The marker never changes the state of the record and never changes
+     * the step of its move: a record that carries it keeps waiting for the
+     * operator, and it is never dispatched. A record whose reason is
+     * already the marked one is not written again.
+     */
+    markUnresolved(id: string, reason: string, decidedAt?: number): PendingHandoff | undefined;
+    /**
+     * Remove the marker of an unresolved handoff.
+     *
+     * The copies of the handoff agree again, or the work left the state
+     * that was unknown: the marker is gone, and the record is dispatched
+     * by the rules that hold it. A record that carries no marker is not
+     * written again.
+     */
+    clearUnresolved(id: string): PendingHandoff | undefined;
+    /**
+     * Write the durable record of the move of a handoff.
+     *
+     * The record names the copy that the work moves from, the place that
+     * the work moves to and the step of the move. A handoff that is gone
+     * moves nothing.
+     *
+     * The step of a move never moves backwards: a move that continues keeps
+     * the strongest step it has, so a writer that names an older step
+     * cannot unprove a step that was proven. A move that names other ends
+     * is a new move, and it takes the step the caller names.
+     */
+    setMove(id: string, move: HandoffMove): PendingHandoff | undefined;
+    /**
+     * Advance the durable step of the move of a handoff.
+     *
+     * The step only moves forward. A step that goes back would make a
+     * record dispatchable that was not proven to be safe, so it is ignored
+     * and the record keeps the step it has.
+     */
+    advanceMove(id: string, step: HandoffMoveStep): PendingHandoff | undefined;
+    /**
+     * Finish the move of a handoff.
+     *
+     * The marker of the move is removed and the durable record of the move
+     * is written in one write, so a round that reads the record either sees
+     * a move in flight or sees a finished move, never a state in between.
+     * The step that is written is the last durable step of the move, and it
+     * never moves backwards: a step that was proven is not unproven by the
+     * completion of the move.
+     */
+    completeMove(id: string, step: HandoffMoveStep): PendingHandoff | undefined;
     /**
      * Finish the move of a handoff.
      *
      * The marker of the move is removed once the copy that waited in the
      * mailbox is gone: a record without the marker may be dispatched, and
-     * a record that carries it is never dispatched.
+     * a record that carries it is never dispatched. The durable record of
+     * the move is written in the same write, so the record names the last
+     * durable step of the move once the move is done.
      */
-    clearMigration(id: string): PendingHandoff | undefined;
+    clearMigration(id: string, step?: HandoffMoveStep): PendingHandoff | undefined;
     /**
      * Release the hold of a retained handoff.
      *
@@ -247,6 +389,23 @@ export declare class PendingHandoffStore {
      */
     lookup(id: string): PendingHandoffLookup;
 }
+/**
+ * The move of the work of a handoff.
+ *
+ * A record that carries the legacy marker of a move is a move that is in
+ * flight: the copy that the work moves from waits in the mailbox that the
+ * marker names, and the step of that move is "copy-pending", because
+ * nothing durable was written about it. The marker is read as a move, so a
+ * record of an earlier version is resumed like a record of this one.
+ */
+export declare function moveOf(handoff: PendingHandoff): HandoffMove | undefined;
+/**
+ * Whether the move of the work of a handoff is not finished.
+ *
+ * A record whose move is not finished is never dispatched: the copy that
+ * the work moves from may still own the work.
+ */
+export declare function isMoveUnfinished(handoff: PendingHandoff): boolean;
 /**
  * The handoffs of a workspace that wait for a recipient.
  */

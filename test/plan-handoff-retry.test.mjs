@@ -51,6 +51,10 @@ import {
 	createPlanHandoffMessage,
 } from "../packages/plan-handoff/dist/index.js";
 import { rebindRetainedHandoffs } from "../harness/plan-handoff-rebind.ts";
+import {
+	returnUndeliveredWork,
+	storedHandoff,
+} from "../harness/plan-handoff-retry.ts";
 import { startPlanReceiver } from "../harness/plan-handoff-receiver.ts";
 import { handoffStatus } from "../harness/plan-handoff-status.ts";
 
@@ -1072,4 +1076,103 @@ test("the receiver of an instance does not pick up a work that an offline agent 
 		),
 		"the reason does not name the delivered copy",
 	);
+});
+
+test("the user cancellation at the boundary of the move keeps the work out of the store", () => {
+	const state = fixture();
+
+	// The copy of the work waits in the mailbox of a recipient that runs
+	// no more: the move takes the work back into the store of the
+	// retained handoffs.
+	const built = messageOf(
+		state,
+		"retry-move-1",
+		"exchange-move-1",
+		"agent-a",
+		"session-a",
+	);
+	state.mailbox("agent-a").publish(built);
+
+	// The user cancels the copy right before the invalidation of the
+	// move: the decision arrives at the boundary of the transition.
+	let predecessor;
+	predecessor = new Mailbox(join(state.base, "mailboxes", "agent-a"), {
+		agentId: "agent-a",
+		beforeInvalidate: (id) => {
+			predecessor.cancel(id, "user");
+		},
+	});
+
+	const options = {
+		retained: state.retained,
+		registrations: [],
+		mailbox: (agentId) =>
+			agentId === "agent-a" ? predecessor : state.mailbox(agentId),
+		mailboxes: [predecessor],
+		now: () => 2_000,
+	};
+	const search = storedHandoff(options, built.id);
+	assert.equal(search.outcome, "found");
+	const outcome = returnUndeliveredWork(options, search.stored);
+
+	// The cancellation of the user is final: the work is not taken back
+	// into the store, and the copy keeps the decision of the user.
+	assert.equal(outcome?.outcome, "cancelled");
+	const record = state.retained.read("retry-move-1");
+	assert.equal(record?.state, "cancelled");
+	const copy = predecessor.lookup("retry-move-1");
+	assert.equal(copy.outcome, "found");
+	assert.equal(copy.entry.state, "cancelled");
+	assert.equal(copy.entry.cancelledBy, "user");
+});
+
+test("the receiver of an instance does not deliver a work that the user cancelled after the round selected it", async () => {
+	const state = fixture();
+
+	// The work waits for an instance: the store of the retained handoffs
+	// holds the record of the work.
+	const published = publish(publication("cancel-race-1", "exchange-1"), state);
+	assert.equal(published.outcome, "retained");
+
+	// The instance of the workspace comes online and its receiver picks the
+	// work up.
+	const live = registration("agent-b", "session-b", state.workspace);
+	const delivered = [];
+	const receiver = startPlanReceiver({
+		registration: live,
+		mailbox: state.mailbox("agent-b"),
+		deliver: (message) => {
+			delivered.push(message);
+		},
+		rebind: () => {
+			rebindRetainedHandoffs({
+				retained: state.retained,
+				registrations: [live],
+				mailbox: (agentId) => state.mailbox(agentId),
+				mailboxes: [state.mailbox("agent-a"), state.mailbox("agent-b")],
+				workspace: state.workspace,
+				now: () => 2_000,
+			});
+		},
+		// The user cancels the copy after the round selected it and before
+		// the claim: the decision arrives at the boundary of the delivery.
+		defer: (message) => {
+			state.mailbox("agent-b").cancel(message.id, "user");
+			return false;
+		},
+	});
+
+	await receiver.poll();
+
+	// The work is not delivered: the cancellation of the user wins over the
+	// receiver that selected the work before the cancellation.
+	assert.equal(
+		delivered.length,
+		0,
+		"the work was delivered although the user cancelled it",
+	);
+	const copy = state.mailbox("agent-b").lookup("cancel-race-1");
+	assert.equal(copy.outcome, "found");
+	assert.equal(copy.entry.state, "cancelled");
+	assert.equal(copy.entry.cancelledBy, "user");
 });
