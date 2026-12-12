@@ -347,6 +347,27 @@ function mailboxesOfDeployment(): {
 }
 
 /**
+ * The mailboxes of the deployment.
+ *
+ * The directory that holds them names the agents of the deployment. A
+ * directory that does not exist is a deployment without mailboxes, and
+ * that is a proven absence. A directory that cannot be listed is a
+ * deployment whose copies are unknown: the search must not read that as
+ * a deployment without mailboxes, because a copy of the work may be in
+ * one of them.
+ *
+ * The mailboxes of the agents that run no more are part of the
+ * deployment: a copy can wait in a mailbox whose owner is gone, so the
+ * paths that hand a work over look into them too.
+ */
+export function planHandoffDeploymentMailboxes(): {
+	mailboxes: Mailbox[];
+	error?: string;
+} {
+	return mailboxesOfDeployment();
+}
+
+/**
  * The stores of the deployment.
  *
  * The identity of an assignment names one work across the whole

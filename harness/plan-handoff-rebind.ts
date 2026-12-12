@@ -31,6 +31,10 @@ import {
 	reconcileInterruptedClaims,
 	type ClaimReconciliationResult,
 } from "./plan-handoff-claims.ts";
+import {
+	copiesOfIdentity,
+	unreadableCopiesReason,
+} from "./plan-handoff-copies.ts";
 import { resolveMigrations } from "./plan-handoff-migration.ts";
 
 /**
@@ -61,6 +65,25 @@ export interface RebindOptions {
 	registrations: readonly AgentRegistration[];
 	/** The mailbox of an instance. */
 	mailbox: (agentId: string) => Mailbox;
+	/**
+	 * Every mailbox of the deployment, including the mailboxes of the
+	 * agents that run no more.
+	 *
+	 * The rebind looks at the copies of a handoff before it claims it: a
+	 * copy that is there and cannot be decoded is not a copy that is
+	 * gone, so the work is never handed over a second time over a state
+	 * that is unknown. The option is required, because a rebind that
+	 * cannot see the copies of the deployment cannot know whether it
+	 * hands the work over a second time.
+	 */
+	mailboxes: readonly Mailbox[];
+	/**
+	 * Why the mailboxes of the deployment could not be enumerated.
+	 *
+	 * A deployment whose mailboxes cannot be listed is a deployment whose
+	 * copies are unknown, so the rebind hands nothing over.
+	 */
+	mailboxEnumerationError?: string;
 	/** The workspace whose handoffs are rebound. */
 	workspace: string;
 	/** The clock. */
@@ -150,6 +173,80 @@ interface RebindOutcome {
 }
 
 /**
+ * Why the rebind must not hand the work over.
+ *
+ * The copies of the deployment are checked before the claim:
+ *
+ * - a state that cannot be determined blocks the rebind: a copy that is
+ *   there and cannot be decoded is not a copy that is gone, so the work
+ *   waits instead of being handed over over a state that is unknown,
+ * - a copy that the user cancelled blocks the rebind: the cancellation
+ *   is final,
+ * - a copy that a move invalidated does not block the rebind: the
+ *   tombstone of a move is not a decision, the record owns the work, and
+ *   a valid move still finishes,
+ * - a copy that is alive blocks the rebind when its owner runs: the work
+ *   is addressed to a session that takes it, and a second copy would fork
+ *   the work. A copy that waits in the mailbox of an agent that runs no
+ *   more is stranded, and the work waits for a recipient once more.
+ *
+ * The evidence is never touched: the rebind only looks, so a copy that
+ * cannot be read keeps its bytes for the owner of the flow to repair.
+ */
+function blockedByCopies(
+	handoff: PendingHandoff,
+	options: RebindOptions,
+): string | undefined {
+	if (!options.mailboxes) {
+		// The mailboxes of the deployment are not known: the copies of the
+		// work are unknown, so the work waits.
+		return "the mailboxes of the deployment are unknown, so the copies of the handoff are unknown";
+	}
+	const copies = copiesOfIdentity(options, handoff.id);
+	if (copies.enumerationError) return copies.enumerationError;
+	if (copies.unreadable.length > 0) {
+		return unreadableCopiesReason(copies.unreadable);
+	}
+	for (const copy of copies.readable) {
+		const entry = copy.entry;
+		const where = copy.mailbox.agentId
+			? `the mailbox of ${copy.mailbox.agentId}`
+			: "a mailbox of the deployment";
+		if (entry.state === "cancelled") {
+			if (entry.cancelledBy === "migration") {
+				// The tombstone of a move: the record owns the work.
+				continue;
+			}
+			return `the handoff was cancelled in ${where}`;
+		}
+		if (entry.state === "refused") {
+			return `the artifact of the handoff was refused in ${where}`;
+		}
+		if (runsSomewhere(copy.mailbox.agentId, options.registrations)) {
+			return `the handoff is already addressed in ${where} (${entry.state})`;
+		}
+	}
+	return undefined;
+}
+
+/**
+ * Does the agent that owns a mailbox run?
+ *
+ * The deployment names the owner of every mailbox it keeps, so a mailbox
+ * without an owner is the mailbox of an agent that runs no more: its copy
+ * is stranded and the work waits for a recipient once more.
+ */
+function runsSomewhere(
+	agentId: string | undefined,
+	registrations: readonly AgentRegistration[],
+): boolean {
+	if (!agentId) return false;
+	return registrations.some(
+		(registration) => registration.agentId === agentId,
+	);
+}
+
+/**
  * Hand one handoff over to the instance that runs in its workspace.
  *
  * A handoff that cannot be handed over waits, and the reason says why: the
@@ -184,6 +281,10 @@ function rebindOneHandoff(
 		// The human holds this handoff: the hold survives the rebind.
 		return { reason: "the handoff is held by the human" };
 	}
+	// The copies of the deployment are checked before the claim: the work
+	// is never handed over a second time over a state that is unknown.
+	const blocked = blockedByCopies(handoff, options);
+	if (blocked) return { reason: blocked };
 	const claimed = options.retained.claim(handoff.id, registration, now);
 	if (!claimed) {
 		return {

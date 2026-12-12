@@ -34,6 +34,10 @@ import {
 } from "../packages/plan-handoff/dist/index.js";
 import { MIGRATION_CANCEL_REASON } from "./plan-handoff-migration.ts";
 import { rebindRetainedHandoffs } from "./plan-handoff-rebind.ts";
+import {
+	copiesOfIdentity,
+	unreadableCopiesReason,
+} from "./plan-handoff-copies.ts";
 
 /**
  * The copy of an assignment that the deployment holds under an identity.
@@ -187,18 +191,22 @@ export function storedHandoff(
 		};
 	}
 	const cancelled: StoredHandoff[] = [];
+	// The copies of the whole deployment, including the mailboxes of the
+	// agents that run no more: a copy can wait in a mailbox whose owner
+	// is gone.
+	const copies = copiesOfIdentity(options, handoffId);
+	if (copies.enumerationError) {
+		return {
+			outcome: "unknown",
+			reason: copies.enumerationError,
+		};
+	}
 	// The mailboxes that cannot answer about this identity. The work is
 	// not known there, so the search may not route it again.
-	const unreadable: { mailbox: Mailbox; reason: string }[] = [];
-	for (const candidate of options.mailboxes) {
-		const found = candidate.lookup(handoffId);
-		if (found.outcome === "unreadable") {
-			unreadable.push({ mailbox: candidate, reason: found.reason });
-			continue;
-		}
-		if (found.outcome === "absent") continue;
-		const entry = found.entry;
-		const copy = mailboxCopy(entry, candidate);
+	const unreadable = copies.unreadable;
+	for (const candidate of copies.readable) {
+		const entry = candidate.entry;
+		const copy = mailboxCopy(entry, candidate.mailbox);
 		if (entry.state === "cancelled") {
 			cancelled.push(copy);
 			continue;
@@ -226,7 +234,10 @@ export function storedHandoff(
 		// mailbox that cannot be read may be the copy that was delivered
 		// already, so the search stops there.
 		if (unreadable.length > 0 && isFreeToDispatch(record)) {
-			return { outcome: "unknown", reason: unreadableReason(unreadable) };
+			return {
+				outcome: "unknown",
+				reason: unreadableCopiesReason(unreadable),
+			};
 		}
 		return {
 			outcome: "found",
@@ -252,7 +263,10 @@ export function storedHandoff(
 		return { outcome: "found", stored: cancelledByUser };
 	}
 	if (unreadable.length > 0) {
-		return { outcome: "unknown", reason: unreadableReason(unreadable) };
+		return {
+			outcome: "unknown",
+			reason: unreadableCopiesReason(unreadable),
+		};
 	}
 	if (cancelled.length > 0) return { outcome: "found", stored: cancelled[0] };
 	return { outcome: "absent" };
@@ -269,25 +283,6 @@ export function storedHandoff(
  */
 function isFreeToDispatch(record: PendingHandoff): boolean {
 	return record.state === "awaiting-recipient" && record.held !== true;
-}
-
-/**
- * Why the state of the copies of the work is unknown.
- *
- * The reason names the mailboxes that cannot be read, so the owner of the
- * flow knows which mailbox to repair.
- */
-function unreadableReason(
-	unreadable: { mailbox: Mailbox; reason: string }[],
-): string {
-	return unreadable
-		.map((entry) => {
-			const name = entry.mailbox.agentId
-				? `the mailbox of ${entry.mailbox.agentId}`
-				: "a mailbox of the deployment";
-			return `${name} holds the handoff and cannot be read: ${entry.reason}`;
-		})
-		.join("; ");
 }
 
 /**
@@ -500,6 +495,10 @@ function reuseRetainedHandoff(
 		retained: options.retained,
 		registrations: options.registrations,
 		mailbox: options.mailbox,
+		// The rebind checks the copies of the whole deployment before it
+		// claims the work: the same check that the search above made.
+		mailboxes: options.mailboxes,
+		mailboxEnumerationError: options.mailboxEnumerationError,
 		workspace: record.workspace,
 		now: options.now,
 	});

@@ -277,6 +277,7 @@ test("the retention keeps a released hold", () => {
 			registration("agent-a", "session-a", state.workspace),
 		],
 		mailbox: (id) => state.mailbox(id),
+		mailboxes: [state.mailbox("agent-a")],
 		workspace: state.workspace,
 		now: () => Date.now(),
 	});
@@ -460,6 +461,7 @@ test("a handoff that could not be published is given back", () => {
 			registration("agent-a", "session-a", state.workspace),
 		],
 		mailbox: () => failing,
+		mailboxes: [state.mailbox("agent-a")],
 		workspace: state.workspace,
 		now: () => Date.now(),
 	});

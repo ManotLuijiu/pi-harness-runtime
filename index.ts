@@ -41,6 +41,7 @@ import {
 } from "./harness/plan-handoff-registration.ts";
 import { deliverPlanToWorkspace } from "./harness/plan-handoff-delivery.ts";
 import {
+	planHandoffDeploymentMailboxes,
 	planHandoffMailbox,
 	planHandoffRegistry,
 	planHandoffReplies,
@@ -5380,10 +5381,19 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 						// that was published while no instance ran in the
 						// workspace reaches the session that registers there.
 						rebind: () => {
+							// The mailboxes of the whole deployment are
+							// handed over: a copy that waits in the
+							// mailbox of an agent that runs no more is
+							// checked before the work is claimed, so the
+							// work is never handed over a second time over
+							// a state that is unknown.
+							const deployment = planHandoffDeploymentMailboxes();
 							rebindRetainedHandoffs({
 								retained: planHandoffRetained(),
 								registrations: planHandoffRegistry().live(),
 								mailbox: planHandoffMailbox,
+								mailboxes: deployment.mailboxes,
+								mailboxEnumerationError: deployment.error,
 								workspace: planHandoffAgent.registration.workspace,
 							});
 						},

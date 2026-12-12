@@ -51,6 +51,7 @@ import {
 	createPlanHandoffMessage,
 } from "../packages/plan-handoff/dist/index.js";
 import { rebindRetainedHandoffs } from "../harness/plan-handoff-rebind.ts";
+import { startPlanReceiver } from "../harness/plan-handoff-receiver.ts";
 import { handoffStatus } from "../harness/plan-handoff-status.ts";
 
 const repoRoot = resolve(import.meta.dirname, "..");
@@ -81,7 +82,9 @@ function fixture() {
 		mailbox(agentId) {
 			const existing = mailboxes.get(agentId);
 			if (existing) return existing;
-			const mailbox = new Mailbox(join(base, "mailboxes", agentId));
+			const mailbox = new Mailbox(join(base, "mailboxes", agentId), {
+				agentId,
+			});
 			mailboxes.set(agentId, mailbox);
 			return mailbox;
 		},
@@ -555,6 +558,7 @@ test("a record whose move cannot be finished is never dispatched", () => {
 
 	const rebound = rebindRetainedHandoffs({
 		retained: state.retained,
+		mailboxes: [state.mailbox("agent-a")],
 		registrations: [registration("agent-b", "session-b", state.workspace)],
 		mailbox: () => ({
 			read() {
@@ -588,6 +592,7 @@ test("a record whose move cannot be read is never dispatched", () => {
 
 	const rebound = rebindRetainedHandoffs({
 		retained: state.retained,
+		mailboxes: [state.mailbox("agent-a")],
 		registrations: [registration("agent-b", "session-b", state.workspace)],
 		mailbox: () => ({
 			readable: () => false,
@@ -635,6 +640,7 @@ test("a copy of the move that cannot be decoded leaves the move unfinished", () 
 		retained: state.retained,
 		registrations: [registration("agent-b", "session-b", state.workspace)],
 		mailbox: state.mailbox,
+		mailboxes: [state.mailbox("agent-a")],
 		workspace: state.workspace,
 	});
 
@@ -833,5 +839,111 @@ test("the retry stops when a mailbox cannot be read and the work waits for a rec
 		entriesOf(state, "agent-b", "unknown-4").length,
 		0,
 		"the retry dispatched a work whose delivery state is unknown",
+	);
+});
+
+test("the receiver of an instance does not pick up a work whose copy cannot be read", async () => {
+	const state = fixture();
+
+	// The work waits for an instance: the store of the retained handoffs
+	// holds the record of the work.
+	const first = publish(publication("unknown-5", "exchange-5"), state);
+	assert.equal(first.outcome, "retained");
+
+	// A copy of the work waits in the mailbox of a recipient that runs no
+	// more, and its bytes cannot be decoded: the delivery state of the work
+	// is unknown.
+	state.mailbox("agent-a").publish(
+		createPlanHandoffMessage({
+			id: "unknown-5",
+			correlationId: "exchange-5",
+			sender: {
+				agentId: "codex",
+				sessionId: "codex-cli",
+				workspace: state.workspace,
+			},
+			recipient: {
+				agentId: "agent-a",
+				sessionId: "session-a",
+				generation: 1,
+				workspace: state.workspace,
+			},
+			plan: { revision: "1", summary: "the plan of the fixture", payload: "the plan" },
+			action: "review",
+		}),
+	);
+	const file = join(state.base, "mailboxes", "agent-a", "unknown-5.json");
+	const repaired = readFileSync(file, "utf8");
+	writeFileSync(file, "{ this is not a mailbox entry\n");
+
+	// The instance of the workspace comes online and its receiver picks the
+	// work up. The publish command is never run: the automatic path of the
+	// receiver is the one that has to hold.
+	const live = registration("agent-b", "session-b", state.workspace);
+	const delivered = [];
+	const rounds = [];
+	const receiver = startPlanReceiver({
+		registration: live,
+		mailbox: state.mailbox("agent-b"),
+		deliver: (message) => {
+			delivered.push(message);
+		},
+		rebind: () => {
+			rounds.push(
+				rebindRetainedHandoffs({
+					retained: state.retained,
+					registrations: [live],
+					mailbox: (agentId) => state.mailbox(agentId),
+					mailboxes: [
+						state.mailbox("agent-a"),
+						state.mailbox("agent-b"),
+					],
+					workspace: state.workspace,
+					now: () => 2_000,
+				}),
+			);
+		},
+	});
+
+	await receiver.poll();
+
+	// The work is not handed over: the state of the copy is unknown.
+	assert.equal(delivered.length, 0, "the work was handed over over an unknown state");
+	assert.equal(
+		entriesOf(state, "agent-b", "unknown-5").length,
+		0,
+		"the receiver queued a second copy of the work",
+	);
+	assert.equal(
+		state.retained.read("unknown-5")?.state,
+		"awaiting-recipient",
+		"the work was claimed over an unknown state",
+	);
+	assert.equal(
+		readFileSync(file, "utf8"),
+		"{ this is not a mailbox entry\n",
+		"the copy of the mailbox was replaced",
+	);
+	assert.match(
+		rounds[0].waiting[0].reason,
+		/mailbox of agent-a holds the handoff and cannot be read/,
+		"the reason does not name the mailbox that cannot be read",
+	);
+
+	// The copy is repaired: the work waits for a recipient once more and
+	// reaches the session exactly once.
+	writeFileSync(file, repaired);
+	await receiver.poll();
+
+	assert.equal(delivered.length, 1, "the work was not delivered after the recovery");
+	assert.equal(
+		entriesOf(state, "agent-b", "unknown-5").length,
+		1,
+		"the work was queued twice",
+	);
+	assert.equal(
+		state.retained.read("unknown-5")?.state,
+		"claimed",
+		"the work was not claimed after the recovery",
 	);
 });

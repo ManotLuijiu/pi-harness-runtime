@@ -151,6 +151,7 @@ function rebind(state, agentId = "agent-a") {
 			registration(agentId, "session-a", state.workspace),
 		],
 		mailbox: (id) => state.mailbox(id),
+		mailboxes: [state.mailbox(agentId)],
 		workspace: state.workspace,
 		now: () => Date.now(),
 	});

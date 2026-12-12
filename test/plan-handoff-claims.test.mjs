@@ -175,6 +175,7 @@ test("a process that exits after the claim delivers the handoff once", () => {
 	const result = rebindRetainedHandoffs({
 		retained: fixture.retained,
 		registrations: [registration("agent-a", "session-a", workspace)],
+		mailboxes: [fixture.mailbox("agent-a"), fixture.mailbox("agent-b")],
 		mailbox: fixture.mailbox,
 		workspace,
 		now: () => 2_000,
@@ -249,6 +250,7 @@ test("a process that exits after the publication delivers the handoff once", () 
 	const result = rebindRetainedHandoffs({
 		retained: fixture.retained,
 		registrations: [registration("agent-a", "session-a", workspace)],
+		mailboxes: [fixture.mailbox("agent-a"), fixture.mailbox("agent-b")],
 		mailbox: fixture.mailbox,
 		workspace,
 		now: () => 2_000,
@@ -379,6 +381,7 @@ test("a released claim is delivered once by the next round", () => {
 	const first = rebindRetainedHandoffs({
 		retained: fixture.retained,
 		registrations: [],
+		mailboxes: [fixture.mailbox("agent-a"), fixture.mailbox("agent-b")],
 		mailbox: fixture.mailbox,
 		workspace,
 		now: () => 2_000,
@@ -390,6 +393,7 @@ test("a released claim is delivered once by the next round", () => {
 	const second = rebindRetainedHandoffs({
 		retained: fixture.retained,
 		registrations: [registration("agent-b", "session-b", workspace)],
+		mailboxes: [fixture.mailbox("agent-a"), fixture.mailbox("agent-b")],
 		mailbox: fixture.mailbox,
 		workspace,
 		now: () => 3_000,
