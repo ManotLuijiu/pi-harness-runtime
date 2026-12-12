@@ -10,7 +10,7 @@
  */
 import { mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync, } from "node:fs";
 import { join } from "node:path";
-import { storePath } from "./mailbox.js";
+import { isStoreName, storePath } from "./mailbox.js";
 import { canonicalizePath } from "./workspace.js";
 /**
  * How long a retained handoff waits for a recipient.
@@ -55,6 +55,33 @@ export class PendingHandoffStore {
             }
         }
         return handoffs;
+    }
+    /**
+     * The identities of the records of the store that cannot be decoded.
+     *
+     * A record that cannot be read is not a record that is gone: the
+     * caller that reports the state of the work names it, because a
+     * status that hides a failure is worse than a status that names it.
+     */
+    unreadableIds() {
+        let names;
+        try {
+            names = readdirSync(this.directory);
+        }
+        catch {
+            return [];
+        }
+        const ids = [];
+        for (const name of names) {
+            if (!name.endsWith(".json"))
+                continue;
+            const id = name.slice(0, -".json".length);
+            if (!isStoreName(id))
+                continue;
+            if (this.lookup(id).outcome === "unreadable")
+                ids.push(id);
+        }
+        return ids.sort();
     }
     /**
      * The handoffs that wait for a recipient and did not expire.

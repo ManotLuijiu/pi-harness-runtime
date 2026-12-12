@@ -46,8 +46,14 @@ export type HandoffStatusState =
 export interface HandoffStatusRow {
 	/** The identity of the handoff. */
 	id: string;
-	/** The correlation id of the exchange. */
-	correlationId: string;
+	/**
+	 * The correlation id of the exchange.
+	 *
+	 * A handoff whose entry cannot be read has no exchange that can be
+	 * named: the row says so by leaving the correlation id out, instead
+	 * of inventing one.
+	 */
+	correlationId?: string;
 	/** The state of the exchange. */
 	state: HandoffStatusState;
 	/** The blocker a human can act on, when the work waits for one. */
@@ -167,6 +173,16 @@ export function handoffStatus(
 				moved.add(row.id);
 			}
 		}
+		// An entry that cannot be decoded is not an entry that is gone:
+		// the row names the handoff as unknown, because a status that
+		// hides a failure is worse than a status that names it.
+		addUnreadableRows(
+			rows,
+			mailbox.unreadableIds(),
+			mailbox.agentId
+				? `the entry of the mailbox of ${mailbox.agentId} cannot be read`
+				: "the entry of the mailbox cannot be read",
+		);
 	}
 
 	if (options.retained) {
@@ -175,11 +191,38 @@ export function handoffStatus(
 			if (rows.has(handoff.id) && !moved.has(handoff.id)) continue;
 			rows.set(handoff.id, retainedRow(handoff));
 		}
+		// A record of the retained store that cannot be read is not a
+		// record that is gone: the row names it as unknown too.
+		addUnreadableRows(
+			rows,
+			options.retained.unreadableIds(),
+			"the record of the retained store cannot be read",
+		);
 	}
 
 	return [...rows.values()].sort((left, right) =>
 		left.id.localeCompare(right.id),
 	);
+}
+
+/**
+ * Add the rows of the entries that cannot be read.
+ *
+ * A handoff whose entry cannot be decoded is still a handoff that the
+ * operator has to see: the row names it as unknown, with the blocker
+ * that names the source that could not be read. A handoff that is
+ * already in the report keeps its row, because a readable row says more
+ * than an unknown one.
+ */
+function addUnreadableRows(
+	rows: Map<string, HandoffStatusRow>,
+	ids: readonly string[],
+	blocker: string,
+): void {
+	for (const id of ids) {
+		if (rows.has(id)) continue;
+		rows.set(id, { id, state: "unknown", blocker });
+	}
 }
 
 /**

@@ -201,6 +201,33 @@ export class Mailbox {
         }
     }
     /**
+     * The identities of the entries of the mailbox that cannot be decoded.
+     *
+     * An entry that cannot be read is not an entry that is gone: the
+     * caller that reports the state of the work names it, because a
+     * status that hides a failure is worse than a status that names it.
+     */
+    unreadableIds() {
+        let names;
+        try {
+            names = readdirSync(this.directory);
+        }
+        catch {
+            return [];
+        }
+        const ids = [];
+        for (const name of names) {
+            if (!name.endsWith(".json"))
+                continue;
+            const id = name.slice(0, -".json".length);
+            if (!isStoreName(id))
+                continue;
+            if (this.lookup(id).outcome === "unreadable")
+                ids.push(id);
+        }
+        return ids.sort();
+    }
+    /**
      * The messages that nobody claimed, oldest first.
      */
     pending() {

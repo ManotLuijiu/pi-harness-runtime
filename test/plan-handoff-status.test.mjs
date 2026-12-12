@@ -7,7 +7,11 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, realpathSync } from "node:fs";
+import {
+	mkdtempSync,
+	realpathSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -315,6 +319,60 @@ test("the text of the status names the identity, the state and the blocker", () 
 	assert.match(text, /h1/);
 	assert.match(text, /blocked/);
 	assert.match(text, /the plan waits for a decision/);
+});
+
+test("a handoff whose entry cannot be decoded is reported as unknown", () => {
+	const fixture = stores();
+	fixture.mailbox.publish(message("h1", "e1"));
+	writeFileSync(
+		join(fixture.base, "mailbox", "h1.json"),
+		"{ this is not a mailbox entry\n",
+	);
+
+	const rows = handoffStatus({
+		mailboxes: [fixture.mailbox],
+		replies: fixture.replies,
+	});
+
+	assert.equal(rows.length, 1);
+	assert.equal(rows[0].id, "h1");
+	assert.equal(rows[0].state, "unknown");
+	assert.equal(
+		rows[0].blocker,
+		"the entry of the mailbox cannot be read",
+	);
+	assert.equal(rows[0].correlationId, undefined);
+});
+
+test("a handoff whose record cannot be decoded is reported as unknown", () => {
+	const fixture = stores();
+	fixture.retained.retain({
+		id: "h2",
+		correlationId: "e2",
+		workspace: "/tmp/workspace",
+		state: "awaiting-recipient",
+		createdAt: 1_000,
+		expiresAt: 60_000,
+		summary: "The plan",
+	});
+	writeFileSync(
+		join(fixture.base, "retained", "h2.json"),
+		"{ this is not a retained handoff\n",
+	);
+
+	const rows = handoffStatus({
+		mailboxes: [fixture.mailbox],
+		replies: fixture.replies,
+		retained: fixture.retained,
+	});
+
+	assert.equal(rows.length, 1);
+	assert.equal(rows[0].id, "h2");
+	assert.equal(rows[0].state, "unknown");
+	assert.equal(
+		rows[0].blocker,
+		"the record of the retained store cannot be read",
+	);
 });
 
 test("a status without a handoff says so", () => {

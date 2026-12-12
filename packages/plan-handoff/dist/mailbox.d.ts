@@ -186,6 +186,14 @@ export declare class Mailbox {
      */
     readable(): boolean;
     /**
+     * The identities of the entries of the mailbox that cannot be decoded.
+     *
+     * An entry that cannot be read is not an entry that is gone: the
+     * caller that reports the state of the work names it, because a
+     * status that hides a failure is worse than a status that names it.
+     */
+    unreadableIds(): string[];
+    /**
      * The messages that nobody claimed, oldest first.
      */
     pending(): MailboxEntry[];

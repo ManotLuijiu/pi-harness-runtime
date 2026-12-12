@@ -20,7 +20,7 @@ import {
 import { join } from "node:path";
 import type { AgentRegistration } from "./registry.js";
 import type { PlanHandoffScope } from "./message.js";
-import { storePath } from "./mailbox.js";
+import { isStoreName, storePath } from "./mailbox.js";
 import { canonicalizePath } from "./workspace.js";
 
 /**
@@ -208,6 +208,30 @@ export class PendingHandoffStore {
 			}
 		}
 		return handoffs;
+	}
+
+	/**
+	 * The identities of the records of the store that cannot be decoded.
+	 *
+	 * A record that cannot be read is not a record that is gone: the
+	 * caller that reports the state of the work names it, because a
+	 * status that hides a failure is worse than a status that names it.
+	 */
+	unreadableIds(): string[] {
+		let names: string[];
+		try {
+			names = readdirSync(this.directory);
+		} catch {
+			return [];
+		}
+		const ids: string[] = [];
+		for (const name of names) {
+			if (!name.endsWith(".json")) continue;
+			const id = name.slice(0, -".json".length);
+			if (!isStoreName(id)) continue;
+			if (this.lookup(id).outcome === "unreadable") ids.push(id);
+		}
+		return ids.sort();
 	}
 
 	/**

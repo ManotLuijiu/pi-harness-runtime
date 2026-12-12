@@ -642,28 +642,44 @@ export interface BridgeReleaseHoldOptions {
  * The release touches the retained handoff and every mailbox that holds
  * it, so a plan that waits in the mailbox and a plan that waits for an
  * instance are both released.
+ *
+ * A record that cannot be read is not a record that is gone: the release
+ * reads the three-way answer of every store, and a state that is unknown
+ * is named as unknown instead of being reported as a handoff that does
+ * not exist.
  */
 export function releasePlanHold(
 	options: BridgeReleaseHoldOptions,
 ): { released: boolean; reason: string } {
 	const retained = planHandoffRetained();
 	// The report names what was found: a handoff that was held is
-	// released, a handoff that was not held is not released, and a
-	// handoff that no store knows is not known at all.
-	const before = retained.read(options.handoffId);
-	let known = before !== undefined;
-	let wasHeld = before?.held === true;
-	retained.releaseHold(options.handoffId);
+	// released, a handoff that was not held is not released, a handoff
+	// that no store knows is not known at all, and a handoff whose state
+	// cannot be read is unknown.
+	const before = retained.lookup(options.handoffId);
+	let known = before.outcome === "found";
+	let wasHeld = before.outcome === "found" && before.handoff.held === true;
+	let unknown = before.outcome === "unreadable" ? before.reason : undefined;
+	if (before.outcome === "found") retained.releaseHold(options.handoffId);
 	for (const mailbox of options.mailboxes ?? []) {
-		const entry = mailbox.read(options.handoffId);
-		if (!entry) continue;
+		const found = mailbox.lookup(options.handoffId);
+		if (found.outcome === "unreadable") {
+			unknown = unknown ?? found.reason;
+			continue;
+		}
+		if (found.outcome === "absent") continue;
+		const entry = found.entry;
 		known = true;
 		if (entry.message.held === true) wasHeld = true;
 		mailbox.releaseHold(options.handoffId);
 	}
 	let reason = "the handoff is not known";
 	if (wasHeld) {
-		reason = "the hold of the handoff is released";
+		reason = unknown
+			? `the hold of the handoff is released, but the state of another copy is unknown: ${unknown}`
+			: "the hold of the handoff is released";
+	} else if (unknown) {
+		reason = `the state of the handoff is unknown: ${unknown}`;
 	} else if (known) {
 		reason = "the handoff is not held";
 	}

@@ -165,6 +165,14 @@ export declare class PendingHandoffStore {
      */
     list(): PendingHandoff[];
     /**
+     * The identities of the records of the store that cannot be decoded.
+     *
+     * A record that cannot be read is not a record that is gone: the
+     * caller that reports the state of the work names it, because a
+     * status that hides a failure is worse than a status that names it.
+     */
+    unreadableIds(): string[];
+    /**
      * The handoffs that wait for a recipient and did not expire.
      */
     awaiting(now?: number): PendingHandoff[];
