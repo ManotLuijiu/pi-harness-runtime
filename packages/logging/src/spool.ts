@@ -20,7 +20,7 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { LogBatch, LogRecord } from "./types.js";
 
 export interface LogSpoolOptions {
@@ -49,6 +49,21 @@ export interface LogSpoolOptions {
 
 const FILE_PREFIX = "logs-spool-";
 const FILE_SUFFIX = ".ndjson";
+
+/**
+ * The write order of a spool file.
+ *
+ * The active file of a day holds the newest records of that day, and the
+ * rotation renames it to `.1`, `.2`, ... so that a higher index holds the
+ * older records. The name of a file does not carry that order: the name of
+ * the active file sorts before the name of its rotated files.
+ */
+interface SpoolGeneration {
+	/** The day of the file (YYYY-MM-DD). */
+	day: string;
+	/** The rotation index: 0 is the active file, 1 and above are rotated. */
+	rotation: number;
+}
 
 export class LogSpool {
 	private readonly dir: string;
@@ -80,17 +95,50 @@ export class LogSpool {
 		return file;
 	}
 
-	/** Spool files, oldest first. */
+	/**
+	 * The spool files, oldest first.
+	 *
+	 * The order is the write order, not the name order: the active file of
+	 * a day holds the newest records, so it comes last inside its day and
+	 * the eviction of the retention acts on the oldest end of the list.
+	 */
 	list(): string[] {
 		if (!existsSync(this.dir)) return [];
 		return readdirSync(this.dir)
-			.filter(
-				(name) =>
-					name.startsWith(FILE_PREFIX) &&
-					(name.endsWith(FILE_SUFFIX) || new RegExp(`\\${FILE_SUFFIX}\\.\\d+$`).test(name)),
-			)
+			.filter((name) => this.generationOf(name) !== null)
 			.map((name) => join(this.dir, name))
-			.sort();
+			.sort((a, b) => this.compareGenerations(a, b));
+	}
+
+	/**
+	 * The generation of a spool file, or null when the name belongs to no
+	 * spool file.
+	 */
+	private generationOf(name: string): SpoolGeneration | null {
+		if (!name.startsWith(FILE_PREFIX)) return null;
+		const rest = name.slice(FILE_PREFIX.length);
+		const marker = rest.indexOf(FILE_SUFFIX);
+		if (marker < 0) return null;
+		const day = rest.slice(0, marker);
+		if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return null;
+		const suffix = rest.slice(marker + FILE_SUFFIX.length);
+		if (suffix === "") return { day, rotation: 0 };
+		if (!/^\.\d+$/.test(suffix)) return null;
+		return { day, rotation: Number(suffix.slice(1)) };
+	}
+
+	/**
+	 * Compare two spool files by their generation: the older one first.
+	 *
+	 * The index is compared as a number, so a suffix above nine keeps its
+	 * order (`.10` is newer than `.9`).
+	 */
+	private compareGenerations(a: string, b: string): number {
+		const left = this.generationOf(basename(a));
+		const right = this.generationOf(basename(b));
+		if (!left || !right) return 0;
+		if (left.day !== right.day) return left.day < right.day ? -1 : 1;
+		return right.rotation - left.rotation;
 	}
 
 	/** Read the records of a spool file. */
@@ -149,8 +197,23 @@ export class LogSpool {
 		}
 	}
 
-	private enforceRetention(): void {
-		this.dropExpiredFiles();
+	/**
+	 * Apply the retention of the spool.
+	 *
+	 * The retention runs before the replay as well: a file that expired
+	 * during an outage must not be uploaded after the reconnect, even when
+	 * nothing was written to the spool in between.
+	 *
+	 * The two limits mean one thing each: the retention days govern the
+	 * age of a file (the moment it was written last), and the bound of the
+	 * events governs the number of events of the spool.
+	 */
+	prune(now: Date = new Date()): void {
+		this.enforceRetention(now);
+	}
+
+	private enforceRetention(now: Date = new Date()): void {
+		this.dropExpiredFiles(now);
 		this.dropExpiredEvents();
 		const files = this.list();
 		const extra = files.length - this.maxFiles;

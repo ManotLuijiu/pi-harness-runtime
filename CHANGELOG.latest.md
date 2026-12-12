@@ -1,4 +1,4 @@
-## [1.1.549](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.549) (2026-12-12)
+## [1.1.550](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.550) (2026-12-12)
 
 
 ### Features
@@ -172,6 +172,7 @@
 * **jev:** the subject of the scope decides, a clarification is preserved ([faf6a0f](https://github.com/ManotLuijiu/pi-harness-runtime/commit/faf6a0fe7d0dce94d4fa48d0d7a57d126556ba6d))
 * **jev:** wire the decisions of a message into the harness ([498774c](https://github.com/ManotLuijiu/pi-harness-runtime/commit/498774cb192098d43730a66b6f1084ed893dcd12))
 * **keys:** the key directory is audited as a tree ([081cc75](https://github.com/ManotLuijiu/pi-harness-runtime/commit/081cc75ac8ceff36b0d619c3f76371dc08459d3c))
+* **logging:** keep the newest spool evidence and prune before the replay ([274a45b](https://github.com/ManotLuijiu/pi-harness-runtime/commit/274a45baaf9f3cc8c3aca8cb8176d695e6ced46d))
 * **logging:** keep the views of the archive at one entry per delivered batch ([c855e86](https://github.com/ManotLuijiu/pi-harness-runtime/commit/c855e864b4bfe81a44294451fbda16c0a93df7af))
 * **logging:** repair the metadata index from the durable queue ([b867269](https://github.com/ManotLuijiu/pi-harness-runtime/commit/b867269f77bc56cd6935d4b28b44ab46134bf1b5))
 * **logging:** the query window no longer rots with the wall clock ([cd3f5b1](https://github.com/ManotLuijiu/pi-harness-runtime/commit/cd3f5b18d8a4b8850a201d060699e18bf789a647))

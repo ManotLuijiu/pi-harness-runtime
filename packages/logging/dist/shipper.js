@@ -328,6 +328,12 @@ export class LogShipper {
     async drainSpool() {
         if (!this.spool)
             return;
+        /*
+         * The retention runs before the replay: a file that expired during
+         * an outage is dropped here, so it is not uploaded after the
+         * reconnect even when nothing was written to the spool in between.
+         */
+        this.spool.prune();
         const files = this.spool.list();
         for (const file of files) {
             const records = this.spool.read(file);
