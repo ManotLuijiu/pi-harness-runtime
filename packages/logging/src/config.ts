@@ -44,6 +44,27 @@ export interface LogSinkConfig {
 	delivery?: DeliveryMode;
 	/** Directory of the local spool (undefined when logging is off). */
 	spoolDir?: string;
+	/**
+	 * The size at which one file of the local spool is rotated.
+	 *
+	 * The spool is the archive of the batches that could not be shipped:
+	 * the size of one file bounds the disk that one day of logs can take.
+	 */
+	spoolMaxFileBytes: number;
+	/**
+	 * The number of files of the local spool that are kept.
+	 */
+	spoolMaxFiles: number;
+	/**
+	 * The number of days a file of the local spool is kept.
+	 */
+	spoolRetentionDays: number;
+	/**
+	 * The bound of the events of the local spool.
+	 *
+	 * An unreachable server must not fill the disk of the machine.
+	 */
+	spoolMaxEvents: number;
 	sampling: Partial<SamplingPolicy>;
 	buffer: LogBufferOptions;
 	flushIntervalMs: number;
@@ -120,6 +141,14 @@ export function resolveLogSinkConfig(options: ResolveConfigOptions = {}): LogSin
 			app: env.PI_LOG_APP ?? "pi-harness",
 			installationId,
 			transports: [],
+			spoolMaxFileBytes: readNumber(
+				env,
+				"PI_LOG_ARCHIVE_MAX_FILE_BYTES",
+				5 * 1024 * 1024,
+			),
+			spoolMaxFiles: readNumber(env, "PI_LOG_ARCHIVE_MAX_FILES", 20),
+			spoolRetentionDays: readNumber(env, "PI_LOG_ARCHIVE_RETENTION_DAYS", 14),
+			spoolMaxEvents: readNumber(env, "PI_LOG_SPOOL_MAX_EVENTS", 2000),
 			sampling: {},
 			buffer: {},
 			flushIntervalMs: 0,
@@ -222,6 +251,14 @@ export function resolveLogSinkConfig(options: ResolveConfigOptions = {}): LogSin
 		transports,
 		delivery,
 		spoolDir: env.PI_LOG_SPOOL_DIR ?? defaultSpoolDir(),
+		spoolMaxFileBytes: readNumber(
+			env,
+			"PI_LOG_ARCHIVE_MAX_FILE_BYTES",
+			5 * 1024 * 1024,
+		),
+		spoolMaxFiles: readNumber(env, "PI_LOG_ARCHIVE_MAX_FILES", 20),
+		spoolRetentionDays: readNumber(env, "PI_LOG_ARCHIVE_RETENTION_DAYS", 14),
+		spoolMaxEvents: readNumber(env, "PI_LOG_SPOOL_MAX_EVENTS", 2000),
 		sampling: {
 			minLevel: (env.PI_LOG_LEVEL as SamplingPolicy["minLevel"]) ?? "info",
 			sampleRate: readNumber(env, "PI_LOG_SAMPLE_RATE", 0.1),

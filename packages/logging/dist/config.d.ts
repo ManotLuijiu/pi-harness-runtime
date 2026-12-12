@@ -32,6 +32,27 @@ export interface LogSinkConfig {
     delivery?: DeliveryMode;
     /** Directory of the local spool (undefined when logging is off). */
     spoolDir?: string;
+    /**
+     * The size at which one file of the local spool is rotated.
+     *
+     * The spool is the archive of the batches that could not be shipped:
+     * the size of one file bounds the disk that one day of logs can take.
+     */
+    spoolMaxFileBytes: number;
+    /**
+     * The number of files of the local spool that are kept.
+     */
+    spoolMaxFiles: number;
+    /**
+     * The number of days a file of the local spool is kept.
+     */
+    spoolRetentionDays: number;
+    /**
+     * The bound of the events of the local spool.
+     *
+     * An unreachable server must not fill the disk of the machine.
+     */
+    spoolMaxEvents: number;
     sampling: Partial<SamplingPolicy>;
     buffer: LogBufferOptions;
     flushIntervalMs: number;

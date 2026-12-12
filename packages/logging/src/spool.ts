@@ -18,6 +18,7 @@ import {
 	renameSync,
 	rmSync,
 	statSync,
+	writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 import type { LogBatch, LogRecord } from "./types.js";
@@ -29,6 +30,21 @@ export interface LogSpoolOptions {
 	maxFileBytes?: number;
 	/** Maximum number of spool files kept. Default 20. */
 	maxFiles?: number;
+	/**
+	 * The number of days a spool file is kept. Default 14.
+	 *
+	 * The spool is the last resort of a machine that cannot reach its
+	 * server: a file that waited longer than this has no value anymore,
+	 * and the disk of the machine is worth more than the batch.
+	 */
+	retentionDays?: number;
+	/**
+	 * The bound of the events of the spool. Default 2000.
+	 *
+	 * An unreachable server must not fill the disk of the machine: the
+	 * oldest events of the spool are dropped when the bound is reached.
+	 */
+	maxEvents?: number;
 }
 
 const FILE_PREFIX = "logs-spool-";
@@ -38,11 +54,15 @@ export class LogSpool {
 	private readonly dir: string;
 	private readonly maxFileBytes: number;
 	private readonly maxFiles: number;
+	private readonly retentionDays: number;
+	private readonly maxEvents: number;
 
 	constructor(options: LogSpoolOptions) {
 		this.dir = options.dir;
 		this.maxFileBytes = Math.max(1024, options.maxFileBytes ?? 5 * 1024 * 1024);
 		this.maxFiles = Math.max(1, options.maxFiles ?? 20);
+		this.retentionDays = Math.max(0, options.retentionDays ?? 14);
+		this.maxEvents = Math.max(1, options.maxEvents ?? 2000);
 	}
 
 	/** Append a batch to the spool. Returns the file that was written. */
@@ -130,10 +150,81 @@ export class LogSpool {
 	}
 
 	private enforceRetention(): void {
+		this.dropExpiredFiles();
+		this.dropExpiredEvents();
 		const files = this.list();
 		const extra = files.length - this.maxFiles;
 		for (let i = 0; i < extra; i++) {
 			this.remove(files[i]);
+		}
+	}
+
+	/**
+	 * Drop the files of the spool that waited longer than the retention.
+	 */
+	private dropExpiredFiles(now: Date = new Date()): void {
+		if (this.retentionDays <= 0) return;
+		const cutoff = now.getTime() - this.retentionDays * 24 * 60 * 60 * 1000;
+		for (const file of this.list()) {
+			try {
+				if (statSync(file).mtimeMs <= cutoff) this.remove(file);
+			} catch {
+				// The file is gone or unreadable: nothing to keep.
+			}
+		}
+	}
+
+	/**
+	 * Drop the oldest events of the spool when the bound is reached.
+	 *
+	 * The files hold one record per line and the oldest file holds the
+	 * oldest records: the records are dropped from the oldest file first,
+	 * so the newest events are the ones that survive.
+	 */
+	private dropExpiredEvents(): void {
+		const files = this.list();
+		let events = 0;
+		for (const file of files) {
+			events += this.countRecords(file);
+		}
+		let excess = events - this.maxEvents;
+		if (excess <= 0) return;
+		for (const file of files) {
+			if (excess <= 0) break;
+			const records = this.read(file);
+			if (records.length === 0) continue;
+			const dropped = Math.min(excess, records.length);
+			const kept = records.slice(dropped);
+			excess -= dropped;
+			if (kept.length === 0) {
+				this.remove(file);
+				continue;
+			}
+			try {
+				writeFileSync(
+					file,
+					`${kept.map((record) => JSON.stringify(record)).join("\n")}\n`,
+					"utf8",
+				);
+			} catch {
+				// The file cannot be rewritten: it stays as it is.
+			}
+		}
+	}
+
+	/**
+	 * The number of records of a spool file.
+	 */
+	private countRecords(file: string): number {
+		try {
+			const content = readFileSync(file, "utf8");
+			let count = 0;
+			for (const line of content.split("\n")) {
+				if (line.trim()) count += 1;
+			}
+			return count;
+		} catch {
+			return 0;
 		}
 	}
 }
