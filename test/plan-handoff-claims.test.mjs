@@ -23,7 +23,13 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import {
+	mkdtempSync,
+	mkdirSync,
+	readFileSync,
+	realpathSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -31,6 +37,7 @@ import { rebindRetainedHandoffs } from "../harness/plan-handoff-rebind.ts";
 import { reconcileInterruptedClaims } from "../harness/plan-handoff-claims.ts";
 import { receivePlans, acknowledgePlan } from "../harness/plan-handoff-bridge.ts";
 import {
+	createPlanHandoffMessage,
 	Mailbox,
 	PendingHandoffStore,
 } from "../packages/plan-handoff/dist/index.js";
@@ -441,4 +448,165 @@ test("a claim of an earlier version names the agent of the record", () => {
 	assert.equal(result.resumed.length, 1);
 	assert.equal(fixture.mailbox("agent-a").pending().length, 1);
 	assert.equal(fixture.mailbox("agent-a").pending()[0].message.id, "handoff-1");
+});
+
+test("an entry that cannot be decoded leaves the claim unresolved", () => {
+	const fixture = stores();
+	const workspace = temporary();
+	claimedRecord(fixture, workspace);
+
+	// The mailbox of the destination is readable and holds an entry that
+	// cannot be decoded: the delivery state of the work is unknown, and the
+	// work is never requeued over it.
+	const directory = join(fixture.base, "mailboxes", "agent-a");
+	mkdirSync(directory, { recursive: true });
+	writeFileSync(join(directory, "handoff-1.json"), "{ this is not json");
+
+	const result = reconcileInterruptedClaims({
+		retained: fixture.retained,
+		registrations: [registration("agent-a", "session-a", workspace)],
+		mailbox: fixture.mailbox,
+		now: () => 2_000,
+	});
+
+	assert.equal(result.resumed.length, 0, "the work was handed over again");
+	assert.equal(result.released.length, 0, "the claim was given up");
+	assert.equal(result.unresolved.length, 1);
+	assert.match(result.unresolved[0].reason, /cannot be decoded/);
+	// The evidence stays: the file is not replaced by a pending copy.
+	assert.equal(
+		readFileSync(join(directory, "handoff-1.json"), "utf8"),
+		"{ this is not json",
+		"the entry of the mailbox was replaced",
+	);
+	assert.equal(
+		fixture.retained.read("handoff-1")?.state,
+		"claimed",
+		"the claim of the work was given up",
+	);
+});
+
+test("an entry that cannot be read leaves the claim unresolved", () => {
+	const fixture = stores();
+	const workspace = temporary();
+	claimedRecord(fixture, workspace);
+
+	// The entry of the destination cannot be read: the path of the entry is
+	// a folder, so the read fails with an error that is not an absence.
+	const directory = join(fixture.base, "mailboxes", "agent-a");
+	mkdirSync(join(directory, "handoff-1.json"), { recursive: true });
+
+	const result = reconcileInterruptedClaims({
+		retained: fixture.retained,
+		registrations: [registration("agent-a", "session-a", workspace)],
+		mailbox: fixture.mailbox,
+		now: () => 2_000,
+	});
+
+	assert.equal(result.resumed.length, 0, "the work was handed over again");
+	assert.equal(result.unresolved.length, 1);
+	assert.match(result.unresolved[0].reason, /cannot be decoded/);
+	assert.equal(
+		fixture.retained.read("handoff-1")?.state,
+		"claimed",
+		"the claim of the work was given up",
+	);
+});
+
+test("a registration with another session is not published to directly", () => {
+	const fixture = stores();
+	const workspace = temporary();
+	claimedRecord(fixture, workspace);
+
+	// The instance of the agent runs with another session and another
+	// generation: it is another instance, and the work of the claim goes
+	// through the normal routing instead of being published to it.
+	const result = reconcileInterruptedClaims({
+		retained: fixture.retained,
+		registrations: [registration("agent-a", "session-b", workspace, 5)],
+		mailbox: fixture.mailbox,
+		now: () => 2_000,
+	});
+
+	assert.equal(result.resumed.length, 0, "the work was handed to another session");
+	assert.equal(result.released.length, 1, "the claim was not given up");
+	assert.equal(
+		fixture.mailbox("agent-a").entries().length,
+		0,
+		"the work was published to the wrong instance",
+	);
+	const record = fixture.retained.read("handoff-1");
+	assert.equal(record?.state, "awaiting-recipient");
+	assert.equal(record?.claim, undefined);
+});
+
+test("a copy of another exchange does not settle the claim", () => {
+	const fixture = stores();
+	const workspace = temporary();
+	claimedRecord(fixture, workspace);
+
+	// The mailbox holds a copy of another exchange under the identity of
+	// this work: a copy that belongs to something else never settles the
+	// claim of this work.
+	const message = createPlanHandoffMessage({
+		id: "handoff-1",
+		correlationId: "exchange-other",
+		sender: { agentId: "codex", sessionId: "codex-1", workspace },
+		recipient: {
+			agentId: "agent-a",
+			sessionId: "session-a",
+			generation: 1,
+			workspace,
+		},
+		plan: { revision: "rev-1", hash: "hash-1", summary: "The plan" },
+		action: "review",
+		now: () => 1_500,
+	});
+	fixture.mailbox("agent-a").publish(message);
+
+	const result = reconcileInterruptedClaims({
+		retained: fixture.retained,
+		registrations: [registration("agent-a", "session-a", workspace)],
+		mailbox: fixture.mailbox,
+		now: () => 2_000,
+	});
+
+	assert.equal(result.delivered.length, 0, "a copy of another exchange settled the claim");
+	assert.equal(result.resumed.length, 0);
+	assert.equal(result.unresolved.length, 1);
+	assert.match(result.unresolved[0].reason, /another exchange/);
+	assert.equal(
+		fixture.retained.read("handoff-1")?.state,
+		"claimed",
+		"the claim of the work was given up",
+	);
+});
+
+test("a claim of an earlier version stays reconcilable", () => {
+	const fixture = stores();
+	const workspace = temporary();
+	// A record of an earlier version names no generation: the generation
+	// is not compared, and the work is resumed for the instance that is
+	// live now.
+	fixture.retained.retainWithExpiry(
+		retained({
+			workspace,
+			state: "claimed",
+			requestedAgentId: "agent-a",
+			requestedSessionId: "session-a",
+		}),
+		1_000,
+	);
+
+	const result = reconcileInterruptedClaims({
+		retained: fixture.retained,
+		registrations: [registration("agent-a", "session-a", workspace, 9)],
+		mailbox: fixture.mailbox,
+		now: () => 2_000,
+	});
+
+	assert.equal(result.resumed.length, 1);
+	const entry = fixture.mailbox("agent-a").pending()[0];
+	assert.equal(entry?.message.id, "handoff-1");
+	assert.equal(entry?.message.recipient.generation, 9);
 });

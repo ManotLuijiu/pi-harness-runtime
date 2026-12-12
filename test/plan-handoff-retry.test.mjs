@@ -35,6 +35,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import {
 	mkdtempSync,
 	mkdirSync,
+	readFileSync,
 	rmSync,
 	writeFileSync,
 	realpathSync,
@@ -590,6 +591,10 @@ test("a record whose move cannot be read is never dispatched", () => {
 		registrations: [registration("agent-b", "session-b", state.workspace)],
 		mailbox: () => ({
 			readable: () => false,
+			lookup: () => ({
+				outcome: "unreadable",
+				reason: "the mailbox cannot be read",
+			}),
 			read() {
 				return undefined;
 			},
@@ -603,6 +608,43 @@ test("a record whose move cannot be read is never dispatched", () => {
 	assert.ok(
 		state.retained.read("retry-10").migration,
 		"the move of the record is finished",
+	);
+});
+
+test("a copy of the move that cannot be decoded leaves the move unfinished", () => {
+	const state = fixture();
+
+	// A record that carries the marker of a move, and a mailbox whose copy
+	// of the work cannot be decoded: the state of the delivery is unknown,
+	// so the move waits and the evidence of the copy stays where it is.
+	state.retained.retain({
+		id: "retry-11",
+		correlationId: "exchange-11",
+		workspace: state.workspace,
+		state: "awaiting-recipient",
+		createdAt: Date.now(),
+		expiresAt: Date.now() + 60_000,
+		summary: "the plan of the fixture",
+		migration: { messageId: "retry-11", agentId: "agent-a" },
+	});
+	const directory = join(state.base, "mailboxes", "agent-a");
+	mkdirSync(directory, { recursive: true });
+	writeFileSync(join(directory, "retry-11.json"), "{ this is not json");
+
+	const rebound = rebindRetainedHandoffs({
+		retained: state.retained,
+		registrations: [registration("agent-b", "session-b", state.workspace)],
+		mailbox: state.mailbox,
+		workspace: state.workspace,
+	});
+
+	assert.equal(rebound.rebound.length, 0, "a record with an unfinished move was dispatched");
+	assert.equal(rebound.waiting.length, 1);
+	assert.match(rebound.waiting[0].reason, /not finished/);
+	assert.equal(
+		readFileSync(join(directory, "retry-11.json"), "utf8"),
+		"{ this is not json",
+		"the copy of the mailbox was replaced",
 	);
 });
 

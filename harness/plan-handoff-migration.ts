@@ -34,6 +34,7 @@ import type {
 	AgentRegistration,
 	Mailbox,
 	MailboxEntry,
+	MailboxLookup,
 	PendingHandoff,
 	PendingHandoffStore,
 } from "../packages/plan-handoff/dist/index.js";
@@ -121,7 +122,7 @@ function resolveMigration(
 	const marker = handoff.migration;
 	if (!marker) return "finished";
 	let mailbox: Mailbox;
-	let copy: MailboxEntry | undefined;
+	let found: MailboxLookup;
 	try {
 		mailbox = options.mailbox(marker.agentId);
 		if (!mailbox.readable()) {
@@ -129,17 +130,39 @@ function resolveMigration(
 			// a proof that the copy is gone, so the move waits.
 			return "unfinished";
 		}
-		copy = mailbox.read(marker.messageId);
+		found = mailbox.lookup(marker.messageId);
 	} catch {
 		// The mailbox cannot be read: the move waits, and nothing is
 		// dispatched that is not proven.
 		return "unfinished";
 	}
-	if (!copy) {
+	if (found.outcome !== "found") {
+		if (found.outcome === "unreadable") {
+			// The copy is there and cannot be decoded: the state of the
+			// delivery is unknown, so the move waits and the evidence of
+			// the prior delivery stays where it is.
+			return "unfinished";
+		}
 		// The copy is gone: the record owns the work.
 		options.retained.clearMigration(handoff.id);
 		return "finished";
 	}
+	return resolveMigrationCopy(options, handoff, marker, found.entry);
+}
+
+/**
+ * Resolve the move of the copy that the mailbox holds.
+ *
+ * The state of the copy decides who owns the work: the user cancelled it,
+ * the session that took it holds it, the recipient refused it, or the
+ * recipient runs no more and the copy is invalidated.
+ */
+function resolveMigrationCopy(
+	options: MigrationOptions,
+	handoff: PendingHandoff,
+	marker: { messageId: string; agentId: string },
+	copy: MailboxEntry,
+): MigrationState {
 	if (copy.state === "cancelled") {
 		if (copy.cancelledBy === "user") {
 			// The user cancelled the work: the cancellation is final, and the

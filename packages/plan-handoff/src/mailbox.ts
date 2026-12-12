@@ -106,6 +106,22 @@ export interface MailboxEntry {
 }
 
 /**
+ * The outcome of the lookup of one message.
+ *
+ * A mailbox that holds a message whose file cannot be decoded is not an
+ * empty mailbox: the file is the evidence of a prior delivery or of a
+ * cancellation, and a recovery that reads it as a missing message
+ * requeues work whose delivery state is unknown.
+ */
+export type MailboxLookup =
+	/** The message is there and it was decoded. */
+	| { outcome: "found"; entry: MailboxEntry }
+	/** The message is not there. */
+	| { outcome: "absent" }
+	/** The message is there, but it cannot be read or decoded. */
+	| { outcome: "unreadable"; reason: string };
+
+/**
  * The reply of a recipient.
  */
 export interface HandoffReply {
@@ -218,8 +234,16 @@ export class Mailbox {
 	 * keeps its state, because a cancellation is final.
 	 */
 	publish(message: PlanHandoffMessage): MailboxEntry {
-		const existing = this.read(message.id);
-		if (existing) {
+		const found = this.lookup(message.id);
+		if (found.outcome === "unreadable") {
+			// The message is there and cannot be decoded: the evidence of a
+			// prior delivery or of a cancellation is never replaced.
+			throw new Error(
+				`the message cannot be published: ${found.reason}`,
+			);
+		}
+		if (found.outcome === "found") {
+			const existing = found.entry;
 			if (existing.state !== "refused") return existing;
 			// The handoff is handed over again: the entry waits for a
 			// recipient once more.
@@ -297,6 +321,53 @@ export class Mailbox {
 		} catch {
 			return undefined;
 		}
+	}
+
+	/**
+	 * Look one message up.
+	 *
+	 * The lookup tells three facts apart: the message is there, the
+	 * message is not there, and the message is there but cannot be
+	 * decoded. The third fact is not an absence: a file that cannot be
+	 * read or parsed is the evidence of a prior delivery or of a
+	 * cancellation, so a caller that reconciles a delivery stops there
+	 * instead of handing the work over a second time.
+	 */
+	lookup(id: string): MailboxLookup {
+		const file = storePath(this.directory, `${id}.json`);
+		if (!file) {
+			return {
+				outcome: "unreadable",
+				reason: "the identity of the message is not a name",
+			};
+		}
+		let raw: string;
+		try {
+			raw = readFileSync(file, "utf8");
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException | undefined)?.code;
+			if (code === "ENOENT") return { outcome: "absent" };
+			return {
+				outcome: "unreadable",
+				reason: `the message could not be read (${code ?? "an unknown error"})`,
+			};
+		}
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(raw);
+		} catch {
+			return {
+				outcome: "unreadable",
+				reason: "the message is not valid JSON",
+			};
+		}
+		if (!isMailboxEntry(parsed)) {
+			return {
+				outcome: "unreadable",
+				reason: "the message does not carry the shape of a mailbox entry",
+			};
+		}
+		return { outcome: "found", entry: parsed };
 	}
 
 	/**

@@ -69,6 +69,29 @@ export interface MailboxEntry {
     message: PlanHandoffMessage;
 }
 /**
+ * The outcome of the lookup of one message.
+ *
+ * A mailbox that holds a message whose file cannot be decoded is not an
+ * empty mailbox: the file is the evidence of a prior delivery or of a
+ * cancellation, and a recovery that reads it as a missing message
+ * requeues work whose delivery state is unknown.
+ */
+export type MailboxLookup = 
+/** The message is there and it was decoded. */
+{
+    outcome: "found";
+    entry: MailboxEntry;
+}
+/** The message is not there. */
+ | {
+    outcome: "absent";
+}
+/** The message is there, but it cannot be read or decoded. */
+ | {
+    outcome: "unreadable";
+    reason: string;
+};
+/**
  * The reply of a recipient.
  */
 export interface HandoffReply {
@@ -165,6 +188,17 @@ export declare class Mailbox {
      * never read outside of itself.
      */
     read(id: string): MailboxEntry | undefined;
+    /**
+     * Look one message up.
+     *
+     * The lookup tells three facts apart: the message is there, the
+     * message is not there, and the message is there but cannot be
+     * decoded. The third fact is not an absence: a file that cannot be
+     * read or parsed is the evidence of a prior delivery or of a
+     * cancellation, so a caller that reconciles a delivery stops there
+     * instead of handing the work over a second time.
+     */
+    lookup(id: string): MailboxLookup;
     /**
      * Claim a message for the recipient.
      *

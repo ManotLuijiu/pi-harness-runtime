@@ -49,7 +49,12 @@ export type {
 } from "./publish.js";
 
 export { Mailbox, ReplyStore, isStoreName } from "./mailbox.js";
-export type { HandoffReply, MailboxEntry, MailboxState } from "./mailbox.js";
+export type {
+	HandoffReply,
+	MailboxEntry,
+	MailboxLookup,
+	MailboxState,
+} from "./mailbox.js";
 
 export { PairingStore } from "./pairing.js";
 export type { Pairing } from "./pairing.js";

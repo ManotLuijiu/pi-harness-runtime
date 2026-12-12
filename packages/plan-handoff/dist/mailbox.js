@@ -145,8 +145,14 @@ export class Mailbox {
      * keeps its state, because a cancellation is final.
      */
     publish(message) {
-        const existing = this.read(message.id);
-        if (existing) {
+        const found = this.lookup(message.id);
+        if (found.outcome === "unreadable") {
+            // The message is there and cannot be decoded: the evidence of a
+            // prior delivery or of a cancellation is never replaced.
+            throw new Error(`the message cannot be published: ${found.reason}`);
+        }
+        if (found.outcome === "found") {
+            const existing = found.entry;
             if (existing.state !== "refused")
                 return existing;
             // The handoff is handed over again: the entry waits for a
@@ -222,6 +228,55 @@ export class Mailbox {
         catch {
             return undefined;
         }
+    }
+    /**
+     * Look one message up.
+     *
+     * The lookup tells three facts apart: the message is there, the
+     * message is not there, and the message is there but cannot be
+     * decoded. The third fact is not an absence: a file that cannot be
+     * read or parsed is the evidence of a prior delivery or of a
+     * cancellation, so a caller that reconciles a delivery stops there
+     * instead of handing the work over a second time.
+     */
+    lookup(id) {
+        const file = storePath(this.directory, `${id}.json`);
+        if (!file) {
+            return {
+                outcome: "unreadable",
+                reason: "the identity of the message is not a name",
+            };
+        }
+        let raw;
+        try {
+            raw = readFileSync(file, "utf8");
+        }
+        catch (error) {
+            const code = error?.code;
+            if (code === "ENOENT")
+                return { outcome: "absent" };
+            return {
+                outcome: "unreadable",
+                reason: `the message could not be read (${code ?? "an unknown error"})`,
+            };
+        }
+        let parsed;
+        try {
+            parsed = JSON.parse(raw);
+        }
+        catch {
+            return {
+                outcome: "unreadable",
+                reason: "the message is not valid JSON",
+            };
+        }
+        if (!isMailboxEntry(parsed)) {
+            return {
+                outcome: "unreadable",
+                reason: "the message does not carry the shape of a mailbox entry",
+            };
+        }
+        return { outcome: "found", entry: parsed };
     }
     /**
      * Claim a message for the recipient.

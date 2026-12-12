@@ -35,6 +35,7 @@ import {
 	type AgentRegistration,
 	type Mailbox,
 	type MailboxEntry,
+	type MailboxLookup,
 	type PendingHandoff,
 	type PendingHandoffStore,
 	type PlanHandoffAction,
@@ -152,9 +153,9 @@ function reconcileOneClaim(
 		});
 		return;
 	}
-	let entry: MailboxEntry | undefined;
+	let found: MailboxLookup;
 	try {
-		entry = mailbox.read(record.id);
+		found = mailbox.lookup(record.id);
 	} catch {
 		result.unresolved.push({
 			id: record.id,
@@ -162,8 +163,17 @@ function reconcileOneClaim(
 		});
 		return;
 	}
-	if (entry) {
-		reconcilePublishedClaim(options, record, entry, result);
+	if (found.outcome === "unreadable") {
+		// The entry is there and cannot be decoded: the delivery state of
+		// the work is unknown, and the work is never handed over over it.
+		result.unresolved.push({
+			id: record.id,
+			reason: `the entry of the destination of the claim cannot be decoded: ${found.reason}`,
+		});
+		return;
+	}
+	if (found.outcome === "found") {
+		reconcilePublishedClaim(options, record, found.entry, result);
 		return;
 	}
 	// The mailbox definitively misses the handoff: the publication never
@@ -175,12 +185,14 @@ function reconcileOneClaim(
 		result.released.push(record.id);
 		return;
 	}
-	const registration = options.registrations.find(
-		(candidate) => candidate.agentId === destination.agentId,
+	const registration = options.registrations.find((candidate) =>
+		matchesDestination(candidate, destination, record.workspace),
 	);
 	if (!registration) {
-		// The instance the claim names runs no more: the work waits for a
-		// recipient once more, and the routing starts again.
+		// The instance the claim names runs no more, or it runs with
+		// another session or another generation: the work waits for a
+		// recipient once more, and the routing starts again with its
+		// ambiguity checks.
 		options.retained.releaseClaim(record.id);
 		result.released.push(record.id);
 		return;
@@ -210,6 +222,14 @@ function reconcilePublishedClaim(
 	entry: MailboxEntry,
 	result: ClaimReconciliationResult,
 ): void {
+	const mismatch = mismatchOfEntry(record, entry);
+	if (mismatch) {
+		// The copy in the mailbox is not the copy of this work: the claim
+		// is not settled by a copy that belongs to another exchange or to
+		// another destination.
+		result.unresolved.push({ id: record.id, reason: mismatch });
+		return;
+	}
 	if (entry.state === "cancelled") {
 		if (entry.cancelledBy === "migration") {
 			// The copy was invalidated by a move of the work: the record
@@ -228,6 +248,74 @@ function reconcilePublishedClaim(
 	// The publication happened: the state of the mailbox is preserved, and
 	// the claim stays as it is.
 	result.delivered.push(record.id);
+}
+
+/**
+ * Does the copy in the mailbox belong to the work of the record?
+ *
+ * A copy that carries another identity, another exchange or another
+ * destination is not the copy of this work. The claim of such a copy is
+ * not settled: the state of the delivery is unknown, and the work waits
+ * instead of being handed over a second time.
+ */
+function mismatchOfEntry(
+	record: PendingHandoff,
+	entry: MailboxEntry,
+): string | undefined {
+	const message = entry.message;
+	if (message.id !== record.id) {
+		return "the copy in the mailbox carries another identity";
+	}
+	if (message.correlationId !== record.correlationId) {
+		return "the copy in the mailbox carries another exchange";
+	}
+	const destination = destinationOf(record);
+	if (!destination) return undefined;
+	const recipient = message.recipient;
+	if (recipient.agentId !== destination.agentId) {
+		return "the copy in the mailbox was published for another agent";
+	}
+	if (
+		destination.sessionId &&
+		recipient.sessionId !== destination.sessionId
+	) {
+		return "the copy in the mailbox was published for another session";
+	}
+	if (
+		destination.generation !== undefined &&
+		recipient.generation !== destination.generation
+	) {
+		return "the copy in the mailbox was published for another generation";
+	}
+	return undefined;
+}
+
+/**
+ * Does a registration carry the destination of a claim?
+ *
+ * The claim names the instance it was made for: the agent, the session
+ * and the generation of that session. A registration that carries another
+ * session or another generation is another instance, so the work of the
+ * claim goes through the normal routing instead of being published to
+ * that instance directly.
+ *
+ * A claim of an earlier version names no generation: the generation is
+ * then not compared, because the record does not carry one.
+ */
+function matchesDestination(
+	registration: AgentRegistration,
+	destination: ClaimDestination,
+	workspace: string,
+): boolean {
+	if (registration.agentId !== destination.agentId) return false;
+	if (registration.sessionId !== destination.sessionId) return false;
+	if (
+		destination.generation !== undefined &&
+		registration.generation !== destination.generation
+	) {
+		return false;
+	}
+	return registration.workspace === workspace;
 }
 
 /**
