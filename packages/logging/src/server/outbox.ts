@@ -82,7 +82,9 @@ export interface OutboxStats {
  *
  * `queue_full` is retryable: the queue is busy, the client keeps the batch
  * and sends it again later. `too_large` is permanent: the payload can never
- * be uploaded, so retrying it would block the queue forever.
+ * be uploaded, so retrying it would block the queue forever. A batch that
+ * holds more events than the bound can never be accepted, not even when the
+ * queue is empty, so it is refused as permanent too.
  */
 export type EnqueueRefusal = "queue_full" | "too_large";
 
@@ -222,6 +224,14 @@ export class LogOutbox {
 		// refused here, at the admission, and not dropped later. The
 		// refusal is permanent, so the client does not retry it forever.
 		if (this.maxFileBytes > 0 && Buffer.byteLength(payload, "utf8") > this.maxFileBytes) {
+			return { accepted: false, duplicate: false, reason: "too_large" };
+		}
+
+		// A batch with more events than the bound can never be accepted,
+		// not even when the queue is empty. The refusal is permanent, so
+		// the client drops the batch instead of keeping it for ever and
+		// stopping the delivery of every later evidence.
+		if (this.maxEntries > 0 && batch.records.length > this.maxEntries) {
 			return { accepted: false, duplicate: false, reason: "too_large" };
 		}
 

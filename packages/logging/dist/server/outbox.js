@@ -127,6 +127,13 @@ export class LogOutbox {
         if (this.maxFileBytes > 0 && Buffer.byteLength(payload, "utf8") > this.maxFileBytes) {
             return { accepted: false, duplicate: false, reason: "too_large" };
         }
+        // A batch with more events than the bound can never be accepted,
+        // not even when the queue is empty. The refusal is permanent, so
+        // the client drops the batch instead of keeping it for ever and
+        // stopping the delivery of every later evidence.
+        if (this.maxEntries > 0 && batch.records.length > this.maxEntries) {
+            return { accepted: false, duplicate: false, reason: "too_large" };
+        }
         // The capacity of the queue. The accepted batches wait for the
         // destination, and the receiver never drops a batch it accepted.
         // When the queue is full the new batch is refused with a retryable
