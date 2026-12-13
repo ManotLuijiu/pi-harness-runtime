@@ -1,4 +1,4 @@
-## [1.1.550](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.550) (2026-12-12)
+## [1.1.551](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.551) (2026-12-13)
 
 
 ### Features
@@ -38,6 +38,7 @@
 * **keys:** tell the user what to do about an exposed key file ([7031003](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7031003574307351b7a8f28ee14159b58e17b793))
 * **keys:** the key files are repaired when their permissions are unsafe ([e9c2c26](https://github.com/ManotLuijiu/pi-harness-runtime/commit/e9c2c26b287665b56ed749de269737e8403bb8af))
 * **learning:** review the drafts before the graph publishes them ([2039bd5](https://github.com/ManotLuijiu/pi-harness-runtime/commit/2039bd563cb1bd270c80b445dc7e8b4cb738499e))
+* **logging:** bound the inbound archive and the outbox of the receiver ([891ef76](https://github.com/ManotLuijiu/pi-harness-runtime/commit/891ef7658cbf7d56129fabe0668206221cfd8690))
 * **logging:** bound the spool of the central pipeline by age and by events ([91d2692](https://github.com/ManotLuijiu/pi-harness-runtime/commit/91d26922bf831dd957b31d227aad9c8e4c88b5ab))
 * **logging:** pair a machine with a receiver through a bound credential ([7131324](https://github.com/ManotLuijiu/pi-harness-runtime/commit/71313249b89967f1b67ddd0e93db24ce5841adf0))
 * **mcp:** the harness connects the registered servers when nobody else does ([7fef951](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7fef95137ad4664df57f045cd91b7d233315b0bc))
@@ -99,6 +100,7 @@
 * **handoff:** decide with the state of the copy before the work moves ([edd7b99](https://github.com/ManotLuijiu/pi-harness-runtime/commit/edd7b99950b92915dd8559bddc0a834361047c5f))
 * **handoff:** do not hand a refused plan over again ([f2880ae](https://github.com/ManotLuijiu/pi-harness-runtime/commit/f2880ae7424d0cbd6cf37913705b2ffee202b9b0))
 * **handoff:** keep the identity, the hold and the scope of a published handoff ([6d3bccc](https://github.com/ManotLuijiu/pi-harness-runtime/commit/6d3bccc1103bebca0288b3f312b09fac9c48035e))
+* **handoff:** keep the lock, the prune and the claim of the copy safe ([1c97566](https://github.com/ManotLuijiu/pi-harness-runtime/commit/1c975661d3c114f5c430a0a39fb2e749db743a8a))
 * **handoff:** make the move of an offline handoff recoverable ([80a5277](https://github.com/ManotLuijiu/pi-harness-runtime/commit/80a5277949fee98984b254d654d607adfb8590fb))
 * **handoff:** name an unknown state instead of an absent handoff ([b9dabed](https://github.com/ManotLuijiu/pi-harness-runtime/commit/b9dabed3f483925ca47ea39c594b577e02b15923))
 * **handoff:** never requeue a handoff whose delivery state is unknown ([fe5c2ea](https://github.com/ManotLuijiu/pi-harness-runtime/commit/fe5c2ea68725aa3c2704bcf4270ec36f128c9f21))
