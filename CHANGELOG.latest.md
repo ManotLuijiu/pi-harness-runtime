@@ -1,4 +1,4 @@
-## [1.1.553](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.553) (2026-12-13)
+## [1.1.554](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.554) (2026-12-13)
 
 
 ### Features
@@ -114,6 +114,7 @@
 * **harness:** arm the exhausted quota countdown from a capture and retain the Jev decision ([902c60f](https://github.com/ManotLuijiu/pi-harness-runtime/commit/902c60f3591ceaa4e21079592fcae1d02b8a89a4))
 * **harness:** assess an unanswered review after the five-minute wait ([e24af52](https://github.com/ManotLuijiu/pi-harness-runtime/commit/e24af5203c7af7bebbd58d287c6dd0dfab6b8b14))
 * **harness:** bind a requirement to a response that is not optional ([290ee3b](https://github.com/ManotLuijiu/pi-harness-runtime/commit/290ee3b393edab3e2d5eecdbda1f617049573451))
+* **harness:** bound a shell call that declares no budget ([ea6a575](https://github.com/ManotLuijiu/pi-harness-runtime/commit/ea6a5750379c30e236280f357ed683c87c580b70))
 * **harness:** decide the obligation of a review in its own clause ([55f8b16](https://github.com/ManotLuijiu/pi-harness-runtime/commit/55f8b16bb94a48ee472ebc9b3d9a505d732b25a3))
 * **harness:** decide the origin of a message at the seam that sends it ([408aac5](https://github.com/ManotLuijiu/pi-harness-runtime/commit/408aac509ac64d60891acb0a44936f2887e21b8e))
 * **harness:** keep a required reviewer when another reviewer is optional ([7466e19](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7466e19153b807770cffb55d5060bc834f4abe7a))

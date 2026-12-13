@@ -21,6 +21,11 @@
  *   keeps it: a long legitimate build, a migration or a test follows its
  *   declared validation plan, and there is no universal destructive kill
  *   timeout.
+ * - A call that declares nothing gets the configurable fallback deadline.
+ *   A call without a deadline can run for hours, so the harness gives it a
+ *   finite one and names it as a fallback, which is a weaker fact than a
+ *   declared budget. The fallback is turned off by a configuration of
+ *   zero.
  * - The deadline is absolute. The idle-output timeout is a second, smaller
  *   budget, and output activity never extends the absolute deadline: a
  *   program that repaints forever still ends at the deadline.
@@ -100,6 +105,7 @@ export type BudgetSource =
 	| "declared-tier"
 	| "declared-plan"
 	| "operation-probe"
+	| "fallback"
 	| "default";
 
 /**
@@ -114,6 +120,24 @@ export const DEFAULT_DEADLINE_MS = 120_000;
  * The default idle-output timeout of a call, in milliseconds.
  */
 export const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
+
+/**
+ * The name of the variable that configures the fallback deadline.
+ *
+ * The value is in seconds, the way the timeout of the bash tool of the
+ * host counts. The name follows the variable of the SSH guard
+ * (`PI_HARNESS_SSH_TIMEOUT_S`).
+ */
+export const FALLBACK_TIMEOUT_ENV = "PI_HARNESS_SHELL_FALLBACK_TIMEOUT_S";
+
+/**
+ * The default fallback deadline of a call, in milliseconds.
+ *
+ * Ten minutes is long enough for the ordinary work of an agent (a build,
+ * an install, a test suite) and short enough that a call that hangs does
+ * not hold the session for hours.
+ */
+export const DEFAULT_FALLBACK_DEADLINE_MS = 600_000;
 
 /**
  * The deadline of a probe, in milliseconds.
@@ -313,6 +337,49 @@ function budgetFor(
 		source,
 		reason: options.reason,
 	};
+}
+
+/**
+ * The fallback deadline of a call, in milliseconds.
+ *
+ * The variable configures the deadline in seconds. A value of zero (or a
+ * negative one) turns the fallback off, so the call keeps the behaviour of
+ * the host. A value that is not a number falls back to the default, so a
+ * typo never leaves a call without a deadline.
+ */
+export function readFallbackDeadlineMs(
+	env: Record<string, string | undefined> = process.env,
+): number | undefined {
+	const raw = env[FALLBACK_TIMEOUT_ENV];
+	if (raw === undefined) return DEFAULT_FALLBACK_DEADLINE_MS;
+	const trimmed = String(raw).trim();
+	if (trimmed.length === 0) return DEFAULT_FALLBACK_DEADLINE_MS;
+	const parsed = Number(trimmed);
+	if (!Number.isFinite(parsed)) return DEFAULT_FALLBACK_DEADLINE_MS;
+	// Zero (or less) turns the fallback off.
+	if (parsed <= 0) return undefined;
+	return clampDeadline(parsed * 1000);
+}
+
+/**
+ * The budget of a call that declares nothing.
+ *
+ * The fallback is the last budget of a call. It is finite, it is
+ * configurable, and it carries its own source, so the report of a call can
+ * tell a fallback deadline from a declared one.
+ *
+ * The function returns undefined when the fallback is turned off: a call
+ * without a budget then keeps the behaviour of the host, and the observer
+ * of the lifecycle watches it without a deadline.
+ */
+export function decideFallbackBudget(
+	facts: { deadlineMs?: number; kind?: OperationKind } = {},
+): ToolBudget | undefined {
+	const deadline = positiveMs(facts.deadlineMs);
+	if (deadline === undefined) return undefined;
+	return budgetFor(deadline, "fallback", { kind: facts.kind }, {
+		reason: "the call declares no budget, so it gets the configurable fallback deadline",
+	});
 }
 
 /**

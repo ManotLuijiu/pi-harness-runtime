@@ -21,8 +21,8 @@
  * - the timeout of the call is the same in every run,
  * - the guard of the SSH commands keeps a timeout that is already there,
  * - the guard still rewrites the command of a foreground daemon,
- * - an unknown scope gets no invented timeout, apart from the gap that the
- *   SSH guard fills for itself,
+ * - an unknown scope gets the configurable fallback deadline, so the call
+ *   is bounded even when the harness cannot read the plan,
  * - the observer of the lifecycle pairs the call with its end, and
  * - a scope reader that fails never stops the call.
  */
@@ -259,23 +259,27 @@ test("the SSH guard still rewrites the command of a foreground daemon", async ()
 	wiring.stop();
 });
 
-test("an unknown scope gets no invented timeout", async () => {
+test("an unknown scope gets the configurable fallback deadline", async () => {
 	// The scope of the request cannot be read.
 	const { host, wiring } = wiredHost({ reader: async () => undefined });
 	const input = { command: "bun test test/tool-budget.test.mjs" };
 	await host.emit("tool_call", { toolCallId: "call-4", toolName: "bash", input });
-	// A request whose scope is unknown declares no deadline, and the
-	// harness invents none: an invented deadline kills legitimate work.
-	assert.equal(input.timeout, undefined);
+	// A request whose scope is unknown declares no deadline, so the call
+	// gets the fallback deadline: a call without a deadline can hold the
+	// session for hours.
+	assert.equal(input.timeout, 601);
 	wiring.stop();
 });
 
-test("the SSH guard fills its own gap for an unknown scope", async () => {
+test("the SSH guard keeps the fallback deadline of an unknown scope", async () => {
 	const { host, wiring } = wiredHost({ reader: async () => undefined });
 	const input = { command: DAEMON_SSH };
 	await host.emit("tool_call", { toolCallId: "call-5", toolName: "bash", input });
-	// The gap of a call that declares no timeout is the one of the guard.
-	assert.equal(input.timeout, 300);
+	// The gap of the guard is only a gap when the call has no timeout at
+	// all. The fallback deadline is already there, so the guard keeps it.
+	assert.equal(input.timeout, 601);
+	// The command of a foreground daemon is still rewritten.
+	assert.match(input.command, /^timeout 300s ssh -tt host /);
 	wiring.stop();
 });
 

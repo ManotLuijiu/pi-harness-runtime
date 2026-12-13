@@ -11626,9 +11626,14 @@ export default async function (pi: ExtensionAPI) {
 	// The budget of a bash call comes from the declared facts of the
 	// request, never from the syntax of the command: the validation plan
 	// that the Todos of the request declare, read at call time. The harness
-	// never invents a deadline for a request that declares none, because an
-	// invented deadline kills the legitimate work of a build or a test.
+	// never invents a deadline for a request that declares one, because an
+	// invented deadline kills the legitimate work of a build or a test. A
+	// request that declares nothing, or whose scope cannot be read, gets
+	// the configurable fallback deadline (PI_HARNESS_SHELL_FALLBACK_TIMEOUT_S,
+	// ten minutes by default): a call without a deadline can hold the
+	// session for hours.
 	const toolLifecycleWiring = registerToolLifecycle(pi, {
+		sessionId: () => activeSessionId,
 		applyBudget: async (toolName, input, ctx) => {
 			if (toolName !== "bash") {
 				return {
@@ -11666,7 +11671,7 @@ export default async function (pi: ExtensionAPI) {
 					type: "tool-overrun",
 					emoji: "[!]",
 					title: "A tool call passed its deadline",
-					message: `The call ${record.toolName} (${record.toolCallId}) ran ${Math.round(record.elapsedMs / 1000)}s and its deadline passed. The host of Pi cannot cancel a single call, so the harness reports the overrun instead of claiming a kill.`,
+					message: `The call ${record.toolName} (${record.toolCallId}) ran ${Math.round(record.elapsedMs / 1000)}s and its deadline passed. The state of the call is ${record.state}. The host of Pi cannot cancel a single call, so the harness reports the overrun instead of claiming a kill.${record.nextStep ? ` The next step: ${record.nextStep}.` : ""}`,
 				})
 				.catch(() => {});
 		},

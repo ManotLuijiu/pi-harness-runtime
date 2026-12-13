@@ -4,7 +4,9 @@
  * The observer reports what really happened to a call, and the tests are
  * about that truth: a call that ends inside its budget completed, a call
  * that the host killed timed out, a call whose deadline passed while it
- * still ran is an overrun, and the owner is notified once about it.
+ * still ran is an overrun with an unknown outcome, a call without a
+ * completion event has no evidence at all, and the owner is notified once
+ * about each of them.
  *
  * The clock and the timer are injected, so the tests never sleep.
  */
@@ -16,7 +18,7 @@ import {
 	ToolLifecycleObserver,
 	looksLikeHostTimeout,
 } from "../harness/tool-lifecycle.ts";
-import { decideToolBudget } from "../harness/tool-budget.ts";
+import { decideFallbackBudget, decideToolBudget } from "../harness/tool-budget.ts";
 
 /**
  * A clock that the test moves by hand.
@@ -103,6 +105,10 @@ test("a call whose deadline passes while it runs is an overrun", () => {
 	assert.equal(records.length, 1);
 	assert.equal(records[0].overrun, true);
 	assert.equal(records[0].outcome, "running");
+	// The deadline passed while the call ran, so the outcome of the command
+	// is unknown: the harness reports the overrun and never claims a kill.
+	assert.equal(records[0].state, "deadline-passed");
+	assert.ok(records[0].nextStep);
 	// The host of Pi has no per-call cancellation, so the harness reports
 	// the limitation instead of claiming a termination.
 	assert.equal(records[0].cancelOutcome, "not-supported");
@@ -111,15 +117,80 @@ test("a call whose deadline passes while it runs is an overrun", () => {
 	assert.ok(events.some((event) => event.name === TOOL_LIFECYCLE_EVENTS.overrun));
 });
 
-test("the owner is notified once per overrun", () => {
+test("the owner is notified once per overrun and once about a missing completion", () => {
 	const clock = fakeClock();
 	const { instance, notified } = observer(clock);
 	instance.begin({ toolCallId: "call-4", toolName: "bash", budget: planBudget() });
 	clock.advance(900_001);
 	instance.tick();
-	clock.advance(60_000);
+	// The overrun is notified once, and the tick does not repeat it.
+	clock.advance(10_000);
 	instance.tick();
 	assert.equal(notified.length, 1);
+	assert.equal(notified[0].state, "deadline-passed");
+	// After the grace without a completion event, the harness has no
+	// evidence that the call ended at all.
+	clock.advance(60_000);
+	const records = instance.tick();
+	assert.equal(records.length, 1);
+	assert.equal(records[0].state, "missing-completion");
+	assert.ok(records[0].nextStep);
+	assert.equal(notified.length, 2);
+	assert.equal(notified[1].state, "missing-completion");
+});
+
+test("a call that the host killed has a confirmed termination", () => {
+	const clock = fakeClock();
+	const { instance } = observer(clock);
+	instance.begin({ toolCallId: "call-6", toolName: "bash", budget: planBudget() });
+	clock.advance(900_001);
+	instance.tick();
+	const record = instance.end({
+		toolCallId: "call-6",
+		result: "Command timed out after 901 seconds",
+	});
+	assert.ok(record);
+	// The host reported the timeout, so the termination is confirmed.
+	assert.equal(record.outcome, "timed-out");
+	assert.equal(record.state, "timed-out");
+	assert.ok(record.nextStep);
+});
+
+test("a call that ends inside its deadline has the state ended", () => {
+	const clock = fakeClock();
+	const { instance } = observer(clock);
+	instance.begin({ toolCallId: "call-7", toolName: "bash", budget: planBudget() });
+	clock.advance(1_000);
+	const record = instance.end({ toolCallId: "call-7" });
+	assert.ok(record);
+	assert.equal(record.outcome, "completed");
+	assert.equal(record.state, "ended");
+	assert.equal(record.nextStep, undefined);
+});
+
+test("a fallback deadline is watched like a declared one", () => {
+	const clock = fakeClock();
+	const { instance, notified } = observer(clock);
+	const fallback = decideFallbackBudget({ deadlineMs: 60_000 });
+	assert.ok(fallback);
+	// The observer watches the fallback: a call that declares nothing is
+	// not a call that hangs unnoticed.
+	instance.begin({ toolCallId: "call-8", toolName: "bash", budget: fallback });
+	clock.advance(60_001);
+	const records = instance.tick();
+	assert.equal(records.length, 1);
+	assert.equal(records[0].state, "deadline-passed");
+	assert.equal(notified.length, 1);
+});
+
+test("the events carry the session and never the text of a command", () => {
+	const clock = fakeClock();
+	const { instance, events } = observer(clock, { sessionId: () => "session-9" });
+	instance.begin({ toolCallId: "call-9", toolName: "bash", budget: planBudget() });
+	const start = events.find((event) => event.name === TOOL_LIFECYCLE_EVENTS.start);
+	assert.ok(start);
+	assert.equal(start.fields.session_id, "session-9");
+	assert.equal(JSON.stringify(events).includes("bun test"), false);
 });
 
 test("a call that the harness cancelled is cancelled", () => {
