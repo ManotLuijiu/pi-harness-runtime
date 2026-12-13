@@ -133,6 +133,14 @@ export function registerToolLifecycle(
 	host: ToolLifecycleHost,
 	options: ToolLifecycleWiringOptions = {},
 ): ToolLifecycleWiring {
+	// The context of a call, kept while the call is open.
+	//
+	// The status updater of the session needs the context of the host to
+	// write its row, and a state change of a call arrives from the tick of
+	// the deadline, where no host event carries a context. The context of
+	// the call that began is the context of its session, so the row is
+	// written with the identity of the call and of the session.
+	const contexts = new Map<string, unknown>();
 	const observer = new ToolLifecycleObserver({
 		now: options.now,
 		sessionId: options.sessionId,
@@ -146,6 +154,14 @@ export function registerToolLifecycle(
 			);
 		},
 		notify: options.notify,
+		onState: (record) => {
+			// The state changed while the call is still open: the status
+			// line has to say it now. A call without a completion event
+			// never sends the end event, so a status line that is only
+			// written there stays silent exactly when the owner needs it.
+			const ctx = contexts.get(record.toolCallId);
+			options.onStatus?.(observer.statusLine(record), ctx);
+		},
 	});
 
 	// The handler waits for the budget of the call before it returns.
@@ -159,7 +175,9 @@ export function registerToolLifecycle(
 	// handlers the order of the facts.
 	host.on("tool_call", async (event, ctx) => {
 		let budget: ToolBudget | undefined;
+		const toolCallId = String(event.toolCallId ?? "");
 		const toolName = String(event.toolName ?? "");
+		contexts.set(toolCallId, ctx);
 		if (options.applyBudget) {
 			let application: ToolBudgetApplicationResult | undefined;
 			try {
@@ -180,19 +198,21 @@ export function registerToolLifecycle(
 			budget = observableBudget(application?.budget);
 		}
 		observer.begin({
-			toolCallId: String(event.toolCallId ?? ""),
+			toolCallId,
 			toolName,
 			budget,
 		});
 	});
 
 	host.on("tool_execution_end", (event, ctx) => {
+		const toolCallId = String(event.toolCallId ?? "");
 		const record = observer.end({
-			toolCallId: String(event.toolCallId ?? ""),
+			toolCallId,
 			isError: event.isError === true,
 			result: event.result,
 			durationMs: event.durationMs,
 		});
+		contexts.delete(toolCallId);
 		if (!record) return;
 		const line = observer.statusLine(record);
 		if (record.outcome === "timed-out" || record.overrun) {
@@ -206,6 +226,14 @@ export function registerToolLifecycle(
 
 	return {
 		observer,
-		stop: () => observer.stop(),
+		stop: () => {
+			observer.stop();
+			// The session is over: the row of the status line does not
+			// survive it, and the owner must not read a stale state of a
+			// call that the session left open.
+			const last = contexts.values().next();
+			contexts.clear();
+			options.onStatus?.(undefined, last.done ? undefined : last.value);
+		},
 	};
 }

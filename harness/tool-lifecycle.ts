@@ -132,6 +132,17 @@ export interface ToolLifecycleOptions {
 	/** The sink of the notification of the owner. */
 	notify?: (record: ToolLifecycleRecord) => void;
 	/**
+	 * The sink of the state changes of a call.
+	 *
+	 * The tick of the deadline produces a record when a call passes its
+	 * deadline or when it reports no completion at all. The wiring of the
+	 * host needs those records while the call is still open, because the
+	 * status line of the session is otherwise only written when the host
+	 * reports the end of the call - which is exactly the event that a call
+	 * without a completion never sends.
+	 */
+	onState?: (record: ToolLifecycleRecord) => void;
+	/**
 	 * The cancellation of a call.
 	 *
 	 * It returns what the host did with the attempt. A host without a
@@ -235,6 +246,47 @@ export function looksLikeHostTimeout(value: unknown): boolean {
 }
 
 /**
+ * Whether a result carries the documented message of a timeout of the host.
+ *
+ * The bash tool of Pi turns the timeout of the shell backend into the
+ * message "Command timed out after N seconds" before the result exists
+ * (the form `timeout:<seconds>` is the internal message of the backend,
+ * and the tool converts it). The documented message is therefore the only
+ * text of a result that proves a timeout of the host.
+ *
+ * The loose form is deliberately not matched here: the output of a
+ * command belongs to the command, and a command that fails while its
+ * output mentions `timeout:5` did not time out.
+ */
+function looksLikeDocumentedHostTimeout(value: unknown): boolean {
+	const text = textOf(value);
+	if (!text) return false;
+	return /timed out after \d+\s*seconds?/i.test(text);
+}
+
+/**
+ * Whether a result carries the structured fact of a timeout of the host.
+ *
+ * The host reports a timeout of the bash tool as an error result whose
+ * message is "Command timed out after N seconds", and a tool that reports
+ * a timeout in a machine readable way carries a flag. The structured flag
+ * is authoritative where it exists, because it cannot be confused with
+ * ordinary output.
+ */
+function isStructuredHostTimeout(value: unknown): boolean {
+	if (!value || typeof value !== "object") return false;
+	const record = value as Record<string, unknown>;
+	if (record.timedOut === true || record.isTimeout === true) return true;
+	const error = record.error;
+	if (error && typeof error === "object") {
+		const failure = error as Record<string, unknown>;
+		if (failure.type === "timeout" || failure.name === "TimeoutError") return true;
+		if (failure.timedOut === true || failure.isTimeout === true) return true;
+	}
+	return false;
+}
+
+/**
  * The budget that gives a call a deadline that the harness can report.
  *
  * Only a declared budget carries one: the timeout of the call, the plan of
@@ -297,6 +349,25 @@ export function nextStepFor(state: ToolLifecycleState): string | undefined {
 			return "the host of Pi cannot cancel a single call, so the command may still run: check the process before it is started again";
 		case "missing-completion":
 			return "the call never reported a completion, so the interface still waits: interrupt the turn to recover";
+		default:
+			return undefined;
+	}
+}
+
+/**
+ * The short next step of a state, for the status line.
+ *
+ * The status line is a bounded row of the footer, so it carries a short
+ * phrase and not the whole sentence of the owner. The sentence stays in
+ * the record and in the notification, where there is room for it.
+ */
+function shortNextStepFor(state: ToolLifecycleState): string | undefined {
+	switch (state) {
+		case "timed-out":
+		case "deadline-passed":
+			return "check the process";
+		case "missing-completion":
+			return "interrupt the turn";
 		default:
 			return undefined;
 	}
@@ -426,7 +497,7 @@ export class ToolLifecycleObserver {
 			typeof call.durationMs === "number" && Number.isFinite(call.durationMs)
 				? call.durationMs
 				: Math.max(0, endedAtMs - entry.startedAtMs);
-		const timedOut = looksLikeHostTimeout(call.result) || looksLikeHostTimeout(call.error);
+		const timedOut = this.isTimedOut(entry, call);
 		const pastDeadline =
 			entry.deadlineAtMs !== undefined && endedAtMs > entry.deadlineAtMs;
 
@@ -502,6 +573,7 @@ export class ToolLifecycleObserver {
 				record.state = entry.state;
 				record.nextStep = nextStepFor(entry.state);
 				records.push(record);
+				this.options.onState?.(record);
 
 				if (!entry.notified) {
 					entry.notified = true;
@@ -530,6 +602,7 @@ export class ToolLifecycleObserver {
 				record.state = entry.state;
 				record.nextStep = nextStepFor(entry.state);
 				records.push(record);
+				this.options.onState?.(record);
 
 				if (!entry.notifiedMissing) {
 					entry.notifiedMissing = true;
@@ -555,7 +628,12 @@ export class ToolLifecycleObserver {
 				: `${Math.max(0, record.deadlineAtMs - record.startedAtMs) / 1000}s`;
 		const elapsed = `${(record.elapsedMs / 1000).toFixed(1)}s`;
 		const overrun = record.overrun ? " overrun" : "";
-		return `${record.toolName || "tool"} ${elapsed}/${deadline}${overrun} state=${record.state} last=${record.lastEvent} cancel=${record.cancelOutcome}`;
+		// The next step belongs to the line: the owner reads the footer
+		// while the interface still waits, and the line has to say what
+		// the harness can prove and what the owner can do. The phrase is
+		// short, because the line of the footer is bounded.
+		const nextStep = shortNextStepFor(record.state);
+		return `${record.toolName || "tool"} ${elapsed}/${deadline}${overrun} state=${record.state} last=${record.lastEvent} cancel=${record.cancelOutcome}${nextStep ? ` next=${nextStep}` : ""}`;
 	}
 
 	/**
@@ -612,6 +690,29 @@ export class ToolLifecycleObserver {
 				this.schedule();
 			}
 		}, this.options.tickMs ?? DEFAULT_TICK_MS);
+	}
+
+	/**
+	 * Whether the host ended the call at its timeout.
+	 *
+	 * The host is the only one that can prove that. The structured fact of
+	 * the host comes first: a result that carries the flag of a timeout.
+	 * The text fallback is scoped: it applies to the bash tool and to an
+	 * error result, because ordinary successful output that mentions a
+	 * timeout is output and not a termination.
+	 */
+	private isTimedOut(
+		entry: OpenCall,
+		call: { isError?: boolean; result?: unknown; error?: unknown },
+	): boolean {
+		if (isStructuredHostTimeout(call.result)) return true;
+		if (isStructuredHostTimeout(call.error)) return true;
+		if (call.isError !== true) return false;
+		if (entry.toolName !== "bash") return false;
+		return (
+			looksLikeDocumentedHostTimeout(call.result) ||
+			looksLikeDocumentedHostTimeout(call.error)
+		);
 	}
 
 	/**

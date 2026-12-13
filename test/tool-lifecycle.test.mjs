@@ -147,6 +147,10 @@ test("a call that the host killed has a confirmed termination", () => {
 	instance.tick();
 	const record = instance.end({
 		toolCallId: "call-6",
+		// The host reports the timeout of the bash tool as an error
+		// result: the message is the documented one and the flag of the
+		// host says that the call failed.
+		isError: true,
 		result: "Command timed out after 901 seconds",
 	});
 	assert.ok(record);
@@ -154,6 +158,71 @@ test("a call that the host killed has a confirmed termination", () => {
 	assert.equal(record.outcome, "timed-out");
 	assert.equal(record.state, "timed-out");
 	assert.ok(record.nextStep);
+});
+
+test("a successful output that mentions a timeout is not a termination", () => {
+	const clock = fakeClock();
+	const { instance } = observer(clock);
+	instance.begin({ toolCallId: "call-10", toolName: "bash", budget: planBudget() });
+	const record = instance.end({
+		toolCallId: "call-10",
+		isError: false,
+		// Ordinary output that happens to mention a timeout is output and
+		// not the proof of a termination.
+		result: { exit_code: 0, output: "the configuration timeout:5 is read" },
+	});
+	assert.ok(record);
+	assert.equal(record.outcome, "completed");
+	assert.equal(record.state, "ended");
+	assert.equal(record.overrun, false);
+});
+
+test("the structured timeout of the host is authoritative", () => {
+	const clock = fakeClock();
+	const { instance } = observer(clock);
+	instance.begin({ toolCallId: "call-11", toolName: "bash", budget: planBudget() });
+	const record = instance.end({
+		toolCallId: "call-11",
+		result: { timedOut: true, output: "" },
+	});
+	assert.ok(record);
+	assert.equal(record.outcome, "timed-out");
+	assert.equal(record.state, "timed-out");
+});
+
+test("a failed call whose output mentions a timeout is not a timeout of the host", () => {
+	const clock = fakeClock();
+	const { instance } = observer(clock);
+	instance.begin({ toolCallId: "call-13", toolName: "bash", budget: planBudget() });
+	const record = instance.end({
+		toolCallId: "call-13",
+		isError: true,
+		// The command failed and its output happens to mention a timeout.
+		// The output belongs to the command: it is not the proof that the
+		// host ended the call.
+		result: {
+			error: "Command failed with exit code 1\nthe configuration timeout:5 is read",
+			isError: true,
+		},
+	});
+	assert.ok(record);
+	assert.notEqual(record.outcome, "timed-out");
+	assert.notEqual(record.state, "timed-out");
+});
+
+test("the timeout text of another tool is not a timeout of the host", () => {
+	const clock = fakeClock();
+	const { instance } = observer(clock);
+	instance.begin({ toolCallId: "call-12", toolName: "read", budget: planBudget() });
+	const record = instance.end({
+		toolCallId: "call-12",
+		isError: true,
+		result: "the file mentions timeout:5",
+	});
+	assert.ok(record);
+	// The text fallback belongs to the bash tool.
+	assert.notEqual(record.outcome, "timed-out");
+	assert.notEqual(record.state, "timed-out");
 });
 
 test("a call that ends inside its deadline has the state ended", () => {
