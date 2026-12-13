@@ -77,10 +77,21 @@ export interface OutboxStats {
 	lastError?: string;
 }
 
+/**
+ * The reasons a batch is refused at the admission of the queue.
+ *
+ * `queue_full` is retryable: the queue is busy, the client keeps the batch
+ * and sends it again later. `too_large` is permanent: the payload can never
+ * be uploaded, so retrying it would block the queue forever.
+ */
+export type EnqueueRefusal = "queue_full" | "too_large";
+
 export interface EnqueueResult {
 	accepted: boolean;
 	/** True when the same batch was already queued (idempotent replay). */
 	duplicate: boolean;
+	/** Why the batch was refused. Absent when the batch was accepted. */
+	reason?: EnqueueRefusal;
 }
 
 export interface LogOutboxOptions {
@@ -191,6 +202,11 @@ export class LogOutbox {
 	 *
 	 * The write is atomic (write to a temp file, then rename), so a crash
 	 * can never leave a half written batch behind.
+	 *
+	 * The admission decides what the receiver accepts. A batch that the
+	 * receiver accepted stays in the queue until the destination
+	 * acknowledges it, so a bound is never reached by dropping accepted
+	 * work: a new batch is refused instead.
 	 */
 	enqueue(batch: OutboxBatch): EnqueueResult {
 		const key = outboxKey(batch);
@@ -200,9 +216,31 @@ export class LogOutbox {
 			return { accepted: true, duplicate: true };
 		}
 
+		const payload = `${JSON.stringify(batch)}\n`;
+
+		// A payload bigger than the bound can never be uploaded: it is
+		// refused here, at the admission, and not dropped later. The
+		// refusal is permanent, so the client does not retry it forever.
+		if (this.maxFileBytes > 0 && Buffer.byteLength(payload, "utf8") > this.maxFileBytes) {
+			return { accepted: false, duplicate: false, reason: "too_large" };
+		}
+
+		// The capacity of the queue. The accepted batches wait for the
+		// destination, and the receiver never drops a batch it accepted.
+		// When the queue is full the new batch is refused with a retryable
+		// answer, so the client keeps it in its own spool and sends it
+		// again later.
+		const usage = this.pendingUsage();
+		if (this.maxFiles > 0 && usage.batches >= this.maxFiles) {
+			return { accepted: false, duplicate: false, reason: "queue_full" };
+		}
+		if (this.maxEntries > 0 && usage.events + batch.records.length > this.maxEntries) {
+			return { accepted: false, duplicate: false, reason: "queue_full" };
+		}
+
 		const tempPath = `${payloadPath}.tmp`;
 		try {
-			writeFileSync(tempPath, `${JSON.stringify(batch)}\n`, { mode: 0o600 });
+			writeFileSync(tempPath, payload, { mode: 0o600 });
 			renameSync(tempPath, payloadPath);
 		} catch (error) {
 			try {
@@ -218,9 +256,49 @@ export class LogOutbox {
 			nextAttemptAt: Date.now(),
 			createdAt: Date.now(),
 			sequence: ++this.nextSequence,
+			events: batch.records.length,
 		});
 
 		return { accepted: true, duplicate: false };
+	}
+
+	/**
+	 * The usage of the pending queue: the batches that wait for the
+	 * destination and the events they carry.
+	 *
+	 * The count of the events comes from the meta of the batch, so the
+	 * admission does not read every payload.
+	 */
+	private pendingUsage(): { batches: number; events: number } {
+		let batches = 0;
+		let events = 0;
+		let names: string[];
+		try {
+			names = readdirSync(this.pendingDir);
+		} catch {
+			return { batches: 0, events: 0 };
+		}
+		for (const name of names) {
+			if (!name.endsWith(".json") || name.endsWith(".meta.json")) continue;
+			batches++;
+			events += this.eventsOf(name);
+		}
+		return { batches, events };
+	}
+
+	/** The number of events of a pending batch. */
+	private eventsOf(name: string): number {
+		const key = name.replace(/\.json$/, "");
+		try {
+			const metaPath = join(this.pendingDir, `${key}.meta.json`);
+			if (existsSync(metaPath)) {
+				const meta = JSON.parse(readFileSync(metaPath, "utf8")) as { events?: number };
+				if (typeof meta.events === "number") return meta.events;
+			}
+		} catch {
+			// The payload below is the fallback.
+		}
+		return this.countEvents(join(this.pendingDir, name));
 	}
 
 	/** The batches waiting for an upload, oldest first. */
@@ -331,13 +409,15 @@ export class LogOutbox {
 	 * payload bigger than `maxFileBytes` can never be uploaded and goes, and
 	 * the queue keeps at most `maxEntries` events.
 	 *
-	 * The pending batches are the ones that were not uploaded yet. Dropping
-	 * the oldest of them is the same trade-off the client spool makes, and it
-	 * only happens when the upload does not drain the queue.
+	 * Only the uploaded batches are removed. A pending batch is a batch the
+	 * receiver accepted and the destination has not acknowledged yet: it
+	 * leaves the queue when the upload succeeds, never because a bound was
+	 * reached. The bounds count the pending batches, so the receiver stays
+	 * inside them, and the room is made in the uploaded ones - which the
+	 * destination already holds.
 	 */
 	prune(now = Date.now()): number {
 		let removed = this.removeExpired(this.doneDir, now);
-		removed += this.removeExpired(this.pendingDir, now);
 		removed += this.enforceLimits();
 		return removed;
 	}
@@ -370,32 +450,40 @@ export class LogOutbox {
 	private enforceLimits(): number {
 		let removed = 0;
 
-		// A payload bigger than the bound can never be uploaded.
+		// A payload bigger than the bound can never be uploaded. Only an
+		// uploaded one is removed: a pending batch was accepted, and the
+		// receiver never drops a batch it accepted.
 		for (const file of this.queueFiles()) {
+			if (file.pending) continue;
 			if (file.size <= this.maxFileBytes) continue;
 			this.removeBatch(file.path);
 			removed++;
 		}
 
-		// The cap on the number of files: the newest survive.
+		// The cap on the number of files: the newest survive. The pending
+		// batches are counted, so the whole receiver stays inside the
+		// bound, and the room is made in the uploaded ones.
 		const kept = this.queueFiles();
 		if (this.maxFiles > 0 && kept.length > this.maxFiles) {
-			const ordered = [...kept].sort(
-				(a, b) => a.createdAt - b.createdAt || a.sequence - b.sequence,
-			);
-			for (const file of ordered.slice(0, ordered.length - this.maxFiles)) {
+			const ordered = [...kept]
+				.filter((file) => !file.pending)
+				.sort((a, b) => a.createdAt - b.createdAt || a.sequence - b.sequence);
+			let excess = kept.length - this.maxFiles;
+			for (const file of ordered) {
+				if (excess <= 0) break;
 				this.removeBatch(file.path);
 				removed++;
+				excess--;
 			}
 		}
 
-		// The cap on the number of events: the oldest pending batch goes.
+		// The cap on the number of events: the oldest uploaded batch goes.
 		if (this.maxEntries > 0) {
-			const pending = this.queueFiles().filter((file) => file.pending);
-			let total = pending.reduce((sum, file) => sum + this.countEvents(file.path), 0);
-			const ordered = [...pending].sort(
-				(a, b) => a.createdAt - b.createdAt || a.sequence - b.sequence,
-			);
+			const all = this.queueFiles();
+			let total = all.reduce((sum, file) => sum + this.countEvents(file.path), 0);
+			const ordered = [...all]
+				.filter((file) => !file.pending)
+				.sort((a, b) => a.createdAt - b.createdAt || a.sequence - b.sequence);
 			for (const file of ordered) {
 				if (total <= this.maxEntries) break;
 				const events = this.countEvents(file.path);
@@ -504,16 +592,33 @@ export class LogOutbox {
 			createdAt: number;
 			lastError?: string;
 			sequence?: number;
+			events?: number;
 		},
 	): void {
 		const path = join(this.pendingDir, `${key}.meta.json`);
 		const tempPath = `${path}.tmp`;
 		try {
-			writeFileSync(tempPath, `${JSON.stringify(meta)}\n`, { mode: 0o600 });
+			// The write keeps the fields it does not set: a failed upload
+			// must not lose the order of the batch or the count of its
+			// events, because the admission counts them.
+			const merged = { ...this.readMeta(key), ...meta };
+			writeFileSync(tempPath, `${JSON.stringify(merged)}\n`, { mode: 0o600 });
 			renameSync(tempPath, path);
 		} catch {
 			// The meta file is an optimisation: without it the batch is still
 			// retried, only without the backoff hint.
+		}
+	}
+
+	/** The meta of a batch, or an empty meta when it cannot be read. */
+	private readMeta(key: string): Record<string, unknown> {
+		try {
+			const path = join(this.pendingDir, `${key}.meta.json`);
+			if (!existsSync(path)) return {};
+			const meta = JSON.parse(readFileSync(path, "utf8")) as unknown;
+			return meta && typeof meta === "object" ? (meta as Record<string, unknown>) : {};
+		} catch {
+			return {};
 		}
 	}
 

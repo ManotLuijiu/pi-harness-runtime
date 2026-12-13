@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LogShipper } from "../src/shipper.js";
 import { LogSpool } from "../src/spool.js";
+import { LogTransportRefusal } from "../src/transports/refusal.js";
 import type { LogBatch, LogRecord, LogTransport } from "../src/types.js";
 import { LOG_SCHEMA_VERSION } from "../src/types.js";
 
@@ -118,6 +119,78 @@ describe("LogShipper", () => {
 		expect(spool.list()).toHaveLength(0);
 		expect(failing.batches).toHaveLength(1);
 		expect(failing.batches[0].records[0].event).toBe("service.first");
+	});
+
+	test("keeps a batch the receiver refused for a moment in the spool", async () => {
+		const dir = tempDir();
+		const spool = new LogSpool({ dir });
+		const busy: LogTransport = {
+			name: "busy",
+			async send(): Promise<void> {
+				// The queue of the receiver is full: the batch may be sent
+				// again later.
+				throw new LogTransportRefusal(503, "the queue is full");
+			},
+		};
+		const shipper = new LogShipper({ transports: [busy], spool, flushIntervalMs: 0 });
+
+		shipper.info("unit", "service.started");
+		await shipper.flush();
+
+		expect(spool.list()).toHaveLength(1);
+		expect(shipper.getStats().spooled).toBe(1);
+		expect(shipper.getStats().dropped).toBe(0);
+	});
+
+	test("drops a batch the receiver refused for good", async () => {
+		const dir = tempDir();
+		const spool = new LogSpool({ dir });
+		const tooLarge: LogTransport = {
+			name: "too-large",
+			async send(): Promise<void> {
+				// The batch can never be uploaded: retrying it would block
+				// the spool for ever.
+				throw new LogTransportRefusal(413, "the batch is too big");
+			},
+		};
+		const shipper = new LogShipper({ transports: [tooLarge], spool, flushIntervalMs: 0 });
+
+		shipper.info("unit", "service.started");
+		await shipper.flush();
+
+		expect(spool.list()).toHaveLength(0);
+		expect(shipper.getStats().spooled).toBe(0);
+		expect(shipper.getStats().dropped).toBe(1);
+	});
+
+	test("the drain continues after a batch that was refused for good", async () => {
+		const dir = tempDir();
+		const spool = new LogSpool({ dir });
+		const refused = join(dir, "logs-spool-2026-12-01.ndjson");
+		writeFileSync(refused, `${JSON.stringify(record("refused"))}\n`, "utf8");
+		const accepted = join(dir, "logs-spool-2026-12-02.ndjson");
+		writeFileSync(accepted, `${JSON.stringify(record("accepted"))}\n`, "utf8");
+
+		const transport = recorder();
+		const picky: LogTransport = {
+			name: "picky",
+			async send(batch: LogBatch): Promise<void> {
+				if (batch.records.some((entry) => entry.event === "refused")) {
+					throw new LogTransportRefusal(413, "the batch is too big");
+				}
+				await transport.transport.send(batch);
+			},
+		};
+		const shipper = new LogShipper({ transports: [picky], spool, flushIntervalMs: 0 });
+
+		await shipper.flush();
+
+		// The refused file is gone and the later file was uploaded.
+		expect(spool.list()).not.toContain(refused);
+		const events = transport.batches.flatMap((batch) =>
+			batch.records.map((entry) => entry.event),
+		);
+		expect(events).toContain("accepted");
 	});
 
 	test("does not upload a file that expired during the outage", async () => {

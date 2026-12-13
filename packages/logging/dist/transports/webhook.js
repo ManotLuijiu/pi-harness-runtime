@@ -5,6 +5,7 @@
  * (`POST /api/logs`). This is the low-latency path: the server can fan the
  * batch out to alerting, while R2 keeps the durable archive.
  */
+import { LogTransportRefusal } from "./refusal.js";
 export function createWebhookTransport(options) {
     const timeoutMs = options.timeoutMs ?? 10_000;
     const fetchImpl = options.fetchImpl ?? globalThis.fetch;
@@ -29,7 +30,9 @@ export function createWebhookTransport(options) {
                 signal: AbortSignal.timeout(timeoutMs),
             });
             if (!response.ok) {
-                throw new Error(`Webhook transport failed with HTTP ${response.status}`);
+                // The status is kept, so the shipper can tell a refusal
+                // that will not change from a moment of the receiver.
+                throw new LogTransportRefusal(response.status, `Webhook transport failed with HTTP ${response.status}`);
             }
         },
     };

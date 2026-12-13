@@ -13,6 +13,8 @@ export { LogOutbox, outboxKey, safeSegment } from "./outbox.js";
 export type { EnqueueResult, LogOutboxOptions, OutboxBatch, OutboxEntry, OutboxStats, } from "./outbox.js";
 export { LogOutboxWorker } from "./outbox-worker.js";
 export type { LogOutboxWorkerOptions, WorkerRunResult } from "./outbox-worker.js";
+export { ReceiverRetentionWorker, createReceiverStores } from "./receiver.js";
+export type { ReceiverPaths, ReceiverRetentionWorkerOptions, ReceiverStores, } from "./receiver.js";
 export { LogIndexStore } from "./index-store.js";
 export type { LogIndexEntry, LogIndexStoreOptions, LogQueryParams, LogQueryResult, } from "./index-store.js";
 export { serverObjectKey } from "./keys.js";

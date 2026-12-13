@@ -9,6 +9,7 @@ export { DEFAULT_TENANT_ID, LOG_ADMIN_SCOPE, LOG_READ_SCOPE, LOG_WRITE_SCOPE, Lo
 export { DEFAULT_INVITATION_TTL_SECONDS, PAIRING_INVITATIONS_FILE, PairingInvitationStore, generateInvitationId, generateInvitationSecret, hashInvitationSecret, } from "./pairing.js";
 export { LogOutbox, outboxKey, safeSegment } from "./outbox.js";
 export { LogOutboxWorker } from "./outbox-worker.js";
+export { ReceiverRetentionWorker, createReceiverStores } from "./receiver.js";
 export { LogIndexStore } from "./index-store.js";
 export { serverObjectKey } from "./keys.js";
 export { LogIngestService } from "./service.js";

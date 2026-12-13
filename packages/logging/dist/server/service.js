@@ -77,11 +77,40 @@ export class LogIngestService {
         return this.credentials.authenticate(token);
     }
     /**
+     * The answer of the receiver when the durable queue refuses a batch.
+     *
+     * A full queue is retryable: the client keeps the batch in its spool
+     * and sends it again. A batch that can never be uploaded is refused for
+     * good, so the client drops it instead of retrying it forever.
+     */
+    refusalOf(result) {
+        if (result.reason === "too_large") {
+            return {
+                status: 413,
+                body: {
+                    error: "the batch is bigger than the receiver accepts",
+                    code: "batch_too_large",
+                },
+            };
+        }
+        return {
+            status: 503,
+            body: {
+                error: "the queue of the receiver is full",
+                code: "queue_full",
+                retryable: true,
+            },
+        };
+    }
+    /**
      * Accept a batch.
      *
      * The status codes matter:
-     *   503 - no credential is configured (fail closed) or the queue is
-     *         unavailable. The client keeps the batch in its spool.
+     *   503 - no credential is configured (fail closed), the queue is
+     *         unavailable, or the queue is full (the code `queue_full`).
+     *         The client keeps the batch in its spool and sends it again.
+     *   413 - the batch can never be uploaded (the code `batch_too_large`).
+     *         The client drops it instead of retrying it forever.
      *   401 - the credential is missing or unknown.
      *   403 - the credential may not write.
      *   400 - the batch does not match the schema.
@@ -133,6 +162,13 @@ export class LogIngestService {
             batch.project = incoming.project;
         try {
             const result = this.outbox.enqueue(batch);
+            // The queue refuses a batch it cannot take. The refusal is the
+            // answer of the durable queue, so the client is told what it
+            // has to do: a full queue is retryable, a batch that can never
+            // be uploaded is not.
+            if (!result.accepted) {
+                return this.refusalOf(result);
+            }
             // The durable queue decides what was accepted, and it decides
             // it durably: the key of the batch is a digest of tenant,
             // installation and batch id, and the queue keeps the batch in

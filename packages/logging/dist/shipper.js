@@ -30,6 +30,7 @@ import { LogBuffer } from "./buffer.js";
 import { DEFAULT_CLASSIFICATION_POLICY, prepareRemoteRecord, } from "./classification.js";
 import { redactFields, redactText } from "./redact.js";
 import { LogSampler } from "./sampler.js";
+import { isPermanentRefusal } from "./transports/refusal.js";
 import { LOG_SCHEMA_VERSION, } from "./types.js";
 function defaultBatchId() {
     const stamp = new Date().toISOString().replace(/[-:.]/g, "").slice(0, 15);
@@ -242,9 +243,15 @@ export class LogShipper {
             if (records.length === 0)
                 return;
             const batch = this.buildBatch(records);
-            const delivered = await this.deliver(batch);
-            if (delivered) {
+            const outcome = await this.deliver(batch);
+            if (outcome.delivered) {
                 this.stats.shipped += records.length;
+                return;
+            }
+            if (outcome.permanent) {
+                // Every transport refused the batch for good: spooling it
+                // would retry it forever, so the loss is counted instead.
+                this.stats.dropped += records.length;
                 return;
             }
             if (this.spool) {
@@ -269,25 +276,36 @@ export class LogShipper {
      * Each transport tracks its own success, so a broken transport does not
      * hide the success of the others. The batch is only lost when EVERY
      * transport failed.
+     *
+     * A refusal that will not change does not stop the chain: another
+     * transport may take the batch. The refusal is permanent only when
+     * every transport refused the batch for good.
      */
     async deliver(batch) {
         if (this.delivery === "fanout")
             return this.deliverToAll(batch);
+        let refused = 0;
+        let permanent = 0;
         for (const transport of this.transports) {
             try {
                 await transport.send(batch);
                 this.noteSuccess(transport.name);
-                return true;
+                return { delivered: true, permanent: false };
             }
             catch (error) {
                 this.noteFailure(transport.name, error);
+                refused++;
+                if (isPermanentRefusal(error))
+                    permanent++;
             }
         }
-        return false;
+        return { delivered: false, permanent: refused > 0 && permanent === refused };
     }
     /** Deliver the batch to every transport. Returns true when one accepted it. */
     async deliverToAll(batch) {
         let accepted = false;
+        let refused = 0;
+        let permanent = 0;
         for (const transport of this.transports) {
             try {
                 await transport.send(batch);
@@ -296,9 +314,15 @@ export class LogShipper {
             }
             catch (error) {
                 this.noteFailure(transport.name, error);
+                refused++;
+                if (isPermanentRefusal(error))
+                    permanent++;
             }
         }
-        return accepted;
+        return {
+            delivered: accepted,
+            permanent: !accepted && refused > 0 && permanent === refused,
+        };
     }
     /** Record a successful delivery. */
     noteSuccess(name) {
@@ -324,7 +348,14 @@ export class LogShipper {
         }
         return status;
     }
-    /** Re-send spooled files. Stops at the first failure. */
+    /**
+     * Re-send spooled files.
+     *
+     * The drain stops at the first failure that may pass: the batch is
+     * tried again later, so the order of the spool is kept. A file that
+     * every transport refused for good is removed instead: it can never be
+     * delivered, and keeping it would block every later file of the spool.
+     */
     async drainSpool() {
         if (!this.spool)
             return;
@@ -342,9 +373,15 @@ export class LogShipper {
                 continue;
             }
             const batch = this.buildBatch(records);
-            const delivered = await this.deliver(batch);
-            if (!delivered)
+            const outcome = await this.deliver(batch);
+            if (!outcome.delivered) {
+                if (outcome.permanent) {
+                    this.spool.remove(file);
+                    this.stats.dropped += records.length;
+                    continue;
+                }
                 return;
+            }
             this.spool.remove(file);
             this.stats.shipped += records.length;
         }

@@ -54,6 +54,13 @@ export type {
 export { LogOutboxWorker } from "./outbox-worker.js";
 export type { LogOutboxWorkerOptions, WorkerRunResult } from "./outbox-worker.js";
 
+export { ReceiverRetentionWorker, createReceiverStores } from "./receiver.js";
+export type {
+	ReceiverPaths,
+	ReceiverRetentionWorkerOptions,
+	ReceiverStores,
+} from "./receiver.js";
+
 export { LogIndexStore } from "./index-store.js";
 export type {
 	LogIndexEntry,

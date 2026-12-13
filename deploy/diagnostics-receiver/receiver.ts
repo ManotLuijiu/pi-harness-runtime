@@ -32,12 +32,11 @@ import { homedir } from "node:os";
 type LoggingServer = typeof import("../../packages/logging/dist/server/index.js");
 const ENTRY = process.env.LOG_RECEIVER_ENTRY ?? "./vendor/logging/dist/server/index.js";
 const {
-	IncidentStore,
 	LogCredentialStore,
-	LogIndexStore,
 	LogIngestService,
-	LogOutbox,
+	ReceiverRetentionWorker,
 	createLogHttpHandler,
+	createReceiverStores,
 } = (await import(ENTRY)) as LoggingServer;
 
 /** Writes a line of the boot report of the receiver. */
@@ -64,9 +63,18 @@ const LOG_INCIDENT_DIR = join(HOME, ".pi-harness-runtime", "logs", "incidents");
  * accepting anonymous batches.
  */
 const credentials = LogCredentialStore.load();
-const outbox = new LogOutbox({ dir: LOG_OUTBOX_DIR });
-const index = new LogIndexStore({ dir: LOG_INDEX_DIR });
-const incidents = new IncidentStore({ dir: LOG_INCIDENT_DIR });
+/*
+ * The bounds of the receiver. This entry point runs the same stores as the
+ * unified webhook server, so it runs the same bounds: the approved
+ * defaults apply when no variable names them.
+ */
+const stores = createReceiverStores({
+	outboxDir: LOG_OUTBOX_DIR,
+	localCopyDir: LOG_INGEST_DIR,
+	indexDir: LOG_INDEX_DIR,
+	incidentDir: LOG_INCIDENT_DIR,
+});
+const { limits, outbox, index, incidents } = stores;
 const service = new LogIngestService({
 	credentials,
 	outbox,
@@ -78,6 +86,18 @@ const handler = createLogHttpHandler({
 	outbox,
 	index,
 	localCopyDir: LOG_INGEST_DIR,
+	limits,
+});
+/*
+ * The worker that keeps the receiver inside its bounds. The unified webhook
+ * server has an outbox worker that uploads the accepted batches, this
+ * receiver has no destination: the worker prunes the queue and the
+ * directories instead, so a receiver that never uploads is still bounded.
+ */
+const retentionWorker = new ReceiverRetentionWorker({
+	outbox,
+	dirs: [LOG_INGEST_DIR, LOG_INDEX_DIR, LOG_INCIDENT_DIR],
+	limits,
 });
 
 const server = createServer((req, res) => {
@@ -89,6 +109,7 @@ const server = createServer((req, res) => {
 
 server.listen(PORT, HOST, () => {
 	const stats = outbox.stats();
+	retentionWorker.start();
 	report(`the receiver listens on http://${HOST}:${PORT}`);
 	report(
 		`configured=${service.configured} tenant=${process.env.LOG_INGEST_TENANT || "default"}`,
@@ -104,6 +125,7 @@ server.listen(PORT, HOST, () => {
 });
 
 const shutdown = (): void => {
+	retentionWorker.stop();
 	server.close();
 	process.exit(0);
 };

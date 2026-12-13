@@ -154,7 +154,7 @@ describe("the pruning of a directory of the receiver", () => {
 });
 
 describe("the outbox of the receiver", () => {
-	test("a batch that waits longer than the retention expires", () => {
+	test("an accepted batch never expires", () => {
 		const dir = tempDir();
 		const outbox = new LogOutbox({ dir, limits: limits({ retentionDays: 7 }) });
 		outbox.enqueue(payload("batch-old", 1));
@@ -165,39 +165,44 @@ describe("the outbox of the receiver", () => {
 		const file = join(pending, name);
 		const when = new Date(Date.now() - 30 * DAY_MS);
 		utimesSync(file, when, when);
-		const removed = outbox.prune(Date.now());
-		expect(removed).toBeGreaterThan(0);
-		expect(outbox.listPending().length).toBe(0);
+		// The batch was accepted, so the age of the file never removes it:
+		// the client was told that the batch is durable.
+		outbox.prune(Date.now());
+		expect(outbox.listPending().length).toBe(1);
 	});
 
-	test("the newest batches survive the cap on the number of files", () => {
+	test("the accepted batches survive the cap on the number of files", () => {
 		const dir = tempDir();
 		const outbox = new LogOutbox({ dir, limits: limits({ maxFiles: 2 }) });
 		for (let index = 0; index < 4; index++) {
 			outbox.enqueue(payload(`batch-${index}`, 1));
 		}
 		outbox.prune(Date.now());
+		// The queue refuses the new batch instead of dropping an accepted
+		// one, so the first two are the ones that stay.
 		const pending = outbox.listPending();
 		expect(pending.length).toBe(2);
-		expect(pending.map((entry) => entry.batch.batchId)).toEqual(["batch-2", "batch-3"]);
+		expect(pending.map((entry) => entry.batch.batchId)).toEqual(["batch-0", "batch-1"]);
 	});
 
-	test("the oldest pending batch goes when the queue holds too many events", () => {
+	test("a queue that holds too many events refuses the new batch", () => {
 		const dir = tempDir();
 		const outbox = new LogOutbox({ dir, limits: limits({ maxEntries: 5 }) });
-		outbox.enqueue(payload("batch-old", 4));
-		outbox.enqueue(payload("batch-new", 4));
-		outbox.prune(Date.now());
+		expect(outbox.enqueue(payload("batch-old", 4)).accepted).toBe(true);
+		const refused = outbox.enqueue(payload("batch-new", 4));
+		expect(refused.accepted).toBe(false);
+		expect(refused.reason).toBe("queue_full");
 		const pending = outbox.listPending();
 		expect(pending.length).toBe(1);
-		expect(pending[0].batch.batchId).toBe("batch-new");
+		expect(pending[0].batch.batchId).toBe("batch-old");
 	});
 
-	test("a payload that is too big is removed", () => {
+	test("a payload that is too big is refused at the admission", () => {
 		const dir = tempDir();
 		const outbox = new LogOutbox({ dir, limits: limits({ maxFileBytes: 64 }) });
-		outbox.enqueue(payload("batch-big", 50));
-		outbox.prune(Date.now());
+		const refused = outbox.enqueue(payload("batch-big", 50));
+		expect(refused.accepted).toBe(false);
+		expect(refused.reason).toBe("too_large");
 		expect(outbox.listPending().length).toBe(0);
 	});
 });

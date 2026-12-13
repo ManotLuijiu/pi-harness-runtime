@@ -27,6 +27,13 @@ export interface IngestSuccess {
 export interface IngestFailure {
     error: string;
     code: string;
+    /**
+     * True when the client may send the batch again.
+     *
+     * A full queue is retryable: the client keeps the batch in its spool.
+     * A batch that can never be uploaded is not.
+     */
+    retryable?: boolean;
 }
 export interface IngestResult {
     status: number;
@@ -96,11 +103,22 @@ export declare class LogIngestService {
      */
     authenticate(token: string | undefined): AuthenticatedCredential | null;
     /**
+     * The answer of the receiver when the durable queue refuses a batch.
+     *
+     * A full queue is retryable: the client keeps the batch in its spool
+     * and sends it again. A batch that can never be uploaded is refused for
+     * good, so the client drops it instead of retrying it forever.
+     */
+    private refusalOf;
+    /**
      * Accept a batch.
      *
      * The status codes matter:
-     *   503 - no credential is configured (fail closed) or the queue is
-     *         unavailable. The client keeps the batch in its spool.
+     *   503 - no credential is configured (fail closed), the queue is
+     *         unavailable, or the queue is full (the code `queue_full`).
+     *         The client keeps the batch in its spool and sends it again.
+     *   413 - the batch can never be uploaded (the code `batch_too_large`).
+     *         The client drops it instead of retrying it forever.
      *   401 - the credential is missing or unknown.
      *   403 - the credential may not write.
      *   400 - the batch does not match the schema.
