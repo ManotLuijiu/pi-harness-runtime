@@ -77,7 +77,12 @@ await check("the installed copy reports its version", () => {
 });
 
 await check("the four limits of the installed spool", () => {
-	const config = resolveLogSinkConfig({});
+	// The limits are the ones that the installation ships: the environment
+	// of the machine must not change the answer, so the configuration is
+	// resolved with an empty environment. The check therefore proves the
+	// defaults of the installed copy and not the settings of the shell
+	// that runs it.
+	const config = resolveLogSinkConfig({ env: {} });
 	assert.equal(config.spoolMaxFileBytes, 5242880);
 	assert.equal(config.spoolMaxFiles, 20);
 	assert.equal(config.spoolRetentionDays, 14);
@@ -126,7 +131,7 @@ await check("an expired file is not uploaded after the reconnect", async () => {
 
 await check("a message without question text does not crash", () => {
 	const runtime = new DecisionRuntime({ workspace: homedir(), now: () => 1_700_000_000_000 });
-	runtime.planOf({
+	const plan = runtime.planOf({
 		sessionId: "s-1",
 		generation: 1,
 		units: [
@@ -140,6 +145,31 @@ await check("a message without question text does not crash", () => {
 		],
 		requestText: "repair the receiver race",
 	});
+	// The plan holds the unit of the request: a plan that is empty means
+	// that the decision of the request was lost.
+	assert.ok(
+		plan.entries.some((entry) => entry.unitId === "du-receiver"),
+		"the plan of the request must hold its unit",
+	);
+	// A message without the text of the request is planned as well: the
+	// text is optional, and the plan keeps the unit of the message.
+	const withoutText = runtime.planOf({
+		sessionId: "s-1",
+		generation: 2,
+		units: [
+			{
+				id: "du-without-text",
+				action: "repair the receiver race",
+				alternatives: [],
+				kind: "approval",
+				grounding: "grounded",
+			},
+		],
+	});
+	assert.ok(
+		withoutText.entries.some((entry) => entry.unitId === "du-without-text"),
+		"the plan of a message without request text must hold its unit",
+	);
 	assert.equal(runtime.entryFor(undefined), undefined);
 	assert.equal(runtime.suppressedBy(undefined), undefined);
 });

@@ -17,6 +17,7 @@ import {
 	isMoveUnfinished,
 	moveOf,
 	PendingHandoffStore,
+	type AgentRegistration,
 	type PendingHandoff,
 } from "../src/index.js";
 
@@ -40,6 +41,20 @@ function record(overrides: Partial<PendingHandoff> = {}): PendingHandoff {
 		expiresAt: 1_000 + 60_000,
 		summary: "the plan in one line",
 		...overrides,
+	};
+}
+
+/**
+ * The registration of the instance that claims a handoff.
+ */
+function registration(): AgentRegistration {
+	return {
+		agentId: "agent-a",
+		sessionId: "session-a",
+		generation: 1,
+		workspace: "/home/frappe/pi-harness-runtime",
+		host: "localhost",
+		pid: 4242,
 	};
 }
 
@@ -352,5 +367,119 @@ describe("the marker of a disagreement of the copies", () => {
 		store.completeMove("handoff-1", "copy-invalidated");
 
 		expect(store.read("handoff-1")?.unresolved).toBeUndefined();
+	});
+});
+
+describe("the prune of the store of the retained handoffs", () => {
+	it("keeps the proof of a move that is not finished", () => {
+		const store = new PendingHandoffStore(
+			temporary("handoff-store-prune-move-"),
+			{ lockTimeoutMs: 200 },
+		);
+		store.retain(record({ expiresAt: Date.now() - 1 }));
+		store.setMove("handoff-1", {
+			source: {
+				kind: "mailbox",
+				agentId: "agent-a",
+				messageId: "message-1",
+			},
+			destination: { kind: "store" },
+			step: "copy-pending",
+		});
+
+		// The record is the proof that the copy of the mailbox does not own
+		// the work any more: it survives the prune.
+		expect(store.prune()).toBe(0);
+		expect(store.read("handoff-1")).toBeDefined();
+	});
+
+	it("keeps a claimed record", () => {
+		const store = new PendingHandoffStore(
+			temporary("handoff-store-prune-claim-"),
+			{ lockTimeoutMs: 200 },
+		);
+		store.retain(record({ expiresAt: Date.now() + 60_000 }));
+		store.claim("handoff-1", registration());
+
+		// The record is expired when the prune runs, but a claimed record
+		// is the proof that a recipient holds the work.
+		expect(store.prune(Date.now() + 10 * 60_000)).toBe(0);
+		expect(store.read("handoff-1")?.state).toBe("claimed");
+	});
+
+	it("removes a record that is settled", () => {
+		const store = new PendingHandoffStore(
+			temporary("handoff-store-prune-settled-"),
+			{ lockTimeoutMs: 200 },
+		);
+		store.retain(record({ expiresAt: Date.now() - 1 }));
+
+		expect(store.prune()).toBe(1);
+		expect(store.read("handoff-1")).toBeUndefined();
+	});
+});
+
+describe("the lock of the store of the retained handoffs", () => {
+	it("never lets a claim and a cancellation write at the same time", () => {
+		const directory = temporary("handoff-store-lock-");
+		const store = new PendingHandoffStore(directory, { lockTimeoutMs: 200 });
+		store.retain(record({ expiresAt: Date.now() + 60_000 }));
+
+		let competing: string | undefined;
+		const claiming = new PendingHandoffStore(directory, {
+			lockTimeoutMs: 200,
+			beforeWrite: () => {
+				// A cancellation that runs while the claim holds the lock
+				// of the store.
+				const other = new PendingHandoffStore(directory, {
+					lockTimeoutMs: 200,
+				});
+				try {
+					other.cancel("handoff-1", "user");
+					competing = "written";
+				} catch {
+					competing = "refused";
+				}
+			},
+		});
+
+		const claimed = claiming.claim("handoff-1", registration());
+
+		// The cancellation could not write while the claim held the lock,
+		// so the two writes never interleave and the cancellation is never
+		// lost.
+		expect(competing).toBe("refused");
+		expect(claimed?.state).toBe("claimed");
+		expect(store.read("handoff-1")?.state).toBe("claimed");
+	});
+
+	it("never loses a cancellation that ran before a claim", () => {
+		const store = new PendingHandoffStore(temporary("handoff-store-cancel-"), {
+			lockTimeoutMs: 200,
+		});
+		store.retain(record({ expiresAt: Date.now() + 60_000 }));
+
+		expect(store.cancel("handoff-1", "user")).toBe(true);
+		const claimed = store.claim("handoff-1", registration());
+
+		// The claim finds the cancellation and never overwrites it.
+		expect(claimed).toBeUndefined();
+		expect(store.read("handoff-1")?.state).toBe("cancelled");
+		expect(store.read("handoff-1")?.cancelledBy).toBe("user");
+	});
+
+	it("keeps the cancellation that runs after a claim", () => {
+		const store = new PendingHandoffStore(temporary("handoff-store-after-"), {
+			lockTimeoutMs: 200,
+		});
+		store.retain(record({ expiresAt: Date.now() + 60_000 }));
+
+		store.claim("handoff-1", registration());
+		store.cancel("handoff-1", "user");
+
+		// The cancellation that ran after the claim is the state of the
+		// record: the claim never hides it.
+		expect(store.read("handoff-1")?.state).toBe("cancelled");
+		expect(store.read("handoff-1")?.cancelledBy).toBe("user");
 	});
 });

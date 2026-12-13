@@ -761,6 +761,51 @@ test("the cancellation of the user at the boundary of the invalidation keeps the
 	assert.equal(copy.entry.cancelledBy, "user");
 });
 
+test("the cancellation of the user of the record at the boundary of the invalidation survives the release of the claim", () => {
+	const fixture = stores();
+	const workspace = temporary();
+	fixture.retained.retainWithExpiry(retained({ workspace }), 1_000);
+
+	// The copy of the work waits in the mailbox of Pi A, and Pi A runs no
+	// more: the copy is stranded and the work moves to Pi B.
+	fixture
+		.mailbox("agent-a")
+		.publish(
+			messageOf("agent-a", "session-a", workspace, "handoff-1", "exchange-1"),
+		);
+
+	// The user cancels the record of the retained handoff right before the
+	// invalidation of the move, and the copy is delivered while the move
+	// runs: the work is not handed over, and the claim of the record is
+	// given up. The release of the claim must not overwrite the
+	// cancellation of the user.
+	let predecessor;
+	predecessor = new Mailbox(join(fixture.base, "mailboxes", "agent-a"), {
+		agentId: "agent-a",
+		beforeInvalidate: (id) => {
+			fixture.retained.cancel("handoff-1");
+			predecessor.claim(id);
+			predecessor.acknowledge(id);
+		},
+	});
+
+	const result = rebindRetainedHandoffs({
+		retained: fixture.retained,
+		registrations: [registration("agent-b", "session-b", workspace)],
+		mailbox: fixture.mailbox,
+		mailboxes: [predecessor, fixture.mailbox("agent-b")],
+		workspace,
+		now: () => 3_000,
+	});
+
+	assert.equal(result.rebound.length, 0);
+	assert.equal(result.waiting.length, 1);
+	assert.equal(fixture.mailbox("agent-b").pending().length, 0);
+	const record = fixture.retained.read("handoff-1");
+	assert.equal(record?.state, "cancelled");
+	assert.equal(record?.cancelledBy, "user");
+});
+
 test("the acknowledgement at the boundary of the invalidation keeps the work out of the mailbox", () => {
 	const fixture = stores();
 	const workspace = temporary();

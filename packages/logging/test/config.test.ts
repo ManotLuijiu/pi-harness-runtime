@@ -57,6 +57,22 @@ describe("resolveLogSinkConfig", () => {
 		expect(config.spoolMaxEvents).toBe(100);
 	});
 
+	test("a negative limit falls back to the approved default", () => {
+		const config = resolveLogSinkConfig({
+			env: {
+				PI_LOG_ARCHIVE_MAX_FILE_BYTES: "-1",
+				PI_LOG_ARCHIVE_MAX_FILES: "-5",
+				PI_LOG_ARCHIVE_RETENTION_DAYS: "-1",
+				PI_LOG_SPOOL_MAX_EVENTS: "-1",
+			},
+			keysDir: tempDir(),
+		});
+		expect(config.spoolMaxFileBytes).toBe(5 * 1024 * 1024);
+		expect(config.spoolMaxFiles).toBe(20);
+		expect(config.spoolRetentionDays).toBe(14);
+		expect(config.spoolMaxEvents).toBe(2000);
+	});
+
 	test("the limits of the spool are known even when logging is off", () => {
 		const config = resolveLogSinkConfig({
 			env: { PI_LOG_SINK: "off", PI_LOG_ARCHIVE_RETENTION_DAYS: "3" },

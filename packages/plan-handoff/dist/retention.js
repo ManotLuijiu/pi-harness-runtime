@@ -11,6 +11,7 @@
 import { mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync, } from "node:fs";
 import { join } from "node:path";
 import { isStoreName, storePath } from "./mailbox.js";
+import { acquireLock, LOCK_TIMEOUT_MS } from "./lock.js";
 import { canonicalizePath } from "./workspace.js";
 /**
  * How long a retained handoff waits for a recipient.
@@ -25,9 +26,22 @@ export const DEFAULT_HANDOFF_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
 export class PendingHandoffStore {
     directory;
     retentionMs;
+    /**
+     * The longest a mutation waits for the lock of the store.
+     */
+    lockTimeoutMs;
+    /**
+     * The seam of the regression of the ownership of the lock.
+     *
+     * The seam runs right before a record is written, so a test can take
+     * the lock away and see that the mutation refuses to write.
+     */
+    beforeWrite;
     constructor(directory, options = {}) {
         this.directory = directory;
         this.retentionMs = options.retentionMs ?? DEFAULT_HANDOFF_RETENTION_MS;
+        this.lockTimeoutMs = options.lockTimeoutMs ?? LOCK_TIMEOUT_MS;
+        this.beforeWrite = options.beforeWrite;
     }
     /**
      * The retained handoffs, expired ones included.
@@ -91,11 +105,28 @@ export class PendingHandoffStore {
     }
     /**
      * Retain a handoff.
+     *
+     * The write takes the lock of the store, so a record that is written
+     * here never overwrites a record that another process wrote while it
+     * was reading.
      */
     retain(handoff) {
-        // The store holds a name, never a path: an identity that carries a
-        // separator would write a record that cannot be read again, and it
-        // would write it outside the store.
+        this.transition((lease) => {
+            this.write(handoff, lease);
+        });
+    }
+    /**
+     * Write one record of the store.
+     *
+     * The store holds a name, never a path: an identity that carries a
+     * separator would write a record that cannot be read again, and it
+     * would write it outside the store.
+     *
+     * The ownership of the lock is checked right before the write: the
+     * lock can be taken away while the mutation runs, and a writer whose
+     * lock was taken away must not change the store.
+     */
+    write(handoff, lease) {
         const target = storePath(this.directory, `${handoff.id}.json`);
         if (!target) {
             throw new Error("the handoff carries an identity that is not a name: it cannot be written into the store");
@@ -105,7 +136,45 @@ export class PendingHandoffStore {
         writeFileSync(temporary, `${JSON.stringify(handoff, null, 2)}\n`, {
             mode: 0o600,
         });
-        renameSync(temporary, target);
+        try {
+            this.beforeWrite?.(handoff.id);
+            lease.assertHeld();
+            renameSync(temporary, target);
+        }
+        catch (error) {
+            try {
+                unlinkSync(temporary);
+            }
+            catch {
+                // The temporary file is gone already.
+            }
+            throw error;
+        }
+    }
+    /**
+     * Run a change of the store under the lock of the store.
+     *
+     * The store of a deployment is shared by the processes of that
+     * deployment: the receiver claims a handoff while a move of the work
+     * cancels it. The lock serializes the changes, so a decision that
+     * arrives while a change runs is never lost: the change reads the
+     * state that the other change wrote, and it keeps it.
+     *
+     * The lease that carries the ownership of the lock is handed to the
+     * change: a change whose lock was taken over refuses to write, so a
+     * writer that lost the lock never changes the store.
+     */
+    transition(fn) {
+        const lease = acquireLock(this.directory, {
+            timeoutMs: this.lockTimeoutMs,
+            label: "store",
+        });
+        try {
+            return fn(lease);
+        }
+        finally {
+            lease.release();
+        }
     }
     /**
      * Retain a handoff with the expiry of the store.
@@ -129,27 +198,29 @@ export class PendingHandoffStore {
      * to, and the state of the handoff records it.
      */
     claim(id, registration, now = Date.now()) {
-        const handoff = this.read(id);
-        if (!handoff)
-            return undefined;
-        if (handoff.state !== "awaiting-recipient")
-            return undefined;
-        if (handoff.expiresAt <= now)
-            return undefined;
-        const claimed = {
-            ...handoff,
-            state: "claimed",
-            requestedAgentId: registration.agentId,
-            requestedSessionId: registration.sessionId,
-            claim: {
-                agentId: registration.agentId,
-                sessionId: registration.sessionId,
-                generation: registration.generation,
-                claimedAt: now,
-            },
-        };
-        this.retain(claimed);
-        return claimed;
+        return this.transition((lease) => {
+            const handoff = this.read(id);
+            if (!handoff)
+                return undefined;
+            if (handoff.state !== "awaiting-recipient")
+                return undefined;
+            if (handoff.expiresAt <= now)
+                return undefined;
+            const claimed = {
+                ...handoff,
+                state: "claimed",
+                requestedAgentId: registration.agentId,
+                requestedSessionId: registration.sessionId,
+                claim: {
+                    agentId: registration.agentId,
+                    sessionId: registration.sessionId,
+                    generation: registration.generation,
+                    claimedAt: now,
+                },
+            };
+            this.write(claimed, lease);
+            return claimed;
+        });
     }
     /**
      * Release the claim of a handoff.
@@ -160,19 +231,21 @@ export class PendingHandoffStore {
      * its hold survive the release: only the destination is given up.
      */
     releaseClaim(id) {
-        const handoff = this.read(id);
-        if (!handoff)
-            return undefined;
-        if (handoff.state !== "claimed")
-            return handoff;
-        const { claim: _claim, ...rest } = handoff;
-        const { requestedAgentId: _agentId, requestedSessionId: _sessionId, ...withoutDestination } = rest;
-        const released = {
-            ...withoutDestination,
-            state: "awaiting-recipient",
-        };
-        this.retain(released);
-        return released;
+        return this.transition((lease) => {
+            const handoff = this.read(id);
+            if (!handoff)
+                return undefined;
+            if (handoff.state !== "claimed")
+                return handoff;
+            const { claim: _claim, ...rest } = handoff;
+            const { requestedAgentId: _agentId, requestedSessionId: _sessionId, ...withoutDestination } = rest;
+            const released = {
+                ...withoutDestination,
+                state: "awaiting-recipient",
+            };
+            this.write(released, lease);
+            return released;
+        });
     }
     /**
      * Cancel a retained handoff.
@@ -181,12 +254,14 @@ export class PendingHandoffStore {
      * with it, so no round finishes that move later.
      */
     cancel(id, reason = "user") {
-        const handoff = this.read(id);
-        if (!handoff)
-            return false;
-        const { migration: _migration, move: _move, unresolved: _unresolved, ...rest } = handoff;
-        this.retain({ ...rest, state: "cancelled", cancelledBy: reason });
-        return true;
+        return this.transition((lease) => {
+            const handoff = this.read(id);
+            if (!handoff)
+                return false;
+            const { migration: _migration, move: _move, unresolved: _unresolved, ...rest } = handoff;
+            this.write({ ...rest, state: "cancelled", cancelledBy: reason }, lease);
+            return true;
+        });
     }
     /**
      * Mark a handoff as unresolved.
@@ -202,17 +277,19 @@ export class PendingHandoffStore {
      * already the marked one is not written again.
      */
     markUnresolved(id, reason, decidedAt = Date.now()) {
-        const handoff = this.read(id);
-        if (!handoff)
-            return undefined;
-        if (handoff.unresolved?.reason === reason)
-            return handoff;
-        const marked = {
-            ...handoff,
-            unresolved: { reason, decidedAt },
-        };
-        this.retain(marked);
-        return marked;
+        return this.transition((lease) => {
+            const handoff = this.read(id);
+            if (!handoff)
+                return undefined;
+            if (handoff.unresolved?.reason === reason)
+                return handoff;
+            const marked = {
+                ...handoff,
+                unresolved: { reason, decidedAt },
+            };
+            this.write(marked, lease);
+            return marked;
+        });
     }
     /**
      * Remove the marker of an unresolved handoff.
@@ -223,14 +300,16 @@ export class PendingHandoffStore {
      * written again.
      */
     clearUnresolved(id) {
-        const handoff = this.read(id);
-        if (!handoff)
-            return undefined;
-        if (!handoff.unresolved)
-            return handoff;
-        const { unresolved: _unresolved, ...rest } = handoff;
-        this.retain(rest);
-        return rest;
+        return this.transition((lease) => {
+            const handoff = this.read(id);
+            if (!handoff)
+                return undefined;
+            if (!handoff.unresolved)
+                return handoff;
+            const { unresolved: _unresolved, ...rest } = handoff;
+            this.write(rest, lease);
+            return rest;
+        });
     }
     /**
      * Write the durable record of the move of a handoff.
@@ -245,16 +324,18 @@ export class PendingHandoffStore {
      * is a new move, and it takes the step the caller names.
      */
     setMove(id, move) {
-        const handoff = this.read(id);
-        if (!handoff)
-            return undefined;
-        const existing = handoff.move;
-        const step = existing && sameMoveEnds(existing, move)
-            ? strongestStep(existing.step, move.step)
-            : move.step;
-        const moved = { ...handoff, move: { ...move, step } };
-        this.retain(moved);
-        return moved;
+        return this.transition((lease) => {
+            const handoff = this.read(id);
+            if (!handoff)
+                return undefined;
+            const existing = handoff.move;
+            const step = existing && sameMoveEnds(existing, move)
+                ? strongestStep(existing.step, move.step)
+                : move.step;
+            const moved = { ...handoff, move: { ...move, step } };
+            this.write(moved, lease);
+            return moved;
+        });
     }
     /**
      * Advance the durable step of the move of a handoff.
@@ -264,20 +345,22 @@ export class PendingHandoffStore {
      * and the record keeps the step it has.
      */
     advanceMove(id, step) {
-        const handoff = this.read(id);
-        if (!handoff)
-            return undefined;
-        const move = handoff.move;
-        if (!move)
-            return handoff;
-        if (moveStepRank(step) <= moveStepRank(move.step))
-            return handoff;
-        const advanced = {
-            ...handoff,
-            move: { ...move, step },
-        };
-        this.retain(advanced);
-        return advanced;
+        return this.transition((lease) => {
+            const handoff = this.read(id);
+            if (!handoff)
+                return undefined;
+            const move = handoff.move;
+            if (!move)
+                return handoff;
+            if (moveStepRank(step) <= moveStepRank(move.step))
+                return handoff;
+            const advanced = {
+                ...handoff,
+                move: { ...move, step },
+            };
+            this.write(advanced, lease);
+            return advanced;
+        });
     }
     /**
      * Finish the move of a handoff.
@@ -290,19 +373,21 @@ export class PendingHandoffStore {
      * completion of the move.
      */
     completeMove(id, step) {
-        const handoff = this.read(id);
-        if (!handoff)
-            return undefined;
-        const move = moveOf(handoff);
-        if (!move)
-            return handoff;
-        const { migration: _migration, unresolved: _unresolved, ...rest } = handoff;
-        const finished = {
-            ...rest,
-            move: { ...move, step: strongestStep(move.step, step) },
-        };
-        this.retain(finished);
-        return finished;
+        return this.transition((lease) => {
+            const handoff = this.read(id);
+            if (!handoff)
+                return undefined;
+            const move = moveOf(handoff);
+            if (!move)
+                return handoff;
+            const { migration: _migration, unresolved: _unresolved, ...rest } = handoff;
+            const finished = {
+                ...rest,
+                move: { ...move, step: strongestStep(move.step, step) },
+            };
+            this.write(finished, lease);
+            return finished;
+        });
     }
     /**
      * Finish the move of a handoff.
@@ -325,33 +410,50 @@ export class PendingHandoffStore {
      * gone releases nothing.
      */
     releaseHold(id) {
-        const handoff = this.read(id);
-        if (!handoff)
-            return undefined;
-        const released = { ...handoff, held: false };
-        this.retain(released);
-        return released;
+        return this.transition((lease) => {
+            const handoff = this.read(id);
+            if (!handoff)
+                return undefined;
+            const released = { ...handoff, held: false };
+            this.write(released, lease);
+            return released;
+        });
     }
     /**
      * Remove the handoffs that expired.
      */
     prune(now = Date.now()) {
-        let removed = 0;
-        for (const handoff of this.list()) {
-            if (handoff.expiresAt > now)
-                continue;
-            const file = storePath(this.directory, `${handoff.id}.json`);
-            if (!file)
-                continue;
-            try {
-                unlinkSync(file);
-                removed += 1;
+        return this.transition((lease) => {
+            let removed = 0;
+            for (const handoff of this.list()) {
+                if (handoff.expiresAt > now)
+                    continue;
+                // The proof of a move stays: a claimed record, a record
+                // that carries the marker of an earlier version and a record
+                // whose move waits for the copy to be invalidated are the
+                // evidence that the copy of the mailbox does not own the
+                // work any more.
+                if (handoff.state === "claimed")
+                    continue;
+                if (isMoveUnfinished(handoff))
+                    continue;
+                const file = storePath(this.directory, `${handoff.id}.json`);
+                if (!file)
+                    continue;
+                try {
+                    // The ownership of the lock is checked right before the
+                    // removal: a prune whose lock was taken over removes
+                    // nothing.
+                    lease.assertHeld();
+                    unlinkSync(file);
+                    removed += 1;
+                }
+                catch {
+                    continue;
+                }
             }
-            catch {
-                continue;
-            }
-        }
-        return removed;
+            return removed;
+        });
     }
     /**
      * Read one handoff.

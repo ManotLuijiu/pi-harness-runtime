@@ -40,10 +40,32 @@ const TRANSITIONS: MailboxTransition[] = [
 function decide(
 	transition: MailboxTransition,
 	state: MailboxState | null,
-	extra: { allowRefused?: boolean } = {},
+	extra: { allowRefused?: boolean; cancelledBy?: "user" | "migration" } = {},
 ) {
 	return decideTransition({ transition, state, ...extra });
 }
+
+describe("the prune of the table", () => {
+	it("removes a delivered message and the cancellation of the user", () => {
+		expect(decide("prune", "delivered").outcome).toBe("removed");
+		expect(
+			decide("prune", "cancelled", { cancelledBy: "user" }).outcome,
+		).toBe("removed");
+	});
+
+	it("keeps the tombstone of a move and a cancellation without a reason", () => {
+		expect(
+			decide("prune", "cancelled", { cancelledBy: "migration" }).outcome,
+		).toBe("unchanged");
+		expect(decide("prune", "cancelled").outcome).toBe("unchanged");
+	});
+
+	it("keeps a message that is not settled", () => {
+		expect(decide("prune", "pending").outcome).toBe("unchanged");
+		expect(decide("prune", "claimed").outcome).toBe("unchanged");
+		expect(decide("prune", "refused").outcome).toBe("unchanged");
+	});
+});
 
 describe("the table of the transitions", () => {
 	it("keeps a cancellation final: no transition leaves the cancelled state", () => {

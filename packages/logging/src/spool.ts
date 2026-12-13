@@ -263,13 +263,23 @@ export class LogSpool {
 				this.remove(file);
 				continue;
 			}
+			// The rewrite is atomic: a crash leaves the old file, so the
+			// events of the spool are never lost by a trim. The receiver
+			// trims its files the same way.
+			const temp = `${file}.trim.tmp`;
 			try {
 				writeFileSync(
-					file,
+					temp,
 					`${kept.map((record) => JSON.stringify(record)).join("\n")}\n`,
 					"utf8",
 				);
+				renameSync(temp, file);
 			} catch {
+				try {
+					rmSync(temp, { force: true });
+				} catch {
+					// The temporary file is gone already.
+				}
 				// The file cannot be rewritten: it stays as it is.
 			}
 		}

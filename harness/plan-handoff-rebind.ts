@@ -513,8 +513,11 @@ function rebindOneHandoff(
 				options.retained.cancel(handoff.id);
 			} else {
 				// The claim of the record is given up, so a later round
-				// decides the work again.
-				options.retained.retain({ ...handoff });
+				// decides the work again. The release is guarded: a
+				// cancellation of the user that arrived while the move ran
+				// is preserved, and so is a step of the move that another
+				// process wrote in the meantime.
+				options.retained.releaseClaim(handoff.id);
 			}
 			return { reason: moved.reason };
 		}
@@ -525,8 +528,10 @@ function rebindOneHandoff(
 	} catch {
 		// The publication failed: the handoff goes back into the state
 		// it was in, so a later round hands it over again. A failure of
-		// one round does not lose the work.
-		options.retained.retain({ ...handoff });
+		// one round does not lose the work. The release is guarded: a
+		// cancellation of the user that arrived while the move ran is
+		// preserved.
+		options.retained.releaseClaim(handoff.id);
 		return { reason: "the handoff could not be published into the mailbox" };
 	}
 }
