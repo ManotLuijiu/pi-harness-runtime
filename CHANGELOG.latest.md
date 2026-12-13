@@ -1,4 +1,4 @@
-## [1.1.555](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.555) (2026-12-13)
+## [1.1.556](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.556) (2026-12-13)
 
 
 ### Features
@@ -118,6 +118,7 @@
 * **harness:** decide the obligation of a review in its own clause ([55f8b16](https://github.com/ManotLuijiu/pi-harness-runtime/commit/55f8b16bb94a48ee472ebc9b3d9a505d732b25a3))
 * **harness:** decide the origin of a message at the seam that sends it ([408aac5](https://github.com/ManotLuijiu/pi-harness-runtime/commit/408aac509ac64d60891acb0a44936f2887e21b8e))
 * **harness:** keep a required reviewer when another reviewer is optional ([7466e19](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7466e19153b807770cffb55d5060bc834f4abe7a))
+* **harness:** keep the warning of a call that waits when another call ends ([7a76729](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7a76729437abfd6fc88ad7802f8f1000e8802047))
 * **harness:** name the safety of the cast of the verdict of a review ([6d7f9ca](https://github.com/ManotLuijiu/pi-harness-runtime/commit/6d7f9ca85e15d5bac4d6df3207d5617b6a1643ed))
 * **harness:** persist new jobs with the file checkpoint manager ([7a37859](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7a3785980d08092539e3bd4f6a391c1b6e836b59)), closes [#143](https://github.com/ManotLuijiu/pi-harness-runtime/issues/143)
 * **harness:** recheck the ownership, the obligation and the validation of the fallback ([429ee43](https://github.com/ManotLuijiu/pi-harness-runtime/commit/429ee435bff7e229fbc776cf4e90f22e6950d814))
