@@ -77,6 +77,21 @@ export type {
 export { createLogHttpHandler } from "./http.js";
 export type { LogHttpHandler, LogHttpOptions } from "./http.js";
 
+export {
+	DEFAULT_SERVER_RETENTION,
+	appendBoundedLine,
+	countLines,
+	pruneLogDirectory,
+	pruneLogDirectoryThrottled,
+	resolveServerRetention,
+	trimLogFile,
+	trimLogFileToEntries,
+} from "./retention.js";
+export type {
+	RetentionResult,
+	ServerRetentionLimits,
+} from "./retention.js";
+
 export { IncidentStore } from "./incident-store.js";
 export type {
 	IncidentQueryParams,

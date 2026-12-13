@@ -15,6 +15,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { LogIndexStore } from "./index-store.js";
 import type { LogOutbox } from "./outbox.js";
 import type { LogIngestService } from "./service.js";
+import { type ServerRetentionLimits } from "./retention.js";
 export interface LogHttpOptions {
     service: LogIngestService;
     outbox: LogOutbox;
@@ -28,6 +29,19 @@ export interface LogHttpOptions {
      * (`logs-<day>.ndjson`). Optional.
      */
     localCopyDir?: string;
+    /**
+     * The bounds of the archive of the receiver.
+     *
+     * The local copy is a convenience, so it may be pruned: without the
+     * bounds it would grow for ever.
+     */
+    limits?: ServerRetentionLimits;
+    /**
+     * The interval between two prunes of the archive.
+     *
+     * The prune walks the directory, so it runs at most once per interval.
+     */
+    pruneIntervalMs?: number;
 }
 export type LogHttpHandler = (req: IncomingMessage, res: ServerResponse) => Promise<void>;
 /**

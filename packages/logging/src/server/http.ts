@@ -20,6 +20,11 @@ import type { LogIndexStore, LogQueryParams } from "./index-store.js";
 import type { IncidentQueryParams } from "./incident-store.js";
 import type { LogOutbox } from "./outbox.js";
 import type { LogIngestService } from "./service.js";
+import {
+	pruneLogDirectoryThrottled,
+	trimLogFile,
+	type ServerRetentionLimits,
+} from "./retention.js";
 
 export interface LogHttpOptions {
 	service: LogIngestService;
@@ -34,6 +39,19 @@ export interface LogHttpOptions {
 	 * (`logs-<day>.ndjson`). Optional.
 	 */
 	localCopyDir?: string;
+	/**
+	 * The bounds of the archive of the receiver.
+	 *
+	 * The local copy is a convenience, so it may be pruned: without the
+	 * bounds it would grow for ever.
+	 */
+	limits?: ServerRetentionLimits;
+	/**
+	 * The interval between two prunes of the archive.
+	 *
+	 * The prune walks the directory, so it runs at most once per interval.
+	 */
+	pruneIntervalMs?: number;
 }
 
 export type LogHttpHandler = (req: IncomingMessage, res: ServerResponse) => Promise<void>;
@@ -58,7 +76,12 @@ async function readBody(req: IncomingMessage, maxBytes: number): Promise<Buffer 
  * Write a human readable copy of the accepted records next to the other
  * server logs. Best effort: a failing copy never affects the request.
  */
-function writeLocalCopy(dir: string | undefined, payload: unknown): void {
+function writeLocalCopy(
+	dir: string | undefined,
+	payload: unknown,
+	limits?: ServerRetentionLimits,
+	pruneIntervalMs: number = 60_000,
+): void {
 	if (!dir) return;
 	const records = (payload as { records?: unknown[] }).records;
 	if (!Array.isArray(records) || records.length === 0) return;
@@ -67,6 +90,12 @@ function writeLocalCopy(dir: string | undefined, payload: unknown): void {
 		const day = new Date().toISOString().slice(0, 10);
 		const file = join(dir, `logs-${day}.ndjson`);
 		appendFileSync(file, `${records.map((record) => JSON.stringify(record)).join("\n")}\n`);
+		// The archive of the receiver is bounded like the client spool: the
+		// day file is trimmed to the size bound and the old day files expire.
+		if (limits) {
+			trimLogFile(file, limits.maxFileBytes);
+			pruneLogDirectoryThrottled(dir, limits, Date.now(), pruneIntervalMs);
+		}
 	} catch {
 		// The copy is a convenience, not a requirement.
 	}
@@ -110,7 +139,9 @@ export function createLogHttpHandler(options: LogHttpOptions): LogHttpHandler {
 
 			const result = options.service.ingest(payload, token);
 			sendJson(res, result.status, result.body);
-			if (result.status === 202) writeLocalCopy(options.localCopyDir, payload);
+			if (result.status === 202) {
+				writeLocalCopy(options.localCopyDir, payload, options.limits, options.pruneIntervalMs);
+			}
 			return;
 		}
 

@@ -20,6 +20,11 @@ import {
 	type LogIncident,
 } from "../incidents/schema.js";
 import { safeSegment } from "./outbox.js";
+import {
+	pruneLogDirectoryThrottled,
+	trimLogFile,
+	type ServerRetentionLimits,
+} from "./retention.js";
 
 export interface IncidentQueryParams {
 	/** Tenant of the authenticated caller. Required. */
@@ -54,6 +59,19 @@ export interface IncidentStoreOptions {
 	defaultLimit?: number;
 	/** Hard maximum of incidents per page. */
 	maxLimit?: number;
+	/**
+	 * The bounds of the incidents of the receiver.
+	 *
+	 * The incidents are a derived view, so they may be pruned: without the
+	 * bounds they would grow for ever.
+	 */
+	limits?: ServerRetentionLimits;
+	/**
+	 * The interval between two prunes of the incidents.
+	 *
+	 * The prune walks the directory, so it runs at most once per interval.
+	 */
+	pruneIntervalMs?: number;
 }
 
 function toIsoDay(value: Date): string {
@@ -65,12 +83,18 @@ export class IncidentStore {
 	private readonly maxScanDays: number;
 	private readonly defaultLimit: number;
 	private readonly maxLimit: number;
+	/** The bounds of the incidents of the receiver. */
+	private readonly limits?: ServerRetentionLimits;
+	/** The interval between two prunes of the incidents. */
+	private readonly pruneIntervalMs: number;
 
 	constructor(options: IncidentStoreOptions) {
 		this.dir = options.dir;
 		this.maxScanDays = Math.min(options.maxScanDays ?? 7, 31);
 		this.defaultLimit = options.defaultLimit ?? 50;
 		this.maxLimit = options.maxLimit ?? 200;
+		this.limits = options.limits;
+		this.pruneIntervalMs = options.pruneIntervalMs ?? 60_000;
 	}
 
 	/**
@@ -91,9 +115,15 @@ export class IncidentStore {
 		try {
 			const dir = join(this.dir, safeSegment(incidents[0].tenantId));
 			mkdirSync(dir, { recursive: true });
-			appendFileSync(join(dir, `incidents-${day}.ndjson`), `${lines.join("\n")}\n`, {
+			const file = join(dir, `incidents-${day}.ndjson`);
+			appendFileSync(file, `${lines.join("\n")}\n`, {
 				mode: 0o600,
 			});
+			// The incidents are a derived view, so they are bounded too.
+			if (this.limits) {
+				trimLogFile(file, this.limits.maxFileBytes);
+				pruneLogDirectoryThrottled(dir, this.limits, Date.now(), this.pruneIntervalMs);
+			}
 			return lines.length;
 		} catch {
 			return 0;

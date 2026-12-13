@@ -12,6 +12,7 @@
  * A caller can therefore never read or write another tenant's incidents.
  */
 import { type LogIncident } from "../incidents/schema.js";
+import { type ServerRetentionLimits } from "./retention.js";
 export interface IncidentQueryParams {
     /** Tenant of the authenticated caller. Required. */
     tenantId: string;
@@ -43,12 +44,29 @@ export interface IncidentStoreOptions {
     defaultLimit?: number;
     /** Hard maximum of incidents per page. */
     maxLimit?: number;
+    /**
+     * The bounds of the incidents of the receiver.
+     *
+     * The incidents are a derived view, so they may be pruned: without the
+     * bounds they would grow for ever.
+     */
+    limits?: ServerRetentionLimits;
+    /**
+     * The interval between two prunes of the incidents.
+     *
+     * The prune walks the directory, so it runs at most once per interval.
+     */
+    pruneIntervalMs?: number;
 }
 export declare class IncidentStore {
     private readonly dir;
     private readonly maxScanDays;
     private readonly defaultLimit;
     private readonly maxLimit;
+    /** The bounds of the incidents of the receiver. */
+    private readonly limits?;
+    /** The interval between two prunes of the incidents. */
+    private readonly pruneIntervalMs;
     constructor(options: IncidentStoreOptions);
     /**
      * Persist the incidents of one batch.
