@@ -421,6 +421,31 @@ export class ToolLifecycleObserver {
 	}
 
 	/**
+	 * The records of the calls that are open and carry a warning.
+	 *
+	 * A call that reached its deadline and did not finish keeps a warning
+	 * while it waits: the owner has to see it, and the end of another call
+	 * must not hide it. The row of the status of the session is rendered
+	 * from these records, so the truth of the states stays in the observer
+	 * and the wiring does not have to know them.
+	 */
+	activeWarnings(): ToolLifecycleRecord[] {
+		const now = this.now();
+		const records: ToolLifecycleRecord[] = [];
+		for (const entry of this.open.values()) {
+			if (entry.state !== "deadline-passed" && entry.state !== "missing-completion") {
+				continue;
+			}
+			const record = this.recordOf(entry, "running", Math.max(0, now - entry.startedAtMs));
+			record.overrun = entry.overrun;
+			record.state = entry.state;
+			record.nextStep = nextStepFor(entry.state);
+			records.push(record);
+		}
+		return records;
+	}
+
+	/**
 	 * A call begins.
 	 *
 	 * The budget of the call is the fact that the deadline comes from. A
