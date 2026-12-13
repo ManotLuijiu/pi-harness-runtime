@@ -34,8 +34,9 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { LogRecord } from "../types.js";
+import { DEFAULT_SERVER_RETENTION, type ServerRetentionLimits } from "./retention.js";
 
 export interface OutboxBatch {
 	tenantId: string;
@@ -61,6 +62,8 @@ export interface OutboxEntry {
 	nextAttemptAt: number;
 	lastError?: string;
 	createdAt: number;
+	/** The order of the batch in the queue. */
+	sequence?: number;
 }
 
 export interface OutboxStats {
@@ -83,8 +86,18 @@ export interface EnqueueResult {
 export interface LogOutboxOptions {
 	/** Directory of the queue. */
 	dir: string;
-	/** How long uploaded batches are kept, in milliseconds. Default 7 days. */
+	/**
+	 * How long uploaded batches are kept, in milliseconds.
+	 *
+	 * The default is the retention of the limits (14 days), so the age of
+	 * the archive of the receiver is one bound and not two.
+	 */
 	retentionMs?: number;
+	/**
+	 * The bounds of the receiver: the age, the number of files, the size of a
+	 * file and the number of events. Without them the approved defaults apply.
+	 */
+	limits?: ServerRetentionLimits;
 }
 
 /** Make a value safe to use inside a file name. */
@@ -120,18 +133,52 @@ export class LogOutbox {
 	private readonly pendingDir: string;
 	private readonly doneDir: string;
 	private readonly retentionMs: number;
+	private readonly maxFiles: number;
+	private readonly maxFileBytes: number;
+	private readonly maxEntries: number;
+	/** The order of the batches that entered the queue. */
+	private nextSequence: number;
 
 	constructor(options: LogOutboxOptions) {
 		this.dir = options.dir;
 		this.pendingDir = join(options.dir, "pending");
 		this.doneDir = join(options.dir, "done");
-		this.retentionMs = options.retentionMs ?? 7 * 24 * 60 * 60 * 1000;
+		const limits = options.limits ?? DEFAULT_SERVER_RETENTION;
+		this.retentionMs = options.retentionMs ?? limits.retentionDays * 24 * 60 * 60 * 1000;
+		this.maxFiles = limits.maxFiles;
+		this.maxFileBytes = limits.maxFileBytes;
+		this.maxEntries = limits.maxEntries;
 		try {
 			mkdirSync(this.pendingDir, { recursive: true });
 			mkdirSync(this.doneDir, { recursive: true });
 		} catch {
 			// The enqueue call reports the failure with a retryable error.
 		}
+		this.nextSequence = this.highestSequence();
+	}
+
+	/**
+	 * The highest sequence of the batches that are already queued.
+	 *
+	 * The sequence decides the order of the batches that entered the queue in
+	 * the same millisecond, so the queue stays deterministic after a restart.
+	 */
+	private highestSequence(): number {
+		let highest = 0;
+		try {
+			for (const name of readdirSync(this.pendingDir)) {
+				if (!name.endsWith(".meta.json")) continue;
+				const meta = JSON.parse(readFileSync(join(this.pendingDir, name), "utf8")) as {
+					sequence?: number;
+				};
+				if (typeof meta.sequence === "number" && meta.sequence > highest) {
+					highest = meta.sequence;
+				}
+			}
+		} catch {
+			// The sequence starts at zero when the metas cannot be read.
+		}
+		return highest;
 	}
 
 	/** Directory of the queue. */
@@ -170,6 +217,7 @@ export class LogOutbox {
 			attempts: 0,
 			nextAttemptAt: Date.now(),
 			createdAt: Date.now(),
+			sequence: ++this.nextSequence,
 		});
 
 		return { accepted: true, duplicate: false };
@@ -191,7 +239,7 @@ export class LogOutbox {
 			if (entry) entries.push(entry);
 		}
 
-		entries.sort((a, b) => a.createdAt - b.createdAt);
+		entries.sort((a, b) => a.createdAt - b.createdAt || (a.sequence ?? 0) - (b.sequence ?? 0));
 		return entries.slice(0, limit);
 	}
 
@@ -275,17 +323,36 @@ export class LogOutbox {
 		return { pending: entries.length, oldestPendingAgeMs, failures, lastError };
 	}
 
-	/** Delete uploaded batches that are older than the retention period. */
+	/**
+	 * Delete the batches that the receiver must not keep.
+	 *
+	 * The rules are the approved ones: a batch that is older than the
+	 * retention expires, the queue keeps at most `maxFiles` batches, a
+	 * payload bigger than `maxFileBytes` can never be uploaded and goes, and
+	 * the queue keeps at most `maxEntries` events.
+	 *
+	 * The pending batches are the ones that were not uploaded yet. Dropping
+	 * the oldest of them is the same trade-off the client spool makes, and it
+	 * only happens when the upload does not drain the queue.
+	 */
 	prune(now = Date.now()): number {
+		let removed = this.removeExpired(this.doneDir, now);
+		removed += this.removeExpired(this.pendingDir, now);
+		removed += this.enforceLimits();
+		return removed;
+	}
+
+	/** Remove the files of a directory that are older than the retention. */
+	private removeExpired(dir: string, now: number): number {
 		let removed = 0;
 		let names: string[];
 		try {
-			names = readdirSync(this.doneDir);
+			names = readdirSync(dir);
 		} catch {
 			return 0;
 		}
 		for (const name of names) {
-			const path = join(this.doneDir, name);
+			const path = join(dir, name);
 			try {
 				const age = now - statSync(path).mtimeMs;
 				if (age > this.retentionMs) {
@@ -299,9 +366,145 @@ export class LogOutbox {
 		return removed;
 	}
 
+	/** The cap on the number of files and on the number of events. */
+	private enforceLimits(): number {
+		let removed = 0;
+
+		// A payload bigger than the bound can never be uploaded.
+		for (const file of this.queueFiles()) {
+			if (file.size <= this.maxFileBytes) continue;
+			this.removeBatch(file.path);
+			removed++;
+		}
+
+		// The cap on the number of files: the newest survive.
+		const kept = this.queueFiles();
+		if (this.maxFiles > 0 && kept.length > this.maxFiles) {
+			const ordered = [...kept].sort(
+				(a, b) => a.createdAt - b.createdAt || a.sequence - b.sequence,
+			);
+			for (const file of ordered.slice(0, ordered.length - this.maxFiles)) {
+				this.removeBatch(file.path);
+				removed++;
+			}
+		}
+
+		// The cap on the number of events: the oldest pending batch goes.
+		if (this.maxEntries > 0) {
+			const pending = this.queueFiles().filter((file) => file.pending);
+			let total = pending.reduce((sum, file) => sum + this.countEvents(file.path), 0);
+			const ordered = [...pending].sort(
+				(a, b) => a.createdAt - b.createdAt || a.sequence - b.sequence,
+			);
+			for (const file of ordered) {
+				if (total <= this.maxEntries) break;
+				const events = this.countEvents(file.path);
+				this.removeBatch(file.path);
+				removed++;
+				total -= events;
+			}
+		}
+		return removed;
+	}
+
+	/** The batches of the queue with their age and their size. */
+	private queueFiles(): {
+		path: string;
+		pending: boolean;
+		createdAt: number;
+		sequence: number;
+		mtimeMs: number;
+		size: number;
+	}[] {
+		const files: {
+			path: string;
+			pending: boolean;
+			createdAt: number;
+			sequence: number;
+			mtimeMs: number;
+			size: number;
+		}[] = [];
+		const dirs: [string, boolean][] = [
+			[this.pendingDir, true],
+			[this.doneDir, false],
+		];
+		for (const [dir, pending] of dirs) {
+			let names: string[];
+			try {
+				names = readdirSync(dir);
+			} catch {
+				continue;
+			}
+			for (const name of names) {
+				if (!name.endsWith(".json") || name.endsWith(".meta.json")) continue;
+				const path = join(dir, name);
+				try {
+					const stat = statSync(path);
+					// The creation time of the batch decides the order: the
+					// files of the same millisecond would be unordered.
+					const entry = this.readEntry(path);
+					files.push({
+						path,
+						pending,
+						createdAt: entry?.createdAt ?? stat.mtimeMs,
+						sequence: this.sequenceOf(path),
+						mtimeMs: stat.mtimeMs,
+						size: stat.size,
+					});
+				} catch {
+					// Ignore a file that vanished.
+				}
+			}
+		}
+		return files;
+	}
+
+	/** The order of a batch in the queue. */
+	private sequenceOf(path: string): number {
+		try {
+			const key = path.slice(path.lastIndexOf("/") + 1).replace(/\.json$/, "");
+			const metaPath = join(this.pendingDir, `${key}.meta.json`);
+			if (!existsSync(metaPath)) return 0;
+			const meta = JSON.parse(readFileSync(metaPath, "utf8")) as { sequence?: number };
+			return typeof meta.sequence === "number" ? meta.sequence : 0;
+		} catch {
+			return 0;
+		}
+	}
+
+	/** Remove a batch and its metadata. */
+	private removeBatch(path: string): void {
+		try {
+			rmSync(path, { force: true });
+		} catch {
+			// Ignore a file that vanished.
+		}
+		try {
+			rmSync(join(this.pendingDir, `${basename(path, ".json")}.meta.json`), { force: true });
+		} catch {
+			// The metadata is gone already.
+		}
+	}
+
+	/** The number of events of a batch payload. */
+	private countEvents(path: string): number {
+		try {
+			const batch = JSON.parse(readFileSync(path, "utf8")) as { records?: unknown[] };
+			return Array.isArray(batch.records) ? batch.records.length : 0;
+		} catch {
+			return 0;
+		}
+	}
+
 	private writeMeta(
 		key: string,
-		meta: { attempts: number; nextAttemptAt: number; createdAt: number; lastError?: string },
+		meta: {
+			attempts: number;
+			nextAttemptAt: number;
+			createdAt: number;
+			lastError?: string;
+			sequence?: number;
+		},
 	): void {
 		const path = join(this.pendingDir, `${key}.meta.json`);
 		const tempPath = `${path}.tmp`;
@@ -318,7 +521,13 @@ export class LogOutbox {
 		const key = path.slice(path.lastIndexOf("/") + 1).replace(/\.json$/, "");
 		try {
 			const batch = JSON.parse(readFileSync(path, "utf8")) as OutboxBatch;
-			let meta: { attempts: number; nextAttemptAt: number; createdAt: number; lastError?: string } = {
+			let meta: {
+				attempts: number;
+				nextAttemptAt: number;
+				createdAt: number;
+				lastError?: string;
+				sequence?: number;
+			} = {
 				attempts: 0,
 				nextAttemptAt: 0,
 				createdAt: 0,
@@ -345,6 +554,7 @@ export class LogOutbox {
 				batch,
 				attempts: meta.attempts ?? 0,
 				nextAttemptAt: meta.nextAttemptAt ?? 0,
+				sequence: meta.sequence ?? 0,
 				lastError: meta.lastError,
 				createdAt,
 			};

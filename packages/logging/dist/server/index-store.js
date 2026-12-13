@@ -22,6 +22,7 @@ import { join } from "node:path";
 import { indexEntries } from "./index-entries.js";
 import { rebuildIndexFiles, } from "./index-rebuild.js";
 import { safeSegment } from "./outbox.js";
+import { pruneLogDirectoryThrottled, trimLogFile, } from "./retention.js";
 function toIsoDay(value) {
     return value.toISOString().slice(0, 10);
 }
@@ -56,6 +57,10 @@ export class LogIndexStore {
     defaultLimit;
     maxLimit;
     now;
+    /** The bounds of the index of the receiver. */
+    limits;
+    /** The interval between two prunes of the index. */
+    pruneIntervalMs;
     /** Number of index writes that failed. */
     failures = 0;
     /** The last failure: the code and the time, never the message. */
@@ -66,6 +71,8 @@ export class LogIndexStore {
         this.defaultLimit = options.defaultLimit ?? 100;
         this.maxLimit = options.maxLimit ?? 500;
         this.now = options.now ?? Date.now;
+        this.limits = options.limits;
+        this.pruneIntervalMs = options.pruneIntervalMs ?? 60_000;
     }
     /**
      * Index the metadata of a batch.
@@ -84,7 +91,13 @@ export class LogIndexStore {
             const day = toIsoDay(new Date(batch.sentAt));
             const dir = join(this.dir, safeSegment(batch.tenantId));
             mkdirSync(dir, { recursive: true });
-            appendFileSync(join(dir, `${day}.ndjson`), `${lines.join("\n")}\n`, { mode: 0o600 });
+            const file = join(dir, `${day}.ndjson`);
+            appendFileSync(file, `${lines.join("\n")}\n`, { mode: 0o600 });
+            // The index is a derived view, so it is bounded like the archive.
+            if (this.limits) {
+                trimLogFile(file, this.limits.maxFileBytes);
+                pruneLogDirectoryThrottled(dir, this.limits, this.now(), this.pruneIntervalMs);
+            }
             return lines.length;
         }
         catch (error) {

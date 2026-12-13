@@ -15,18 +15,15 @@
  */
 
 import {
-	closeSync,
-	linkSync,
 	mkdirSync,
-	openSync,
 	readFileSync,
 	readdirSync,
 	renameSync,
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { randomBytes } from "node:crypto";
 import { join, resolve, sep } from "node:path";
+import { acquireLock, LOCK_TIMEOUT_MS, type LockLease } from "./lock.js";
 import type { PlanHandoffMessage } from "./message.js";
 import { decideTransition } from "./transitions.js";
 import type { MailboxState } from "./transitions.js";
@@ -36,143 +33,6 @@ import type { MailboxState } from "./transitions.js";
  */
 const MAX_NAME_LENGTH = 128;
 
-/**
- * The name of the lock of a mailbox.
- *
- * The lock is a file of the mailbox, so the processes of a deployment
- * share it: the receiver claims and acknowledges a message while a move of
- * the work invalidates the copy that the receiver waits for.
- */
-const LOCK_NAME = ".lock";
-
-/**
- * The longest a transition waits for the lock of a mailbox.
- */
-const LOCK_TIMEOUT_MS = 10_000;
-
-/**
- * The pause between two attempts at the lock.
- */
-const LOCK_POLL_MS = 25;
-
-/**
- * The identity of the owner of a lock.
- *
- * A lock that carries only its name cannot be taken over safely: the
- * contender that waited long enough would remove the lock of a process
- * that is still running, and two processes would write the same mailbox
- * at the same time. The lock therefore carries the identity of its owner:
- * the process, the start time of the process (where the system can be
- * asked for it) and a nonce that only the owner knows.
- *
- * The nonce fences the release: a process whose lock was taken over
- * because it was gone never removes the lock of the process that took it
- * over.
- */
-interface LockOwner {
-	/** The process that holds the lock. */
-	pid: number;
-	/** The start time of the process, where the system can be asked for it. */
-	startedAt: string | null;
-	/** The nonce of the owner. */
-	nonce: string;
-}
-
-/**
- * The start time of a process, where the system can be asked for it.
- *
- * The start time tells a reused process id from the process that holds
- * the lock: the kernel keeps the start time of every process, so a pid
- * that was reused belongs to another process. A system that cannot be
- * asked returns null, and the process id is then the only evidence.
- */
-function processStartTime(pid: number): string | null {
-	try {
-		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-		// The command of the process may hold spaces and parentheses, so
-		// the fields are counted from the last parenthesis.
-		const tail = stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/);
-		// The start time is the 22nd field of the line, and the command is
-		// the second one: 19 fields follow it.
-		return tail[19] ?? null;
-	} catch {
-		return null;
-	}
-}
-
-/**
- * The owner of a lock, when the lock carries one.
- *
- * The lock carries one line: the process, the start time of the process
- * (where the system can be asked for it) and the nonce of the owner.
- *
- * A lock that cannot be read carries no owner: the caller treats it as
- * unknown and never takes it over on the strength of a timeout.
- */
-function readLockOwner(lock: string): LockOwner | null {
-	try {
-		const [pid, startedAt, nonce] = readFileSync(lock, "utf8").trim().split(" ");
-		if (!pid || !nonce) return null;
-		const parsed = Number.parseInt(pid, 10);
-		if (!Number.isInteger(parsed)) return null;
-		return {
-			pid: parsed,
-			startedAt: startedAt && startedAt !== "-" ? startedAt : null,
-			nonce,
-		};
-	} catch {
-		return null;
-	}
-}
-
-/**
- * Release the lock of a mailbox.
- *
- * Only the lock that the owner took is removed: the lock carries the nonce
- * of its owner, and a process whose lock was taken over because it was gone
- * never removes the lock of the process that took it over.
- *
- * The function is exported so that the fence can be tested: the release of
- * an old owner must never delete the lock of a new owner.
- */
-export function releaseLock(lock: string, nonce: string): void {
-	const current = readLockOwner(lock);
-	if (!current || current.nonce !== nonce) return;
-	try {
-		unlinkSync(lock);
-	} catch {
-		// The lock is gone: another process took it over.
-	}
-}
-
-/**
- * Is the owner of a lock still alive?
- *
- * A process that is gone leaves a lock behind, and that lock must not
- * close the mailbox of a deployment forever. A process that runs must
- * keep its lock: the lock is what keeps two processes from writing the
- * same mailbox at the same time.
- *
- * The process id alone is not enough: the system reuses the ids of the
- * processes that ended, so the start time decides whether the pid still
- * belongs to the process that took the lock.
- */
-function ownerIsAlive(owner: LockOwner): boolean {
-	try {
-		process.kill(owner.pid, 0);
-	} catch (error) {
-		const code = (error as NodeJS.ErrnoException | undefined)?.code;
-		// ESRCH: the process is gone. EPERM: the process runs, but it
-		// belongs to another user.
-		if (code === "ESRCH") return false;
-	}
-	const startedAt = processStartTime(owner.pid);
-	if (owner.startedAt && startedAt && owner.startedAt !== startedAt) {
-		// The pid was reused: another process holds the name now.
-		return false;
-	}
-	return true;
-}
 
 /**
  * Is the value a name that may name a file or a folder of a store?
@@ -434,6 +294,23 @@ export class Mailbox {
 	private readonly beforeInvalidate?: (id: string) => void;
 
 	/**
+	 * The seam of the regression of the ownership of the lock.
+	 *
+	 * The seam runs right before a message is written, so a test can take
+	 * the lock away and see that the transition refuses to write.
+	 */
+	private readonly beforeWrite?: (id: string) => void;
+
+	/**
+	 * The seam of the regression of the takeover of a stale lock.
+	 *
+	 * The seam runs right before a stale lock is taken over, so a test can
+	 * install the lock of an owner that runs and see that the takeover
+	 * does not take it.
+	 */
+	private readonly beforeTakeover?: (lock: string) => void;
+
+	/**
 	 * The longest a transition waits for the lock of the mailbox.
 	 */
 	private readonly lockTimeoutMs: number;
@@ -444,6 +321,22 @@ export class Mailbox {
 			now?: () => number;
 			agentId?: string;
 			beforeInvalidate?: (id: string) => void;
+			/**
+			 * The seam of the regression of the ownership of the lock.
+			 *
+			 * The seam runs right before a message is written, so a test
+			 * can take the lock away and see that the transition refuses
+			 * to write.
+			 */
+			beforeWrite?: (id: string) => void;
+			/**
+			 * The seam of the regression of the takeover of a stale lock.
+			 *
+			 * The seam runs right before a stale lock is taken over, so a
+			 * test can install the lock of an owner that runs and see that
+			 * the takeover does not take it.
+			 */
+			beforeTakeover?: (lock: string) => void;
 			/**
 			 * The longest a transition waits for the lock of the mailbox.
 			 *
@@ -460,6 +353,8 @@ export class Mailbox {
 		this.now = options.now ?? (() => Date.now());
 		this.agentId = options.agentId;
 		this.beforeInvalidate = options.beforeInvalidate;
+		this.beforeWrite = options.beforeWrite;
+		this.beforeTakeover = options.beforeTakeover;
 		this.lockTimeoutMs = options.lockTimeoutMs ?? LOCK_TIMEOUT_MS;
 	}
 
@@ -475,7 +370,7 @@ export class Mailbox {
 	 * keeps its state, because a cancellation is final.
 	 */
 	publish(message: PlanHandoffMessage): MailboxEntry {
-		return this.transition(() => {
+		return this.transition((lease) => {
 			const found = this.lookup(message.id);
 			if (found.outcome === "unreadable") {
 				// The message is there and cannot be decoded: the evidence of a
@@ -499,7 +394,7 @@ export class Mailbox {
 					publishedAt: this.now(),
 					message,
 				};
-				this.write(entry);
+				this.write(message.id, entry, lease);
 				return entry;
 			}
 			const existing = found.entry;
@@ -515,7 +410,7 @@ export class Mailbox {
 				state: decision.state,
 				claimedAt: undefined,
 			};
-			this.write(rearmed);
+			this.write(message.id, rearmed, lease);
 			return rearmed;
 		});
 	}
@@ -668,8 +563,8 @@ export class Mailbox {
 	 * of a claim.
 	 */
 	claim(id: string): MailboxEntry | undefined {
-		return this.transition(() => {
-			const entry = this.read(id);
+		return this.transition((lease) => {
+			const entry = this.entryFor(id, "claimed");
 			if (!entry) return undefined;
 			const decision = decideTransition({
 				transition: "claim",
@@ -681,7 +576,7 @@ export class Mailbox {
 				state: decision.state,
 				claimedAt: this.now(),
 			};
-			this.write(claimed);
+			this.write(id, claimed, lease);
 			return claimed;
 		});
 	}
@@ -702,8 +597,8 @@ export class Mailbox {
 	 * tombstone of a move) never overwrites it.
 	 */
 	acknowledge(id: string): MailboxEntry | undefined {
-		return this.transition(() => {
-			const entry = this.read(id);
+		return this.transition((lease) => {
+			const entry = this.entryFor(id, "acknowledged");
 			if (!entry) return undefined;
 			const decision = decideTransition({
 				transition: "acknowledge",
@@ -715,7 +610,7 @@ export class Mailbox {
 				state: decision.state,
 				deliveredAt: this.now(),
 			};
-			this.write(delivered);
+			this.write(id, delivered, lease);
 			return delivered;
 		});
 	}
@@ -735,8 +630,8 @@ export class Mailbox {
 		id: string,
 		reason: "user" | "migration" = "user",
 	): MailboxEntry | undefined {
-		return this.transition(() => {
-			const entry = this.read(id);
+		return this.transition((lease) => {
+			const entry = this.entryFor(id, "cancelled");
 			if (!entry) return undefined;
 			const decision = decideTransition({
 				transition: "cancel",
@@ -749,7 +644,7 @@ export class Mailbox {
 				state: decision.state,
 				cancelledBy: reason,
 			};
-			this.write(cancelled);
+			this.write(id, cancelled, lease);
 			return cancelled;
 		});
 	}
@@ -787,7 +682,7 @@ export class Mailbox {
 		},
 	): InvalidationOutcome {
 		this.beforeInvalidate?.(id);
-		return this.transition(() => {
+		return this.transition((lease) => {
 			const found = this.lookup(id);
 			if (found.outcome === "absent") return { outcome: "absent" };
 			if (found.outcome === "unreadable") {
@@ -827,7 +722,7 @@ export class Mailbox {
 				state: decision.state,
 				cancelledBy: "migration",
 			};
-			this.write(cancelled);
+			this.write(id, cancelled, lease);
 			return { outcome: "invalidated", entry: cancelled };
 		});
 	}
@@ -842,8 +737,8 @@ export class Mailbox {
 	 * once more.
 	 */
 	refuse(id: string): MailboxEntry | undefined {
-		return this.transition(() => {
-			const entry = this.read(id);
+		return this.transition((lease) => {
+			const entry = this.entryFor(id, "refused");
 			if (!entry) return undefined;
 			const decision = decideTransition({
 				transition: "refuse",
@@ -851,7 +746,7 @@ export class Mailbox {
 			});
 			if (decision.outcome !== "changed") return entry;
 			const refused: MailboxEntry = { ...entry, state: decision.state };
-			this.write(refused);
+			this.write(id, refused, lease);
 			return refused;
 		});
 	}
@@ -865,8 +760,8 @@ export class Mailbox {
 	 * claims the message: the receiver claims it when it hands it over.
 	 */
 	releaseHold(id: string): MailboxEntry | undefined {
-		return this.transition(() => {
-			const entry = this.read(id);
+		return this.transition((lease) => {
+			const entry = this.entryFor(id, "released");
 			if (!entry) return undefined;
 			// The hold is not a state of the message: the release clears it and
 			// leaves the state of the message alone.
@@ -879,7 +774,7 @@ export class Mailbox {
 				...entry,
 				message: { ...entry.message, held: false },
 			};
-			this.write(released);
+			this.write(id, released, lease);
 			return released;
 		});
 	}
@@ -888,15 +783,8 @@ export class Mailbox {
 	 * Every message of the mailbox.
 	 */
 	entries(): MailboxEntry[] {
-		let names: string[];
-		try {
-			names = readdirSync(this.directory);
-		} catch {
-			return [];
-		}
 		const entries: MailboxEntry[] = [];
-		for (const name of names) {
-			if (!name.endsWith(".json")) continue;
+		for (const name of this.entryNames()) {
 			const entry = this.read(name.slice(0, -".json".length));
 			if (entry) entries.push(entry);
 		}
@@ -909,7 +797,7 @@ export class Mailbox {
 	 * Remove the messages that were delivered or cancelled.
 	 */
 	prune(): number {
-		return this.transition(() => this.removeSettled());
+		return this.transition((lease) => this.removeSettled(lease));
 	}
 
 	/**
@@ -919,13 +807,28 @@ export class Mailbox {
 	 * while a move invalidates a copy must not remove the tombstone of the
 	 * move, or the copy of the work waits for a recipient again.
 	 */
-	private removeSettled(): number {
+	private removeSettled(lease: LockLease): number {
 		let removed = 0;
-		for (const entry of this.entries()) {
-			if (entry.state !== "delivered" && entry.state !== "cancelled") continue;
-			const file = storePath(this.directory, `${entry.message.id}.json`);
+		for (const name of this.entryNames()) {
+			const found = this.lookup(name.slice(0, -".json".length));
+			if (found.outcome !== "found") continue;
+			// The table decides what the prune removes: a delivered message
+			// is settled, a cancellation that names the user is settled, and
+			// every other cancellation stays, because the tombstone of a
+			// move is the proof that the copy was invalidated.
+			const decision = decideTransition({
+				transition: "prune",
+				state: found.entry.state,
+				cancelledBy: found.entry.cancelledBy,
+			});
+			if (decision.outcome !== "removed") continue;
+			const file = storePath(this.directory, name);
 			if (!file) continue;
 			try {
+				// The ownership of the lock is checked right before the
+				// removal: a prune whose lock was taken over removes
+				// nothing.
+				lease.assertHeld();
 				unlinkSync(file);
 				removed += 1;
 			} catch {
@@ -933,6 +836,46 @@ export class Mailbox {
 			}
 		}
 		return removed;
+	}
+
+	/**
+	 * The names of the files of the mailbox.
+	 *
+	 * The prune removes the file that it read, so it needs the name of the
+	 * file and not the identity that the entry carries: a file that holds
+	 * another message is never removed under the name of that message.
+	 */
+	private entryNames(): string[] {
+		try {
+			return readdirSync(this.directory).filter((name) =>
+				name.endsWith(".json"),
+			);
+		} catch {
+			return [];
+		}
+	}
+
+	/**
+	 * The entry that a writer changes.
+	 *
+	 * The three facts of the lookup are told apart: a message that is not
+	 * there is an absence, a message that cannot be decoded is an unknown
+	 * state that is never read as an absence, and a file that holds another
+	 * message is never changed. A writer therefore never mistakes a corrupt
+	 * entry for a message that nobody published.
+	 */
+	private entryFor(id: string, action: string): MailboxEntry | undefined {
+		const found = this.lookup(id);
+		if (found.outcome === "absent") return undefined;
+		if (found.outcome === "unreadable") {
+			throw new Error(`the message cannot be ${action}: ${found.reason}`);
+		}
+		if (found.entry.message.id !== id) {
+			throw new Error(
+				`the message cannot be ${action}: the file ${id}.json holds the message ${found.entry.message.id}`,
+			);
+		}
+		return found.entry;
 	}
 
 	/**
@@ -945,12 +888,16 @@ export class Mailbox {
 	 * is never lost: the transition reads the state that the other
 	 * transition wrote, and it keeps it.
 	 */
-	private transition<T>(fn: () => T): T {
-		const release = this.acquire();
+	private transition<T>(fn: (lease: LockLease) => T): T {
+		const lease = acquireLock(this.directory, {
+			timeoutMs: this.lockTimeoutMs,
+			label: "mailbox",
+			beforeTakeover: this.beforeTakeover,
+		});
 		try {
-			return fn();
+			return fn(lease);
 		} finally {
-			release();
+			lease.release();
 		}
 	}
 
@@ -966,131 +913,49 @@ export class Mailbox {
 	 * happens only when the owner is proven to be gone. A lock of a process
 	 * that ended is therefore taken over at once, and a mailbox of a
 	 * deployment that crashed does not stay closed for good.
-	 */
-	private acquire(): () => void {
-		mkdirSync(this.directory, { recursive: true });
-		const lock = join(this.directory, LOCK_NAME);
-		const deadline = Date.now() + this.lockTimeoutMs;
-		const owner: LockOwner = {
-			pid: process.pid,
-			startedAt: processStartTime(process.pid),
-			nonce: randomBytes(16).toString("hex"),
-		};
-		for (;;) {
-			const taken = this.createLock(lock, owner);
-			if (taken) return () => this.release(lock, owner.nonce);
-			const current = readLockOwner(lock);
-			if (current && !ownerIsAlive(current)) {
-				// The owner is gone: the lock is taken over. The nonce is
-				// read again, so a lock that another process took over in
-				// the meantime is never removed.
-				if (readLockOwner(lock)?.nonce === current.nonce) {
-					try {
-						unlinkSync(lock);
-					} catch {
-						// Another process took the lock over.
-					}
-				}
-				continue;
-			}
-			if (Date.now() >= deadline) {
-				throw new Error(
-					`the mailbox ${this.directory} is locked by another process`,
-				);
-			}
-			sleep(LOCK_POLL_MS);
-		}
-	}
-
-	/**
-	 * Create the lock of the mailbox with the identity of its owner.
-	 *
-	 * The lock is created with its content: the lock appears complete, so a
-	 * contender never reads a half written owner and mistakes it for a
-	 * lock without an owner. The content is written to a file of its own
-	 * and linked into place, because a link fails when the lock is already
-	 * there.
-	 */
-	private createLock(lock: string, owner: LockOwner): boolean {
-		const content = `${owner.pid} ${owner.startedAt ?? "-"} ${owner.nonce}\n`;
-		const staging = join(this.directory, `${LOCK_NAME}.${owner.nonce}.tmp`);
-		try {
-			writeFileSync(staging, content, { mode: 0o600 });
-			try {
-				linkSync(staging, lock);
-				return true;
-			} finally {
-				try {
-					unlinkSync(staging);
-				} catch {
-					// The staging file is gone already.
-				}
-			}
-		} catch (error) {
-			const code = (error as NodeJS.ErrnoException | undefined)?.code;
-			if (code === "EEXIST") return false;
-			// A filesystem that cannot link the lock into place still
-			// creates it exclusively, and the content follows at once.
-			try {
-				const handle = openSync(lock, "wx", 0o600);
-				try {
-					writeFileSync(handle, content);
-				} finally {
-					closeSync(handle);
-				}
-				return true;
-			} catch (fallback) {
-				const fallbackCode = (fallback as NodeJS.ErrnoException | undefined)
-					?.code;
-				if (fallbackCode === "EEXIST") return false;
-				throw error;
-			}
-		}
-	}
-
-	/**
-	 * Release the lock of the mailbox.
-	 *
-	 * Only the lock that this process took is removed: the lock carries the
-	 * nonce of its owner, and a process whose lock was taken over because it
-	 * was gone never removes the lock of the process that took it over.
-	 */
-	private release(lock: string, nonce: string): void {
-		releaseLock(lock, nonce);
-	}
-
-	/**
+	 */	/**
 	 * Write one message.
 	 *
 	 * A message that carries an identity that is not a name is refused:
 	 * the mailbox holds a name, never a path.
 	 */
-	private write(entry: MailboxEntry): void {
-		if (!isStoreName(entry.message.id)) {
+	private write(id: string, entry: MailboxEntry, lease: LockLease): void {
+		if (!isStoreName(id)) {
 			throw new Error(
 				"the message carries an identity that is not a name: it cannot be written into the mailbox",
 			);
 		}
+		if (entry.message.id !== id) {
+			// The file of a message holds that message: a file that would
+			// hold another one is never written.
+			throw new Error(
+				`the message cannot be written: the file ${id}.json would hold the message ${entry.message.id}`,
+			);
+		}
 		mkdirSync(this.directory, { recursive: true });
-		const file = join(this.directory, `${entry.message.id}.json`);
+		const file = join(this.directory, `${id}.json`);
 		const temporary = `${file}.${process.pid}.tmp`;
 		writeFileSync(temporary, `${JSON.stringify(entry, null, 2)}\n`, {
 			mode: 0o600,
 		});
-		renameSync(temporary, file);
+		try {
+			this.beforeWrite?.(entry.message.id);
+			// The ownership of the lock is checked right before the write:
+			// the lock can be taken away while the transition runs, and a
+			// writer whose lock was taken away must not change the
+			// mailbox.
+			lease.assertHeld();
+			renameSync(temporary, file);
+		} catch (error) {
+			try {
+				unlinkSync(temporary);
+			} catch {
+				// The temporary file is gone already.
+			}
+			throw error;
+		}
 	}
 }
-
-/**
- * Wait without giving the event loop of the process to another task.
- *
- * The wait of the lock is short and rare, and the transitions of the
- * mailbox are synchronous.
- */
-function sleep(milliseconds: number): void {
-	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
-}
-
 /**
  * Whether a value is a message of the mailbox.
  */

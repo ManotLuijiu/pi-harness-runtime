@@ -242,8 +242,37 @@ export interface PendingHandoffUnreadable {
 export declare class PendingHandoffStore {
     private readonly directory;
     private readonly retentionMs;
+    /**
+     * The longest a mutation waits for the lock of the store.
+     */
+    private readonly lockTimeoutMs;
+    /**
+     * The seam of the regression of the ownership of the lock.
+     *
+     * The seam runs right before a record is written, so a test can take
+     * the lock away and see that the mutation refuses to write.
+     */
+    private readonly beforeWrite?;
     constructor(directory: string, options?: {
         retentionMs?: number;
+        /**
+         * The longest a mutation waits for the lock of the store.
+         *
+         * The wait is the same for every store of a deployment: a
+         * process that holds the lock for longer than the wait is a
+         * process that runs, and its lock is never taken away from it.
+         * The value is an option so that the behaviour can be tested
+         * without waiting for the whole wait.
+         */
+        lockTimeoutMs?: number;
+        /**
+         * The seam of the regression of the ownership of the lock.
+         *
+         * The seam runs right before a record is written, so a test
+         * can take the lock away and see that the mutation refuses to
+         * write.
+         */
+        beforeWrite?: (id: string) => void;
     });
     /**
      * The retained handoffs, expired ones included.
@@ -263,8 +292,38 @@ export declare class PendingHandoffStore {
     awaiting(now?: number): PendingHandoff[];
     /**
      * Retain a handoff.
+     *
+     * The write takes the lock of the store, so a record that is written
+     * here never overwrites a record that another process wrote while it
+     * was reading.
      */
     retain(handoff: PendingHandoff): void;
+    /**
+     * Write one record of the store.
+     *
+     * The store holds a name, never a path: an identity that carries a
+     * separator would write a record that cannot be read again, and it
+     * would write it outside the store.
+     *
+     * The ownership of the lock is checked right before the write: the
+     * lock can be taken away while the mutation runs, and a writer whose
+     * lock was taken away must not change the store.
+     */
+    private write;
+    /**
+     * Run a change of the store under the lock of the store.
+     *
+     * The store of a deployment is shared by the processes of that
+     * deployment: the receiver claims a handoff while a move of the work
+     * cancels it. The lock serializes the changes, so a decision that
+     * arrives while a change runs is never lost: the change reads the
+     * state that the other change wrote, and it keeps it.
+     *
+     * The lease that carries the ownership of the lock is handed to the
+     * change: a change whose lock was taken over refuses to write, so a
+     * writer that lost the lock never changes the store.
+     */
+    private transition;
     /**
      * Retain a handoff with the expiry of the store.
      *

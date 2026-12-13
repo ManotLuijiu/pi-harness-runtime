@@ -13,8 +13,11 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	unlinkSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
+import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -23,7 +26,7 @@ import {
 	ReplyStore,
 	type PlanHandoffMessage,
 } from "../src/index.js";
-import { releaseLock } from "../src/mailbox.js";
+import { releaseLock } from "../src/lock.js";
 
 /**
  * A temporary directory for a fixture.
@@ -390,6 +393,209 @@ describe("the claim of a cancelled message", () => {
 	});
 });
 
+/**
+ * Wait without giving the process to another task.
+ */
+function sleep(milliseconds: number): void {
+	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
+}
+
+/**
+ * The state of a process: "R", "S", "T", "Z" and so on.
+ */
+function stateOf(pid: number): string {
+	try {
+		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+		const tail = stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/);
+		return tail[0] ?? "";
+	} catch {
+		return "";
+	}
+}
+
+/**
+ * The start time of a process.
+ */
+function startTimeOf(pid: number): string {
+	try {
+		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+		const tail = stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/);
+		return tail[19] ?? "";
+	} catch {
+		return "";
+	}
+}
+
+/**
+ * A process that ended and that nobody reaped.
+ *
+ * The helper forks a child that ends at once and never waits for it, so
+ * the child stays a zombie: the name of the process is there and the
+ * process answers to the signal 0, but it will never write again.
+ */
+function zombieOwner(): { pid: number; startedAt: string; stop: () => void } {
+	const directory = temporary("plan-handoff-zombie-");
+	const file = join(directory, "pid");
+	const script = [
+		"import os, time",
+		"pid = os.fork()",
+		"if pid == 0:",
+		"    os._exit(0)",
+		`open(${JSON.stringify(file)}, "w").write(str(pid))`,
+		"time.sleep(30)",
+	].join("\n");
+	const helper = spawn("python3", ["-c", script], { stdio: "ignore" });
+	const deadline = Date.now() + 10_000;
+	let pid = 0;
+	while (Date.now() < deadline && pid === 0) {
+		if (existsSync(file)) {
+			const written = Number(readFileSync(file, "utf8").trim());
+			if (Number.isFinite(written) && written > 0) pid = written;
+		}
+		if (pid === 0) sleep(20);
+	}
+	if (pid === 0) {
+		helper.kill("SIGKILL");
+		throw new Error("the helper did not report the process that ended");
+	}
+	// The process waits until it is a zombie: it ended and nobody reaped
+	// it.
+	let state = "";
+	while (Date.now() < deadline && state !== "Z") {
+		state = stateOf(pid);
+		if (state !== "Z") sleep(20);
+	}
+	return {
+		pid,
+		startedAt: startTimeOf(pid),
+		stop: () => helper.kill("SIGKILL"),
+	};
+}
+
+describe("the entry that a writer changes", () => {
+	it("reports a message that cannot be decoded instead of reading it as absent", () => {
+		const directory = join(temporary("plan-handoff-mailbox-"), "inbox");
+		const mailbox = new Mailbox(directory);
+		const built = message();
+		mkdirSync(directory, { recursive: true });
+		writeFileSync(
+			join(directory, `${built.id}.json`),
+			"{ this is not a message",
+			"utf8",
+		);
+
+		// The state of the work is unknown: the writers say so, and they
+		// never replace the evidence of a prior delivery or cancellation.
+		expect(() => mailbox.claim(built.id)).toThrow(/cannot be claimed/);
+		expect(() => mailbox.acknowledge(built.id)).toThrow(
+			/cannot be acknowledged/,
+		);
+		expect(() => mailbox.cancel(built.id)).toThrow(/cannot be cancelled/);
+		expect(() => mailbox.refuse(built.id)).toThrow(/cannot be refused/);
+		expect(readFileSync(join(directory, `${built.id}.json`), "utf8")).toContain(
+			"not a message",
+		);
+	});
+
+	it("never writes the state of another message", () => {
+		const directory = join(temporary("plan-handoff-mailbox-"), "inbox");
+		const mailbox = new Mailbox(directory);
+		const built = message();
+		mkdirSync(directory, { recursive: true });
+		// The file holds another message than the one it is named after.
+		writeFileSync(
+			join(directory, `${built.id}.json`),
+			`${JSON.stringify({
+				state: "pending",
+				publishedAt: 1,
+				message: { ...built, id: "another-message" },
+			})}\n`,
+			"utf8",
+		);
+
+		expect(() => mailbox.claim(built.id)).toThrow(
+			/holds the message another-message/,
+		);
+		// The file keeps the message it held, and no second file appeared.
+		expect(existsSync(join(directory, "another-message.json"))).toBe(false);
+		expect(
+			readFileSync(join(directory, `${built.id}.json`), "utf8"),
+		).toContain("another-message");
+	});
+});
+
+describe("the hold of a message", () => {
+	it("clears the hold of a published message", () => {
+		const mailbox = new Mailbox(join(temporary("plan-handoff-mailbox-"), "inbox"));
+		const built = message({ held: true });
+		mailbox.publish(built);
+
+		const released = mailbox.releaseHold(built.id);
+
+		expect(released?.message.held).toBe(false);
+		expect(released?.state).toBe("pending");
+	});
+
+	it("clears the hold of a claimed message without changing its state", () => {
+		const mailbox = new Mailbox(join(temporary("plan-handoff-mailbox-"), "inbox"));
+		const built = message({ held: true });
+		mailbox.publish(built);
+		mailbox.claim(built.id);
+
+		const released = mailbox.releaseHold(built.id);
+
+		expect(released?.message.held).toBe(false);
+		expect(released?.state).toBe("claimed");
+	});
+});
+
+describe("the settled messages of a mailbox", () => {
+	it("prunes the cancellation of the user", () => {
+		const mailbox = new Mailbox(join(temporary("plan-handoff-mailbox-"), "inbox"));
+		const built = message();
+		mailbox.publish(built);
+		mailbox.cancel(built.id, "user");
+
+		expect(mailbox.prune()).toBe(1);
+		expect(mailbox.entries()).toHaveLength(0);
+	});
+
+	it("keeps the tombstone of a move when the settled messages are pruned", () => {
+		const mailbox = new Mailbox(join(temporary("plan-handoff-mailbox-"), "inbox"));
+		const built = message();
+		mailbox.publish(built);
+		const outcome = mailbox.invalidate(built.id, {
+			correlationId: built.correlationId,
+		});
+		expect(outcome.outcome).toBe("invalidated");
+
+		// The tombstone is the proof that the copy was invalidated, so it
+		// survives the prune: a move that lost its proof can never be
+		// finished.
+		expect(mailbox.prune()).toBe(0);
+		const entry = mailbox.lookup(built.id);
+		expect(entry.outcome).toBe("found");
+		if (entry.outcome !== "found") throw new Error("the tombstone is gone");
+		expect(entry.entry.cancelledBy).toBe("migration");
+	});
+
+	it("prunes under the lock of the mailbox", () => {
+		const directory = join(temporary("plan-handoff-mailbox-"), "inbox");
+		const mailbox = new Mailbox(directory, { lockTimeoutMs: 300 });
+		const built = message();
+		mailbox.publish(built);
+		mailbox.claim(built.id);
+		mailbox.acknowledge(built.id);
+		// A process of this machine holds the lock: the prune waits for it
+		// and gives up, and it removes nothing.
+		const lock = join(directory, ".lock");
+		writeFileSync(lock, `${process.pid} - live-owner\n`, { mode: 0o600 });
+
+		expect(() => mailbox.prune()).toThrow(/locked by another process/);
+		expect(mailbox.entries()).toHaveLength(1);
+	});
+});
+
 describe("the lock of a mailbox", () => {
 	/**
 	 * The lock of a mailbox, written by hand.
@@ -448,5 +654,114 @@ describe("the lock of a mailbox", () => {
 		// The release of the owner removes its own lock.
 		releaseLock(lock, "new-owner");
 		expect(existsSync(lock)).toBe(false);
+	});
+
+	it("takes over a lock that carries no owner that can be read", () => {
+		const directory = join(temporary("plan-handoff-mailbox-"), "inbox");
+		mkdirSync(directory, { recursive: true });
+		const lock = join(directory, ".lock");
+		// The residue of a process that died while it wrote the lock: the
+		// lock carries no owner that can be read.
+		writeFileSync(lock, "", { mode: 0o600 });
+		const old = new Date(Date.now() - 60_000);
+		utimesSync(lock, old, old);
+		const mailbox = new Mailbox(directory, { lockTimeoutMs: 300 });
+		const built = message();
+
+		// The lock is taken over, so the transition runs.
+		mailbox.publish(built);
+		const entry = mailbox.lookup(built.id);
+		expect(entry.outcome).toBe("found");
+		// The lock of the transition is released with the transition.
+		expect(existsSync(lock)).toBe(false);
+	});
+
+	it("does not write when the lock was taken over while the transition runs", () => {
+		const directory = join(temporary("plan-handoff-mailbox-"), "inbox");
+		const lock = join(directory, ".lock");
+		const mailbox = new Mailbox(directory, {
+			lockTimeoutMs: 300,
+			beforeWrite: () => {
+				// Another owner takes the lock over while the transition
+				// runs.
+				unlinkSync(lock);
+				writeFileSync(lock, `${process.pid} - other-owner\n`, { mode: 0o600 });
+			},
+		});
+		const built = message();
+
+		// The transition refuses to write, and the message is not in the
+		// mailbox.
+		expect(() => mailbox.publish(built)).toThrow(/was taken over/);
+		const entry = mailbox.lookup(built.id);
+		expect(entry.outcome).toBe("absent");
+	});
+
+	it("takes over the lock of an owner that ended and waits to be reaped", () => {
+		const directory = join(temporary("plan-handoff-mailbox-"), "inbox");
+		const mailbox = new Mailbox(directory, { lockTimeoutMs: 300 });
+		const built = message();
+		mailbox.publish(built);
+		const zombie = zombieOwner();
+		try {
+			// The owner of the lock answers to the signal 0 and its start
+			// time is the one of the process that ended, so only the state
+			// of the process proves that the owner is gone.
+			const lock = join(directory, ".lock");
+			writeFileSync(
+				lock,
+				`${zombie.pid} ${zombie.startedAt} zombie-owner\n`,
+				{ mode: 0o600 },
+			);
+
+			const claimed = mailbox.claim(built.id);
+
+			expect(claimed?.state).toBe("claimed");
+			expect(existsSync(lock)).toBe(false);
+		} finally {
+			zombie.stop();
+		}
+	});
+
+	it("takes over the lock of a process id that was reused", () => {
+		const directory = join(temporary("plan-handoff-mailbox-"), "inbox");
+		const mailbox = new Mailbox(directory, { lockTimeoutMs: 300 });
+		const built = message();
+		mailbox.publish(built);
+		// The process of the test runs, but the lock carries another start
+		// time: the system reused the process id, so the owner of the lock
+		// is a process that is gone.
+		const lock = join(directory, ".lock");
+		writeFileSync(lock, `${process.pid} 1 reused-owner\n`, { mode: 0o600 });
+
+		const claimed = mailbox.claim(built.id);
+
+		expect(claimed?.state).toBe("claimed");
+		expect(existsSync(lock)).toBe(false);
+	});
+
+	it("never takes the lock of an owner that runs while a stale lock is taken over", () => {
+		const directory = join(temporary("plan-handoff-mailbox-"), "inbox");
+		mkdirSync(directory, { recursive: true });
+		const lock = join(directory, ".lock");
+		// A process that ended leaves its lock behind: the lock is stale
+		// and the contender takes it over.
+		writeFileSync(lock, `${2147483646} - gone-owner\n`, { mode: 0o600 });
+		const mailbox = new Mailbox(directory, {
+			lockTimeoutMs: 300,
+			beforeTakeover: () => {
+				// The owner that runs installs its lock while the
+				// contender waits for the stale one.
+				unlinkSync(lock);
+				writeFileSync(lock, `${process.pid} - live-owner\n`, { mode: 0o600 });
+			},
+		});
+		const built = message();
+
+		// The takeover does not take the lock of the owner that runs, so
+		// the transition waits for it and gives up.
+		expect(() => mailbox.publish(built)).toThrow(/locked by another process/);
+		expect(existsSync(lock)).toBe(true);
+		expect(readFileSync(lock, "utf8")).toContain("live-owner");
 	});
 });

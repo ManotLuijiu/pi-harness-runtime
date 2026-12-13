@@ -23,6 +23,7 @@
  * is enqueued only once - the ingest endpoint is idempotent.
  */
 import type { LogRecord } from "../types.js";
+import { type ServerRetentionLimits } from "./retention.js";
 export interface OutboxBatch {
     tenantId: string;
     installationId: string;
@@ -46,6 +47,8 @@ export interface OutboxEntry {
     nextAttemptAt: number;
     lastError?: string;
     createdAt: number;
+    /** The order of the batch in the queue. */
+    sequence?: number;
 }
 export interface OutboxStats {
     /** Batches waiting for an upload. */
@@ -65,8 +68,18 @@ export interface EnqueueResult {
 export interface LogOutboxOptions {
     /** Directory of the queue. */
     dir: string;
-    /** How long uploaded batches are kept, in milliseconds. Default 7 days. */
+    /**
+     * How long uploaded batches are kept, in milliseconds.
+     *
+     * The default is the retention of the limits (14 days), so the age of
+     * the archive of the receiver is one bound and not two.
+     */
     retentionMs?: number;
+    /**
+     * The bounds of the receiver: the age, the number of files, the size of a
+     * file and the number of events. Without them the approved defaults apply.
+     */
+    limits?: ServerRetentionLimits;
 }
 /** Make a value safe to use inside a file name. */
 export declare function safeSegment(value: string, maxLength?: number): string;
@@ -86,7 +99,19 @@ export declare class LogOutbox {
     private readonly pendingDir;
     private readonly doneDir;
     private readonly retentionMs;
+    private readonly maxFiles;
+    private readonly maxFileBytes;
+    private readonly maxEntries;
+    /** The order of the batches that entered the queue. */
+    private nextSequence;
     constructor(options: LogOutboxOptions);
+    /**
+     * The highest sequence of the batches that are already queued.
+     *
+     * The sequence decides the order of the batches that entered the queue in
+     * the same millisecond, so the queue stays deterministic after a restart.
+     */
+    private highestSequence;
     /** Directory of the queue. */
     get directory(): string;
     /**
@@ -115,8 +140,31 @@ export declare class LogOutbox {
     markFailed(entry: OutboxEntry, error: string, nextAttemptAt: number): void;
     /** Queue depth, oldest pending age and failure information. */
     stats(now?: number): OutboxStats;
-    /** Delete uploaded batches that are older than the retention period. */
+    /**
+     * Delete the batches that the receiver must not keep.
+     *
+     * The rules are the approved ones: a batch that is older than the
+     * retention expires, the queue keeps at most `maxFiles` batches, a
+     * payload bigger than `maxFileBytes` can never be uploaded and goes, and
+     * the queue keeps at most `maxEntries` events.
+     *
+     * The pending batches are the ones that were not uploaded yet. Dropping
+     * the oldest of them is the same trade-off the client spool makes, and it
+     * only happens when the upload does not drain the queue.
+     */
     prune(now?: number): number;
+    /** Remove the files of a directory that are older than the retention. */
+    private removeExpired;
+    /** The cap on the number of files and on the number of events. */
+    private enforceLimits;
+    /** The batches of the queue with their age and their size. */
+    private queueFiles;
+    /** The order of a batch in the queue. */
+    private sequenceOf;
+    /** Remove a batch and its metadata. */
+    private removeBatch;
+    /** The number of events of a batch payload. */
+    private countEvents;
     private writeMeta;
     private readEntry;
 }

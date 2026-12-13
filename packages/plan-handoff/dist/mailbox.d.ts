@@ -16,17 +16,6 @@
 import type { PlanHandoffMessage } from "./message.js";
 import type { MailboxState } from "./transitions.js";
 /**
- * Release the lock of a mailbox.
- *
- * Only the lock that the owner took is removed: the lock carries the nonce
- * of its owner, and a process whose lock was taken over because it was gone
- * never removes the lock of the process that took it over.
- *
- * The function is exported so that the fence can be tested: the release of
- * an old owner must never delete the lock of a new owner.
- */
-export declare function releaseLock(lock: string, nonce: string): void;
-/**
  * Is the value a name that may name a file or a folder of a store?
  *
  * A name is never a path. A separator, a null byte and the two names of
@@ -210,6 +199,21 @@ export declare class Mailbox {
      */
     private readonly beforeInvalidate?;
     /**
+     * The seam of the regression of the ownership of the lock.
+     *
+     * The seam runs right before a message is written, so a test can take
+     * the lock away and see that the transition refuses to write.
+     */
+    private readonly beforeWrite?;
+    /**
+     * The seam of the regression of the takeover of a stale lock.
+     *
+     * The seam runs right before a stale lock is taken over, so a test can
+     * install the lock of an owner that runs and see that the takeover
+     * does not take it.
+     */
+    private readonly beforeTakeover?;
+    /**
      * The longest a transition waits for the lock of the mailbox.
      */
     private readonly lockTimeoutMs;
@@ -217,6 +221,22 @@ export declare class Mailbox {
         now?: () => number;
         agentId?: string;
         beforeInvalidate?: (id: string) => void;
+        /**
+         * The seam of the regression of the ownership of the lock.
+         *
+         * The seam runs right before a message is written, so a test
+         * can take the lock away and see that the transition refuses
+         * to write.
+         */
+        beforeWrite?: (id: string) => void;
+        /**
+         * The seam of the regression of the takeover of a stale lock.
+         *
+         * The seam runs right before a stale lock is taken over, so a
+         * test can install the lock of an owner that runs and see that
+         * the takeover does not take it.
+         */
+        beforeTakeover?: (lock: string) => void;
         /**
          * The longest a transition waits for the lock of the mailbox.
          *
@@ -402,6 +422,24 @@ export declare class Mailbox {
      */
     private removeSettled;
     /**
+     * The names of the files of the mailbox.
+     *
+     * The prune removes the file that it read, so it needs the name of the
+     * file and not the identity that the entry carries: a file that holds
+     * another message is never removed under the name of that message.
+     */
+    private entryNames;
+    /**
+     * The entry that a writer changes.
+     *
+     * The three facts of the lookup are told apart: a message that is not
+     * there is an absence, a message that cannot be decoded is an unknown
+     * state that is never read as an absence, and a file that holds another
+     * message is never changed. A writer therefore never mistakes a corrupt
+     * entry for a message that nobody published.
+     */
+    private entryFor;
+    /**
      * Run a change of an entry under the lock of the mailbox.
      *
      * The transitions of a deployment share the entries of a mailbox: the
@@ -424,32 +462,12 @@ export declare class Mailbox {
      * happens only when the owner is proven to be gone. A lock of a process
      * that ended is therefore taken over at once, and a mailbox of a
      * deployment that crashed does not stay closed for good.
-     */
-    private acquire;
-    /**
-     * Create the lock of the mailbox with the identity of its owner.
-     *
-     * The lock is created with its content: the lock appears complete, so a
-     * contender never reads a half written owner and mistakes it for a
-     * lock without an owner. The content is written to a file of its own
-     * and linked into place, because a link fails when the lock is already
-     * there.
-     */
-    private createLock;
-    /**
-     * Release the lock of the mailbox.
-     *
-     * Only the lock that this process took is removed: the lock carries the
-     * nonce of its owner, and a process whose lock was taken over because it
-     * was gone never removes the lock of the process that took it over.
-     */
-    private release;
-    /**
-     * Write one message.
-     *
-     * A message that carries an identity that is not a name is refused:
-     * the mailbox holds a name, never a path.
-     */
+     */ /**
+    * Write one message.
+    *
+    * A message that carries an identity that is not a name is refused:
+    * the mailbox holds a name, never a path.
+    */
     private write;
 }
 //# sourceMappingURL=mailbox.d.ts.map

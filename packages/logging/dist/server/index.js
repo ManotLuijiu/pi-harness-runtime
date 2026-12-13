@@ -13,6 +13,7 @@ export { LogIndexStore } from "./index-store.js";
 export { serverObjectKey } from "./keys.js";
 export { LogIngestService } from "./service.js";
 export { createLogHttpHandler } from "./http.js";
+export { DEFAULT_SERVER_RETENTION, appendBoundedLine, countLines, pruneLogDirectory, pruneLogDirectoryThrottled, resolveServerRetention, trimLogFile, trimLogFileToEntries, } from "./retention.js";
 export { IncidentStore } from "./incident-store.js";
 export { INCIDENT_COLLECTION_NAME, IncidentQdrantWriter, incidentPointId, incidentVector, tenantFilter, toIncidentPayload, } from "./incident-qdrant.js";
 //# sourceMappingURL=index.js.map

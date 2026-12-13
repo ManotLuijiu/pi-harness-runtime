@@ -40,6 +40,7 @@ import {
 	LogOutbox,
 	LogOutboxWorker,
 	createLogHttpHandler,
+	resolveServerRetention,
 	serverObjectKey,
 } from "../packages/logging/dist/server/index.js";
 import type { OutboxEntry } from "../packages/logging/src/server/outbox";
@@ -108,9 +109,13 @@ const LOG_QUERY_MAX_BYTES = 64 * 1024;
  * accepting anonymous batches.
  */
 const logCredentials = LogCredentialStore.load();
-const logOutbox = new LogOutbox({ dir: LOG_OUTBOX_DIR });
-const logIndex = new LogIndexStore({ dir: LOG_INDEX_DIR });
-const logIncidents = new IncidentStore({ dir: LOG_INCIDENT_DIR });
+// The bounds of the receiver: the same four approved values that bound the
+// client spool bound the stores of the receiver (the inbound archive, the
+// outbox, the index and the incidents).
+const logLimits = resolveServerRetention();
+const logOutbox = new LogOutbox({ dir: LOG_OUTBOX_DIR, limits: logLimits });
+const logIndex = new LogIndexStore({ dir: LOG_INDEX_DIR, limits: logLimits });
+const logIncidents = new IncidentStore({ dir: LOG_INCIDENT_DIR, limits: logLimits });
 const logService = new LogIngestService({
   credentials: logCredentials,
   outbox: logOutbox,
@@ -125,6 +130,7 @@ const logHttpHandler = createLogHttpHandler({
   outbox: logOutbox,
   index: logIndex,
   localCopyDir: LOG_INGEST_DIR,
+  limits: logLimits,
 });
 
 /**

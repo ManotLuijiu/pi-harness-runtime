@@ -113,6 +113,9 @@ export class LogOutboxWorker {
 					result.failed++;
 				}
 			}
+
+			// The queue is bounded even when the upload does not drain it.
+			this.outbox.prune(this.now());
 		} catch {
 			// A failing drain must not kill the worker.
 		} finally {

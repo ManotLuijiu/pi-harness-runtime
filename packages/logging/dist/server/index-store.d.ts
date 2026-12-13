@@ -21,6 +21,7 @@ import type { LogLevel } from "../types.js";
 import { type LogIndexEntry } from "./index-entries.js";
 import { type IndexRebuildOptions, type IndexRebuildReport } from "./index-rebuild.js";
 import { type OutboxBatch } from "./outbox.js";
+import { type ServerRetentionLimits } from "./retention.js";
 export type { LogIndexEntry } from "./index-entries.js";
 export type { IndexRebuildOptions, IndexRebuildReport } from "./index-rebuild.js";
 export interface LogQueryParams {
@@ -107,6 +108,19 @@ export interface LogIndexStoreOptions {
      * of waiting for the wall clock to drift away from the fixtures.
      */
     now?: () => number;
+    /**
+     * The bounds of the index of the receiver.
+     *
+     * The index is a derived view, so it may be pruned: without the bounds it
+     * would grow for ever.
+     */
+    limits?: ServerRetentionLimits;
+    /**
+     * The interval between two prunes of the index.
+     *
+     * The prune walks the directory, so it runs at most once per interval.
+     */
+    pruneIntervalMs?: number;
 }
 export declare class LogIndexStore {
     private readonly dir;
@@ -114,6 +128,10 @@ export declare class LogIndexStore {
     private readonly defaultLimit;
     private readonly maxLimit;
     private readonly now;
+    /** The bounds of the index of the receiver. */
+    private readonly limits?;
+    /** The interval between two prunes of the index. */
+    private readonly pruneIntervalMs;
     /** Number of index writes that failed. */
     private failures;
     /** The last failure: the code and the time, never the message. */

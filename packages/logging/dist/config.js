@@ -28,6 +28,23 @@ function readNumber(env, key, fallback) {
     const parsed = Number(raw);
     return Number.isFinite(parsed) ? parsed : fallback;
 }
+/**
+ * Read a bound of the spool.
+ *
+ * A value that is not a number, or a negative number, falls back to the
+ * approved default: a typo in the configuration must not turn a bound off.
+ * The receiver reads the same bounds the same way, so the two sides of the
+ * pipeline agree about a value that is not sane.
+ */
+function readBound(env, key, fallback) {
+    const raw = env[key];
+    if (!raw)
+        return fallback;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed < 0)
+        return fallback;
+    return parsed;
+}
 export function defaultKeysDir() {
     return join(homedir(), ".pi-harness-runtime", "keys");
 }
@@ -62,10 +79,10 @@ export function resolveLogSinkConfig(options = {}) {
             app: env.PI_LOG_APP ?? "pi-harness",
             installationId,
             transports: [],
-            spoolMaxFileBytes: readNumber(env, "PI_LOG_ARCHIVE_MAX_FILE_BYTES", 5 * 1024 * 1024),
-            spoolMaxFiles: readNumber(env, "PI_LOG_ARCHIVE_MAX_FILES", 20),
-            spoolRetentionDays: readNumber(env, "PI_LOG_ARCHIVE_RETENTION_DAYS", 14),
-            spoolMaxEvents: readNumber(env, "PI_LOG_SPOOL_MAX_EVENTS", 2000),
+            spoolMaxFileBytes: readBound(env, "PI_LOG_ARCHIVE_MAX_FILE_BYTES", 5 * 1024 * 1024),
+            spoolMaxFiles: readBound(env, "PI_LOG_ARCHIVE_MAX_FILES", 20),
+            spoolRetentionDays: readBound(env, "PI_LOG_ARCHIVE_RETENTION_DAYS", 14),
+            spoolMaxEvents: readBound(env, "PI_LOG_SPOOL_MAX_EVENTS", 2000),
             sampling: {},
             buffer: {},
             flushIntervalMs: 0,
@@ -149,10 +166,10 @@ export function resolveLogSinkConfig(options = {}) {
         transports,
         delivery,
         spoolDir: env.PI_LOG_SPOOL_DIR ?? defaultSpoolDir(),
-        spoolMaxFileBytes: readNumber(env, "PI_LOG_ARCHIVE_MAX_FILE_BYTES", 5 * 1024 * 1024),
-        spoolMaxFiles: readNumber(env, "PI_LOG_ARCHIVE_MAX_FILES", 20),
-        spoolRetentionDays: readNumber(env, "PI_LOG_ARCHIVE_RETENTION_DAYS", 14),
-        spoolMaxEvents: readNumber(env, "PI_LOG_SPOOL_MAX_EVENTS", 2000),
+        spoolMaxFileBytes: readBound(env, "PI_LOG_ARCHIVE_MAX_FILE_BYTES", 5 * 1024 * 1024),
+        spoolMaxFiles: readBound(env, "PI_LOG_ARCHIVE_MAX_FILES", 20),
+        spoolRetentionDays: readBound(env, "PI_LOG_ARCHIVE_RETENTION_DAYS", 14),
+        spoolMaxEvents: readBound(env, "PI_LOG_SPOOL_MAX_EVENTS", 2000),
         sampling: {
             minLevel: env.PI_LOG_LEVEL ?? "info",
             sampleRate: readNumber(env, "PI_LOG_SAMPLE_RATE", 0.1),

@@ -31,6 +31,12 @@
  *   message that a live owner holds.
  * - The hold of a message is not a state: it is cleared only by an explicit
  *   release, and the release never changes the state of the message.
+ * - The prune is the one transition that does not change a state: it decides
+ *   whether the entry of a message is settled and its file goes. A delivered
+ *   message is settled, a cancellation that names the user is settled, and
+ *   every other cancellation stays: the tombstone of a move is the proof
+ *   that the copy was invalidated, and a cancellation that names no reason is
+ *   the evidence that the operator has to see.
  */
 /**
  * The state of a message in the mailbox.
@@ -49,7 +55,7 @@ export type MailboxState = "pending" | "claimed" | "delivered" | "refused" | "ca
 /**
  * The transitions of the state of a message.
  */
-export type MailboxTransition = "publish" | "claim" | "acknowledge" | "cancel" | "refuse" | "releaseHold" | "invalidate";
+export type MailboxTransition = "publish" | "claim" | "acknowledge" | "cancel" | "refuse" | "releaseHold" | "invalidate" | "prune";
 /**
  * The decision of the table.
  */
@@ -78,6 +84,13 @@ export type TransitionDecision = {
      */
     outcome: "changed";
     state: MailboxState;
+    reason: string;
+} | {
+    /**
+     * The entry of the message is settled: the prune removes its
+     * file, and the state of the message does not change.
+     */
+    outcome: "removed";
     reason: string;
 };
 /**

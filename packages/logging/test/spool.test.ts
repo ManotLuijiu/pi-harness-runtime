@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import {
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	rmSync,
+	statSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { LogSpool } from "../src/spool.js";
@@ -204,6 +212,34 @@ describe("LogSpool", () => {
 		expect(names[0]).toBe(`logs-spool-${day}.ndjson.12`);
 		expect(names[1]).toBe(`logs-spool-${day}.ndjson.11`);
 		expect(names[names.length - 1]).toBe(`logs-spool-${day}.ndjson`);
+	});
+
+	test("a rewrite that fails leaves the file as it was", () => {
+		const dir = tempDir();
+		const spool = new LogSpool({ dir, maxEvents: 2 });
+		const file = spool.append(batch(["one", "two", "three"]));
+		// The temporary file of the rewrite cannot be written: the rewrite
+		// fails, and the events of the file stay as they were. The rewrite
+		// is atomic, so a failing write never truncates the file.
+		mkdirSync(`${file}.trim.tmp`);
+		try {
+			spool.append(batch(["four"]));
+			expect(spool.read(file).length).toBe(3);
+		} finally {
+			rmSync(`${file}.trim.tmp`, { recursive: true, force: true });
+		}
+	});
+
+	test("a trimmed file leaves no temporary file behind", () => {
+		const dir = tempDir();
+		const spool = new LogSpool({ dir, maxEvents: 2 });
+		spool.append(batch(["one", "two", "three"]));
+
+		spool.append(batch(["four"]));
+
+		const files = readdirSync(dir);
+		expect(files.filter((name) => name.endsWith(".tmp"))).toEqual([]);
+		expect(files.length).toBe(1);
 	});
 
 	test("the file cap keeps the newest files", () => {

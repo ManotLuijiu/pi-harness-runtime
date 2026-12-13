@@ -28,6 +28,11 @@ import {
 	type IndexRebuildReport,
 } from "./index-rebuild.js";
 import { safeSegment, type OutboxBatch } from "./outbox.js";
+import {
+	pruneLogDirectoryThrottled,
+	trimLogFile,
+	type ServerRetentionLimits,
+} from "./retention.js";
 
 export type { LogIndexEntry } from "./index-entries.js";
 export type { IndexRebuildOptions, IndexRebuildReport } from "./index-rebuild.js";
@@ -119,6 +124,19 @@ export interface LogIndexStoreOptions {
 	 * of waiting for the wall clock to drift away from the fixtures.
 	 */
 	now?: () => number;
+	/**
+	 * The bounds of the index of the receiver.
+	 *
+	 * The index is a derived view, so it may be pruned: without the bounds it
+	 * would grow for ever.
+	 */
+	limits?: ServerRetentionLimits;
+	/**
+	 * The interval between two prunes of the index.
+	 *
+	 * The prune walks the directory, so it runs at most once per interval.
+	 */
+	pruneIntervalMs?: number;
 }
 
 function toIsoDay(value: Date): string {
@@ -157,6 +175,10 @@ export class LogIndexStore {
 	private readonly defaultLimit: number;
 	private readonly maxLimit: number;
 	private readonly now: () => number;
+	/** The bounds of the index of the receiver. */
+	private readonly limits?: ServerRetentionLimits;
+	/** The interval between two prunes of the index. */
+	private readonly pruneIntervalMs: number;
 	/** Number of index writes that failed. */
 	private failures = 0;
 	/** The last failure: the code and the time, never the message. */
@@ -168,6 +190,8 @@ export class LogIndexStore {
 		this.defaultLimit = options.defaultLimit ?? 100;
 		this.maxLimit = options.maxLimit ?? 500;
 		this.now = options.now ?? Date.now;
+		this.limits = options.limits;
+		this.pruneIntervalMs = options.pruneIntervalMs ?? 60_000;
 	}
 
 	/**
@@ -188,7 +212,13 @@ export class LogIndexStore {
 			const day = toIsoDay(new Date(batch.sentAt));
 			const dir = join(this.dir, safeSegment(batch.tenantId));
 			mkdirSync(dir, { recursive: true });
-			appendFileSync(join(dir, `${day}.ndjson`), `${lines.join("\n")}\n`, { mode: 0o600 });
+			const file = join(dir, `${day}.ndjson`);
+			appendFileSync(file, `${lines.join("\n")}\n`, { mode: 0o600 });
+			// The index is a derived view, so it is bounded like the archive.
+			if (this.limits) {
+				trimLogFile(file, this.limits.maxFileBytes);
+				pruneLogDirectoryThrottled(dir, this.limits, this.now(), this.pruneIntervalMs);
+			}
 			return lines.length;
 		} catch (error) {
 			this.recordFailure(error);

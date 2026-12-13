@@ -14,6 +14,7 @@
 import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { readBearerToken } from "./credentials.js";
+import { pruneLogDirectoryThrottled, trimLogFile, } from "./retention.js";
 function sendJson(res, status, body) {
     res.writeHead(status, { "Content-Type": "application/json" });
     res.end(JSON.stringify(body));
@@ -33,7 +34,7 @@ async function readBody(req, maxBytes) {
  * Write a human readable copy of the accepted records next to the other
  * server logs. Best effort: a failing copy never affects the request.
  */
-function writeLocalCopy(dir, payload) {
+function writeLocalCopy(dir, payload, limits, pruneIntervalMs = 60_000) {
     if (!dir)
         return;
     const records = payload.records;
@@ -45,6 +46,12 @@ function writeLocalCopy(dir, payload) {
         const day = new Date().toISOString().slice(0, 10);
         const file = join(dir, `logs-${day}.ndjson`);
         appendFileSync(file, `${records.map((record) => JSON.stringify(record)).join("\n")}\n`);
+        // The archive of the receiver is bounded like the client spool: the
+        // day file is trimmed to the size bound and the old day files expire.
+        if (limits) {
+            trimLogFile(file, limits.maxFileBytes);
+            pruneLogDirectoryThrottled(dir, limits, Date.now(), pruneIntervalMs);
+        }
     }
     catch {
         // The copy is a convenience, not a requirement.
@@ -84,8 +91,9 @@ export function createLogHttpHandler(options) {
             }
             const result = options.service.ingest(payload, token);
             sendJson(res, result.status, result.body);
-            if (result.status === 202)
-                writeLocalCopy(options.localCopyDir, payload);
+            if (result.status === 202) {
+                writeLocalCopy(options.localCopyDir, payload, options.limits, options.pruneIntervalMs);
+            }
             return;
         }
         if (url.pathname === "/api/logs/query" && req.method === "POST") {
