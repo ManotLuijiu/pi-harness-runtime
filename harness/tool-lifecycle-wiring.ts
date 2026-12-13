@@ -19,7 +19,7 @@
 
 import {
 	ToolLifecycleObserver,
-	declaredBudget,
+	observableBudget,
 	type ToolLifecycleRecord,
 } from "./tool-lifecycle.ts";
 import { oneLineError } from "./startup-report.ts";
@@ -94,6 +94,18 @@ export interface ToolLifecycleWiringOptions {
 	notify?: (record: ToolLifecycleRecord) => void;
 	/** The wall clock of the observer. */
 	now?: () => number;
+	/**
+	 * The grace between the deadline of a call and the report of a missing
+	 * completion, in milliseconds.
+	 */
+	missingCompletionGraceMs?: number;
+	/**
+	 * The identifier of the session that the calls belong to.
+	 *
+	 * The identifier correlates the report with the session. The text of
+	 * the command never enters the report.
+	 */
+	sessionId?: () => string;
 }
 
 /**
@@ -123,6 +135,8 @@ export function registerToolLifecycle(
 ): ToolLifecycleWiring {
 	const observer = new ToolLifecycleObserver({
 		now: options.now,
+		sessionId: options.sessionId,
+		missingCompletionGraceMs: options.missingCompletionGraceMs,
 		onEvent: (event) => {
 			const fields = Object.entries(event.fields)
 				.map(([key, value]) => `${key}=${String(value)}`)
@@ -163,7 +177,7 @@ export function registerToolLifecycle(
 					`the call got the budget of the request: ${application.budget?.hostTimeoutSeconds}s (${application.budget?.source})`,
 				);
 			}
-			budget = declaredBudget(application?.budget);
+			budget = observableBudget(application?.budget);
 		}
 		observer.begin({
 			toolCallId: String(event.toolCallId ?? ""),

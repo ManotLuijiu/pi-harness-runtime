@@ -39,6 +39,28 @@ export type ToolLifecycleOutcome =
 	| "running";
 
 /**
+ * The state of a call, as far as the harness can prove it.
+ *
+ * The states separate four facts that the harness used to mix:
+ *
+ * - `running`: the call started and its deadline has not passed.
+ * - `ended`: the call ended and the deadline says nothing about it.
+ * - `deadline-passed`: the deadline passed while the call still ran. The
+ *   host of Pi cannot cancel a single call, so the outcome of the command
+ *   is unknown: the harness reports the overrun and never claims a kill.
+ * - `timed-out`: the host reported the timeout of the call, so the
+ *   termination is confirmed.
+ * - `missing-completion`: the call produced no completion event at all, so
+ *   the harness cannot even tell that the command ended.
+ */
+export type ToolLifecycleState =
+	| "running"
+	| "ended"
+	| "deadline-passed"
+	| "timed-out"
+	| "missing-completion";
+
+/**
  * What happened to the attempt to cancel a call.
  *
  * `not-supported` is the honest answer of the host of Pi 1.6.1: it can
@@ -79,6 +101,8 @@ export interface ToolLifecycleRecord {
 	/** The elapsed time of the call, in milliseconds. */
 	elapsedMs: number;
 	outcome: ToolLifecycleOutcome;
+	/** The state of the call, as far as the harness can prove it. */
+	state: ToolLifecycleState;
 	/** True when the deadline passed while the call still ran. */
 	overrun: boolean;
 	/** The last event that was observed for the call. */
@@ -89,6 +113,8 @@ export interface ToolLifecycleRecord {
 	notified: boolean;
 	/** The bounded reason of a failure, without the output of the call. */
 	error: string | undefined;
+	/** The next step for the owner, when the state calls for one. */
+	nextStep: string | undefined;
 }
 
 /**
@@ -118,6 +144,22 @@ export interface ToolLifecycleOptions {
 	clearTimeout?: (handle: unknown) => void;
 	/** The interval of the deadline tick, in milliseconds. */
 	tickMs?: number;
+	/**
+	 * The grace after the deadline before a call without a completion
+	 * event is reported as missing.
+	 *
+	 * The host of Pi kills a call at its timeout, so the completion event
+	 * arrives right after the deadline. The grace is the room for that
+	 * event; a call that is still open after it has no evidence at all.
+	 */
+	missingCompletionGraceMs?: number;
+	/**
+	 * The identifier of the session that the call belongs to.
+	 *
+	 * The identifier correlates the report with the session, and the text
+	 * of the command never enters it.
+	 */
+	sessionId?: () => string;
 	/** The number of calls that are observed at the same time. */
 	maxOpenCalls?: number;
 }
@@ -136,12 +178,19 @@ export const TOOL_LIFECYCLE_EVENTS = {
 	cancel: "harness.tool-budget.cancel",
 	exit: "harness.tool-budget.exit",
 	overrun: "harness.tool-budget.overrun",
+	missing: "harness.tool-budget.missing-completion",
 } as const;
 
 /**
  * The default interval of the deadline tick, in milliseconds.
  */
 export const DEFAULT_TICK_MS = 1_000;
+
+/**
+ * The default grace after the deadline before a call without a completion
+ * event is reported as missing, in milliseconds.
+ */
+export const DEFAULT_MISSING_COMPLETION_GRACE_MS = 30_000;
 
 /**
  * The default number of calls that are observed at the same time.
@@ -200,6 +249,60 @@ export function declaredBudget(budget: ToolBudget | undefined): ToolBudget | und
 }
 
 /**
+ * The budget that gives a call a deadline that the observer can watch.
+ *
+ * A declared budget carries one: the timeout of the call, the plan of the
+ * request or the tier of the request. The fallback deadline carries one
+ * too: it is the finite deadline of a call that declares nothing, and a
+ * call that is watched is never a call that hangs unnoticed.
+ *
+ * The default budget of the module is the budget of an operation that the
+ * harness manages itself, such as a probe with its own deadline, so it is
+ * not a deadline of the call that the observer may report.
+ */
+export function observableBudget(budget: ToolBudget | undefined): ToolBudget | undefined {
+	if (!budget) return undefined;
+	if (budget.source.startsWith("declared")) return budget;
+	return budget.source === "fallback" ? budget : undefined;
+}
+
+/**
+ * The state of a call that ended.
+ *
+ * The host confirmed the termination (timed-out), the deadline passed
+ * while the call ran (deadline-passed), or the call ended inside its
+ * deadline (ended).
+ */
+function stateOfCall(
+	timedOut: boolean,
+	pastDeadline: boolean,
+	overrun: boolean,
+): ToolLifecycleState {
+	if (timedOut) return "timed-out";
+	if (pastDeadline || overrun) return "deadline-passed";
+	return "ended";
+}
+
+/**
+ * The next step for the owner, given the state of a call.
+ *
+ * The sentence is short and it names what the owner can do. The text of
+ * the command never enters it.
+ */
+export function nextStepFor(state: ToolLifecycleState): string | undefined {
+	switch (state) {
+		case "timed-out":
+			return "the host ended the call at its timeout, so the command was killed from outside: a child of it may still run";
+		case "deadline-passed":
+			return "the host of Pi cannot cancel a single call, so the command may still run: check the process before it is started again";
+		case "missing-completion":
+			return "the call never reported a completion, so the interface still waits: interrupt the turn to recover";
+		default:
+			return undefined;
+	}
+}
+
+/**
  * A call that the observer watches.
  */
 interface OpenCall {
@@ -212,6 +315,8 @@ interface OpenCall {
 	cancelOutcome: ToolCancelOutcome;
 	overrun: boolean;
 	notified: boolean;
+	state: ToolLifecycleState;
+	notifiedMissing: boolean;
 }
 
 /**
@@ -269,6 +374,8 @@ export class ToolLifecycleObserver {
 			cancelOutcome: "not-attempted",
 			overrun: false,
 			notified: false,
+			state: "running",
+			notifiedMissing: false,
 		};
 		// The observation is bounded: a burst of calls does not grow the
 		// observer without a limit.
@@ -331,9 +438,15 @@ export class ToolLifecycleObserver {
 
 		const overrun = timedOut || pastDeadline || entry.overrun;
 		const error = outcome === "failed" || timedOut ? this.boundedError(call) : undefined;
+		// The state names what the harness can prove: the host confirmed
+		// the termination (timed-out), the deadline passed while the call
+		// ran (deadline-passed), or the call ended inside its deadline.
+		entry.state = stateOfCall(timedOut, pastDeadline, entry.overrun);
 		const record = this.recordOf(entry, outcome, elapsedMs);
 		record.overrun = overrun;
 		record.error = error;
+		record.state = entry.state;
+		record.nextStep = nextStepFor(entry.state);
 
 		if (timedOut) {
 			this.emit(TOOL_LIFECYCLE_EVENTS.timeout, entry, {
@@ -367,31 +480,66 @@ export class ToolLifecycleObserver {
 		for (const entry of this.open.values()) {
 			if (entry.deadlineAtMs === undefined) continue;
 			if (now < entry.deadlineAtMs) continue;
-			if (entry.overrun) continue;
 
-			entry.overrun = true;
-			const cancelOutcome = this.attemptCancel(entry);
-			this.emit(TOOL_LIFECYCLE_EVENTS.deadline, entry, {
-				deadline_ms: entry.deadlineAtMs,
-				elapsed_ms: Math.max(0, now - entry.startedAtMs),
-			});
-			this.emit(TOOL_LIFECYCLE_EVENTS.cancel, entry, {
-				cancel: cancelOutcome,
-			});
-
-			const record = this.recordOf(entry, "running", Math.max(0, now - entry.startedAtMs));
-			record.overrun = true;
-			records.push(record);
-
-			if (!entry.notified) {
-				entry.notified = true;
-				record.notified = true;
-				this.emit(TOOL_LIFECYCLE_EVENTS.overrun, entry, {
-					elapsed_ms: Math.max(0, now - entry.startedAtMs),
+			if (entry.state === "running") {
+				// The deadline passed while the call still runs. The harness
+				// attempts the cancellation only when the host offers one,
+				// and it reports the limitation instead of claiming a
+				// termination. The owner is notified once per overrun.
+				entry.state = "deadline-passed";
+				entry.overrun = true;
+				const cancelOutcome = this.attemptCancel(entry);
+				this.emit(TOOL_LIFECYCLE_EVENTS.deadline, entry, {
 					deadline_ms: entry.deadlineAtMs,
+					elapsed_ms: Math.max(0, now - entry.startedAtMs),
+				});
+				this.emit(TOOL_LIFECYCLE_EVENTS.cancel, entry, {
 					cancel: cancelOutcome,
 				});
-				this.options.notify?.(record);
+
+				const record = this.recordOf(entry, "running", Math.max(0, now - entry.startedAtMs));
+				record.overrun = true;
+				record.state = entry.state;
+				record.nextStep = nextStepFor(entry.state);
+				records.push(record);
+
+				if (!entry.notified) {
+					entry.notified = true;
+					record.notified = true;
+					this.emit(TOOL_LIFECYCLE_EVENTS.overrun, entry, {
+						elapsed_ms: Math.max(0, now - entry.startedAtMs),
+						deadline_ms: entry.deadlineAtMs,
+						cancel: cancelOutcome,
+					});
+					this.options.notify?.(record);
+				}
+				continue;
+			}
+
+			// The deadline passed and the call is still open. The host kills
+			// a call at its timeout, so the completion event arrives right
+			// after the deadline; when the grace is over and no completion
+			// arrived, the harness has no evidence that the call ended.
+			if (
+				entry.state === "deadline-passed" &&
+				now >= entry.deadlineAtMs + this.missingCompletionGraceMs()
+			) {
+				entry.state = "missing-completion";
+				const record = this.recordOf(entry, "running", Math.max(0, now - entry.startedAtMs));
+				record.overrun = true;
+				record.state = entry.state;
+				record.nextStep = nextStepFor(entry.state);
+				records.push(record);
+
+				if (!entry.notifiedMissing) {
+					entry.notifiedMissing = true;
+					this.emit(TOOL_LIFECYCLE_EVENTS.missing, entry, {
+						elapsed_ms: Math.max(0, now - entry.startedAtMs),
+						deadline_ms: entry.deadlineAtMs,
+						grace_ms: this.missingCompletionGraceMs(),
+					});
+					this.options.notify?.(record);
+				}
 			}
 		}
 		return records;
@@ -407,7 +555,7 @@ export class ToolLifecycleObserver {
 				: `${Math.max(0, record.deadlineAtMs - record.startedAtMs) / 1000}s`;
 		const elapsed = `${(record.elapsedMs / 1000).toFixed(1)}s`;
 		const overrun = record.overrun ? " overrun" : "";
-		return `${record.toolName || "tool"} ${elapsed}/${deadline}${overrun} last=${record.lastEvent} cancel=${record.cancelOutcome}`;
+		return `${record.toolName || "tool"} ${elapsed}/${deadline}${overrun} state=${record.state} last=${record.lastEvent} cancel=${record.cancelOutcome}`;
 	}
 
 	/**
@@ -435,6 +583,16 @@ export class ToolLifecycleObserver {
 	 */
 	private maxOpenCalls(): number {
 		return this.options.maxOpenCalls ?? DEFAULT_MAX_OPEN_CALLS;
+	}
+
+	/**
+	 * The grace after the deadline before a call without a completion
+	 * event is reported as missing.
+	 */
+	private missingCompletionGraceMs(): number {
+		return (
+			this.options.missingCompletionGraceMs ?? DEFAULT_MISSING_COMPLETION_GRACE_MS
+		);
 	}
 
 	/**
@@ -498,11 +656,13 @@ export class ToolLifecycleObserver {
 			deadlineAtMs: entry.deadlineAtMs,
 			elapsedMs,
 			outcome,
+			state: entry.state,
 			overrun: entry.overrun,
 			lastEvent: entry.lastEvent,
 			cancelOutcome: entry.cancelOutcome,
 			notified: entry.notified,
 			error: undefined,
+			nextStep: nextStepFor(entry.state),
 		};
 	}
 
@@ -523,12 +683,13 @@ export class ToolLifecycleObserver {
 		entry: OpenCall,
 		fields: Record<string, string | number | boolean>,
 	): void {
+		const sessionId = this.options.sessionId?.();
 		this.options.onEvent?.({
 			name,
 			toolCallId: entry.toolCallId,
 			toolName: entry.toolName,
 			atMs: this.now(),
-			fields,
+			fields: sessionId ? { ...fields, session_id: sessionId } : fields,
 		});
 	}
 }

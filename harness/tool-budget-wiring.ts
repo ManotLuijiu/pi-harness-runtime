@@ -15,18 +15,23 @@
  *
  * - An unknown scope is unknown. A Todo list that cannot be read is not an
  *   empty plan, so the harness does not conclude that the request declares
- *   no budget.
- * - Only a declared budget reaches the host. The harness never invents a
- *   deadline for a request that declares none: an invented deadline kills
+ *   no budget. An unknown scope is still eligible for the fallback
+ *   deadline: the call is bounded either way.
+ * - A declared budget reaches the host. The harness never invents a
+ *   deadline for a request that declares one: an invented deadline kills
  *   the legitimate work of a build or a test that takes longer than the
- *   guess. The default budget of the module belongs to the operations that
- *   the harness manages itself, such as a probe with its own deadline.
+ *   guess. A request that declares nothing gets the configurable fallback
+ *   deadline, which is finite and named as a fallback. The default budget
+ *   of the module belongs to the operations that the harness manages
+ *   itself, such as a probe with its own deadline.
  */
 
 import {
 	applyToolBudget,
 	declaredTimeoutSeconds,
+	decideFallbackBudget,
 	decideToolBudget,
+	readFallbackDeadlineMs,
 	type OperationKind,
 	type ToolBudget,
 } from "./tool-budget.ts";
@@ -132,15 +137,26 @@ export function resolveScopeFacts(
  *   shortens it nor extends it.
  * - A call of a request that declares a plan gets the budget of that plan.
  * - A call of a request that declares nothing, or of a request whose scope
- *   is unknown, keeps the timeout of the host: the harness does not invent
- *   a deadline.
+ *   is unknown, gets the configurable fallback deadline. A call without a
+ *   deadline can run for hours, so the harness gives it a finite one and
+ *   names it as a fallback. The fallback is turned off by a configuration
+ *   of zero, and then the call keeps the timeout of the host.
  *
  * The text of the command is never rewritten.
  */
 export function applyToolCallBudget(
 	input: unknown,
 	facts: ToolBudgetScopeFacts | undefined,
-	options: { kind?: OperationKind } = {},
+	options: {
+		kind?: OperationKind;
+		/**
+		 * The fallback deadline of the call, in milliseconds.
+		 *
+		 * The value is read from the configuration of the harness when it
+		 * is not given here.
+		 */
+		fallbackDeadlineMs?: number;
+	} = {},
 ): ToolBudgetApplication {
 	const declared = declaredTimeoutSeconds(input);
 	if (declared !== undefined) {
@@ -151,32 +167,51 @@ export function applyToolCallBudget(
 		};
 	}
 
-	if (!facts) {
+	const budget = decideToolBudget({
+		kind: options.kind,
+		declaredPlanDurationMs: facts?.declaredPlanDurationMs,
+		declaredTierDurationMs: facts?.declaredTierDurationMs,
+	});
+
+	// A declared budget outranks the fallback: the plan of the request is
+	// the bound of its work.
+	if (budget.source !== "default") {
+		return {
+			applied: applyToolBudget(input, budget),
+			budget,
+			reason: budget.reason,
+		};
+	}
+
+	// The request declares no budget (or its scope cannot be read). The
+	// call still gets a finite deadline, because a call without a deadline
+	// can hold the session for hours.
+	//
+	// The configured value is read once: a value that says "off" (the
+	// fallback is turned off) is not the same as a value that is absent.
+	const configuredFallbackMs = Object.prototype.hasOwnProperty.call(
+		options,
+		"fallbackDeadlineMs",
+	)
+		? options.fallbackDeadlineMs
+		: readFallbackDeadlineMs();
+	const fallback = decideFallbackBudget({
+		deadlineMs: configuredFallbackMs,
+		kind: options.kind,
+	});
+	if (!fallback) {
 		return {
 			applied: false,
 			budget: null,
-			reason: "the scope of the request is unknown, so the harness invents no budget",
+			reason: "the fallback deadline is turned off, so the call keeps the timeout of the host",
 		};
 	}
-
-	const budget = decideToolBudget({
-		kind: options.kind,
-		declaredPlanDurationMs: facts.declaredPlanDurationMs,
-		declaredTierDurationMs: facts.declaredTierDurationMs,
-	});
-
-	if (budget.source === "default") {
-		return {
-			applied: false,
-			budget,
-			reason: "the request declares no budget, so the harness invents no deadline",
-		};
-	}
-
 	return {
-		applied: applyToolBudget(input, budget),
-		budget,
-		reason: budget.reason,
+		applied: applyToolBudget(input, fallback),
+		budget: fallback,
+		reason: facts
+			? "the request declares no budget, so the call gets the configurable fallback deadline"
+			: "the scope of the request is unknown, so the call gets the configurable fallback deadline",
 	};
 }
 
@@ -189,7 +224,10 @@ export function applyToolCallBudgetForTool(
 	toolName: string | undefined,
 	input: unknown,
 	facts: ToolBudgetScopeFacts | undefined,
-	options: { kind?: OperationKind } = {},
+	options: {
+		kind?: OperationKind;
+		fallbackDeadlineMs?: number;
+	} = {},
 ): ToolBudgetApplication {
 	if (toolName !== "bash") {
 		return {

@@ -403,6 +403,44 @@ function isAlive(pid) {
 	}
 }
 
+/**
+ * The state of a process in the kernel: the state letter, the birth
+ * identity and whether the process exists at all.
+ *
+ * The state letter is the third field of /proc/<pid>/stat and the birth
+ * identity is the twenty second, the same field that the deployment of the
+ * receiver records in its state file.
+ */
+function processInfo(pid) {
+	try {
+		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+		// The command of a process can hold spaces and parentheses, so the
+		// fields are counted behind the last ')'.
+		const rest = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+		return { exists: true, state: rest[0] ?? "", birth: rest[19] ?? "" };
+	} catch {
+		return { exists: false, state: "", birth: "" };
+	}
+}
+
+/**
+ * Does the process with that pid still run the receiver?
+ *
+ * The pid of a process is not a proof: the kernel reuses the numbers, and a
+ * process that ended can be a zombie for a moment. The deployment proves
+ * the identity of the receiver with the birth identity, and the case
+ * decides the same way: a zombie is not a running receiver, and a pid that
+ * the kernel gave to another program is not the receiver.
+ */
+function stillRunsTheReceiver(pid, recordedBirth) {
+	if (!isAlive(pid)) return false;
+	const info = processInfo(pid);
+	if (!info.exists) return false;
+	if (info.state === "Z") return false;
+	if (!recordedBirth || recordedBirth === "unknown") return true;
+	return info.birth === recordedBirth;
+}
+
 /** The receivers of a deployment that run right now.
  *
  * The rule is the rule of the deployment: the entry of the receiver must be
@@ -1569,7 +1607,13 @@ test("a genuine receiver is stopped and its files are removed", { timeout: TIMEO
 		const stopped = await run("stop.sh", home, port);
 		assert.equal(stopped.code, 0, `the receiver was not stopped: ${stopped.err}`);
 		assert.match(stopped.out, /is stopped|was killed/);
-		assert.ok(!isAlive(pid), "the receiver still runs");
+		// The receiver is gone when its process is gone. The pid alone does
+		// not prove it: the kernel reuses the numbers, and a process that
+		// ended can be a zombie for a moment.
+		assert.ok(
+			!stillRunsTheReceiver(pid, state[1]),
+			"the receiver still runs",
+		);
 		assert.ok(!existsSync(join(deploy, "receiver.pid")), "the pid file was left behind");
 		assert.ok(!existsSync(join(deploy, "receiver.state")), "the state was left behind");
 	} finally {
