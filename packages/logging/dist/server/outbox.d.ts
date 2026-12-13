@@ -60,10 +60,20 @@ export interface OutboxStats {
     /** Last upload error (message only, never a payload). */
     lastError?: string;
 }
+/**
+ * The reasons a batch is refused at the admission of the queue.
+ *
+ * `queue_full` is retryable: the queue is busy, the client keeps the batch
+ * and sends it again later. `too_large` is permanent: the payload can never
+ * be uploaded, so retrying it would block the queue forever.
+ */
+export type EnqueueRefusal = "queue_full" | "too_large";
 export interface EnqueueResult {
     accepted: boolean;
     /** True when the same batch was already queued (idempotent replay). */
     duplicate: boolean;
+    /** Why the batch was refused. Absent when the batch was accepted. */
+    reason?: EnqueueRefusal;
 }
 export interface LogOutboxOptions {
     /** Directory of the queue. */
@@ -119,8 +129,23 @@ export declare class LogOutbox {
      *
      * The write is atomic (write to a temp file, then rename), so a crash
      * can never leave a half written batch behind.
+     *
+     * The admission decides what the receiver accepts. A batch that the
+     * receiver accepted stays in the queue until the destination
+     * acknowledges it, so a bound is never reached by dropping accepted
+     * work: a new batch is refused instead.
      */
     enqueue(batch: OutboxBatch): EnqueueResult;
+    /**
+     * The usage of the pending queue: the batches that wait for the
+     * destination and the events they carry.
+     *
+     * The count of the events comes from the meta of the batch, so the
+     * admission does not read every payload.
+     */
+    private pendingUsage;
+    /** The number of events of a pending batch. */
+    private eventsOf;
     /** The batches waiting for an upload, oldest first. */
     listPending(limit?: number): OutboxEntry[];
     /**
@@ -148,9 +173,12 @@ export declare class LogOutbox {
      * payload bigger than `maxFileBytes` can never be uploaded and goes, and
      * the queue keeps at most `maxEntries` events.
      *
-     * The pending batches are the ones that were not uploaded yet. Dropping
-     * the oldest of them is the same trade-off the client spool makes, and it
-     * only happens when the upload does not drain the queue.
+     * Only the uploaded batches are removed. A pending batch is a batch the
+     * receiver accepted and the destination has not acknowledged yet: it
+     * leaves the queue when the upload succeeds, never because a bound was
+     * reached. The bounds count the pending batches, so the receiver stays
+     * inside them, and the room is made in the uploaded ones - which the
+     * destination already holds.
      */
     prune(now?: number): number;
     /** Remove the files of a directory that are older than the retention. */
@@ -166,6 +194,8 @@ export declare class LogOutbox {
     /** The number of events of a batch payload. */
     private countEvents;
     private writeMeta;
+    /** The meta of a batch, or an empty meta when it cannot be read. */
+    private readMeta;
     private readEntry;
 }
 //# sourceMappingURL=outbox.d.ts.map

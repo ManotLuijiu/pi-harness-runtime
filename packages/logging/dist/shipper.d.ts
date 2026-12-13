@@ -152,6 +152,10 @@ export declare class LogShipper {
      * Each transport tracks its own success, so a broken transport does not
      * hide the success of the others. The batch is only lost when EVERY
      * transport failed.
+     *
+     * A refusal that will not change does not stop the chain: another
+     * transport may take the batch. The refusal is permanent only when
+     * every transport refused the batch for good.
      */
     private deliver;
     /** Deliver the batch to every transport. Returns true when one accepted it. */
@@ -162,7 +166,14 @@ export declare class LogShipper {
     private noteFailure;
     /** The delivery state of one transport. */
     private statusFor;
-    /** Re-send spooled files. Stops at the first failure. */
+    /**
+     * Re-send spooled files.
+     *
+     * The drain stops at the first failure that may pass: the batch is
+     * tried again later, so the order of the spool is kept. A file that
+     * every transport refused for good is removed instead: it can never be
+     * delivered, and keeping it would block every later file of the spool.
+     */
     private drainSpool;
 }
 export type { LogLevel };

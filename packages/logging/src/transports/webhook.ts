@@ -7,6 +7,7 @@
  */
 
 import type { LogBatch, LogTransport } from "../types.js";
+import { LogTransportRefusal } from "./refusal.js";
 
 export interface WebhookTransportOptions {
 	/** Full URL of the ingest endpoint. */
@@ -47,7 +48,12 @@ export function createWebhookTransport(options: WebhookTransportOptions): LogTra
 			});
 
 			if (!response.ok) {
-				throw new Error(`Webhook transport failed with HTTP ${response.status}`);
+				// The status is kept, so the shipper can tell a refusal
+				// that will not change from a moment of the receiver.
+				throw new LogTransportRefusal(
+					response.status,
+					`Webhook transport failed with HTTP ${response.status}`,
+				);
 			}
 		},
 	};
