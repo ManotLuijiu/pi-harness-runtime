@@ -124,6 +124,33 @@ export interface ToolLifecycleWiring {
 export const TOOL_BUDGET_STATUS_KEY = "harness-tool-budget";
 
 /**
+ * The row of the status line of the session.
+ *
+ * More than one call can be open at the same time, and one row describes
+ * the session. A call that waits with a warning keeps the row, so the end
+ * of another call must not hide it: the row is rendered from the warnings
+ * of the calls that are open and from the terminal status that the
+ * session retains. A state change reports its own record, because it is
+ * the newest fact of the session.
+ */
+function renderStatusRow(
+	observer: ToolLifecycleObserver,
+	retained: ToolLifecycleRecord | undefined,
+	preferred?: ToolLifecycleRecord,
+): string | undefined {
+	if (
+		preferred &&
+		(preferred.state === "deadline-passed" || preferred.state === "missing-completion")
+	) {
+		return observer.statusLine(preferred);
+	}
+	const warning = observer.activeWarnings()[0];
+	if (warning) return observer.statusLine(warning);
+	if (retained) return observer.statusLine(retained);
+	return undefined;
+}
+
+/**
  * Register the observer of the tool lifecycle on the host.
  *
  * The wiring registers itself before the host runs a call, so the budget
@@ -141,6 +168,12 @@ export function registerToolLifecycle(
 	// the call that began is the context of its session, so the row is
 	// written with the identity of the call and of the session.
 	const contexts = new Map<string, unknown>();
+	// The terminal status that the session retains.
+	//
+	// A call that ended with a timeout keeps its line until a later call
+	// ends without a warning: the owner has to see that the call died of
+	// its deadline.
+	let retained: ToolLifecycleRecord | undefined;
 	const observer = new ToolLifecycleObserver({
 		now: options.now,
 		sessionId: options.sessionId,
@@ -160,7 +193,7 @@ export function registerToolLifecycle(
 			// never sends the end event, so a status line that is only
 			// written there stays silent exactly when the owner needs it.
 			const ctx = contexts.get(record.toolCallId);
-			options.onStatus?.(observer.statusLine(record), ctx);
+			options.onStatus?.(renderStatusRow(observer, retained, record), ctx);
 		},
 	});
 
@@ -214,12 +247,16 @@ export function registerToolLifecycle(
 		});
 		contexts.delete(toolCallId);
 		if (!record) return;
-		const line = observer.statusLine(record);
 		if (record.outcome === "timed-out" || record.overrun) {
-			options.onStatus?.(line, ctx);
+			// The call died of its deadline: the session keeps its line
+			// until a later call ends without a warning.
+			retained = record;
 		} else {
-			options.onStatus?.(undefined, ctx);
+			retained = undefined;
 		}
+		// The row is rendered from the truth of the observer, so the end of
+		// this call cannot clear the warning of a call that still waits.
+		options.onStatus?.(renderStatusRow(observer, retained), ctx);
 	});
 
 	observer.start();
@@ -233,6 +270,7 @@ export function registerToolLifecycle(
 			// call that the session left open.
 			const last = contexts.values().next();
 			contexts.clear();
+			retained = undefined;
 			options.onStatus?.(undefined, last.done ? undefined : last.value);
 		},
 	};

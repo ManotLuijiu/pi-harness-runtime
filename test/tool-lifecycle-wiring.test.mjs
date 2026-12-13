@@ -182,6 +182,57 @@ test("the status line reports a call that reports no completion at all", async (
 	wiring.stop();
 });
 
+test("the end of another call does not hide a call that waits with a warning", async () => {
+	const host = fakeHost();
+	const statuses = [];
+	const clock = { value: 1_000_000 };
+	const wiring = registerToolLifecycle(host, {
+		now: () => clock.value,
+		missingCompletionGraceMs: 30_000,
+		applyBudget: async () => ({
+			applied: true,
+			budget: planBudget(),
+			reason: "the plan of the request",
+		}),
+		onStatus: (line) => statuses.push(line),
+	});
+	// The first call never sends a completion event: the harness has no
+	// evidence that it ended.
+	host.emit("tool_call", { toolCallId: "call-8", toolName: "bash", input: {} }, {});
+	await settle();
+	clock.value += 900_001;
+	wiring.observer.tick();
+	clock.value += 30_001;
+	wiring.observer.tick();
+	assert.equal(statuses.length, 2);
+	assert.match(String(statuses[1]), /state=missing-completion/);
+	// Another call runs and ends normally while the first one still waits.
+	host.emit("tool_call", { toolCallId: "call-9", toolName: "bash", input: {} }, {});
+	await settle();
+	host.emit(
+		"tool_execution_end",
+		{ toolCallId: "call-9", toolName: "bash", isError: false, result: "ok" },
+		{},
+	);
+	// The warning of the waiting call survives: the row of the session
+	// still names the call that waits, so the owner can act on it.
+	const row = statuses.at(-1);
+	assert.equal(typeof row, "string");
+	assert.match(String(row), /state=missing-completion/);
+	assert.match(String(row), /next=interrupt the turn/);
+	// The row of the session stays bounded.
+	assert.ok(String(row).length <= 120);
+	// When the waiting call ends too, the row reports its overrun, because
+	// the call ended after its deadline.
+	host.emit(
+		"tool_execution_end",
+		{ toolCallId: "call-8", toolName: "bash", isError: false, result: "ok" },
+		{},
+	);
+	assert.match(String(statuses.at(-1)), /state=deadline-passed/);
+	wiring.stop();
+});
+
 test("the shutdown of the session clears the row of the status line", async () => {
 	const host = fakeHost();
 	const statuses = [];
