@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { LogShipper } from "../src/shipper.js";
 import { LogSpool } from "../src/spool.js";
 import { LogTransportRefusal } from "../src/transports/refusal.js";
+import { createWebhookTransport } from "../src/transports/webhook.js";
 import type { LogBatch, LogRecord, LogTransport } from "../src/types.js";
 import { LOG_SCHEMA_VERSION } from "../src/types.js";
 
@@ -160,6 +161,27 @@ describe("LogShipper", () => {
 
 		expect(spool.list()).toHaveLength(0);
 		expect(shipper.getStats().spooled).toBe(0);
+		expect(shipper.getStats().dropped).toBe(1);
+	});
+
+	test("the answer of the receiver that refuses for good drops the batch", async () => {
+		const dir = tempDir();
+		const spool = new LogSpool({ dir });
+		// The receiver answers 413: the batch can never be uploaded.
+		const receiver = createWebhookTransport({
+			url: "http://127.0.0.1:1/api/logs",
+			fetchImpl: (async () =>
+				new Response(JSON.stringify({ error: "too large", code: "batch_too_large" }), {
+					status: 413,
+					headers: { "Content-Type": "application/json" },
+				})) as unknown as typeof fetch,
+		});
+		const shipper = new LogShipper({ transports: [receiver], spool, flushIntervalMs: 0 });
+
+		shipper.info("unit", "service.started");
+		await shipper.flush();
+
+		expect(spool.list()).toHaveLength(0);
 		expect(shipper.getStats().dropped).toBe(1);
 	});
 

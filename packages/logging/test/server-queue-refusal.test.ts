@@ -254,6 +254,17 @@ describe("the refusal of the queue", () => {
 		expect(outbox.listPending().length).toBe(0);
 	});
 
+	test("a batch that holds more events than the bound is refused for good", () => {
+		const dir = tempDir();
+		const outbox = new LogOutbox({ dir, limits: limits({ maxEntries: 5 }) });
+		const refused = outbox.enqueue(payload("batch-many-events", 6));
+		expect(refused.accepted).toBe(false);
+		// The batch can never fit, not even when the queue is empty, so
+		// the refusal is permanent and the client drops it.
+		expect(refused.reason).toBe("too_large");
+		expect(outbox.listPending().length).toBe(0);
+	});
+
 	test("the same batch again is accepted as a duplicate", () => {
 		const dir = tempDir();
 		const outbox = new LogOutbox({ dir, limits: limits() });
@@ -297,6 +308,15 @@ describe("the answer of the receiver", () => {
 		const { service, outbox } = buildService(limits({ maxFileBytes: 64 }));
 
 		const result = service.ingest(body("batch-big", 50), TOKEN);
+		expect(result.status).toBe(413);
+		expect(result.body).toMatchObject({ code: "batch_too_large" });
+		expect(outbox.listPending().length).toBe(0);
+	});
+
+	test("a batch that holds more events than the bound answers 413", () => {
+		const { service, outbox } = buildService(limits({ maxEntries: 5 }));
+
+		const result = service.ingest(body("batch-many-events", 6), TOKEN);
 		expect(result.status).toBe(413);
 		expect(result.body).toMatchObject({ code: "batch_too_large" });
 		expect(outbox.listPending().length).toBe(0);

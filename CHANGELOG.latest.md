@@ -1,4 +1,4 @@
-## [1.1.552](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.552) (2026-12-13)
+## [1.1.553](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.553) (2026-12-13)
 
 
 ### Features
@@ -177,6 +177,7 @@
 * **logging:** keep an accepted batch and refuse a full queue ([0f20466](https://github.com/ManotLuijiu/pi-harness-runtime/commit/0f20466e08ffc1a02c205a72e7e04be94cda8875))
 * **logging:** keep the newest spool evidence and prune before the replay ([274a45b](https://github.com/ManotLuijiu/pi-harness-runtime/commit/274a45baaf9f3cc8c3aca8cb8176d695e6ced46d))
 * **logging:** keep the views of the archive at one entry per delivered batch ([c855e86](https://github.com/ManotLuijiu/pi-harness-runtime/commit/c855e864b4bfe81a44294451fbda16c0a93df7af))
+* **logging:** refuse a batch that can never fit the queue ([8c6b15e](https://github.com/ManotLuijiu/pi-harness-runtime/commit/8c6b15e4d1f37cddb86c8b054949468386140631))
 * **logging:** repair the metadata index from the durable queue ([b867269](https://github.com/ManotLuijiu/pi-harness-runtime/commit/b867269f77bc56cd6935d4b28b44ab46134bf1b5))
 * **logging:** the query window no longer rots with the wall clock ([cd3f5b1](https://github.com/ManotLuijiu/pi-harness-runtime/commit/cd3f5b18d8a4b8850a201d060699e18bf789a647))
 * **logging:** the sanitizer of a message writes its control characters as escapes ([f4bbdb9](https://github.com/ManotLuijiu/pi-harness-runtime/commit/f4bbdb94bc1801d4228142bc1a1b31505c42a575))
