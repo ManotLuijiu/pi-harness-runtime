@@ -1,8 +1,7 @@
 /**
  * The published scripts must be safe to import, and they must still run.
  *
- * Three scripts ship in the npm package: the postinstall hook that copies
- * the plugin, the skill sync and the qdrant sync. A consumer may import
+ * The npm package ships scripts for integration and setup. A consumer may import
  * them - the package is a library as well as a program - and an import
  * must not copy files into the home directory of the machine that
  * imported it, and it must not end the importing process.
@@ -91,6 +90,7 @@ test("the manifest publishes the runtime scripts", { timeout: TEST_TIMEOUT_MS },
 		"scripts/codex-publish.ts",
 		"scripts/codex-result.ts",
 		"scripts/codex-status.ts",
+		"scripts/codex.js",
 		"scripts/copy-plugins.js",
 		"scripts/sync-skills.ts",
 		"scripts/sync-to-qdrant.ts",

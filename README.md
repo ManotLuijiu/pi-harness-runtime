@@ -436,6 +436,31 @@ With the bridge on, the worker gets the MCP server of the bridge instead
 of the MCP servers of the machine. The server speaks MCP over stdio
 (`packages/agent-bridge/dist/cli.js`).
 
+### Connect standalone Codex on each machine
+
+Install Codex CLI and Pi with pi-harness-runtime under the same OS account.
+Run the setup command from the pi-harness-runtime installation you want
+Codex to use. Once the npm bin is on your PATH:
+
+```bash
+harness-codex setup
+harness-codex doctor
+```
+
+If Pi installed the package without putting its npm bin on PATH, run
+`node ~/.pi/agent/npm/node_modules/pi-harness-runtime/scripts/codex.js setup`
+for a default Pi npm installation. Run the same script with `doctor` to check it.
+
+Setup adds one [Codex MCP entry](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)
+for the current account and refuses to overwrite an existing entry with the
+same name. Open a new Codex session after setup. Start Pi and Codex in the
+same worktree. Run `harness-codex doctor --json` from that worktree for
+machine-readable status, including missing setup, an unavailable Pi session
+or a workspace mismatch.
+
+Repeat setup on each machine or OS account that runs both agents. Each
+bridge discovers live Pi sessions on its own machine.
+
 ### The four tools
 
 | Tool | What it does |
