@@ -1,4 +1,4 @@
-## [1.1.554](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.554) (2026-12-13)
+## [1.1.555](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.555) (2026-12-13)
 
 
 ### Features
@@ -129,6 +129,7 @@
 * **harness:** repair the three findings of the fourth Minimax review ([32db61f](https://github.com/ManotLuijiu/pi-harness-runtime/commit/32db61fc4938cda4bff0c4abac64e205693d7abd))
 * **harness:** repair the two findings of the sixth Minimax review ([41eca79](https://github.com/ManotLuijiu/pi-harness-runtime/commit/41eca796d42a7090cb0879d7410c6e20d0b039cd))
 * **harness:** repair the two findings of the third Minimax review ([ce96a21](https://github.com/ManotLuijiu/pi-harness-runtime/commit/ce96a21d1ea37b81ab3ee1f73b899166d5d99251))
+* **harness:** report a missing completion and never guess a timeout ([73aa8bb](https://github.com/ManotLuijiu/pi-harness-runtime/commit/73aa8bb42f2216fcb6c370bb4ecb4b65104f5345))
 * **harness:** the candidate of the patch release, without the parked bridge ([9579db7](https://github.com/ManotLuijiu/pi-harness-runtime/commit/9579db73fb4b0bf02d6144ebae82df8455c1b10e))
 * **harness:** the claim of a handoff has one owner from the claim to the release ([05e70e6](https://github.com/ManotLuijiu/pi-harness-runtime/commit/05e70e66262ee35d8dfee303d31e25f5190b97d7))
 * **harness:** the queue of the session is a checked fact too ([79edaf0](https://github.com/ManotLuijiu/pi-harness-runtime/commit/79edaf022fe906f56ad26aeae019cc8dca68248b))
