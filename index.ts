@@ -35,6 +35,7 @@ import {
 	type KeyFileReplacementOffer,
 } from "./harness/key-file-audit.ts";
 import { renderDetailLines } from "./harness/startup-lines.ts";
+import { createCodexAutosetupScheduler } from "./harness/codex-autosetup-startup.ts";
 import {
 	startPlanHandoffRegistration,
 	type PlanHandoffAgent,
@@ -6125,7 +6126,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			// The automatic setup of the Codex bridge runs in the background:
 			// it is the fallback for a machine whose Codex was missing at the
 			// install time, and the session never waits for it.
-			scheduleCodexAutosetup();
+			codexAutosetup.schedule();
 
 			// --- Detect workspace environment ---
 			try {
@@ -16271,42 +16272,10 @@ function publishWorkspaceEnvStatus(): void {
  * The check never fails the session. The script itself exits with 0 in
  * every case, and a failure of the check is only written to the local log.
  */
-let codexAutosetupScheduled = false;
-
-function scheduleCodexAutosetup(): void {
-	if (codexAutosetupScheduled) return;
-	codexAutosetupScheduled = true;
-	void (async () => {
-		try {
-			const module = (await import("./scripts/codex-autosetup.js")) as {
-				autoSetup?: () => Promise<{ outcome?: string; reason?: string }>;
-			};
-			if (typeof module.autoSetup !== "function") {
-				logToFile("[codex-autosetup]", "the automatic setup is not available");
-				return;
-			}
-			const result = await module.autoSetup();
-			if (result.outcome === "setup-complete") {
-				logToFile(
-					"[codex-autosetup]",
-					"the Pi bridge was registered in Codex; a new Codex session will load it",
-				);
-				return;
-			}
-			if (result.outcome !== "already-present") {
-				logToFile(
-					"[codex-autosetup]",
-					"outcome:",
-					result.outcome ?? "unknown",
-					result.reason ?? "",
-				);
-			}
-		} catch (error) {
-			logToFile(
-				"[codex-autosetup]",
-				"the automatic setup could not run:",
-				oneLineError(error),
-			);
-		}
-	})();
-}
+const codexAutosetup = createCodexAutosetupScheduler({
+	load: async () =>
+		(await import("./scripts/codex-autosetup.js")) as {
+			autoSetup?: () => Promise<{ outcome?: string; reason?: string }>;
+		},
+	log: (message) => logToFile("[codex-autosetup]", message),
+});
