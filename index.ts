@@ -6117,7 +6117,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 	const PROMPT_WINDOW_MS = 2000; // 2 second debounce window
 
 	// Capture our Pi session's cwd on session_start
-	pi.on("session_start", async (_event, ctx) => {
+	pi.on("session_start", async () => {
 		try {
 			_piSessionCwd = realpathSync(process.cwd());
 			logToFile("[codex-trigger]", "Pi session cwd captured:", _piSessionCwd);
@@ -6125,7 +6125,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			// The automatic setup of the Codex bridge runs in the background:
 			// it is the fallback for a machine whose Codex was missing at the
 			// install time, and the session never waits for it.
-			scheduleCodexAutosetup((message) => ctx?.ui?.notify?.(message, "info"));
+			scheduleCodexAutosetup();
 
 			// --- Detect workspace environment ---
 			try {
@@ -16273,7 +16273,7 @@ function publishWorkspaceEnvStatus(): void {
  */
 let codexAutosetupScheduled = false;
 
-function scheduleCodexAutosetup(notify?: (message: string) => void): void {
+function scheduleCodexAutosetup(): void {
 	if (codexAutosetupScheduled) return;
 	codexAutosetupScheduled = true;
 	void (async () => {
@@ -16287,18 +16287,10 @@ function scheduleCodexAutosetup(notify?: (message: string) => void): void {
 			}
 			const result = await module.autoSetup();
 			if (result.outcome === "setup-complete") {
-				logToFile("[codex-autosetup]", "the Pi bridge was registered in Codex");
-				try {
-					notify?.(
-						"The Pi bridge was registered in Codex. Open a new Codex session to load it.",
-					);
-				} catch (error) {
-					logToFile(
-						"[codex-autosetup]",
-						"the notice could not be shown:",
-						oneLineError(error),
-					);
-				}
+				logToFile(
+					"[codex-autosetup]",
+					"the Pi bridge was registered in Codex; a new Codex session will load it",
+				);
 				return;
 			}
 			if (result.outcome !== "already-present") {
