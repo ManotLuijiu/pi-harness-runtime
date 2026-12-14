@@ -1,4 +1,4 @@
-## [1.1.556](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.556) (2026-12-13)
+## [1.1.557](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.557) (2026-12-14)
 
 
 ### Features
@@ -7,6 +7,9 @@
 * **agent:** a worker of another vendor may be asked about the workspace ([efe3c27](https://github.com/ManotLuijiu/pi-harness-runtime/commit/efe3c27b8027866ae9246437a82ab5074815be75))
 * **approval:** the refusal of the judge is asked of the human ([8cc14cd](https://github.com/ManotLuijiu/pi-harness-runtime/commit/8cc14cd46fec1fa5ea2b2e5f8b6675a38673bee9))
 * **bridge:** the reverse bridge, with the store that holds it ([898c8cb](https://github.com/ManotLuijiu/pi-harness-runtime/commit/898c8cb601392e38e6cfd6f2219047874092ee25))
+* **codex:** add the manual setup command for the Codex bridge ([bbae14a](https://github.com/ManotLuijiu/pi-harness-runtime/commit/bbae14a350a8bd496e2cd9884d569c3550b10692))
+* **codex:** chain the automatic setup into the postinstall ([46ed16a](https://github.com/ManotLuijiu/pi-harness-runtime/commit/46ed16a0b9a1799b7427a89232b153887d819c15))
+* **codex:** register the Codex bridge automatically and check it on every start ([ccf3c6f](https://github.com/ManotLuijiu/pi-harness-runtime/commit/ccf3c6f8f1be54be8ba66e0863b2d1a1cb89f5f5))
 * **cookies:** the space-separated export is imported, the quota refresh is shared ([85e01dc](https://github.com/ManotLuijiu/pi-harness-runtime/commit/85e01dcc3836fc08ba33ea4aee9cc946c559bcb3))
 * **delegation:** a child is only a child when it really ran ([ac4e678](https://github.com/ManotLuijiu/pi-harness-runtime/commit/ac4e6782d7d4bc4941e458425c8a9f38a51fc9d4))
 * **delegation:** the scope of a request is measured before it is judged ([684b6a5](https://github.com/ManotLuijiu/pi-harness-runtime/commit/684b6a55184f63d3be24c48dcecfb0b13410dc15))
@@ -118,6 +121,7 @@
 * **harness:** decide the obligation of a review in its own clause ([55f8b16](https://github.com/ManotLuijiu/pi-harness-runtime/commit/55f8b16bb94a48ee472ebc9b3d9a505d732b25a3))
 * **harness:** decide the origin of a message at the seam that sends it ([408aac5](https://github.com/ManotLuijiu/pi-harness-runtime/commit/408aac509ac64d60891acb0a44936f2887e21b8e))
 * **harness:** keep a required reviewer when another reviewer is optional ([7466e19](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7466e19153b807770cffb55d5060bc834f4abe7a))
+* **harness:** keep the signature of the session handler of the extension ([c3f35bd](https://github.com/ManotLuijiu/pi-harness-runtime/commit/c3f35bd5f1ba2c9cc733abb0b25a776a04971fd6))
 * **harness:** keep the warning of a call that waits when another call ends ([7a76729](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7a76729437abfd6fc88ad7802f8f1000e8802047))
 * **harness:** name the safety of the cast of the verdict of a review ([6d7f9ca](https://github.com/ManotLuijiu/pi-harness-runtime/commit/6d7f9ca85e15d5bac4d6df3207d5617b6a1643ed))
 * **harness:** persist new jobs with the file checkpoint manager ([7a37859](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7a3785980d08092539e3bd4f6a391c1b6e836b59)), closes [#143](https://github.com/ManotLuijiu/pi-harness-runtime/issues/143)

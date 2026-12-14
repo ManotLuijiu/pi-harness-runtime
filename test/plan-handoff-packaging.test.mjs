@@ -30,6 +30,7 @@ function manifest() {
  * The commands of the handoff and the bin entry of each one.
  */
 const COMMANDS = {
+	"harness-codex": "scripts/codex.js",
 	"harness-codex-publish": "scripts/codex-publish.ts",
 	"harness-codex-result": "scripts/codex-result.ts",
 	"harness-codex-status": "scripts/codex-status.ts",
@@ -64,4 +65,9 @@ test("the packed artifact carries the commands of the handoff", () => {
 			`the tarball of the package has no ${file}`,
 		);
 	}
+	assert.ok(names.includes("packages/agent-bridge/dist/cli.js"));
+	assert.ok(
+		names.includes("scripts/codex-autosetup.js"),
+		"the tarball of the package has no scripts/codex-autosetup.js",
+	);
 });

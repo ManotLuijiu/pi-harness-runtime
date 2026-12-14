@@ -61,8 +61,8 @@ const REQUIRED_PLUGIN_FILES = [
  * A script is a program, and a program is only published when the runtime
  * needs it: the postinstall copies the plugin, the skills package spawns the
  * sync script, the skill hints name the qdrant sync, and the clipboard login
- * names the gist poller. The three commands of the handoff are the entry
- * points of a standalone Codex. The release orchestration, the npm cleanup
+ * names the gist poller. The Codex commands manage the bridge and handoffs.
+ * The release orchestration, the npm cleanup
  * tooling, the type checker and the test and debug programs belong to the
  * repository.
  */
@@ -71,6 +71,8 @@ const REQUIRED_RUNTIME_SCRIPTS = [
 	"scripts/sync-skills.ts",
 	"scripts/sync-to-qdrant.ts",
 	"scripts/gist-poll.sh",
+	"scripts/codex.js",
+	"scripts/codex-autosetup.js",
 	"scripts/codex-publish.ts",
 	"scripts/codex-result.ts",
 	"scripts/codex-status.ts",
@@ -238,6 +240,31 @@ test("the postinstall copies the plugin from the committed directory", () => {
 		script,
 		/"\.pi"/,
 		"the copy script must not read from the .pi directory",
+	);
+});
+
+test("the postinstall chains the automatic Codex setup under its guards", () => {
+	const hook = manifest.scripts?.postinstall ?? "";
+
+	assert.match(
+		hook,
+		/scripts\/codex-autosetup\.js/,
+		"the postinstall must call the automatic setup of the Codex bridge",
+	);
+	assert.match(
+		hook,
+		/\$\{CI:-\}/,
+		"the automatic setup must not run in CI",
+	);
+	assert.match(
+		hook,
+		/pi-extensions/,
+		"the automatic setup must only run in an install of the published package",
+	);
+	assert.match(
+		hook,
+		/;\s*true\s*\)\s*$/,
+		"the postinstall must end with a form that never fails the installation",
 	);
 });
 
