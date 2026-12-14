@@ -66,4 +66,8 @@ test("the packed artifact carries the commands of the handoff", () => {
 		);
 	}
 	assert.ok(names.includes("packages/agent-bridge/dist/cli.js"));
+	assert.ok(
+		names.includes("scripts/codex-autosetup.js"),
+		"the tarball of the package has no scripts/codex-autosetup.js",
+	);
 });

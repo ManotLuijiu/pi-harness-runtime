@@ -72,6 +72,7 @@ const REQUIRED_RUNTIME_SCRIPTS = [
 	"scripts/sync-to-qdrant.ts",
 	"scripts/gist-poll.sh",
 	"scripts/codex.js",
+	"scripts/codex-autosetup.js",
 	"scripts/codex-publish.ts",
 	"scripts/codex-result.ts",
 	"scripts/codex-status.ts",
@@ -239,6 +240,31 @@ test("the postinstall copies the plugin from the committed directory", () => {
 		script,
 		/"\.pi"/,
 		"the copy script must not read from the .pi directory",
+	);
+});
+
+test("the postinstall chains the automatic Codex setup under its guards", () => {
+	const hook = manifest.scripts?.postinstall ?? "";
+
+	assert.match(
+		hook,
+		/scripts\/codex-autosetup\.js/,
+		"the postinstall must call the automatic setup of the Codex bridge",
+	);
+	assert.match(
+		hook,
+		/\$\{CI:-\}/,
+		"the automatic setup must not run in CI",
+	);
+	assert.match(
+		hook,
+		/pi-extensions/,
+		"the automatic setup must only run in an install of the published package",
+	);
+	assert.match(
+		hook,
+		/;\s*true\s*\)\s*$/,
+		"the postinstall must end with a form that never fails the installation",
 	);
 });
 
