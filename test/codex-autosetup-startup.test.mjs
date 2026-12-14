@@ -234,4 +234,13 @@ test("the extension starts the check on the session without waiting for it", () 
 	// The scheduler gets the published script and the local log.
 	assert.match(indexSource, /createCodexAutosetupScheduler\(\{/);
 	assert.match(indexSource, /import\("\.\/scripts\/codex-autosetup\.js"\)/);
+	// The scheduler of the extension is created once, at the module level: a
+	// scheduler created inside the handler would start the check again in
+	// every session of the process, and the promise of the plan is that the
+	// check runs once per process.
+	assert.doesNotMatch(body, /createCodexAutosetupScheduler/);
+	assert.match(
+		indexSource,
+		/const codexAutosetup = createCodexAutosetupScheduler\(\{/,
+	);
 });

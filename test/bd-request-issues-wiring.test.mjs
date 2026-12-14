@@ -38,7 +38,10 @@ test("the approval of a scope proposal authorizes the issues of the request", ()
 });
 
 test("the snapshot of the request carries the reconciliation", () => {
-	const region = around(indexSource, "async function readRequestWorkSnapshot(", 0, 3000);
+	// The window covers the whole body of the function: a comment inside
+	// the body (the SAFETY comments of the assertions) must not push the
+	// last line of the body out of the region.
+	const region = around(indexSource, "async function readRequestWorkSnapshot(", 0, 6000);
 	assert.ok(region, "the snapshot of the request work is read");
 	assert.match(
 		region,
