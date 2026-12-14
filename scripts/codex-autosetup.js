@@ -1,0 +1,445 @@
+#!/usr/bin/env node
+/**
+ * Register the bundled Codex MCP bridge automatically.
+ *
+ * The script adds the bridge that ships with this package to the Codex MCP
+ * configuration of the current OS account. The manual command
+ * `harness-codex setup` and this script share one registration path, so an
+ * entry written by one is recognised by the other.
+ *
+ * The script never fails its caller: every error is caught, the exit code is
+ * 0, and the outcome is one of the stable values:
+ *
+ *   setup-complete    the entry was added by this run
+ *   already-present   the entry exists and points at the bundled bridge
+ *   skipped-opt-out   the user opted out of the automatic setup
+ *   skipped-no-codex  the Codex CLI was not found on PATH
+ *   conflict          an entry with that name exists and is not ours
+ *   failed            the registration could not be confirmed
+ *   locked            another attempt for this Codex config home is running
+ *
+ * The output is quiet: nothing is printed when nothing changed, and exactly
+ * one line is printed when the entry was really added. The raw output of the
+ * Codex CLI and the raw Codex configuration never reach the output or the
+ * diagnostics.
+ *
+ * The opt-out has two forms. The environment variable
+ * `PI_HARNESS_CODEX_AUTOSETUP=0` skips the run. A durable opt-out lives in
+ * the state of the user under `~/.pi-harness-runtime/`: when the bundled
+ * entry was there and is gone later, the user removed it, and the script
+ * does not add it again. The durable state is bound to the effective Codex
+ * config home (`CODEX_HOME` or `~/.codex`), so two config homes never share
+ * it.
+ *
+ * The attempts for one config home are serialized with a lock that is
+ * created atomically. The configuration is read again under the lock before
+ * anything is written, and an interrupted attempt leaves a stale lock that
+ * the next attempt takes over.
+ */
+
+import { randomBytes, createHash } from "node:crypto";
+import {
+	appendFileSync,
+	closeSync,
+	existsSync,
+	mkdirSync,
+	openSync,
+	readFileSync,
+	realpathSync,
+	renameSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+export const OUTCOMES = {
+	setupComplete: "setup-complete",
+	alreadyPresent: "already-present",
+	skippedOptOut: "skipped-opt-out",
+	skippedNoCodex: "skipped-no-codex",
+	conflict: "conflict",
+	failed: "failed",
+	locked: "locked",
+};
+
+/** The line that is printed when the entry was really added. */
+export const ADDED_MESSAGE =
+	"Registered the Pi bridge in Codex. A new Codex session will load it.";
+
+/** The environment variable that skips the automatic setup. */
+export const OPT_OUT_VARIABLE = "PI_HARNESS_CODEX_AUTOSETUP";
+
+/** A lock older than this is the residue of an interrupted attempt. */
+const LOCK_STALE_MS = 120_000;
+
+const ownPath = fileURLToPath(import.meta.url);
+
+/**
+ * The shared registration logic of `scripts/codex.js`.
+ *
+ * The module is loaded on demand, so a broken installation of the shared
+ * logic never keeps the automatic setup from running: the failure becomes
+ * the outcome `failed`.
+ */
+let shared = null;
+async function sharedLogic() {
+	if (!shared) {
+		shared = await import("./codex.js");
+	}
+	return shared;
+}
+
+/**
+ * The state directory of the user.
+ *
+ * The state lives under the home of the user and never inside a repository:
+ * the durable opt-out belongs to the machine, not to a checkout.
+ */
+export function stateDirectory(home = homedir()) {
+	return join(home, ".pi-harness-runtime", "codex-autosetup");
+}
+
+/** The log directory of the harness, next to the other local logs. */
+export function logDirectory(home = homedir()) {
+	return join(home, ".pi-harness-runtime", "logs");
+}
+
+/**
+ * The effective Codex config home of the current account.
+ *
+ * `CODEX_HOME` decides when it is set, and `~/.codex` decides otherwise.
+ * The canonical form is the identity of the config home: two config homes
+ * never share the durable state.
+ */
+export function effectiveConfigHome(env = process.env, home = homedir()) {
+	const configured = typeof env.CODEX_HOME === "string" ? env.CODEX_HOME.trim() : "";
+	const raw = configured ? expandHome(configured, home) : join(home, ".codex");
+	return canonical(resolve(raw));
+}
+
+/** The key that binds the durable state to one config home. */
+export function configHomeKey(configHome) {
+	return createHash("sha256").update(configHome).digest("hex").slice(0, 16);
+}
+
+function expandHome(path, home = homedir()) {
+	if (path === "~") return home;
+	if (path.startsWith("~/")) return join(home, path.slice(2));
+	return path;
+}
+
+function canonical(path) {
+	try {
+		return realpathSync(path);
+	} catch {
+		return path;
+	}
+}
+
+function readJson(path) {
+	try {
+		return JSON.parse(readFileSync(path, "utf8"));
+	} catch {
+		return undefined;
+	}
+}
+
+function writeJsonAtomic(path, value) {
+	mkdirSync(dirname(path), { recursive: true });
+	const temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}`;
+	writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+	renameSync(temporary, path);
+}
+
+/**
+ * The durable state of one config home.
+ *
+ * The state records that an entry was seen in this config home. When the
+ * entry is gone later, the user removed it, and the state becomes the
+ * durable opt-out: a later automatic run does not add the entry again.
+ */
+export function readState(configHome, home = homedir()) {
+	const state = readJson(join(stateDirectory(home), `${configHomeKey(configHome)}.json`));
+	if (!state || typeof state !== "object") return { registered: false, optedOut: false };
+	return {
+		registered: typeof state.registeredAt === "string",
+		optedOut: state.optedOut === true,
+		registeredAt: typeof state.registeredAt === "string" ? state.registeredAt : undefined,
+		optedOutAt: typeof state.optedOutAt === "string" ? state.optedOutAt : undefined,
+	};
+}
+
+/**
+ * Write the durable state of one config home.
+ *
+ * The state holds the identity of the config home, so a state file never
+ * belongs to another config home by accident.
+ */
+export function writeState(configHome, state, home = homedir()) {
+	writeJsonAtomic(join(stateDirectory(home), `${configHomeKey(configHome)}.json`), {
+		configHomeKey: configHomeKey(configHome),
+		registeredAt: state.registeredAt ?? new Date().toISOString(),
+		optedOut: state.optedOut === true,
+		optedOutAt: state.optedOutAt,
+	});
+}
+
+function pidAlive(pid) {
+	if (!Number.isInteger(pid) || pid <= 0) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return error?.code === "EPERM";
+	}
+}
+
+/**
+ * Take the lock of one config home.
+ *
+ * The lock is created exclusively, so only one attempt holds it. A lock that
+ * belongs to an attempt that no longer runs is stale, and the next attempt
+ * takes it over instead of waiting forever.
+ */
+export function acquireLock(configHome, home = homedir()) {
+	const lockPath = join(stateDirectory(home), `${configHomeKey(configHome)}.lock`);
+	const payload = JSON.stringify({
+		pid: process.pid,
+		at: Date.now(),
+		token: randomBytes(8).toString("hex"),
+	});
+	mkdirSync(dirname(lockPath), { recursive: true });
+
+	const create = () => {
+		const handle = openSync(lockPath, "wx", 0o600);
+		try {
+			writeFileSync(handle, payload);
+		} finally {
+			closeSync(handle);
+		}
+	};
+
+	try {
+		create();
+		return { acquired: true, lockPath, token: JSON.parse(payload).token };
+	} catch (error) {
+		if (error?.code !== "EEXIST") throw error;
+	}
+
+	const observed = readJson(lockPath);
+	const stale =
+		!observed ||
+		typeof observed.at !== "number" ||
+		Date.now() - observed.at > LOCK_STALE_MS ||
+		!pidAlive(observed.pid);
+	if (stale) {
+		try {
+			rmSync(lockPath, { force: true });
+		} catch {
+			// The lock is gone already: another attempt took it over.
+		}
+		try {
+			create();
+			return { acquired: true, lockPath, token: JSON.parse(payload).token };
+		} catch (error) {
+			if (error?.code !== "EEXIST") throw error;
+		}
+	}
+	return { acquired: false, lockPath };
+}
+
+/** Release the lock, but only the lock that this attempt took. */
+export function releaseLock(lock) {
+	if (!lock?.acquired) return;
+	const observed = readJson(lock.lockPath);
+	if (observed && observed.token !== lock.token) return;
+	try {
+		rmSync(lock.lockPath, { force: true });
+	} catch {
+		// The lock is gone already.
+	}
+}
+
+/**
+ * The outcome of a run, without anything that the Codex CLI printed.
+ *
+ * The diagnostics carry the outcome and a stable reason. They never carry
+ * the raw output of the CLI and never carry the Codex configuration.
+ */
+function report(outcome, reason, extra = {}, home = homedir()) {
+	// The record names the config home by its key, never by its path: a
+	// local log never carries a path of the user.
+	const record = { at: new Date().toISOString(), source: "codex-autosetup", outcome, reason, ...extra };
+	try {
+		mkdirSync(logDirectory(home), { recursive: true });
+		appendFileSync(join(logDirectory(home), "codex-autosetup.jsonl"), `${JSON.stringify(record)}\n`);
+	} catch {
+		// A log that cannot be written never changes the outcome.
+	}
+	try {
+		mkdirSync(stateDirectory(home), { recursive: true });
+		writeJsonAtomic(join(stateDirectory(home), "last-outcome.json"), record);
+	} catch {
+		// A result that cannot be written never changes the outcome.
+	}
+	return { outcome, reason, ...extra };
+}
+
+/**
+ * The registration of the entry as the Codex configuration shows it.
+ *
+ * The three states are: the entry is missing, the entry is ours, or the
+ * entry belongs to somebody else and is left alone.
+ */
+function classify(entry, isInstalledBridge) {
+	if (!entry) return "missing";
+	if (entry.enabled !== true) return "conflict";
+	if (!isInstalledBridge(entry.transport)) return "conflict";
+	return "ours";
+}
+
+/**
+ * Run the automatic setup.
+ *
+ * The function never throws: every failure becomes the outcome `failed`.
+ */
+export async function autoSetup(options = {}) {
+	const env = options.env ?? process.env;
+	const home = options.home ?? homedir();
+
+	try {
+		if (String(env[OPT_OUT_VARIABLE] ?? "").trim() === "0") {
+			return report(OUTCOMES.skippedOptOut, "environment-opt-out", {}, home);
+		}
+
+		const codex = await sharedLogic();
+		if (!existsSync(codex.bridgePath)) {
+			return report(OUTCOMES.failed, "bridge-files-missing", {}, home);
+		}
+
+		const configHome = effectiveConfigHome(env, home);
+		const key = configHomeKey(configHome);
+		const state = readState(configHome, home);
+
+		const inspected = codex.readRegistration(env);
+		if (inspected.status === "codex-missing") {
+			return report(OUTCOMES.skippedNoCodex, "codex-not-on-path", { configHomeKey: key }, home);
+		}
+		if (inspected.status) {
+			return report(OUTCOMES.failed, "codex-config-unreadable", { configHomeKey: key }, home);
+		}
+
+		const first = classify(inspected.entry, codex.isInstalledBridge);
+		if (first === "ours") {
+			// The entry is there. Its presence is recorded, so a later run
+			// that does not find it knows that the user removed it.
+			if (!state.registered || state.optedOut) {
+				writeState(configHome, {
+					registeredAt: state.registeredAt ?? new Date().toISOString(),
+					optedOut: false,
+				}, home);
+			}
+			return report(OUTCOMES.alreadyPresent, "entry-present", { configHomeKey: key }, home);
+		}
+		if (first === "conflict") {
+			return report(OUTCOMES.conflict, "entry-not-ours", { configHomeKey: key }, home);
+		}
+
+		if (state.optedOut) {
+			return report(OUTCOMES.skippedOptOut, "durable-opt-out", { configHomeKey: key }, home);
+		}
+		if (state.registered) {
+			// The entry that was there before is gone: the user removed it.
+			// The removal is the durable opt-out.
+			writeState(configHome, {
+				registeredAt: state.registeredAt ?? new Date().toISOString(),
+				optedOut: true,
+				optedOutAt: new Date().toISOString(),
+			}, home);
+			return report(OUTCOMES.skippedOptOut, "entry-removed-by-user", { configHomeKey: key }, home);
+		}
+
+		const lock = acquireLock(configHome, home);
+		if (!lock.acquired) {
+			return report(OUTCOMES.locked, "another-attempt-is-running", { configHomeKey: key }, home);
+		}
+		try {
+			// The configuration is read again under the lock: another attempt
+			// may have added the entry in the meantime.
+			const current = codex.readRegistration(env);
+			if (current.status === "codex-missing") {
+				return report(OUTCOMES.skippedNoCodex, "codex-not-on-path", { configHomeKey: key }, home);
+			}
+			if (current.status) {
+				return report(OUTCOMES.failed, "codex-config-unreadable", { configHomeKey: key }, home);
+			}
+			const second = classify(current.entry, codex.isInstalledBridge);
+			if (second === "ours") {
+				return report(OUTCOMES.alreadyPresent, "entry-present", { configHomeKey: key }, home);
+			}
+			if (second === "conflict") {
+				return report(OUTCOMES.conflict, "entry-not-ours", { configHomeKey: key }, home);
+			}
+			if (!codex.addRegistration(env)) {
+				return report(OUTCOMES.failed, "codex-did-not-confirm", { configHomeKey: key }, home);
+			}
+			writeState(configHome, {
+				registeredAt: new Date().toISOString(),
+				optedOut: false,
+			}, home);
+			return report(OUTCOMES.setupComplete, "entry-registered", { configHomeKey: key }, home);
+		} finally {
+			releaseLock(lock);
+		}
+	} catch {
+		// The reason is a stable word: the message of the error can carry
+		// a path or a detail of the machine, and it never reaches a log.
+		return report(OUTCOMES.failed, "unexpected-error", {}, home);
+	}
+}
+
+/**
+ * Run the script from the command line.
+ *
+ * The exit code is 0 in every case, and the output is the one line that
+ * says that a new Codex session will load the bridge. Nothing else is
+ * printed, and nothing is printed when nothing changed.
+ */
+export async function main(argv = []) {
+	const json = argv.includes("--json");
+	let result;
+	try {
+		result = await autoSetup();
+	} catch {
+		result = { outcome: OUTCOMES.failed, reason: "unexpected-error" };
+	}
+	if (json) {
+		console.log(JSON.stringify({ outcome: result.outcome, reason: result.reason }));
+	} else if (result.outcome === OUTCOMES.setupComplete) {
+		console.log(ADDED_MESSAGE);
+	}
+	return 0;
+}
+
+function isEntrypoint() {
+	try {
+		return realpathSync(process.argv[1]) === realpathSync(ownPath);
+	} catch {
+		return false;
+	}
+}
+
+if (isEntrypoint()) {
+	// The script never fails its caller: the exit code stays 0 even when
+	// the automatic setup could not register the entry.
+	main(process.argv.slice(2)).then(
+		(code) => {
+			process.exitCode = code;
+		},
+		() => {
+			process.exitCode = 0;
+		},
+	);
+}

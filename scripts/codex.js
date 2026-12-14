@@ -7,13 +7,39 @@ import { basename, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { canonicalizePath, expandHome, matchingRegistrations } from "../packages/plan-handoff/dist/index.js";
 
-const serverName = "pi-harness";
-const bridgePath = fileURLToPath(new URL("../packages/agent-bridge/dist/cli.js", import.meta.url));
+export const serverName = "pi-harness";
+export const bridgePath = fileURLToPath(new URL("../packages/agent-bridge/dist/cli.js", import.meta.url));
 const usage = "Usage: harness-codex setup | harness-codex doctor [--json]";
-const processLimits = { encoding: "utf8", timeout: 5_000, maxBuffer: 2 * 1024 * 1024, killSignal: "SIGKILL" };
+export const processLimits = { encoding: "utf8", timeout: 5_000, maxBuffer: 2 * 1024 * 1024, killSignal: "SIGKILL" };
 
-function readRegistration() {
-	const result = spawnSync("codex", ["mcp", "list", "--json"], processLimits);
+/**
+ * The registration of the bundled bridge in Codex.
+ *
+ * The function is the one path every caller uses: the manual setup of
+ * `harness-codex setup` and the automatic setup of the published script
+ * add the same entry with the same command, so an entry written by one
+ * is recognised by the other.
+ */
+export function addRegistration(env) {
+	const node = process.versions.bun ? "node" : process.execPath;
+	const result = spawnSync("codex", ["mcp", "add", serverName, "--", node, bridgePath], limitsFor(env));
+	return result.status === 0;
+}
+
+/**
+ * The limits of the Codex CLI, with the environment of the caller.
+ *
+ * The environment is optional: without it the child inherits the
+ * environment of the process, exactly as before. With it, the child sees
+ * the environment that the caller was given, so the config home and the
+ * PATH of the caller are the ones the CLI uses.
+ */
+function limitsFor(env) {
+	return env ? { ...processLimits, env: { ...process.env, ...env } } : processLimits;
+}
+
+export function readRegistration(env) {
+	const result = spawnSync("codex", ["mcp", "list", "--json"], limitsFor(env));
 	if (result.error?.code === "ENOENT") {
 		return { status: "codex-missing", message: "Codex CLI was not found on PATH." };
 	}
@@ -30,7 +56,7 @@ function readRegistration() {
 	return { status: "codex-config-unreadable", message: "Could not inspect Codex MCP settings with codex mcp list --json." };
 }
 
-function isInstalledBridge(transport) {
+export function isInstalledBridge(transport) {
 	if (transport?.type !== "stdio" || typeof transport.command !== "string") return false;
 	if (!["node", "node.exe", "nodejs"].includes(basename(transport.command))) return false;
 	const args = transport.args;
@@ -42,9 +68,7 @@ function setup(entry) {
 	if (entry) {
 		return { status: "already-configured", message: "The Pi bridge is already registered in Codex." };
 	}
-	const node = process.versions.bun ? "node" : process.execPath;
-	const result = spawnSync("codex", ["mcp", "add", serverName, "--", node, bridgePath], processLimits);
-	if (result.status !== 0) {
+	if (!addRegistration()) {
 		return { status: "setup-failed", message: "Codex did not confirm registration. Run harness-codex doctor to check its current settings." };
 	}
 	return { status: "configured", message: "Registered the Pi bridge in Codex. Open a new Codex session to load it." };
