@@ -2268,8 +2268,11 @@ async function readRequestWorkSnapshot(): Promise<RequestWorkSnapshot> {
 				reason: "the task list of the session could not be read",
 			};
 		}
+		// SAFETY: the items of the request carry the fields of a todo (the id, the subject and the status) that the lifecycle of the session reads.
 		const items = read.items as unknown as LifecycleTodo[];
+		// SAFETY: the filter of the request returns the items of the request, and those items are the todos of the lifecycle.
 		const own = itemsOfRequest(
+			// SAFETY: the items of the request carry the fields of a request todo that the filter of the request reads.
 			read.items as unknown as RequestTodoLike[],
 			read.scope,
 		) as unknown as LifecycleTodo[];
@@ -2298,6 +2301,7 @@ async function readRequestWorkSnapshot(): Promise<RequestWorkSnapshot> {
 			try {
 				return validationStateOfTodo(
 					ledger.stateFor(
+						// SAFETY: the item of the request is a todo of the provider (its id and the scope of its request).
 						item as unknown as import("./packages/jev-judge/dist/todo-provider.js").TodoItem,
 					),
 				);
@@ -2315,6 +2319,7 @@ async function readRequestWorkSnapshot(): Promise<RequestWorkSnapshot> {
 		const scan = await bdDiscovery.scan();
 		const reconciliation = reconcileRequestIssues({
 			authorizedIds: authorized,
+			// SAFETY: the items of the request carry the fields of an issue that the reconciliation of the request reads.
 			items: own as unknown as RequestIssueTodo[],
 			scan,
 		});
@@ -2583,6 +2588,7 @@ async function refreshTaskTracking(): Promise<void> {
 				subject: item.subject,
 				status: item.status,
 			}));
+			// SAFETY: the items of the request carry the fields of a todo of the two phases that the validation of the task reads.
 			const validation = await readTaskValidation(own as unknown as TwoPhaseTodoLike[]);
 			// The reconciliation is the reason of a stop: the row names the
 			// blocker that leads the open items and the counts beside it.
@@ -2652,6 +2658,7 @@ async function handoffChecks(
 	items: TwoPhaseTodoLike[],
 ): Promise<{ passed: boolean; detail?: string } | undefined> {
 	const todo = findTodoForHandoff(
+		// SAFETY: the items are the todos of the handoff, and they carry the id and the phase that the lookup reads.
 		items as unknown as HandoffTodoLike[],
 		handoffId,
 	);
@@ -3871,7 +3878,9 @@ async function initTwoPhaseReview(pi: ExtensionAPI): Promise<void> {
 		// is unknown then, and the reminder stays away.
 		const read = await requestScopeTracker.read();
 		if (read.items === null) return undefined;
+		// SAFETY: the filter of the request returns the items of the request, and those items are the todos of the two phases.
 		return itemsOfRequest(
+			// SAFETY: the items of the request carry the fields of a request todo that the filter of the request reads.
 			read.items as unknown as RequestTodoLike[],
 			read.scope,
 		) as unknown as TwoPhaseTodoLike[];
@@ -3886,7 +3895,9 @@ async function initTwoPhaseReview(pi: ExtensionAPI): Promise<void> {
 	sharedState.todoScopeReader = async (_ctx: unknown) => {
 		const read = await requestScopeTracker.read();
 		if (read.items === null || read.scope === null) return undefined;
+		// SAFETY: the filter of the request returns the items of the request, and those items are the todos of the two phases.
 		return itemsOfRequest(
+			// SAFETY: the items of the request carry the fields of a request todo that the filter of the request reads.
 			read.items as unknown as RequestTodoLike[],
 			read.scope,
 		) as unknown as TwoPhaseTodoLike[];
@@ -4359,6 +4370,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				const validationPending = (item: TodoStateLike) =>
 					Boolean(
 						validationLedger?.isFinalTierPending(
+							// SAFETY: the item of the request is a todo of the provider (its id names the item of the ledger).
 							item as unknown as import("./packages/jev-judge/dist/todo-provider.js").TodoItem,
 						),
 					);
@@ -5423,10 +5435,16 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 									planHandoffAgent.registration.agentId,
 								),
 								replies: planHandoffReplies(),
+								// SAFETY: the items are the todos of the handoff, and they carry the fields that the lifecycle of the handoff reads.
 								readTodos: () =>
 									items as unknown as readonly HandoffLifecycleTodo[],
+								// SAFETY: the items are the todos of the handoff, and they carry the phase that the checks of the handoff read.
 								checksOf: (handoffId) =>
-									handoffChecks(handoffId, items as unknown as TwoPhaseTodoLike[]),
+									handoffChecks(
+										handoffId,
+										// SAFETY: the items are the todos of the handoff, and they carry the phase that the checks read.
+										items as unknown as TwoPhaseTodoLike[],
+									),
 								log: (message) =>
 									logToFile("[plan-handoff]", message),
 							});
@@ -8231,6 +8249,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 		// goes through a narrow local interface. A host that does not know
 		// the event never calls the handler, and the settle fallback below
 		// covers it.
+		// SAFETY: the host accepts the event names of the boundary; a host that does not know the event never calls the handler.
 		const settleBoundary = pi as unknown as {
 			on?: (event: string, handler: (event: unknown) => unknown) => void;
 		};
@@ -9840,12 +9859,14 @@ function initConsoleGuard(pi: ExtensionAPI): void {
 function initMcpConnector(pi: ExtensionAPI): void {
 	// The typings of the installed runtime may be older than the event
 	// itself, so the registration uses the structural type of the API.
+	// SAFETY: the host registers the events of the connector; the structural type describes how the connector uses the host.
 	const registrar = pi as unknown as {
 		on: (
 			event: string,
 			handler: (...args: unknown[]) => void | Promise<void>,
 		) => void;
 	};
+	// SAFETY: the host is the API of the connector (the registration of the events and the sessions of the tools).
 	const connector = createMcpConnector(pi as unknown as McpConnectorApi, {
 		loadLibrary: async (): Promise<McpClientLibrary> => {
 			const mod = await import("@earendil-works/pi-mcp");
@@ -10003,6 +10024,7 @@ let stopHonchoMcpWatcher: (() => void) | null = null;
  * @returns The stop of the watcher
  */
 function watchHonchoMcpTools(pi: ExtensionAPI, honcho: HonchoModule): () => void {
+	// SAFETY: the host registers the events of the Honcho integration, and that integration is the registrar of the module.
 	const registrar = pi as unknown as HonchoMcpRegistrar;
 	return watchHonchoMcpToolsModule({
 		readState: () => honcho.honchoMcpState(registrar, true),
@@ -10035,6 +10057,7 @@ async function initHoncho(pi: ExtensionAPI): Promise<void> {
 	let honcho: HonchoModule | null = null;
 	try {
 	// Import the Honcho integration module.
+	// SAFETY: the module exports the integration of Honcho with these names; the interface describes how the extension uses it.
 	honcho = (await import("./harness/honcho-init.js")) as unknown as HonchoModule;
 
 	// The credential comes from the loader of the module: the environment
@@ -10083,6 +10106,7 @@ async function initHoncho(pi: ExtensionAPI): Promise<void> {
 		// definitions are older, so the call is cast.
 		const result = await honcho.initHoncho({
 			apiKey,
+			// SAFETY: the host registers the events of the Honcho integration, and that integration is the registrar of the module.
 			pi: pi as unknown as HonchoMcpRegistrar,
 			// The probe of the credential runs while the session lives. A
 			// session that ends cuts the probe off, and a cut-off probe says
@@ -10117,6 +10141,7 @@ async function initHoncho(pi: ExtensionAPI): Promise<void> {
 					// connected it. The tools of the session are the
 					// evidence, so the report names what is true.
 					const state = honcho.honchoMcpState(
+						// SAFETY: the host registers the events of the Honcho integration, and that integration is the registrar of the module.
 						pi as unknown as HonchoMcpRegistrar,
 						true,
 					);
@@ -13372,7 +13397,9 @@ issue is not authorized work of the current request).
 		// call of the model. The transcript of the session keeps it: the
 		// handler replaces the messages it returns, it does not change the
 		// transcript of the session.
+		// SAFETY: the guard returns the messages of the event, and they keep the shape of the event.
 		const quarantined = repetitionGuard.quarantine(
+			// SAFETY: the messages of the event carry the parts of a message that the guard of the repetition reads.
 			event.messages as unknown as ContextMessage[],
 		) as unknown as typeof event.messages;
 		// An advisory of the intake that was queued for a request that has
@@ -16274,6 +16301,8 @@ function publishWorkspaceEnvStatus(): void {
  */
 const codexAutosetup = createCodexAutosetupScheduler({
 	load: async () =>
+		// SAFETY: the script exports the function of the automatic setup
+		// with this name; the interface describes how the fallback uses it.
 		(await import("./scripts/codex-autosetup.js")) as {
 			autoSetup?: () => Promise<{ outcome?: string; reason?: string }>;
 		},

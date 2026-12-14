@@ -77,6 +77,8 @@ export function createCodexAutosetupScheduler(
 
 	async function run(): Promise<void> {
 		try {
+			// SAFETY: the loader returns the module of the automatic setup,
+			// and the interface names the one function that the fallback calls.
 			const module = (await load()) as CodexAutosetupModule;
 			if (typeof module?.autoSetup !== "function") {
 				log("the automatic setup is not available");
