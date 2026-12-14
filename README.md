@@ -436,30 +436,69 @@ With the bridge on, the worker gets the MCP server of the bridge instead
 of the MCP servers of the machine. The server speaks MCP over stdio
 (`packages/agent-bridge/dist/cli.js`).
 
+### The automatic setup of the bridge
+
+The registration of the bridge is automatic. An install or an update of the
+package as the Pi extension registers the bundled bridge as the Codex MCP
+entry `pi-harness`, and the next launch of Pi runs the same check in the
+background. Nothing has to be run by hand for the bridge to be registered on
+a machine that runs Pi and Codex, and a machine whose Codex was missing at
+the install time is covered by a later launch of Pi.
+
+Codex reads its configuration when a session starts. A session that was
+already running when the entry was added loads the bridge for the first time
+after it was reopened once.
+
+The automatic setup can be skipped:
+
+- The environment variable `PI_HARNESS_CODEX_AUTOSETUP=0` skips a run.
+- Removing the entry that the automatic setup added is a durable opt-out: the
+  setup does not add it again.
+
+The durable state lives in `~/.pi-harness-runtime/codex-autosetup` and is bound
+to the effective Codex config home (`CODEX_HOME` or `~/.codex`), so two config
+homes never share it.
+
+The automatic setup never fails an installation:
+
+- A Codex that is not on PATH is skipped.
+- An entry with that name that belongs to somebody else is left alone.
+- An installation without the script leaves the Codex settings alone.
+- Nothing is printed when nothing changed: the run stays quiet.
+
 ### Connect standalone Codex on each machine
 
 Install Codex CLI and Pi with pi-harness-runtime under the same OS account.
-Run the setup command from the pi-harness-runtime installation you want
-Codex to use. Once the npm bin is on your PATH:
+The manual command stays the way to repair and to inspect the registration.
+Run it from the pi-harness-runtime installation you want Codex to use. Once
+the npm bin is on your PATH:
 
 ```bash
 harness-codex setup
 harness-codex doctor
 ```
 
+`harness-codex setup` preserves an existing configuration and is idempotent:
+it adds the entry when it is missing and leaves everything that is already
+there. `harness-codex doctor` reports the state of the bridge, and
+`harness-codex doctor --json` reports it in a machine-readable form.
+
 If Pi installed the package without putting its npm bin on PATH, run
 `node ~/.pi/agent/npm/node_modules/pi-harness-runtime/scripts/codex.js setup`
 for a default Pi npm installation. Run the same script with `doctor` to check it.
 
 Setup adds one [Codex MCP entry](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)
-for the current account and refuses to overwrite an existing entry with the
-same name. Open a new Codex session after setup. Start Pi and Codex in the
+named `pi-harness` for the current account and refuses to overwrite an
+existing entry with the same name. Open a new Codex session after the setup:
+Codex reads its configuration when a session starts. Start Pi and Codex in the
 same worktree. Run `harness-codex doctor --json` from that worktree for
 machine-readable status, including missing setup, an unavailable Pi session
 or a workspace mismatch.
 
-Repeat setup on each machine or OS account that runs both agents. Each
-bridge discovers live Pi sessions on its own machine.
+The Codex configuration belongs to the OS account, so every machine and every
+account registers its own bridge. Repeat the setup on each machine or OS
+account that runs both agents. Each bridge discovers live Pi sessions on its
+own machine.
 
 ### The four tools
 
