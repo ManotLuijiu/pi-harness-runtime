@@ -51,7 +51,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const OUTCOMES = {
@@ -79,16 +79,41 @@ const ownPath = fileURLToPath(import.meta.url);
 /**
  * The shared registration logic of `scripts/codex.js`.
  *
- * The module is loaded on demand, so a broken installation of the shared
- * logic never keeps the automatic setup from running: the failure becomes
- * the outcome `failed`.
+ * The module is loaded with a guarded import, so a broken installation of
+ * the shared logic never keeps the automatic setup from loading: the
+ * failure becomes the outcome `failed`. The import is dynamic on purpose:
+ * a static import would make a broken shared installation keep the whole
+ * module from loading.
  */
 let shared = null;
-async function sharedLogic() {
+try {
+	shared = await import("./codex.js");
+} catch {
+	shared = null;
+}
+
+/**
+ * The shared logic of the registration.
+ *
+ * The accessor fails when the shared logic could not be loaded, so the
+ * caller never works with a half-known configuration.
+ */
+function sharedLogic() {
 	if (!shared) {
-		shared = await import("./codex.js");
+		throw new Error("the shared Codex logic is not available");
 	}
 	return shared;
+}
+
+/**
+ * The effective Codex config home of an environment.
+ *
+ * The rule lives in the shared module, so this export delegates to it
+ * instead of repeating it. The accessor is synchronous because the shared
+ * module is loaded when this module loads.
+ */
+export function effectiveConfigHome(env = process.env, home = homedir()) {
+	return sharedLogic().effectiveConfigHome(env, home);
 }
 
 /**
@@ -106,36 +131,9 @@ export function logDirectory(home = homedir()) {
 	return join(home, ".pi-harness-runtime", "logs");
 }
 
-/**
- * The effective Codex config home of the current account.
- *
- * `CODEX_HOME` decides when it is set, and `~/.codex` decides otherwise.
- * The canonical form is the identity of the config home: two config homes
- * never share the durable state.
- */
-export function effectiveConfigHome(env = process.env, home = homedir()) {
-	const configured = typeof env.CODEX_HOME === "string" ? env.CODEX_HOME.trim() : "";
-	const raw = configured ? expandHome(configured, home) : join(home, ".codex");
-	return canonical(resolve(raw));
-}
-
 /** The key that binds the durable state to one config home. */
 export function configHomeKey(configHome) {
 	return createHash("sha256").update(configHome).digest("hex").slice(0, 16);
-}
-
-function expandHome(path, home = homedir()) {
-	if (path === "~") return home;
-	if (path.startsWith("~/")) return join(home, path.slice(2));
-	return path;
-}
-
-function canonical(path) {
-	try {
-		return realpathSync(path);
-	} catch {
-		return path;
-	}
 }
 
 function readJson(path) {
@@ -301,6 +299,42 @@ function classify(entry, isInstalledBridge) {
 }
 
 /**
+ * The registration of the entry under the lock.
+ *
+ * The write adds the entry only when it is still absent, so an entry that
+ * another change put there is never replaced. The CLI reads the
+ * configuration that Codex itself uses, so it decides whether the entry is
+ * ours.
+ */
+function registerUnderLock(codex, env, configHome, key, home) {
+	const written = codex.addRegistration(env, home);
+	if (!written.added) {
+		if (written.reason === codex.WRITE_REASONS.entryPresent) {
+			// The entry appeared between the check and the write.
+			const current = codex.readRegistration(env);
+			const entry = current.status ? undefined : current.entry;
+			if (classify(entry, codex.isInstalledBridge) === "ours") {
+				return report(OUTCOMES.alreadyPresent, "entry-present", { configHomeKey: key }, home);
+			}
+			return report(OUTCOMES.conflict, "entry-not-ours", { configHomeKey: key }, home);
+		}
+		// The configuration changed between the read and the write, or
+		// the write failed. Nothing was written over.
+		return report(OUTCOMES.failed, written.reason, { configHomeKey: key }, home);
+	}
+	// The CLI is the authority: the entry has to be visible to Codex.
+	const confirmed = codex.readRegistration(env);
+	if (confirmed.status || !confirmed.entry || !codex.isInstalledBridge(confirmed.entry.transport)) {
+		return report(OUTCOMES.failed, "codex-did-not-confirm", { configHomeKey: key }, home);
+	}
+	writeState(configHome, {
+		registeredAt: new Date().toISOString(),
+		optedOut: false,
+	}, home);
+	return report(OUTCOMES.setupComplete, "entry-registered", { configHomeKey: key }, home);
+}
+
+/**
  * Run the automatic setup.
  *
  * The function never throws: every failure becomes the outcome `failed`.
@@ -314,12 +348,12 @@ export async function autoSetup(options = {}) {
 			return report(OUTCOMES.skippedOptOut, "environment-opt-out", {}, home);
 		}
 
-		const codex = await sharedLogic();
+		const codex = sharedLogic();
 		if (!existsSync(codex.bridgePath)) {
 			return report(OUTCOMES.failed, "bridge-files-missing", {}, home);
 		}
 
-		const configHome = effectiveConfigHome(env, home);
+		const configHome = codex.effectiveConfigHome(env, home);
 		const key = configHomeKey(configHome);
 		const state = readState(configHome, home);
 
@@ -382,14 +416,7 @@ export async function autoSetup(options = {}) {
 			if (second === "conflict") {
 				return report(OUTCOMES.conflict, "entry-not-ours", { configHomeKey: key }, home);
 			}
-			if (!codex.addRegistration(env)) {
-				return report(OUTCOMES.failed, "codex-did-not-confirm", { configHomeKey: key }, home);
-			}
-			writeState(configHome, {
-				registeredAt: new Date().toISOString(),
-				optedOut: false,
-			}, home);
-			return report(OUTCOMES.setupComplete, "entry-registered", { configHomeKey: key }, home);
+			return registerUnderLock(codex, env, configHome, key, home);
 		} finally {
 			releaseLock(lock);
 		}

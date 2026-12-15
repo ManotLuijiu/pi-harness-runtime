@@ -1,0 +1,294 @@
+{
+ "corpus": [
+  {
+   "name": "append-empty",
+   "input": "",
+   "server": "two",
+   "output": "[mcp_servers.two]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n",
+   "status": 0
+  },
+  {
+   "name": "append-only-newline",
+   "input": "\n",
+   "server": "two",
+   "output": "[mcp_servers.two]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n\n",
+   "status": 0
+  },
+  {
+   "name": "append-only-spaces",
+   "input": "   ",
+   "server": "two",
+   "output": "[mcp_servers.two]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n   ",
+   "status": 0
+  },
+  {
+   "name": "append-only-comment",
+   "input": "# hello\n",
+   "server": "two",
+   "output": "[mcp_servers.two]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n# hello\n",
+   "status": 0
+  },
+  {
+   "name": "append-simple",
+   "input": "model = \"x\"\n",
+   "server": "two",
+   "output": "model = \"x\"\n\n[mcp_servers.two]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n",
+   "status": 0
+  },
+  {
+   "name": "append-no-trailing-newline",
+   "input": "model = \"x\"",
+   "server": "two",
+   "output": "model = \"x\"\n\n[mcp_servers.two]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n",
+   "status": 0
+  },
+  {
+   "name": "append-two-newlines",
+   "input": "model = \"x\"\n\n",
+   "server": "two",
+   "output": "model = \"x\"\n\n[mcp_servers.two]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n\n",
+   "status": 0
+  },
+  {
+   "name": "append-three-newlines",
+   "input": "model = \"x\"\n\n\n",
+   "server": "two",
+   "output": "model = \"x\"\n\n[mcp_servers.two]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n\n\n",
+   "status": 0
+  },
+  {
+   "name": "append-inline-spaces",
+   "input": "model = \"x\"   \n",
+   "server": "two",
+   "output": "model = \"x\"   \n\n[mcp_servers.two]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n",
+   "status": 0
+  },
+  {
+   "name": "append-spaces-after-newline",
+   "input": "model = \"x\"\n   ",
+   "server": "two",
+   "output": "model = \"x\"\n\n[mcp_servers.two]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n   ",
+   "status": 0
+  },
+  {
+   "name": "append-spaces-then-newline",
+   "input": "model = \"x\"\n\n   \n",
+   "server": "two",
+   "output": "model = \"x\"\n\n[mcp_servers.two]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n\n   \n",
+   "status": 0
+  },
+  {
+   "name": "append-trailing-comment",
+   "input": "model = \"x\"\n# comment\n",
+   "server": "two",
+   "output": "model = \"x\"\n\n[mcp_servers.two]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n# comment\n",
+   "status": 0
+  },
+  {
+   "name": "append-trailing-comment-blank",
+   "input": "model = \"x\"\n\n# c\n",
+   "server": "two",
+   "output": "model = \"x\"\n\n[mcp_servers.two]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n\n# c\n",
+   "status": 0
+  },
+  {
+   "name": "append-table",
+   "input": "[mcp_servers.one]\ncommand = \"node\"\nargs = [\"/tmp/a.js\"]\n",
+   "server": "two",
+   "output": "[mcp_servers.one]\ncommand = \"node\"\nargs = [\"/tmp/a.js\"]\n\n[mcp_servers.two]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n",
+   "status": 0
+  },
+  {
+   "name": "append-table-blank",
+   "input": "[mcp_servers.one]\ncommand = \"node\"\nargs = [\"/tmp/a.js\"]\n\n",
+   "server": "two",
+   "output": "[mcp_servers.one]\ncommand = \"node\"\nargs = [\"/tmp/a.js\"]\n\n[mcp_servers.two]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n\n",
+   "status": 0
+  },
+  {
+   "name": "append-table-comment",
+   "input": "[mcp_servers.one]\ncommand = \"node\"\nargs = [\"/tmp/a.js\"]\n# note\n",
+   "server": "two",
+   "output": "[mcp_servers.one]\ncommand = \"node\"\nargs = [\"/tmp/a.js\"]\n\n[mcp_servers.two]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n# note\n",
+   "status": 0
+  },
+  {
+   "name": "append-top-then-table",
+   "input": "model = \"x\"\n\n[mcp_servers.one]\ncommand = \"node\"\nargs = [\"/tmp/a.js\"]\n",
+   "server": "two",
+   "output": "model = \"x\"\n\n[mcp_servers.one]\ncommand = \"node\"\nargs = [\"/tmp/a.js\"]\n\n[mcp_servers.two]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n",
+   "status": 0
+  },
+  {
+   "name": "append-disabled-table",
+   "input": "[mcp_servers.one]\ncommand = \"node\"\nargs = [\"/tmp/a.js\"]\nenabled = false\n",
+   "server": "two",
+   "output": "[mcp_servers.one]\ncommand = \"node\"\nargs = [\"/tmp/a.js\"]\nenabled = false\n\n[mcp_servers.two]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n",
+   "status": 0
+  },
+  {
+   "name": "append-two-tables",
+   "input": "[mcp_servers.one]\ncommand = \"node\"\nargs = [\"/tmp/a.js\"]\n\n[mcp_servers.three]\ncommand = \"bash\"\nargs = [\"z.sh\"]\n",
+   "server": "two",
+   "output": "[mcp_servers.one]\ncommand = \"node\"\nargs = [\"/tmp/a.js\"]\n\n[mcp_servers.three]\ncommand = \"bash\"\nargs = [\"z.sh\"]\n\n[mcp_servers.two]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n",
+   "status": 0
+  },
+  {
+   "name": "append-leading-comment",
+   "input": "# c\nmodel = \"x\"\n",
+   "server": "two",
+   "output": "# c\nmodel = \"x\"\n\n[mcp_servers.two]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n",
+   "status": 0
+  },
+  {
+   "name": "append-leading-blank",
+   "input": "\n\nmodel = \"x\"\n",
+   "server": "two",
+   "output": "\n\nmodel = \"x\"\n\n[mcp_servers.two]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n",
+   "status": 0
+  },
+  {
+   "name": "append-quoted-name",
+   "input": "[mcp_servers.\"one\"]\ncommand = \"node\"\nargs = [\"/tmp/a.js\"]\n",
+   "server": "two",
+   "output": "[mcp_servers.\"one\"]\ncommand = \"node\"\nargs = [\"/tmp/a.js\"]\n\n[mcp_servers.two]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n",
+   "status": 0
+  },
+  {
+   "name": "append-multiline-array",
+   "input": "[mcp_servers.one]\ncommand = \"node\"\nargs = [\n  \"/tmp/a.js\",\n]\n",
+   "server": "two",
+   "output": "[mcp_servers.one]\ncommand = \"node\"\nargs = [\n  \"/tmp/a.js\",\n]\n\n[mcp_servers.two]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n",
+   "status": 0
+  },
+  {
+   "name": "replace-simple",
+   "input": "[mcp_servers.two]\ncommand = \"bash\"\nargs = [\"z.sh\"]\n",
+   "server": "two",
+   "output": "[mcp_servers.two]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n",
+   "status": 0
+  },
+  {
+   "name": "replace-enabled",
+   "input": "[mcp_servers.two]\ncommand = \"bash\"\nargs = [\"z.sh\"]\nenabled = false\n",
+   "server": "two",
+   "output": "[mcp_servers.two]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n",
+   "status": 0
+  },
+  {
+   "name": "replace-inner-comment",
+   "input": "[mcp_servers.two]\n# inner\ncommand = \"bash\"\nargs = [\"z.sh\"]\n",
+   "server": "two",
+   "output": "[mcp_servers.two]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n",
+   "status": 0
+  },
+  {
+   "name": "replace-prefix-comment",
+   "input": "# before\n[mcp_servers.two]\ncommand = \"bash\"\nargs = [\"z.sh\"]\n",
+   "server": "two",
+   "output": "[mcp_servers.two]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n",
+   "status": 0
+  },
+  {
+   "name": "replace-prefix-comment-blank",
+   "input": "# before\n\n[mcp_servers.two]\ncommand = \"bash\"\nargs = [\"z.sh\"]\n",
+   "server": "two",
+   "output": "[mcp_servers.two]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n",
+   "status": 0
+  },
+  {
+   "name": "replace-between-tables",
+   "input": "[mcp_servers.one]\ncommand = \"node\"\nargs = [\"a.js\"]\n\n# between\n\n[mcp_servers.two]\ncommand = \"bash\"\nargs = [\"z.sh\"]\n",
+   "server": "two",
+   "output": "[mcp_servers.one]\ncommand = \"node\"\nargs = [\"a.js\"]\n\n[mcp_servers.two]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n",
+   "status": 0
+  },
+  {
+   "name": "replace-after-table",
+   "input": "[mcp_servers.one]\ncommand = \"node\"\nargs = [\"a.js\"]\n\n[mcp_servers.two]\ncommand = \"bash\"\nargs = [\"z.sh\"]\n",
+   "server": "two",
+   "output": "[mcp_servers.one]\ncommand = \"node\"\nargs = [\"a.js\"]\n\n[mcp_servers.two]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n",
+   "status": 0
+  },
+  {
+   "name": "replace-trailing-comment",
+   "input": "[mcp_servers.two]\ncommand = \"bash\"\nargs = [\"z.sh\"]\n# after\n",
+   "server": "two",
+   "output": "[mcp_servers.two]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n# after\n",
+   "status": 0
+  },
+  {
+   "name": "replace-top-key",
+   "input": "model = \"x\"\n\n[mcp_servers.two]\ncommand = \"bash\"\nargs = [\"z.sh\"]\n",
+   "server": "two",
+   "output": "model = \"x\"\n\n[mcp_servers.two]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n",
+   "status": 0
+  },
+  {
+   "name": "replace-quoted-name",
+   "input": "[mcp_servers.\"two\"]\ncommand = \"bash\"\nargs = [\"z.sh\"]\n",
+   "server": "two",
+   "output": "[mcp_servers.\"two\"]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n",
+   "status": 0
+  },
+  {
+   "name": "replace-second-of-two",
+   "input": "[mcp_servers.two]\ncommand = \"bash\"\nargs = [\"z.sh\"]\n\n[mcp_servers.three]\ncommand = \"zsh\"\nargs = [\"q.sh\"]\n",
+   "server": "two",
+   "output": "[mcp_servers.two]\ncommand = \"node\"\nargs = [\"/tmp/b.js\"]\n\n[mcp_servers.three]\ncommand = \"zsh\"\nargs = [\"q.sh\"]\n",
+   "status": 0
+  },
+  {
+   "name": "replace-inline-table",
+   "input": "mcp_servers = { two = { command = \"bash\", args = [\"z.sh\"] } }\n",
+   "server": "two",
+   "output": "mcp_servers = { two = { command = \"node\", args = [\"/tmp/b.js\"] } }\n",
+   "status": 0
+  },
+  {
+   "name": "append-inline-table",
+   "input": "mcp_servers = { two = { command = \"bash\", args = [\"z.sh\"] } }\n",
+   "server": "three",
+   "output": "mcp_servers = { two = { command = \"bash\", args = [\"z.sh\"] } , three = { command = \"node\", args = [\"/tmp/b.js\"] } }\n",
+   "status": 0
+  }
+ ],
+ "nativeList": [
+  {
+   "name": "alpha",
+   "enabled": false,
+   "disabled_reason": null,
+   "transport": {
+    "type": "stdio",
+    "command": "node",
+    "args": [
+     "/tmp/a.js"
+    ],
+    "env": null,
+    "env_vars": [],
+    "cwd": null
+   },
+   "startup_timeout_sec": null,
+   "tool_timeout_sec": null,
+   "auth_status": "unsupported"
+  },
+  {
+   "name": "zeta",
+   "enabled": true,
+   "disabled_reason": null,
+   "transport": {
+    "type": "stdio",
+    "command": "bash",
+    "args": [
+     "z.sh"
+    ],
+    "env": null,
+    "env_vars": [],
+    "cwd": null
+   },
+   "startup_timeout_sec": null,
+   "tool_timeout_sec": null,
+   "auth_status": "unsupported"
+  }
+ ]
+}

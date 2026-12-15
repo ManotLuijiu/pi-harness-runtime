@@ -16,7 +16,8 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
 
-import { createCodexAutosetupScheduler } from "../harness/codex-autosetup-startup.ts";
+import { createCodexAutosetupChildRunner, createCodexAutosetupScheduler } from "../harness/codex-autosetup-startup.ts";
+import { entriesOf, installFakeCodex } from "./helpers/codex-fake-cli.mjs";
 
 const indexSource = readFileSync(new URL("../index.ts", import.meta.url), "utf8");
 
@@ -42,36 +43,6 @@ function callbackBody(needle) {
 	return lines.join("\n");
 }
 
-/**
- * The fake Codex CLI.
- *
- * It answers `mcp list --json` with the entries of the configuration file
- * of its config home and it writes the entry of `mcp add` into that file.
- */
-const FAKE_CODEX = `#!/usr/bin/env node
-const fs = require("node:fs");
-const path = require("node:path");
-const config = path.join(process.env.CODEX_HOME, "mcp.json");
-const read = () => {
-	try {
-		const entries = JSON.parse(fs.readFileSync(config, "utf8"));
-		return Array.isArray(entries) ? entries : [];
-	} catch {
-		return [];
-	}
-};
-const [mcp, action, name, separator, command, ...args] = process.argv.slice(2);
-if (mcp === "mcp" && action === "list" && name === "--json") {
-	console.log(JSON.stringify(read()));
-} else if (mcp === "mcp" && action === "add" && separator === "--") {
-	const remaining = read().filter((entry) => entry.name !== name);
-	remaining.push({ name, enabled: true, transport: { type: "stdio", command, args } });
-	fs.writeFileSync(config, JSON.stringify(remaining));
-} else {
-	process.exit(2);
-}
-`;
-
 /** A disposable home, a disposable config home and a fake CLI. */
 function fixture(t) {
 	const root = mkdtempSync(join(tmpdir(), "harness-codex-startup-"));
@@ -82,19 +53,13 @@ function fixture(t) {
 	mkdirSync(home, { recursive: true });
 	mkdirSync(configHome, { recursive: true });
 	mkdirSync(bin, { recursive: true });
-	writeFileSync(join(bin, "codex"), FAKE_CODEX, { mode: 0o700 });
+	installFakeCodex(bin);
 	return {
 		root,
 		home,
 		configHome,
 		bin,
-		entries: () => {
-			try {
-				return JSON.parse(readFileSync(join(configHome, "mcp.json"), "utf8"));
-			} catch {
-				return [];
-			}
-		},
+		entries: () => entriesOf(configHome),
 	};
 }
 
@@ -231,9 +196,13 @@ test("the extension starts the check on the session without waiting for it", () 
 	assert.ok(body.length > 0, "the handler that captures the cwd was not found");
 	assert.match(body, /codexAutosetup\.schedule\(\)/);
 	assert.doesNotMatch(body, /await\s+codexAutosetup/);
-	// The scheduler gets the published script and the local log.
+	// The scheduler runs the published script in a child process and writes
+	// to the local log. The script is not loaded into the process of Pi:
+	// the Codex commands of the script would run on the main thread of the
+	// session.
 	assert.match(indexSource, /createCodexAutosetupScheduler\(\{/);
-	assert.match(indexSource, /import\("\.\/scripts\/codex-autosetup\.js"\)/);
+	assert.match(indexSource, /run: createCodexAutosetupChildRunner\(\)/);
+	assert.doesNotMatch(indexSource, /import\("\.\/scripts\/codex-autosetup\.js"\)/);
 	// The scheduler of the extension is created once, at the module level: a
 	// scheduler created inside the handler would start the check again in
 	// every session of the process, and the promise of the plan is that the
@@ -243,4 +212,66 @@ test("the extension starts the check on the session without waiting for it", () 
 		indexSource,
 		/const codexAutosetup = createCodexAutosetupScheduler\(\{/,
 	);
+});
+
+/**
+ * A slow setup.
+ *
+ * The script answers after 1.25 seconds, like a Codex CLI that is slow. It
+ * prints the one line of JSON that the runner of the child reads.
+ */
+const SLOW_SETUP = `#!/usr/bin/env node
+setTimeout(() => {
+	console.log(JSON.stringify({ outcome: "setup-complete", reason: "entry-registered" }));
+}, 1250);
+`;
+
+test("the check does not block the main thread while the Codex commands run", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "harness-codex-slow-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const scriptPath = join(root, "slow-setup.mjs");
+	writeFileSync(scriptPath, SLOW_SETUP);
+	const scheduler = createCodexAutosetupScheduler({
+		run: createCodexAutosetupChildRunner({
+			scriptPath,
+			command: process.execPath,
+			timeoutMs: 10_000,
+		}),
+	});
+	let settled = false;
+	scheduler.schedule();
+	scheduler.whenSettled().then(() => {
+		settled = true;
+	});
+	const started = Date.now();
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	const delay = Date.now() - started;
+	assert.ok(
+		delay < 600,
+		`the timer of 20 ms fired after ${delay} ms: the main thread waited for the check`,
+	);
+	assert.equal(settled, false, "the check must still be running when the timer fires");
+	await scheduler.whenSettled();
+});
+
+test("the check of the child process registers the entry and reports the outcome", async (t) => {
+	const f = fixture(t);
+	withEnvironment(t, {
+		HOME: f.home,
+		USERPROFILE: f.home,
+		CODEX_HOME: f.configHome,
+		PATH: `${f.bin}${delimiter}${process.env.PATH ?? ""}`,
+	});
+	const messages = [];
+	const scheduler = createCodexAutosetupScheduler({
+		run: createCodexAutosetupChildRunner(),
+		log: (message) => messages.push(message),
+	});
+	scheduler.schedule();
+	await scheduler.whenSettled();
+	const entries = f.entries();
+	assert.equal(entries.length, 1, "the entry was not registered");
+	assert.equal(entries[0].name, "pi-harness");
+	assert.equal(entries[0].enabled, true);
+	assert.match(messages.join("\n"), /registered in Codex/);
 });
