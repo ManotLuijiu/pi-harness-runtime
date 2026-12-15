@@ -27,6 +27,7 @@ import { acquireLock, LOCK_TIMEOUT_MS, type LockLease } from "./lock.js";
 import type { PlanHandoffMessage } from "./message.js";
 import { decideTransition } from "./transitions.js";
 import type { MailboxState } from "./transitions.js";
+import type { HandoffReplyBoard } from "./blackboard.js";
 
 /**
  * The longest name a store may hold.
@@ -161,6 +162,15 @@ export interface HandoffReply {
 	createdAt: number;
 	/** The payload of the reply. */
 	detail?: string;
+	/**
+	 * The board of the reply.
+	 *
+	 * The board is optional: an old reply stays readable, and a reply
+	 * without a board says nothing about the state of the work. The type
+	 * of the board lives in the blackboard module, so the reply store
+	 * stays free of the rules of the board.
+	 */
+	board?: HandoffReplyBoard;
 }
 
 /**

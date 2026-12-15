@@ -73,6 +73,7 @@ const REQUIRED_RUNTIME_SCRIPTS = [
 	"scripts/gist-poll.sh",
 	"scripts/codex.js",
 	"scripts/codex-autosetup.js",
+	"scripts/codex-board.ts",
 	"scripts/codex-publish.ts",
 	"scripts/codex-result.ts",
 	"scripts/codex-status.ts",

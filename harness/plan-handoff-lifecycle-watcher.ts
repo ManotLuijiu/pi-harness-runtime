@@ -21,10 +21,14 @@ import {
 	type HandoffLifecycleTodo,
 } from "./plan-handoff-completion.ts";
 import type {
+	BlackboardStore,
+	HandoffReply,
 	Mailbox,
 	MailboxEntry,
+	PlanHandoffMessage,
 	ReplyStore,
 } from "../packages/plan-handoff/dist/index.js";
+import { boardEntriesFromReply } from "../packages/plan-handoff/dist/index.js";
 
 /**
  * The options of the watcher.
@@ -34,6 +38,14 @@ export interface HandoffLifecycleWatcherOptions {
 	mailbox: Mailbox;
 	/** The store of the replies. */
 	replies: ReplyStore;
+	/**
+	 * The blackboard of the handoffs.
+	 *
+	 * The board is optional: a watcher without a board reports the
+	 * lifecycle exactly as before, and a board that cannot be written
+	 * never stops the report of the lifecycle.
+	 */
+	blackboard?: BlackboardStore;
 	/**
 	 * The Todo list of the session.
 	 *
@@ -114,13 +126,16 @@ export async function watchHandoffLifecycles(
 		// reply per handoff and event.
 		if (hasReply(options.replies, message.correlationId, replyId)) continue;
 		try {
-			options.replies.write({
+			const reply = {
 				id: replyId,
 				correlationId: message.correlationId,
 				event: decision.event,
 				createdAt: Date.now(),
 				detail: decision.detail,
-			});
+				...(decision.board ? { board: decision.board } : {}),
+			};
+			options.replies.write(reply);
+			recordBoard(options.blackboard, message, reply);
 			written.push({ handoffId: message.id, event: decision.event });
 			options.log?.(
 				`the result of the handoff ${message.id} was reported: ${decision.event}`,
@@ -152,5 +167,33 @@ function hasReply(
 		// The store could not be read: the reply is written, and the store
 		// keeps one of the two.
 		return false;
+	}
+}
+
+/**
+ * Record the board of a reply of the lifecycle.
+ *
+ * The board holds what the lifecycle verified, attributed to the agent
+ * that received the handoff. A board that cannot be written is not a
+ * failure of the round: the reply is already written and is the proof of
+ * the work, so the next round tries the board again.
+ */
+function recordBoard(
+	blackboard: BlackboardStore | undefined,
+	message: PlanHandoffMessage,
+	reply: HandoffReply,
+): void {
+	if (!blackboard) return;
+	try {
+		const { entries, sources } = boardEntriesFromReply(reply, {
+			handoffId: message.id,
+			workspace: message.workspace,
+			actor: message.recipient.agentId,
+		});
+		for (const entry of entries) blackboard.write(entry);
+		for (const source of sources) blackboard.link(message.id, source);
+	} catch {
+		// The board could not be written: the reply stays the proof of the
+		// work.
 	}
 }

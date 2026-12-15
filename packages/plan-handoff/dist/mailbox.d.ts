@@ -15,6 +15,7 @@
  */
 import type { PlanHandoffMessage } from "./message.js";
 import type { MailboxState } from "./transitions.js";
+import type { HandoffReplyBoard } from "./blackboard.js";
 /**
  * Is the value a name that may name a file or a folder of a store?
  *
@@ -117,6 +118,15 @@ export interface HandoffReply {
     createdAt: number;
     /** The payload of the reply. */
     detail?: string;
+    /**
+     * The board of the reply.
+     *
+     * The board is optional: an old reply stays readable, and a reply
+     * without a board says nothing about the state of the work. The type
+     * of the board lives in the blackboard module, so the reply store
+     * stays free of the rules of the board.
+     */
+    board?: HandoffReplyBoard;
 }
 /**
  * The store of the replies.

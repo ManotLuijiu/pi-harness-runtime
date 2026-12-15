@@ -77,7 +77,8 @@ const runtimeImports = new Map<string, { file: string; specifier: string; target
  * needs it. The postinstall copies the plugin, the skills package spawns
  * the sync script, the skill hints name the qdrant sync, and the clipboard
  * login names the gist poller. The Codex commands configure the MCP bridge,
- * publish a document, and read the state and result of the exchange.
+ * publish a document, and read the state, the result and the blackboard of
+ * the exchange.
  * The automatic setup is the piece the postinstall chains after the plugin
  * copy: it registers the bridge in the Codex configuration of the user, so
  * the script that runs it has to ship with the package.
@@ -92,6 +93,7 @@ const REQUIRED_RUNTIME_SCRIPTS = [
 	"scripts/gist-poll.sh",
 	"scripts/codex.js",
 	"scripts/codex-autosetup.js",
+	"scripts/codex-board.ts",
 	"scripts/codex-publish.ts",
 	"scripts/codex-result.ts",
 	"scripts/codex-status.ts",

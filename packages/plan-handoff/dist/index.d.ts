@@ -24,6 +24,8 @@ export { describeCandidates, publishPlan, recipientIdentity } from "./publish.js
 export type { PublicationOutcome, PublicationResult, PublishPlanContent, PublishPlanOptions, } from "./publish.js";
 export { Mailbox, ReplyStore, isStoreName } from "./mailbox.js";
 export type { HandoffReply, InvalidationOutcome, MailboxAbsent, MailboxEntry, MailboxFound, MailboxLookup, MailboxState, MailboxUnreadable, } from "./mailbox.js";
+export { BLACKBOARD_MAX_ENTRIES, BLACKBOARD_MAX_SOURCES, BLACKBOARD_MAX_TEXT, BLACKBOARD_SCHEMA_VERSION, BlackboardStore, boardEntriesFromReply, handoffBoard, isBlackboardEntry, isTerminalWorkState, HANDOFF_BOARD_VERSION, } from "./blackboard.js";
+export type { BlackboardEntry, BlackboardEntryKind, BlackboardEntryState, BlackboardFactState, BlackboardRefusalReason, BlackboardTopic, BlackboardWorkState, BlackboardWriteResult, BlackboardWriteStatus, HandoffBoard, HandoffBoardEntry, HandoffBoardRead, HandoffReplyBoard, InheritedBlackboardEntry, } from "./blackboard.js";
 export { PairingStore } from "./pairing.js";
 export type { Pairing } from "./pairing.js";
 export { decideTransition } from "./transitions.js";
