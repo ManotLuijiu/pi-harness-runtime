@@ -21,7 +21,7 @@
  */
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
-import { Mailbox, RegistrationStore, ReplyStore, createPlanHandoffMessage, hashPlanPayload, isStoreName, resolveRecipient, } from "../../plan-handoff/dist/index.js";
+import { BlackboardStore, HANDOFF_BOARD_VERSION, Mailbox, RegistrationStore, ReplyStore, canonicalizePath, createPlanHandoffMessage, hashPlanPayload, handoffBoard, isStoreName, resolveRecipient, } from "../../plan-handoff/dist/index.js";
 /**
  * The actions a message may ask for.
  */
@@ -55,6 +55,7 @@ function directories(options) {
         registryDir: options.registryDir ?? join(BRIDGE_HOME, "agents"),
         mailboxDir: options.mailboxDir ?? join(BRIDGE_HOME, "mailboxes"),
         replyDir: options.replyDir ?? join(BRIDGE_HOME, "replies"),
+        blackboardDir: options.blackboardDir ?? join(BRIDGE_HOME, "blackboard"),
     };
 }
 /**
@@ -263,6 +264,63 @@ function statusOf(replies) {
         return "accepted";
     }
     return "pending";
+}
+/**
+ * Read the result of an exchange.
+ */
+/**
+ * Read the board of a handoff.
+ *
+ * The board is the blackboard of the handoff: the facts that were
+ * verified, the work items that are open and the context that the source
+ * handoffs contributed. The read never starts work, never writes and
+ * never changes a state: it only reads the board.
+ *
+ * The workspace is a filter, not a hint: a board of another worktree is
+ * not read when the caller names one. Without a workspace the identity
+ * of the handoff is the scope of the read.
+ */
+export function readBoard(options, handoffId, workspace) {
+    if (!isStoreName(handoffId)) {
+        return {
+            handoffId,
+            board: emptyBoard(handoffId),
+            refused: true,
+            reason: "the id of the handoff is not a name: the blackboard is never read outside of itself",
+        };
+    }
+    const dirs = directories(options);
+    const store = new BlackboardStore(dirs.blackboardDir);
+    // The workspace of the reader is canonicalized, because the entries
+    // carry the canonical workspace of their handoff: a reader that names
+    // a relative path or a home directory names the same worktree.
+    const board = handoffBoard(store, handoffId, {
+        ...(workspace ? { workspace: canonicalizePath(workspace) } : {}),
+    });
+    const empty = board.facts.length === 0 &&
+        board.work.length === 0 &&
+        board.inherited.length === 0 &&
+        board.checkpoint === undefined;
+    return {
+        handoffId,
+        board,
+        ...(empty ? { reason: "the handoff has no board yet" } : {}),
+    };
+}
+/**
+ * The board of a handoff that could not be read.
+ */
+function emptyBoard(handoffId) {
+    return {
+        version: HANDOFF_BOARD_VERSION,
+        handoffId,
+        workspace: "",
+        facts: [],
+        work: [],
+        inherited: [],
+        sources: [],
+        unreadable: [],
+    };
 }
 /**
  * Read the result of an exchange.

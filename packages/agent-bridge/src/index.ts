@@ -24,6 +24,7 @@ export {
 	cancelMessage,
 	isBridgeAction,
 	listAgents,
+	readBoard,
 	readResult,
 	sendToAgent,
 } from "./bridge.js";
@@ -41,6 +42,7 @@ export { handleBridgeRequest, readLines, runBridgeServer } from "./server.js";
 export type {
 	BridgeAction,
 	BridgeAgent,
+	BridgeBoardResult,
 	BridgeCancelResult,
 	BridgeIdentity,
 	BridgeReply,

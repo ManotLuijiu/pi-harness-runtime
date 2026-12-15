@@ -88,6 +88,7 @@ test("the manifest publishes the runtime scripts", { timeout: TEST_TIMEOUT_MS },
 	const scripts = publishedScripts();
 	assert.deepEqual(scripts.sort(), [
 		"scripts/codex-autosetup.js",
+		"scripts/codex-board.ts",
 		"scripts/codex-publish.ts",
 		"scripts/codex-result.ts",
 		"scripts/codex-status.ts",

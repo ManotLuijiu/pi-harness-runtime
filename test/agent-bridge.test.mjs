@@ -421,7 +421,7 @@ test("the bridge speaks MCP over stdio", () => {
 		const tools = listed.result.tools;
 		assert.deepEqual(
 			tools.map((tool) => tool.name).sort(),
-			["agent_cancel", "agent_list", "agent_result", "agent_send"],
+			["agent_board", "agent_cancel", "agent_list", "agent_result", "agent_send"],
 		);
 		const called = handleBridgeRequest(options(state), {
 			jsonrpc: "2.0",
@@ -444,10 +444,10 @@ test("the bridge speaks MCP over stdio", () => {
 	}
 });
 
-test("the tools of the bridge are the four ways to talk to a session", () => {
+test("the tools of the bridge talk to a session and read the board", () => {
 	assert.deepEqual(
 		BRIDGE_TOOLS.map((tool) => tool.name).sort(),
-		["agent_cancel", "agent_list", "agent_result", "agent_send"],
+		["agent_board", "agent_cancel", "agent_list", "agent_result", "agent_send"],
 	);
 	const send = callBridgeTool(options({}), "agent_send", {});
 	assert.ok(send.isError);

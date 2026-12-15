@@ -15,6 +15,7 @@ import { readdirSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import {
+	BlackboardStore,
 	Mailbox,
 	PairingStore,
 	PendingHandoffStore,
@@ -69,6 +70,14 @@ export const PLAN_HANDOFF_MAILBOX_DIR = join(PLAN_HANDOFF_HOME, "mailboxes");
 export const PLAN_HANDOFF_REPLY_DIR = join(PLAN_HANDOFF_HOME, "replies");
 
 /**
+ * The directory of the blackboard of the handoffs.
+ */
+export const PLAN_HANDOFF_BLACKBOARD_DIR = join(
+	PLAN_HANDOFF_HOME,
+	"blackboard",
+);
+
+/**
  * The file that remembers the pairing of a workspace.
  */
 export const PLAN_HANDOFF_PAIRING_FILE = join(
@@ -102,6 +111,16 @@ export function planHandoffRetained(): PendingHandoffStore {
  */
 export function planHandoffReplies(): ReplyStore {
 	return new ReplyStore(PLAN_HANDOFF_REPLY_DIR);
+}
+
+/**
+ * The blackboard of the handoffs of the user.
+ *
+ * The blackboard holds the facts that were verified and the work items
+ * that are open, each of them attributed to the agent that recorded it.
+ */
+export function planHandoffBlackboard(): BlackboardStore {
+	return new BlackboardStore(PLAN_HANDOFF_BLACKBOARD_DIR);
 }
 
 /**

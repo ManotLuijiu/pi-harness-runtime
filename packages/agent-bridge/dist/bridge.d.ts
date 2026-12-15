@@ -19,7 +19,7 @@
  * - a busy instance defers the message: it waits in the mailbox until the
  *   instance is free.
  */
-import type { BridgeAction, BridgeAgent, BridgeCancelResult, BridgeResult, BridgeSendInput, BridgeSendResult } from "./types.js";
+import type { BridgeAction, BridgeAgent, BridgeBoardResult, BridgeCancelResult, BridgeResult, BridgeSendInput, BridgeSendResult } from "./types.js";
 /**
  * Is the value an action a message may ask for?
  *
@@ -41,6 +41,8 @@ export interface BridgeOptions {
     mailboxDir?: string;
     /** The directory of the replies of the exchanges. */
     replyDir?: string;
+    /** The directory of the blackboard of the handoffs. */
+    blackboardDir?: string;
     /** The host this bridge runs on. */
     host?: string;
     /**
@@ -67,6 +69,22 @@ export declare function listAgents(options: BridgeOptions): BridgeAgent[];
  * Send a message to a live instance.
  */
 export declare function sendToAgent(options: BridgeOptions, input: BridgeSendInput): BridgeSendResult;
+/**
+ * Read the result of an exchange.
+ */
+/**
+ * Read the board of a handoff.
+ *
+ * The board is the blackboard of the handoff: the facts that were
+ * verified, the work items that are open and the context that the source
+ * handoffs contributed. The read never starts work, never writes and
+ * never changes a state: it only reads the board.
+ *
+ * The workspace is a filter, not a hint: a board of another worktree is
+ * not read when the caller names one. Without a workspace the identity
+ * of the handoff is the scope of the read.
+ */
+export declare function readBoard(options: BridgeOptions, handoffId: string, workspace?: string): BridgeBoardResult;
 /**
  * Read the result of an exchange.
  */

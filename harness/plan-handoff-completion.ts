@@ -24,6 +24,7 @@ import {
 	findTodoForHandoff,
 	type HandoffTodoLike,
 } from "./plan-handoff-todo-link.ts";
+import type { HandoffReplyBoard } from "../packages/plan-handoff/dist/index.js";
 
 /**
  * The event of a reply of the lifecycle.
@@ -68,6 +69,16 @@ export interface HandoffLifecycleResult {
 	event?: HandoffLifecycleEvent;
 	/** The report of the reply. */
 	detail?: string;
+	/**
+	 * The board of the reply.
+	 *
+	 * The board is what a session that starts again can read: the
+	 * checkpoint of the work, the blocker that waits for a human, or the
+	 * next action that answers the question of the owner. It holds only
+	 * what the lifecycle verified, so a board never claims more than the
+	 * evidence of the handoff.
+	 */
+	board?: HandoffReplyBoard;
 	/** Why there is no reply, when there is none. */
 	reason?: string;
 }
@@ -193,6 +204,7 @@ export function handoffLifecycleReply(
 		return {
 			event: "question",
 			detail: question,
+			board: { nextAction: question },
 		};
 	}
 
@@ -201,6 +213,7 @@ export function handoffLifecycleReply(
 		return {
 			event: "blocked",
 			detail: blocker,
+			board: { blocker },
 		};
 	}
 
@@ -211,11 +224,14 @@ export function handoffLifecycleReply(
 	if (options.checks && options.checks.passed !== true) {
 		// The work is finished, but a check it required did not pass: the
 		// report says so instead of claiming a completion.
+		const failed =
+			options.checks.detail?.trim()
+				? options.checks.detail.trim()
+				: "a check that the work required did not pass";
 		return {
 			event: "blocked",
-			detail: options.checks.detail?.trim()
-				? options.checks.detail.trim()
-				: "a check that the work required did not pass",
+			detail: failed,
+			board: { blocker: failed },
 		};
 	}
 
@@ -237,6 +253,10 @@ export function handoffLifecycleReply(
 	return {
 		event: "completed",
 		detail: parts.join(" | "),
+		board: {
+			checkpoint: parts.join(" | "),
+			...(artifact ? { evidence: [artifact] } : {}),
+		},
 	};
 }
 

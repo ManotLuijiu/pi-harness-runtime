@@ -42,6 +42,7 @@ import {
 } from "./harness/plan-handoff-registration.ts";
 import { deliverPlanToWorkspace } from "./harness/plan-handoff-delivery.ts";
 import {
+	planHandoffBlackboard,
 	planHandoffDeploymentMailboxes,
 	planHandoffMailbox,
 	planHandoffRegistry,
@@ -5435,6 +5436,10 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 									planHandoffAgent.registration.agentId,
 								),
 								replies: planHandoffReplies(),
+								// The board holds what the lifecycle verified,
+								// so a session that starts again reads the
+								// checkpoint of the work and what happens next.
+								blackboard: planHandoffBlackboard(),
 								// SAFETY: the items are the todos of the handoff, and they carry the fields that the lifecycle of the handoff reads.
 								readTodos: () =>
 									items as unknown as readonly HandoffLifecycleTodo[],

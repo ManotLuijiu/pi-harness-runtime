@@ -8,6 +8,8 @@
  * does not receive the message of its successor.
  */
 
+import type { HandoffBoard } from "../../plan-handoff/dist/index.js";
+
 /**
  * The action a message asks for.
  *
@@ -154,4 +156,28 @@ export interface BridgeResult {
 export interface BridgeCancelResult {
 	status: "cancelled" | "refused" | "unknown";
 	reason: string;
+}
+
+/**
+ * The result of a read of the blackboard of a handoff.
+ *
+ * The board is the versioned projection of the blackboard: the checkpoint
+ * of the work, what happens next, the blocker, the facts, the open work
+ * items and the context that the source handoffs contributed.
+ */
+export interface BridgeBoardResult {
+	/** The handoff the board belongs to. */
+	handoffId: string;
+	/** The board of the handoff. */
+	board: HandoffBoard;
+	/** Why the board is empty, when it is. */
+	reason?: string;
+	/**
+	 * The read was refused.
+	 *
+	 * A refused read is a failure of the caller: the id of the handoff is
+	 * not a name. A board that is empty is not a failure: the handoff has
+	 * no report yet.
+	 */
+	refused?: boolean;
 }

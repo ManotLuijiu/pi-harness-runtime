@@ -12,7 +12,7 @@
  * The result of a tool is JSON in the text of the answer: a worker reads
  * it, and a human reads it too.
  */
-import { cancelMessage, isBridgeAction, listAgents, readResult, sendToAgent, } from "./bridge.js";
+import { cancelMessage, isBridgeAction, listAgents, readBoard, readResult, sendToAgent, } from "./bridge.js";
 /**
  * The tools of the bridge.
  */
@@ -87,6 +87,25 @@ export const BRIDGE_TOOLS = [
                 },
             },
             required: ["correlationId"],
+            additionalProperties: false,
+        },
+    },
+    {
+        name: "agent_board",
+        description: "Read the blackboard of a handoff: the verified checkpoint, what happens next, the blocker, the facts, the open work items and the context of the source handoffs. The read never starts work and never changes a state.",
+        inputSchema: {
+            type: "object",
+            properties: {
+                handoffId: {
+                    type: "string",
+                    description: "The id of the handoff.",
+                },
+                workspace: {
+                    type: "string",
+                    description: "The canonical workspace of the reader. When it is named, the board of another worktree is not read.",
+                },
+            },
+            required: ["handoffId"],
             additionalProperties: false,
         },
     },
@@ -181,6 +200,12 @@ export function callBridgeTool(options, name, args = {}) {
                     : undefined,
             });
             return answer(result, result.status !== "cancelled");
+        }
+        case "agent_board": {
+            const handoffId = String(args.handoffId ?? "");
+            const workspace = typeof args.workspace === "string" ? args.workspace : undefined;
+            const result = readBoard(options, handoffId, workspace);
+            return answer(result, result.refused === true);
         }
         default:
             return answer({ error: `unknown tool: ${name}` }, true);
