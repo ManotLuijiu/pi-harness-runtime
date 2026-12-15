@@ -35,7 +35,7 @@ import {
 	type KeyFileReplacementOffer,
 } from "./harness/key-file-audit.ts";
 import { renderDetailLines } from "./harness/startup-lines.ts";
-import { createCodexAutosetupScheduler } from "./harness/codex-autosetup-startup.ts";
+import { createCodexAutosetupChildRunner, createCodexAutosetupScheduler } from "./harness/codex-autosetup-startup.ts";
 import {
 	startPlanHandoffRegistration,
 	type PlanHandoffAgent,
@@ -16300,11 +16300,8 @@ function publishWorkspaceEnvStatus(): void {
  * every case, and a failure of the check is only written to the local log.
  */
 const codexAutosetup = createCodexAutosetupScheduler({
-	load: async () =>
-		// SAFETY: the script exports the function of the automatic setup
-		// with this name; the interface describes how the fallback uses it.
-		(await import("./scripts/codex-autosetup.js")) as {
-			autoSetup?: () => Promise<{ outcome?: string; reason?: string }>;
-		},
+	// The check runs in a child process: the Codex commands of the script
+	// are slow, and the main thread of Pi must keep serving the session.
+	run: createCodexAutosetupChildRunner(),
 	log: (message) => logToFile("[codex-autosetup]", message),
 });

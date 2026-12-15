@@ -1,22 +1,21 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import {
-	createHash,
-} from "node:crypto";
-import {
-	existsSync,
-	mkdirSync,
-	mkdtempSync,
-	readFileSync,
-	rmSync,
-	writeFileSync,
-} from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, hostname, tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, dirname, join, basename } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import * as autosetup from "../scripts/codex-autosetup.js";
+import * as codex from "../scripts/codex.js";
+import {
+	configFileOf,
+	entriesOf,
+	installFakeCodex,
+	serversOf,
+	writeEntries,
+} from "./helpers/codex-fake-cli.mjs";
 
 const cli = fileURLToPath(new URL("../scripts/codex.js", import.meta.url));
 const autosetupCli = fileURLToPath(new URL("../scripts/codex-autosetup.js", import.meta.url));
@@ -28,71 +27,34 @@ const entry = {
 };
 
 /**
- * The fake Codex CLI.
+ * The fixture of the manual command.
  *
- * It answers `mcp list --json` with the entries of the configuration file
- * of its config home and it writes the entry of `mcp add` into that file.
- * The configuration lives inside `CODEX_HOME`, so two config homes keep
- * their own configuration.
+ * The home of the user, the config home of Codex and the directory of the
+ * fake CLI are disposable: the test never touches the configuration of the
+ * machine it runs on.
  */
-const FAKE_CODEX = `#!/usr/bin/env node
-const fs = require("node:fs");
-const path = require("node:path");
-const config = path.join(process.env.CODEX_HOME, "mcp.json");
-const read = () => {
-	try {
-		const entries = JSON.parse(fs.readFileSync(config, "utf8"));
-		return Array.isArray(entries) ? entries : [];
-	} catch {
-		return [];
-	}
-};
-const [mcp, action, name, separator, command, ...args] = process.argv.slice(2);
-if (mcp === "mcp" && action === "list" && name === "--json") {
-	console.log(JSON.stringify(read()));
-} else if (mcp === "mcp" && action === "add" && separator === "--") {
-	const remaining = read().filter((entry) => entry.name !== name);
-	remaining.push({ name, enabled: true, transport: { type: "stdio", command, args } });
-	fs.writeFileSync(config, JSON.stringify(remaining));
-} else {
-	process.exit(2);
-}
-`;
-
 function fixture(t) {
 	const home = mkdtempSync(join(tmpdir(), "harness-codex-"));
 	t.after(() => rmSync(home, { recursive: true, force: true }));
 	const registry = join(home, ".pi-harness-runtime", "plan-handoff", "agents");
+	const configHome = join(home, "codex-home");
+	const bin = join(home, "bin");
 	mkdirSync(registry, { recursive: true });
-	const config = join(home, "mcp.json");
-	const write = (entries) => writeFileSync(config, JSON.stringify(entries));
-	write([]);
-	writeFileSync(join(home, "codex"), `#!/usr/bin/env node
-const fs = require("node:fs");
-const config = process.env.TEST_MCP_CONFIG;
-const entries = JSON.parse(fs.readFileSync(config, "utf8"));
-const [mcp, action, name, separator, command, ...args] = process.argv.slice(2);
-if (mcp === "mcp" && action === "list" && name === "--json") {
-	console.log(JSON.stringify(entries));
-} else if (mcp === "mcp" && action === "add" && separator === "--") {
-	const remaining = entries.filter((entry) => entry.name !== name);
-	remaining.push({ name, enabled: true, transport: { type: "stdio", command, args } });
-	fs.writeFileSync(config, JSON.stringify(remaining));
-} else {
-	process.exit(2);
-}
-`, { mode: 0o700 });
+	mkdirSync(configHome, { recursive: true });
+	installFakeCodex(bin);
+	const write = (entries) => writeEntries(configHome, entries);
 
 	return {
 		home,
+		configHome,
 		write,
-		read: () => readFileSync(config, "utf8"),
+		read: () => readFileSync(configFileOf(configHome), "utf8"),
 		run: (...args) => {
 			const result = spawnSync("node", [cli, ...args], {
 				cwd: home,
 				env: {
 					...process.env, HOME: home, USERPROFILE: home,
-					PATH: home + delimiter + process.env.PATH, TEST_MCP_CONFIG: config,
+					PATH: bin + delimiter + process.env.PATH, CODEX_HOME: configHome,
 				},
 				encoding: "utf8",
 				timeout: 15_000,
@@ -125,9 +87,8 @@ function autosetupFixture(t) {
 	const bin = join(root, "bin");
 	const emptyBin = join(root, "empty-bin");
 	mkdirSync(home, { recursive: true });
-	mkdirSync(bin, { recursive: true });
 	mkdirSync(emptyBin, { recursive: true });
-	writeFileSync(join(bin, "codex"), FAKE_CODEX, { mode: 0o700 });
+	installFakeCodex(bin);
 
 	/** The configuration of the machine, watched by the fixture. */
 	const realConfig = join(homedir(), ".codex", "config.toml");
@@ -179,15 +140,10 @@ function autosetupFixture(t) {
 		pathWithoutCodex,
 		configHome,
 		baseEnv,
-		entries: (of = configHome) => {
-			try {
-				return JSON.parse(readFileSync(join(of, "mcp.json"), "utf8"));
-			} catch {
-				return [];
-			}
-		},
-		writeEntries: (entries, of = configHome) =>
-			writeFileSync(join(of, "mcp.json"), JSON.stringify(entries)),
+		entries: (of = configHome) => entriesOf(of),
+		servers: (of = configHome) => serversOf(of),
+		writeEntries: (entries, of = configHome) => writeEntries(of, entries),
+		configText: (of = configHome) => readFileSync(configFileOf(of), "utf8"),
 		run: async (options = {}) =>
 			await autosetup.autoSetup({
 				env: { ...baseEnv, ...(options.env ?? {}) },
@@ -219,10 +175,13 @@ test("setup preserves existing MCP configuration and is idempotent", (t) => {
 	f.write([other]);
 	assert.equal(f.run("setup").status, 0);
 	const configured = f.read();
-	const [unchanged, added] = JSON.parse(configured);
-	assert.deepEqual(unchanged, other);
-	assert.equal(added.name, entry.name);
-	assert.deepEqual(added.transport.args, [bridge]);
+	const servers = serversOf(f.configHome);
+	const unchanged = servers.find((server) => server.name === "other");
+	const added = servers.find((server) => server.name === "pi-harness");
+	assert.equal(unchanged.command, other.transport.command);
+	assert.deepEqual(unchanged.args, other.transport.args);
+	assert.equal(basename(added.command), "node");
+	assert.deepEqual(added.args, [bridge]);
 	assert.match(f.run("setup").output, /already registered/);
 	assert.equal(f.read(), configured);
 
@@ -272,11 +231,11 @@ test("the automatic setup registers the bridge and reports a second run as prese
 	assert.equal(entries[0].enabled, true);
 	assert.deepEqual(entries[0].transport.args, [bridge]);
 
-	const configured = readFileSync(join(f.configHome, "mcp.json"), "utf8");
+	const configured = f.configText();
 	const second = await f.run();
 	assert.equal(second.outcome, "already-present", second.reason);
 	assert.equal(
-		readFileSync(join(f.configHome, "mcp.json"), "utf8"),
+		f.configText(),
 		configured,
 		"the second run wrote to the Codex configuration",
 	);
@@ -291,11 +250,11 @@ test("the automatic setup leaves an entry of somebody else alone", async (t) => 
 		{ ...entry, transport: { type: "stdio", command: "somebody-else", args: ["server.js"] } },
 	]) {
 		f.writeEntries([existing]);
-		const before = readFileSync(join(f.configHome, "mcp.json"), "utf8");
+		const before = f.configText();
 		const result = await f.run();
 		assert.equal(result.outcome, "conflict", result.reason);
 		assert.equal(
-			readFileSync(join(f.configHome, "mcp.json"), "utf8"),
+			f.configText(),
 			before,
 			"the automatic setup changed an entry that belongs to somebody else",
 		);
@@ -408,5 +367,33 @@ test("the automatic setup keeps the state of the machine untouched", async (t) =
 		existsSync(join(autosetup.stateDirectory(homedir()), `${key}.json`)),
 		false,
 		"the automatic setup wrote its state into the home of the machine",
+	);
+});
+
+test("the effective config home of the automatic setup is the one of the shared module", (t) => {
+	const home = mkdtempSync(join(tmpdir(), "harness-codex-home-"));
+	t.after(() => rmSync(home, { recursive: true, force: true }));
+	const configured = join(home, "codex-home");
+	const linked = join(home, "linked-home");
+	mkdirSync(configured, { recursive: true });
+	symlinkSync(configured, linked);
+
+	for (const env of [
+		{},
+		{ CODEX_HOME: configured },
+		{ CODEX_HOME: linked },
+		{ CODEX_HOME: "~/.codex" },
+		{ CODEX_HOME: "  " },
+	]) {
+		assert.equal(
+			autosetup.effectiveConfigHome(env, home),
+			codex.effectiveConfigHome(env, home),
+			`the config home of ${JSON.stringify(env)} is not the one of the shared module`,
+		);
+	}
+	assert.equal(
+		autosetup.effectiveConfigHome({ CODEX_HOME: configured }, home),
+		configured,
+		"the config home of an explicit CODEX_HOME is not the home itself",
 	);
 });

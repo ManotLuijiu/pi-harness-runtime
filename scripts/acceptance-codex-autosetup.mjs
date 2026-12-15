@@ -21,9 +21,11 @@
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+import { entriesOf, installFakeCodex } from "../test/helpers/codex-fake-cli.mjs";
 
 const ROOT = new URL("..", import.meta.url).pathname.replace(/\/$/, "");
 const results = [];
@@ -44,40 +46,14 @@ function machineConfigFingerprint() {
 	}
 }
 
-/** The fake Codex CLI: it keeps the entries in a JSON file of the config home. */
+/**
+ * The fake Codex CLI.
+ *
+ * The fake keeps the configuration in the file that Codex itself uses, so
+ * the acceptance sees what a Codex installation would see.
+ */
 function writeFakeCodex(directory) {
-	mkdirSync(directory, { recursive: true });
-	const path = join(directory, "codex");
-	writeFileSync(
-		path,
-		`#!/usr/bin/env bash
-set -eu
-state="\${CODEX_HOME:?}/mcp.json"
-case "$1 $2" in
-  "mcp list")
-    [ -f "$state" ] && cat "$state" || echo '[]'
-    ;;
-  "mcp add")
-    name="$3"; shift 4
-    node -e '
-const fs = require("fs");
-const path = process.argv[1];
-const name = process.argv[2];
-const command = process.argv[3];
-const args = process.argv.slice(4);
-const list = fs.existsSync(path) ? JSON.parse(fs.readFileSync(path, "utf8")) : [];
-const next = list.filter((entry) => entry.name !== name);
-next.push({ name, enabled: true, transport: { type: "stdio", command, args } });
-fs.writeFileSync(path, JSON.stringify(next, null, 2));
-' "$state" "$name" "$@"
-    echo "added $name"
-    ;;
-  *) echo "unsupported" >&2; exit 2 ;;
-esac
-`,
-	);
-	chmodSync(path, 0o755);
-	return path;
+	return installFakeCodex(directory);
 }
 
 /**
@@ -124,16 +100,6 @@ function runPostinstall(packageDir, env) {
 	});
 }
 
-/** The entries of the disposable Codex configuration. */
-function entriesOf(codexHome) {
-	const path = join(codexHome, "mcp.json");
-	if (!existsSync(path)) return [];
-	try {
-		return JSON.parse(readFileSync(path, "utf8"));
-	} catch {
-		return [];
-	}
-}
 
 const before = machineConfigFingerprint();
 const workspace = mkdtempSync(join(tmpdir(), "codex-autosetup-acceptance-"));
