@@ -171,6 +171,9 @@ export function runFakeCodex(argv = [], env = process.env) {
 		const command = rest[separator + 1];
 		const args = rest.slice(separator + 2);
 		const next = upsertServer(configTextOf(configHome), name, { command, args });
+		// The native CLI creates the default home when it does not exist:
+		// only an explicit home that is missing is refused.
+		mkdirSync(configHome, { recursive: true });
 		writeFileSync(configFileOf(configHome), next, { mode: 0o600 });
 		process.stdout.write(`Added global MCP server '${name}'.\n`);
 		return;
