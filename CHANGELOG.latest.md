@@ -1,4 +1,4 @@
-## [1.1.562](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.562) (2026-12-15)
+## [1.1.563](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.563) (2026-12-17)
 
 
 ### Features
@@ -59,6 +59,7 @@
 * **reconciliation:** reconcile the request todos before Pi stops ([f1549e5](https://github.com/ManotLuijiu/pi-harness-runtime/commit/f1549e5d078e227e23324206d6db21fde43fd714))
 * **reconciliation:** tell the agent to give every Todo a completion condition ([940f862](https://github.com/ManotLuijiu/pi-harness-runtime/commit/940f86223ef130d9ae1385386d72e47619d3e985))
 * **recovery:** a MiniMax quota exhaustion waits for the captured reset plus ten minutes ([5af08a0](https://github.com/ManotLuijiu/pi-harness-runtime/commit/5af08a0e86c8c93fa5b7ff64a7b08e4514bc68f3))
+* **review:** implement the council-inspired outside code review pilot ([9d974f4](https://github.com/ManotLuijiu/pi-harness-runtime/commit/9d974f4db266a160b8d6389794fb09bc15d3ecd1))
 * **review:** the review starts on its own when the implementation is done ([04f51f5](https://github.com/ManotLuijiu/pi-harness-runtime/commit/04f51f599cd3222b6c74dd8fadb1373bd72d9bd7))
 * **scope:** a marked resume and a backlog that only an approval starts ([19d3320](https://github.com/ManotLuijiu/pi-harness-runtime/commit/19d33204819cf05e678996fddf4c4621f0dd7d2f))
 * **skills:** the OmniGraph source, read-only, with its row in the startup ([cc42e5f](https://github.com/ManotLuijiu/pi-harness-runtime/commit/cc42e5f50edc9be4b8415c039a42a935ecc16072))
