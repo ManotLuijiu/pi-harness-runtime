@@ -17,6 +17,10 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { AgentCommunicationRuntime } from "./runtime.ts";
 import type { ConsultJobEvent } from "./runtime.ts";
+import { AuthorshipRegistry } from "./review/authorship.ts";
+import { ReviewRuntime } from "./review/runtime.ts";
+import type { ReviewScopeReader } from "./review/runtime.ts";
+import { ReviewStore } from "./review/store.ts";
 import { JobStore } from "./store.ts";
 import type { AgentCommunicationToolOptions } from "./tools.ts";
 import type { ConsultSender } from "./types.ts";
@@ -41,6 +45,24 @@ export interface AgentCommunicationRegistrationOptions {
 	/** The runtime, for the tests. */
 	runtime?: AgentCommunicationRuntime;
 	/**
+	 * The state of the task of the session.
+	 *
+	 * The review of a change needs to know what the task changed. The
+	 * session reads it from the state of the workflow, and a session
+	 * without a task has no review to ask for.
+	 */
+	scope?: ReviewScopeReader;
+	/**
+	 * The family of the model of the session.
+	 *
+	 * The family names the author of the change. A reviewer of the same
+	 * family may not review it, and a session whose family is unknown
+	 * says so in the review.
+	 */
+	sessionFamily?: () => string | undefined;
+	/** The runtime of the reviews, for the tests. */
+	review?: ReviewRuntime;
+	/**
 	 * The owner of the row of a job.
 	 *
 	 * The owner shows the row while the worker answers and removes it when
@@ -58,6 +80,13 @@ export interface AgentCommunicationRegistration {
 	runtime: AgentCommunicationRuntime;
 	/** The options of the tools of the agent. */
 	tools: AgentCommunicationToolOptions;
+	/**
+	 * The runtime of the outside reviews.
+	 *
+	 * It is nothing when the consultation is switched off: the review
+	 * reaches a CLI of the machine, and the consultation is the switch.
+	 */
+	review?: ReviewRuntime;
 	/**
 	 * Who the session is.
 	 *
@@ -119,14 +148,32 @@ export function registerAgentCommunication(
 		sessionId: options.sessionId() ?? "unknown-session",
 		generation: 1,
 	});
+	// The reviews are part of the consultation: they reach the same CLIs
+	// of the machine, and the same switch opens them.
+	const review =
+		options.review ??
+		new ReviewRuntime({
+			consult: runtime,
+			store: new ReviewStore(root),
+			authors: new AuthorshipRegistry(root),
+			scope: options.scope ?? (() => undefined),
+			sessionFamily: options.sessionFamily,
+			log: options.log,
+		});
 	const tools: AgentCommunicationToolOptions = {
 		runtime,
 		sender,
 		workspace: () => canonicalWorkspace(options.workspace()),
+		// The status of a job shows the review of that job, when the job
+		// is a review: the review is the answer of the job.
+		review: {
+			status: (jobId: string) => review.status(jobId),
+		},
 	};
 	return {
 		runtime,
 		tools,
+		review,
 		sender,
 		stop: async () => {
 			await runtime.stop();

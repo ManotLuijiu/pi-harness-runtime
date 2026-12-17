@@ -1,0 +1,1438 @@
+/**
+ * The runtime of the outside reviews.
+ *
+ * A review of another vendor is a consultation with a contract: the
+ * harness freezes the input, asks one worker of another family to look at
+ * it, validates the answer and records what the reviewer really saw.
+ *
+ * The rules of the runtime:
+ *
+ * - The input of a review is frozen before the worker starts. The
+ *   requirements, the patch and the manifest come from one capture, and
+ *   the copy of the workspace that the worker reads has to hold the same
+ *   content. A capture that does not match the copy is stale: it is
+ *   discarded and the caller is told.
+ * - The reviewer may not be a known author of the scope. A reviewer that
+ *   wrote the code does not review it. A scope whose authors are unknown
+ *   may be reviewed, and the review says that its independence is
+ *   unverified.
+ * - The review is advisory. Its findings are data: they never close a
+ *   todo, they never satisfy the gate of the validation and they never
+ *   approve anything.
+ * - An edit of the reviewed input makes the result stale. The stale
+ *   result stays for the history, and a fresh request is needed to review
+ *   the changed input.
+ */
+
+import { collectScope } from "../../../packages/multi-phase-review/dist/index.js";
+import type { IndexEntry } from "../../../packages/multi-phase-review/dist/scope.js";
+import type { AgentCommunicationRuntime } from "../runtime.ts";
+import type {
+	ConsultSender,
+	ConsultStatus,
+	ConsultTarget,
+} from "../types.ts";
+import { isConsultTarget } from "../types.ts";
+import {
+	decideIndependence,
+	AuthorshipRegistry,
+	REVIEWER_FAMILIES,
+	familyOfProvider,
+} from "./authorship.ts";
+import { captureScope, compareStagedCopy, stagedFiles } from "./capture.ts";
+import {
+	disposeFinding as disposeFindingOf,
+	type DispositionOutcome,
+	type DispositionRequest,
+	type TodoOutcome,
+	type TodoRequest,
+} from "./disposition.ts";
+import {
+	duplicateFindingMatches,
+	reviewContractInstruction,
+	validateReviewReply,
+} from "./contract.ts";
+import { contentDigest, hashText, scopeDigest } from "./digest.ts";
+import { ReviewStore, type FindingDisposition, type ReviewRecord } from "./store.ts";
+
+/**
+ * One chunk of the task that may be reviewed.
+ */
+export interface ReviewScopeChunk {
+	/** The id of the chunk. */
+	id: string;
+	/** The files of the chunk. */
+	files: string[];
+}
+
+/**
+ * The state of the task of the session.
+ *
+ * The harness knows the task: the revision it started at, the files that
+ * were already changed when it started and the chunks of its diff.
+ */
+export interface ReviewScopeSource {
+	/** The id of the task. */
+	taskId: string;
+	/** The revision the task started at. */
+	startRevision: string | null;
+	/** The files that were already changed when the task started. */
+	baselineFiles: Record<string, string>;
+	/**
+	 * The index of the task start: the files that were staged when the
+	 * task started.
+	 *
+	 * The staged part of a file is measured against this snapshot, so the
+	 * work that was staged before the task began is not the work of the
+	 * task and stays out of the review.
+	 */
+	baselineIndex?: Record<string, IndexEntry>;
+	/** The chunks of the task. */
+	chunks: ReviewScopeChunk[];
+}
+
+/**
+ * Reads the state of the task of the session.
+ */
+export type ReviewScopeReader = () => ReviewScopeSource | undefined;
+
+/**
+ * The scope of a review.
+ */
+export type ReviewScope = "chunk" | "task-diff";
+
+/**
+ * A request for a review.
+ */
+export interface ReviewRequest {
+	/** The worker that reviews. */
+	target: ConsultTarget;
+	/** The scope of the review. */
+	scope: ReviewScope;
+	/** The chunk of the task, when the scope is a chunk. */
+	chunkId?: string;
+	/** The requirements of the task, as they are given to the reviewer. */
+	requirements?: string;
+	/** How long the reviewer may take. */
+	timeoutMs?: number;
+	/** The canonical absolute path of the workspace of the reviewer. */
+	workspace: string;
+	/** Who asks. */
+	sender: ConsultSender;
+	/**
+	 * The provider of the model that asks for the review.
+	 *
+	 * The provider is the one of the turn that asks: the model that
+	 * runs the turn is the model that may have written the change. A
+	 * request without a provider keeps the family that the runtime
+	 * knows, which may be the family of an earlier turn.
+	 */
+	provider?: string;
+}
+
+/**
+ * The result of a request for a review.
+ */
+export interface ReviewStart {
+	/** The id of the job. It is the id of the consultation. */
+	jobId: string;
+	/** The state of the job. */
+	status: ConsultStatus | "refused";
+	/** The record of the review, when it started. */
+	record?: ReviewRecord;
+	/** Why the review did not start. */
+	diagnostic?: string;
+}
+
+/**
+ * The options of the runtime of the reviews.
+ */
+export interface ReviewRuntimeOptions {
+	/** The runtime of the consultations. */
+	consult: AgentCommunicationRuntime;
+	/** The store of the reviews. */
+	store: ReviewStore;
+	/** The registry of the authorship. */
+	authors: AuthorshipRegistry;
+	/** Reads the state of the task of the session. */
+	scope: ReviewScopeReader;
+	/** The family of the model of the session, when it is known. */
+	sessionFamily?: () => string | undefined;
+	/** The log of the runtime. */
+	log?: (message: string) => void;
+	/** The clock. */
+	now?: () => number;
+	/** How long a review may take. */
+	defaultTimeoutMs?: number;
+	/** How long a tool call waits for the review. */
+	defaultWaitMs?: number;
+	/**
+	 * How many characters of the patch go to the reviewer.
+	 *
+	 * A patch that does not fit is cut, and the reviewer is told that it
+	 * is cut: a reviewer that does not know that it reads half a patch
+	 * would report a coverage it does not have.
+	 */
+	patchLimit?: number;
+}
+
+/**
+ * The longest patch that goes to a reviewer.
+ */
+export const DEFAULT_PATCH_LIMIT = 120_000;
+
+/**
+ * How long a review may take.
+ */
+export const DEFAULT_REVIEW_TIMEOUT_MS = 300_000;
+
+/**
+ * The outcome of a review, as the consultation tells it.
+ *
+ * The outcome is a subset of the result of a consultation: a review that
+ * failed before the worker answered has no model, no exit code and no
+ * workspace.
+ */
+interface ReviewOutcome {
+	/** The state of the job. */
+	status: ConsultStatus;
+	/** The answer of the worker, when it answered. */
+	answer: string;
+	/**
+	 * Was the output of the worker cut off?
+	 *
+	 * An answer that was cut off is not the answer of the worker: it may
+	 * hold a whole payload by chance, and a cut answer is never a
+	 * review.
+	 */
+	truncated?: boolean;
+	/** The id that ties the answer to the request. */
+	correlationId?: string;
+	/** The worker that answered. */
+	target?: ConsultTarget;
+	/** The model that answered, when the worker named it. */
+	model?: string;
+	/** A short reason, when there is one. */
+	diagnostic?: string;
+	/** How long the worker took. */
+	durationMs?: number;
+}
+
+/**
+ * The part of a request that chooses a scope.
+ *
+ * The scope of a review is a piece of the task: a chunk of it or the
+ * whole diff of it.
+ */
+interface ReviewScopeSelection {
+	/** The kind of the scope. */
+	scope: "chunk" | "task-diff";
+	/** The chunk of the task, when the scope is a chunk. */
+	chunkId?: string;
+	/** The workspace the task lives in. */
+	workspace: string;
+}
+
+/**
+ * Do two lists of files hold the same files?
+ *
+ * The order of the files does not matter for the scope of a review: the
+ * scope is a set of files.
+ */
+function sameFiles(a: readonly string[], b: readonly string[]): boolean {
+	if (a.length !== b.length) return false;
+	const left = [...a].sort();
+	const right = [...b].sort();
+	return left.every((file, index) => file === right[index]);
+}
+
+/**
+ * The context of a running review.
+ */
+interface ReviewContext {
+	/** The state of the task. */
+	source: ReviewScopeSource;
+	/** The workspace of the reviewer. */
+	workspace: string;
+	/** The scope of the review. */
+	scopeId: string;
+	/** The files of the scope. */
+	scopeFiles: string[];
+	/** The digest of the captured content. */
+	contentDigest: string;
+	/** The requirements of the task. */
+	requirements: string;
+	/** The capture of the scope. */
+	captureFiles: string[];
+	/**
+	 * The copy of the workspace the reviewer reads.
+	 *
+	 * The path is taken when the worker starts: the copy exists then, and
+	 * a worker that finishes right away does not take the copy away
+	 * before the capture was compared with it.
+	 */
+	stagedPath?: string;
+	/** The timeout of the request, in milliseconds. */
+	timeoutMs: number;
+	/**
+	 * The files of the scope whose patch was delivered.
+	 *
+	 * A review is a review of the patch that was sent: a finding about a
+	 * file whose patch was cut away is a finding about a change the
+	 * reviewer did not read.
+	 */
+	deliveredFiles: string[];
+	/**
+	 * The files of the scope whose patch was not delivered.
+	 *
+	 * A finding about one of them is a finding about a change the
+	 * reviewer did not read.
+	 */
+	undeliveredFiles?: string[];
+	/**
+	 * The paths of the scope that the policy of the consultation held
+	 * back.
+	 *
+	 * The content of those paths was not read and not sent, so their
+	 * change was not reviewed. The record names them.
+	 */
+	withheld: string[];
+}
+
+/**
+ * The runtime of the outside reviews.
+ */
+/**
+ * The snapshot of the index of the task start, for a capture.
+ *
+ * The snapshot of the index is the state of the index when the task
+ * started: the staged part of a file is measured against it, and the work
+ * that was staged before the task began is not the work of the task.
+ *
+ * The snapshot of the task is used while the session is on that task,
+ * and the snapshot of the record is the fallback for a review of another
+ * task.
+ */
+function indexSnapshotOf(
+	source: ReviewScopeSource | undefined,
+	record: ReviewRecord,
+	sameTask: boolean,
+): { baselineIndex?: Record<string, IndexEntry> } {
+	const snapshot = sameTask ? source?.baselineIndex : record.baselineIndex;
+	return snapshot ? { baselineIndex: snapshot } : {};
+}
+
+export class ReviewRuntime {
+	private readonly consult: AgentCommunicationRuntime;
+	private readonly store: ReviewStore;
+	private readonly authors: AuthorshipRegistry;
+	private readonly scope: ReviewScopeReader;
+	private readonly sessionFamily?: () => string | undefined;
+	private readonly log: (message: string) => void;
+	private readonly now: () => number;
+	private readonly defaultTimeoutMs: number;
+	private readonly defaultWaitMs: number;
+	private readonly patchLimit: number;
+	/** The context of the reviews that run right now. */
+	private readonly contexts = new Map<string, ReviewContext>();
+	/**
+	 * The requirements of every scope that was reviewed.
+	 *
+	 * The digest of the requirements is kept, not the requirements: a
+	 * review that is asked again with other requirements is about another
+	 * input, and the older review of that scope is stale.
+	 */
+	/**
+	 * The requirements of every scope the session reviewed.
+	 *
+	 * The time of the requirements is kept with them: the requirements
+	 * that are known now are the ones of the newest review of the scope,
+	 * in this session or in another one.
+	 */
+	private readonly requirementsByScope = new Map<
+		string,
+		{ digest: string; at: number }
+	>();
+
+	constructor(options: ReviewRuntimeOptions) {
+		this.consult = options.consult;
+		this.store = options.store;
+		this.authors = options.authors;
+		this.scope = options.scope;
+		this.sessionFamily = options.sessionFamily;
+		this.log = options.log ?? (() => {});
+		this.now = options.now ?? Date.now;
+		this.defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_REVIEW_TIMEOUT_MS;
+		this.defaultWaitMs = options.defaultWaitMs ?? this.defaultTimeoutMs;
+		this.patchLimit = options.patchLimit ?? DEFAULT_PATCH_LIMIT;
+	}
+
+	/**
+	 * The registry of the authorship.
+	 *
+	 * The write lane of the consultation records the files that a worker
+	 * of another vendor wrote into this registry, so a review knows that
+	 * the worker may not review its own work.
+	 */
+	get authorsRegistry(): AuthorshipRegistry {
+		return this.authors;
+	}
+
+	/**
+	 * Record the disposition of a finding of a review.
+	 *
+	 * The runtime owns the store of the reviews, so the disposition of a
+	 * finding is asked of the runtime. The list of the session is asked
+	 * by the caller: the harness writes the item of repair of a
+	 * confirmed finding and never closes anything.
+	 */
+	async disposeFinding(
+		request: DispositionRequest,
+		createTodo: (todo: TodoRequest) => Promise<TodoOutcome>,
+		findTodo?: (subjects: readonly string[]) => Promise<number | undefined>,
+	): Promise<DispositionOutcome> {
+		// The input of the review may have changed after it was captured:
+		// a repair is work for the code of today, and a review that does
+		// not describe the code of today may not create that work.
+		const record = this.store.read(request.jobId);
+		const stale = record
+			? this.isStale(
+					request.jobId,
+					this.contexts.get(request.jobId),
+					record,
+				)
+			: false;
+		return disposeFindingOf({
+			store: this.store,
+			request,
+			createTodo,
+			findTodo,
+			stale,
+			now: this.now,
+		});
+	}
+
+	/**
+	 * The dispositions of the findings of a review.
+	 *
+	 * The reader of a review wants to know which of its findings the
+	 * agent already decided about: a finding that holds an item of
+	 * repair must not be worked on a second time.
+	 */
+	dispositionsOf(jobId: string): FindingDisposition[] {
+		return this.store
+			.dispositions()
+			.filter((disposition) => disposition.jobId === jobId);
+	}
+
+	/**
+	 * Start a review.
+	 *
+	 * The review is refused when it may not run: a reviewer that wrote the
+	 * scope may not review it, an empty scope has nothing to review, and
+	 * a scope that does not exist may not be reviewed.
+	 */
+	start(request: ReviewRequest): ReviewStart {
+		if (!isConsultTarget(request.target)) {
+			return this.refuse(request, `unknown reviewer "${String(request.target)}"`);
+		}
+		const workspace = (request.workspace ?? "").trim();
+		if (!workspace.startsWith("/")) {
+			return this.refuse(request, "the workspace must be an absolute path");
+		}
+		const source = this.scope();
+		if (!source) {
+			return this.refuse(request, "the task of the session is not known");
+		}
+		const resolved = this.resolveScope(source, request);
+		if ("error" in resolved) {
+			return this.refuse(request, resolved.error);
+		}
+		const capture = captureScope(workspace, resolved.files, {
+			baselineFiles: source.baselineFiles,
+			baselineRevision: source.startRevision,
+			...(source.baselineIndex ? { baselineIndex: source.baselineIndex } : {}),
+		});
+		if (capture.problems.length > 0) {
+			// A capture that could not read a file of the scope is a
+			// partial capture: the patch would be partial, and a digest
+			// may not bind a partial patch as if it were the whole.
+			return this.refuse(
+				request,
+				`the change of the scope could not be read: ${capture.problems.join("; ")}`,
+			);
+		}
+		if (capture.files.length === 0) {
+			return this.refuse(request, "the scope of the review has no change to review");
+		}
+		const requirements = (request.requirements ?? "").trim();
+		const requirementsDigest = hashText(requirements);
+		const scopeKey = `${source.taskId}::${resolved.scopeId}`;
+		// The families of the session that asks for the review.
+		//
+		// The request carries the provider of the turn that asks: the
+		// model that runs the turn is the model that may have written the
+		// change. The family that the runtime knows is the family of the
+		// last turn the runtime saw, and it stays an author of the
+		// change: a session that switched its model between the writing
+		// and the review keeps the family that wrote the code.
+		//
+		// Both are resolved here, once. A second read of the state of
+		// the session could give a second answer, and the decision of
+		// the review and the list of its authors would then disagree.
+		const sessionFamilies = new Set<string>();
+		const requestFamily = familyOfProvider(request.provider);
+		if (requestFamily) sessionFamilies.add(requestFamily);
+		const knownFamily = this.sessionFamily?.();
+		if (knownFamily) sessionFamilies.add(knownFamily);
+		const files = capture.files.map((file) => file.path);
+		const authors = this.authorsOf(
+			source.taskId,
+			files,
+			workspace,
+			[...sessionFamilies],
+		);
+		// The files of the scope whose author is not known at all.
+		//
+		// The session that asks for the review is a potential author of
+		// the whole change: it wrote the change of its task, and the
+		// scope is a part of that change. The registry adds the outside
+		// workers that wrote files. A file that neither of them is known
+		// to have written has an unknown author, and the review of such a
+		// scope is a second opinion with an unverified independence.
+		const byFile = this.authors.authorsByFile(files, {
+			workspace,
+			taskId: source.taskId,
+		});
+		const uncovered = sessionFamilies.size > 0
+			? []
+			: files.filter((file) => !byFile.has(file));
+		// The families of the session count for the decision: the
+		// session may be the author of the change, and a session that
+		// switched its model between the writing and the review keeps
+		// the family that wrote the code. It is written to the registry
+		// only when the review is accepted: a refused request must not
+		// make the family of the session an author of the task.
+		const decision = decideIndependence({
+			reviewer: REVIEWER_FAMILIES[request.target],
+			authors,
+			// The files of the scope whose author is unknown: the review
+			// of such a scope is a second opinion.
+			uncovered,
+			// The registry of the authorship may be incomplete: a write
+			// that failed leaves the authorship of a file unknown.
+			incomplete: !this.authors.isComplete(),
+		});
+		if (!decision.allowed) {
+			return this.refuse(request, decision.reason);
+		}
+		// The families of the session are potential authors of the
+		// change: the session that asks for a review is very likely the
+		// session that wrote the code. The families are recorded as
+		// they were when the request was made, so a switch of the model
+		// while the reviewer runs does not record another family.
+		for (const family of sessionFamilies) {
+			this.authors.noteTask(source.taskId, family);
+		}
+		// The write of the family of the session may have failed: the
+		// registry is then incomplete, and the independence of the
+		// review cannot be verified.
+		const authorshipIncomplete = !this.authors.isComplete();
+		const independence =
+			authorshipIncomplete && decision.independence === "independent"
+				? "unverified"
+				: decision.independence;
+		// The patch that the reviewer reads is the patch of the digest: a
+		// patch that was cut is a patch that the digest names.
+		const patch = this.patchText(capture.patch);
+		// The files whose patch was in the text that was sent: a review
+		// that was cut is a review of these files.
+		const { delivered, undelivered } = this.deliveredFiles(
+			capture.patches ?? [],
+			this.patchLimit,
+		);
+		const deliveredFiles = patch.truncated ? delivered : files;
+		const digest = scopeDigest({
+			taskId: source.taskId,
+			scopeId: resolved.scopeId,
+			baselineRevision: source.startRevision,
+			baselineFiles: source.baselineFiles,
+			requirements,
+			scopeFiles: resolved.files,
+			files: capture.files,
+			patchHash: hashText(patch.text),
+			patchTruncated: patch.truncated,
+		});
+		const prompt = this.buildPrompt({
+			requirements,
+			scopeId: resolved.scopeId,
+			files,
+			manifest: capture.manifest,
+			patch: patch.text,
+			patchTruncated: patch.truncated,
+			withheld: capture.withheld ?? [],
+			undelivered,
+			stagedUncertain: capture.stagedUncertain ?? [],
+			notTextFiles: capture.notTextFiles ?? [],
+		});
+		const started = this.consult.start({
+			target: request.target,
+			prompt,
+			workspace,
+			sender: request.sender,
+			timeoutMs: request.timeoutMs ?? this.defaultTimeoutMs,
+			// The raw answer of the worker is not written to the disk: a
+			// review keeps its validated review.
+			persistAnswer: false,
+			// The reviewer answers about a patch. It does not address the
+			// session that asked.
+			disableBridge: true,
+			// The patch the reviewer reads is the patch the digest holds:
+			// the path of the workspace is not rewritten in it.
+			mapWorkspacePaths: false,
+		});
+		if (started.status !== "running") {
+			return this.refuse(
+				request,
+				started.diagnostic ?? "the reviewer was not started",
+			);
+		}
+		// The requirements of a scope are part of its input. When they
+		// change, the reviews of that scope are about another input, and
+		// they are stale. The requirements change when a request is
+		// accepted: a request that was refused leaves the older review of
+		// the scope as it is.
+		const knownRequirements =
+			this.requirementsByScope.get(scopeKey)?.digest ??
+			this.storedRequirementsDigest(source.taskId, resolved.scopeId);
+		if (knownRequirements && knownRequirements !== requirementsDigest) {
+			for (const other of this.store.list()) {
+				if (
+					other.taskId === source.taskId &&
+					other.scopeId === resolved.scopeId &&
+					other.status !== "running" &&
+					!other.stale &&
+					// The requirements of that review are the ones that
+					// changed: a review of the requirements that are in
+					// force now is not invalidated by another session
+					// that comes back with them.
+					other.requirementsDigest !== requirementsDigest
+				) {
+					this.store.write({ ...other, stale: true });
+				}
+			}
+		}
+		this.requirementsByScope.set(scopeKey, { digest: requirementsDigest, at: this.now() });
+		const context: ReviewContext = {
+			source,
+			workspace,
+			scopeId: resolved.scopeId,
+			// The scope of the review is the scope of the task: the files
+			// that changed are the input of the review, and the scope is
+			// what the review is about.
+			scopeFiles: resolved.files,
+			contentDigest: contentDigest(capture.files),
+			requirements,
+			captureFiles: files,
+			withheld: capture.withheld ?? [],
+			deliveredFiles,
+			...(undelivered.length > 0 ? { undeliveredFiles: undelivered } : {}),
+			// The copy of the workspace exists while the worker runs: it
+			// is taken now, before a fast worker is gone.
+			stagedPath: this.consult.stagedPath(started.jobId),
+			timeoutMs: request.timeoutMs ?? this.defaultTimeoutMs,
+		};
+		this.contexts.set(started.jobId, context);
+		const record: ReviewRecord = {
+			jobId: started.jobId,
+			correlationId: started.correlationId,
+			target: request.target,
+			taskId: source.taskId,
+			scopeId: resolved.scopeId,
+			scopeFiles: resolved.files,
+			digest,
+			independence,
+			authors: decision.authors,
+			status: "running",
+			durationMs: 0,
+			startedAt: this.now(),
+			stale: false,
+			workspace,
+			contentDigest: context.contentDigest,
+			requirementsDigest,
+			baselineRevision: source.startRevision ?? null,
+			baselineFiles: source.baselineFiles ?? {},
+			...(source.baselineIndex ? { baselineIndex: source.baselineIndex } : {}),
+			patchHash: hashText(patch.text),
+			patchTruncated: patch.truncated,
+			patchLimit: this.patchLimit,
+			// The paths that the policy of the consultation held back:
+			// their change was not reviewed, and the record says so.
+			withheld: capture.withheld ?? [],
+			// The files of the scope whose author is not known: the
+			// independence of the review is unverified because of them.
+			uncovered,
+			// The registry of the authorship could not be written: the
+			// authors of the scope are not fully known, and the
+			// independence of the review is unverified.
+			...(authorshipIncomplete ? { authorshipIncomplete: true } : {}),
+			// The files whose patch was not delivered: the review covers
+			// the files of the patch that was sent.
+			...(undelivered.length > 0 ? { undeliveredFiles: undelivered } : {}),
+			// The files whose staged change is not anchored to the task
+			// start: the staged part of the patch may also hold a change
+			// that was staged before the task started.
+			...(capture.stagedUncertain && capture.stagedUncertain.length > 0
+				? { stagedUncertain: capture.stagedUncertain }
+				: {}),
+			// The files whose change was not shown as text: the bytes of
+			// a file that is not text do not survive a difference, so the
+			// change of these files was never shown.
+			...(capture.notTextFiles && capture.notTextFiles.length > 0
+				? { notTextFiles: capture.notTextFiles }
+				: {}),
+		};
+		this.store.write(record);
+		this.log(
+			`[review] ${request.target} ${resolved.scopeId} started (${started.jobId})`,
+		);
+		void this.track(started.jobId, context, capture.files);
+		return { jobId: started.jobId, status: "running", record };
+	}
+
+	/**
+	 * Follow a review until it is over.
+	 */
+	private async track(
+		jobId: string,
+		context: ReviewContext,
+		captured: ReviewScopeSource["baselineFiles"] extends never ? never : Awaited<ReturnType<typeof captureScope>>["files"],
+	): Promise<void> {
+		// The copy of the workspace is the source the reviewer reads. The
+		// capture and the copy have to hold the same content: a reviewer
+		// that reads a patch of one moment and a source of another reads
+		// nothing.
+		const mismatch = this.checkStagedCopy(
+			context.stagedPath,
+			captured,
+			context.workspace,
+		);
+		if (mismatch) {
+			await this.consult.cancel(jobId);
+			this.finish(jobId, context, {
+				status: "failed",
+				answer: "",
+				diagnostic: `the input of the review is stale: ${mismatch}`,
+			});
+			return;
+		}
+		// The tracking waits the timeout of the request: a worker that is
+		// still running at the end of the wait is not a finished review.
+		const deadline = this.now() + context.timeoutMs + 5_000;
+		while (true) {
+			const remaining = deadline - this.now();
+			if (remaining <= 0) break;
+			const result = await this.consult
+				.wait(jobId, remaining)
+				.catch(() => undefined);
+			if (!result) break;
+			if (result.status === "running" || result.status === "queued") continue;
+			this.finish(jobId, context, result);
+			return;
+		}
+		this.finish(jobId, context, {
+			status: "failed",
+			answer: "",
+			diagnostic: "the reviewer did not answer",
+		});
+	}
+
+	/**
+	 * Compare the capture with the copy of the workspace.
+	 *
+	 * The copy is made when the worker starts, so the comparison waits
+	 * for it. A copy that never comes is a job that failed before the
+	 * worker ran: there is nothing to compare.
+	 */
+	private checkStagedCopy(
+		staged: string | undefined,
+		captured: Awaited<ReturnType<typeof captureScope>>["files"],
+		root?: string,
+	): string | undefined {
+		// A consultation that does not copy the workspace has nothing to
+		// compare: the reviewer reads the workspace itself.
+		if (!staged) return undefined;
+		const comparison = compareStagedCopy(
+			staged,
+			{
+				files: captured,
+				patch: "",
+				manifest: [],
+				problems: [],
+			},
+			root,
+		);
+		if (comparison.agrees) return undefined;
+		return comparison.mismatches.join(", ");
+	}
+
+	/**
+	 * The end of a review.
+	 */
+	private finish(
+		jobId: string,
+		context: ReviewContext,
+		result: ReviewOutcome,
+	): ReviewRecord {
+		const record = this.store.read(jobId);
+		const base: ReviewRecord = record ?? {
+			jobId,
+			correlationId: result.correlationId ?? "",
+			target: result.target ?? "codex",
+			taskId: context.source.taskId,
+			scopeId: context.scopeId,
+			scopeFiles: context.scopeFiles,
+			digest: "",
+			independence: "unverified",
+			authors: [],
+			status: result.status,
+			durationMs: result.durationMs ?? 0,
+			startedAt: this.now(),
+			stale: false,
+			withheld: context.withheld,
+		};
+		const finished: ReviewRecord = {
+			...base,
+			status: result.status,
+			durationMs: result.durationMs ?? base.durationMs,
+			finishedAt: this.now(),
+			diagnostic: result.diagnostic,
+		};
+		if (result.model) finished.model = result.model;
+		if (result.status === "completed" && result.truncated) {
+			// The output of the worker was cut off: the answer may hold a
+			// whole payload by chance, and a payload of a cut answer is
+			// not a review. The check comes before the validation of the
+			// payload, because a cut answer may not be read at all.
+			finished.status = "failed";
+			finished.truncated = true;
+			finished.diagnostic =
+				"the answer of the reviewer was cut off: it is not a review";
+			finished.stale = false;
+			this.store.write(finished);
+			this.contexts.delete(jobId);
+			return finished;
+		}
+		if (result.status === "completed") {
+			let validation: ReturnType<typeof validateReviewReply>;
+			try {
+				validation = validateReviewReply(result.answer, {
+					// The files of the patch are the files the reviewer
+					// read: a finding about another file of the scope is
+					// not a finding of this review.
+					patchFiles: context.captureFiles,
+				});
+			} catch (error) {
+				// A validation that throws is a failure of the review: the
+				// record has to say so, and it may not stay running.
+				finished.status = "failed";
+				finished.diagnostic = `the answer of the reviewer could not be read: ${
+					error instanceof Error ? error.message : String(error)
+				}`;
+				finished.stale = false;
+				this.store.write(finished);
+				this.contexts.delete(jobId);
+				return finished;
+			}
+			if (validation.ok && validation.payload) {
+				finished.payload = validation.payload;
+				// The findings about a file the reviewer did not read are
+				// named: they are not part of the review, and Pi may
+				// check them against the code.
+				if (validation.refused && validation.refused.length > 0) {
+					finished.refusedFindings = validation.refused;
+				}
+			} else {
+				// The worker answered, but the answer is not a review. The
+				// problems name what is wrong: a process that exited with
+				// zero is not a verdict.
+				finished.status = "failed";
+				finished.problems = validation.problems;
+				if (validation.refused && validation.refused.length > 0) {
+					finished.refusedFindings = validation.refused;
+				}
+				finished.diagnostic =
+					`the answer of the reviewer is not a review: ${validation.problems.join("; ")}`;
+			}
+		}
+		if (finished.payload) {
+			// A finding about a file whose patch was not delivered is a
+			// finding about a change the reviewer did not read. It is
+			// named and kept out of the review, so that Pi may check it
+			// against the code.
+			const undelivered = new Set(context.undeliveredFiles ?? []);
+			if (undelivered.size > 0) {
+				const findings = finished.payload.findings;
+				const dropped = findings.filter((finding) => undelivered.has(finding.path));
+				if (dropped.length > 0) {
+					finished.droppedFindings = dropped.map((finding) => ({
+						id: finding.id,
+						path: finding.path,
+						severity: finding.severity,
+						evidence: finding.evidence,
+						fix: finding.fix,
+					}));
+					finished.payload = {
+						...finished.payload,
+						findings: findings.filter((finding) => !undelivered.has(finding.path)),
+					};
+				}
+			}
+			// A finding that a previous review of the same task already
+			// named is one issue: the workflow makes one review-fix item of
+			// it, even when the review was asked twice, and even when the
+			// review of the chunk and the review of the whole task found
+			// it.
+			// The history of the issues of the task: every finding that
+			// a review of this task named is an issue of the task, even
+			// when the review that named it was invalidated later. The
+			// source of a duplicate says whether that review is still
+			// current, so the workflow knows that the issue was reported
+			// by a review that is not current any more.
+			const earlier = this.store
+				.list()
+				.filter(
+					(other) =>
+						other.jobId !== jobId &&
+						other.taskId === finished.taskId &&
+						other.status === "completed",
+				);
+			// Every finding of the earlier reviews, with the review it
+			// belongs to: the source of a duplicate is the review whose
+			// finding matched, and the ids of the findings belong to their
+			// reviewer.
+			const previous: {
+				finding: NonNullable<typeof finished.payload>["findings"][number];
+				jobId: string;
+				stale: boolean;
+			}[] = [];
+			for (const other of earlier) {
+				// The source of a duplicate says whether its review is
+				// current now, and not what it was when it was stored: a
+				// review that became stale after it was written is stale,
+				// also when nobody asked about it.
+				const stale = other.stale === true || this.isStale(other.jobId, context, other);
+				if (stale && other.stale !== true) {
+					this.store.write({ ...other, stale: true });
+				}
+				for (const finding of other.payload?.findings ?? []) {
+					previous.push({
+						finding,
+						jobId: other.jobId,
+						stale,
+					});
+				}
+			}
+			const matches = duplicateFindingMatches(
+				finished.payload.findings,
+				previous.map((entry) => entry.finding),
+			);
+			if (matches.length > 0) {
+				finished.duplicateFindings = matches.map((match) => match.id);
+				// Every duplicate names the review whose finding it
+				// repeats: the sources are not all the same review.
+				finished.duplicateSources = matches
+					.map((match) => {
+						const source = previous[match.index];
+						return source
+							? {
+									findingId: match.id,
+									jobId: source.jobId,
+									stale: source.stale === true,
+								}
+							: null;
+					})
+					.filter(
+						(
+							source,
+						): source is {
+							findingId: string;
+							jobId: string;
+							stale: boolean;
+						} => source !== null,
+					);
+				const source = previous[matches[0].index];
+				if (source) finished.duplicateSource = source.jobId;
+			}
+		}
+		finished.stale = this.isStale(jobId, context, finished);
+		this.store.write(finished);
+		this.contexts.delete(jobId);
+		this.log(
+			`[review] ${finished.target} ${finished.status} in ${finished.durationMs}ms (${jobId})`,
+		);
+		return finished;
+	}
+
+	/**
+	 * Is the input of the review changed?
+	 *
+	 * The input is captured again and compared with the capture of the
+	 * review. A changed file, a changed index or a changed scope makes
+	 * the review stale: it is about something that is not there any more.
+	 */
+	private isStale(
+		jobId: string,
+		context: ReviewContext | undefined,
+		record: ReviewRecord,
+	): boolean {
+		const workspace = record.workspace ?? context?.workspace;
+		if (!workspace) return false;
+		// The scope of the record against the task of the session: a scope
+		// that grew is another input, and a review of the smaller scope
+		// is not a review of the bigger one. A scope of the same task that
+		// is not there any more is an input that is gone, and a baseline
+		// that changed is another input as well.
+		const scopeNow = this.currentScopeOf(record);
+		if (scopeNow === "gone") {
+			this.log(`[review] the scope of ${jobId} is gone: the review is stale`);
+			return true;
+		}
+		if (scopeNow === "other-task") {
+			// The session has another task, or no task any more: the
+			// scope of a review of the whole task is read from the
+			// record itself, so a scope that grew is seen even when the
+			// session moved on to another task.
+			const files = this.filesOfTaskDiff(record);
+			if (files && !sameFiles(files, record.scopeFiles)) {
+				this.log(`[review] the scope of ${jobId} changed: the review is stale`);
+				return true;
+			}
+		} else if (!sameFiles(scopeNow.files, record.scopeFiles)) {
+			this.log(`[review] the scope of ${jobId} changed: the review is stale`);
+			return true;
+		}
+		if (scopeNow !== "other-task") {
+			const revision = this.scope()?.startRevision ?? null;
+			const recorded = record.baselineRevision ?? null;
+			if (recorded && revision && recorded !== revision) {
+				this.log(
+					`[review] the baseline of ${jobId} changed: the review is stale`,
+				);
+				return true;
+			}
+		}
+		// The input of the review is rebuilt with the baseline of the
+		// current task: a task that took a new snapshot of its dirty
+		// files reviews another input, even when the revision, the scope
+		// and the working directory are the same. The baseline of the
+		// record is the fallback for a review of another task.
+		const source = this.scope();
+		const sameTask = scopeNow !== "other-task";
+		const capture = captureScope(workspace, record.scopeFiles, {
+			baselineFiles: sameTask
+				? (source?.baselineFiles ?? {})
+				: (record.baselineFiles ?? {}),
+			baselineRevision: sameTask
+				? (source?.startRevision ?? null)
+				: (record.baselineRevision ?? null),
+			// The snapshot of the index of the task start: the staged part
+			// of a file is measured against it, and the work that was
+			// staged before the task began is not the work of the task.
+			...indexSnapshotOf(source, record, sameTask),
+		});
+		const current = contentDigest(capture.files);
+		const captured = record.contentDigest ?? context?.contentDigest;
+		if (captured && current !== captured) {
+			this.log(`[review] the input of ${jobId} changed: the review is stale`);
+			return true;
+		}
+		// The requirements of the scope are part of its input as well.
+		// Every record of the scope counts, not only the one of this
+		// session: a session that reviewed the same scope with other
+		// requirements changed the input of the review.
+		const scopeKey = `${record.taskId}::${record.scopeId}`;
+		// The requirements that are known now are the ones of the newest
+		// review of the scope: a session that reviewed the same scope
+		// with other requirements changed the input of the review, even
+		// when this session does not know it.
+		const known: { digest: string; at: number }[] = [];
+		const cached = this.requirementsByScope.get(scopeKey);
+		if (cached) known.push(cached);
+		const newest = this.store
+			.list()
+			.find(
+				(other) =>
+					other.taskId === record.taskId &&
+					other.scopeId === record.scopeId &&
+					typeof other.requirementsDigest === "string",
+			);
+		if (newest?.requirementsDigest) {
+			known.push({ digest: newest.requirementsDigest, at: newest.startedAt });
+		}
+		const knownNow = known.sort((a, b) => b.at - a.at)[0];
+		if (
+			knownNow &&
+			record.requirementsDigest &&
+			knownNow.digest !== record.requirementsDigest
+		) {
+			this.log(
+				`[review] the requirements of ${record.scopeId} changed: the review is stale`,
+			);
+			return true;
+		}
+		// The patch is rebuilt with the current state: a change of the
+		// patch that does not change the state of the files (the context
+		// of the difference, for example) is another input as well.
+		if (record.patchHash) {
+			// The patch is rebuilt with the limit of the record: the
+			// limit is part of the input, and a review of a cut patch is
+			// about the text that was sent.
+			const rebuilt = this.patchText(capture.patch, record.patchLimit);
+			if (
+				hashText(rebuilt.text) !== record.patchHash ||
+				rebuilt.truncated !== record.patchTruncated
+			) {
+				this.log(`[review] the patch of ${jobId} changed: the review is stale`);
+				return true;
+			}
+		}
+		return false;
+	}
+
+
+	/**
+	 * The state of a review.
+	 *
+	 * The state is read from the store and the input is compared again:
+	 * a review that became stale while the session was away says so.
+	 */
+	status(jobId: string): ReviewRecord | undefined {
+		const record = this.store.read(jobId);
+		if (!record) return undefined;
+		const context = this.contexts.get(jobId);
+		if (record.status === "running") return record;
+		// The staleness of a record is a latch: a review that was
+		// invalidated stays invalidated, even when the state that
+		// invalidated it is restored.
+		const stale = record.stale === true ? true : this.isStale(jobId, context, record);
+		if (stale === record.stale) return record;
+		const updated: ReviewRecord = { ...record, stale };
+		this.store.write(updated);
+		return updated;
+	}
+
+	/**
+	 * Wait for a review.
+	 */
+	async wait(jobId: string, waitMs?: number): Promise<ReviewRecord | undefined> {
+		const bound = waitMs ?? this.defaultWaitMs;
+		const deadline = this.now() + bound;
+		while (this.now() < deadline) {
+			const record = this.status(jobId);
+			if (record && record.status !== "running") return record;
+			await new Promise((resolve) => setTimeout(resolve, 50));
+		}
+		return this.status(jobId);
+	}
+
+	/**
+	 * Stop a review.
+	 */
+	async cancel(jobId: string): Promise<boolean> {
+		return this.consult.cancel(jobId);
+	}
+
+	/**
+	 * The families that wrote the files of the scope.
+	 */
+	private authorsOf(
+		taskId: string,
+		files: readonly string[],
+		workspace: string | undefined,
+		sessionFamilies: readonly string[],
+	): string[] {
+		const families = new Set<string>();
+		// The families of the session that asks are potential authors of
+		// the change: they are given by the caller, so the decision of
+		// the review and the list of the authors read the same families.
+		for (const family of sessionFamilies) families.add(family);
+		// The families that worked on the task: a session that switched
+		// its model between the writing and the review keeps the family
+		// that wrote the code.
+		for (const family of this.authors.taskFamilies(taskId)) families.add(family);
+		for (const family of this.authors.authorsOf(files, { workspace, taskId })) {
+			families.add(family);
+		}
+		return [...families].sort((a, b) => a.localeCompare(b));
+	}
+
+	/**
+	 * The files whose patch was in the text that was sent.
+	 *
+	 * The patch of the scope is the text of the parts of the files. A
+	 * patch that is cut holds the first parts whole and cuts the last
+	 * one: the files of the parts that are not there were not delivered.
+	 */
+	private deliveredFiles(
+		patches: readonly { path: string; text: string }[],
+		limit: number,
+	): { delivered: string[]; undelivered: string[] } {
+		const delivered: string[] = [];
+		const undelivered: string[] = [];
+		let used = 0;
+		for (const [index, entry] of patches.entries()) {
+			// The part of a file is its name, the marker and its text,
+			// and the parts are joined with a newline.
+			const size = entry.path.length + entry.text.length + 5 + (index === 0 ? 0 : 1);
+			if (used + size <= limit) {
+				used += size;
+				delivered.push(entry.path);
+				continue;
+			}
+			// The patch is a prefix: the part of this file does not fit
+			// and the parts after it are not in the text either.
+			undelivered.push(...patches.slice(index).map((part) => part.path));
+			break;
+		}
+		return { delivered, undelivered };
+	}
+
+	/**
+	 * The patch text that the reviewer reads.
+	 *
+	 * A patch that is too long is cut, and the reviewer reads a part of
+	 * the change. The cut is a fact of the input, so the digest and the
+	 * record name it.
+	 */
+	private patchText(
+		patch: string,
+		limit: number = this.patchLimit,
+	): { text: string; truncated: boolean } {
+		const truncated = patch.length > limit;
+		return {
+			text: truncated ? patch.slice(0, limit) : patch,
+			truncated,
+		};
+	}
+
+	/**
+	 * The scope of a record against the task of the session.
+	 *
+	 * The scope of a review is a piece of the task, and the task grows
+	 * while the work goes on. The scope of the record is resolved again,
+	 * so a scope that gained a file is seen.
+	 */
+	private currentScopeOf(
+		record: ReviewRecord,
+	): { files: string[] } | "gone" | "other-task" {
+		const source = this.scope();
+		// The task of the session is not known, or it is another task: the
+		// review belongs to the history of the task it was asked for.
+		if (!source) return "other-task";
+		if (source.taskId !== record.taskId) return "other-task";
+		const selection = {
+			workspace: record.workspace ?? "",
+			scope:
+				record.scopeId === "task-diff"
+					? ("task-diff" as const)
+					: ("chunk" as const),
+			chunkId: record.scopeId === "task-diff" ? undefined : record.scopeId,
+		};
+		const resolved = this.resolveScope(source, selection);
+		// The scope of the same task is not there any more: the task
+		// dropped it.
+		if ("error" in resolved) return "gone";
+		return { files: resolved.files };
+	}
+
+	/**
+	 * The digest of the requirements of a scope, as the store knows it.
+	 *
+	 * A session that comes back does not know the requirements of the
+	 * scope in its memory, and the store holds the digest of the
+	 * requirements that every review of that scope was asked with.
+	 */
+	private storedRequirementsDigest(
+		taskId: string,
+		scopeId: string,
+	): string | undefined {
+		const records = this.store
+			.list()
+			.filter(
+				(record) =>
+					record.taskId === taskId &&
+					record.scopeId === scopeId &&
+					typeof record.requirementsDigest === "string",
+			);
+		return records.length > 0 ? records[0].requirementsDigest : undefined;
+	}
+
+	/**
+	 * The scope of the review.
+	 */
+	private resolveScope(
+		source: ReviewScopeSource,
+		selection: ReviewScopeSelection,
+	): { scopeId: string; files: string[] } | { error: string } {
+		if (selection.scope === "chunk") {
+			const chunk = selection.chunkId
+				? source.chunks.find((entry) => entry.id === selection.chunkId)
+				: source.chunks[0];
+			if (!chunk) {
+				return {
+					error: selection.chunkId
+						? `there is no chunk ${selection.chunkId} in the task`
+						: "the task has no chunk to review",
+				};
+			}
+			return { scopeId: chunk.id, files: [...chunk.files] };
+		}
+		const scope = collectScope(
+			selection.workspace,
+			source.startRevision,
+			source.baselineFiles,
+		);
+		// A change that is staged and not in the working directory is in
+		// neither the scope of the task nor the diff of the working
+		// directory: the review of the whole task reads it as well.
+		const files = [
+			...new Set([
+				...scope.files,
+				...stagedFiles(
+					selection.workspace,
+					source.startRevision,
+					source.baselineIndex,
+				),
+			]),
+		];
+		if (!scope.detected && files.length === 0) {
+			return { error: `the scope of the task could not be read: ${scope.reason}` };
+		}
+		if (files.length === 0) {
+			return { error: "the task has no change to review" };
+		}
+		return { scopeId: "task-diff", files };
+	}
+
+	/**
+	 * The files of the whole task, read from the record of a review.
+	 *
+	 * A review of the whole task is bound to the files the task had when
+	 * the review was asked. A task that changed another file afterwards
+	 * has another input, and the review of the smaller scope is not a
+	 * review of the bigger one.
+	 */
+	private filesOfTaskDiff(record: ReviewRecord): string[] | null {
+		if (record.scopeId !== "task-diff") return null;
+		const workspace = record.workspace;
+		const revision = record.baselineRevision;
+		if (!workspace || !revision) return null;
+		try {
+			const scope = collectScope(workspace, revision, record.baselineFiles ?? {});
+			return [
+				...new Set([
+					...scope.files,
+					...stagedFiles(
+						workspace,
+						revision,
+						record.baselineIndex,
+					),
+				]),
+			];
+		} catch {
+			return null;
+		}
+	}
+
+	/**
+	 * The question of the reviewer.
+	 */
+	private buildPrompt(input: {
+		requirements: string;
+		scopeId: string;
+		files: string[];
+		manifest: string[];
+		patch: string;
+		patchTruncated: boolean;
+		withheld?: string[];
+		undelivered?: string[];
+		stagedUncertain?: string[];
+		notTextFiles?: string[];
+	}): string {
+		const patch = input.patch;
+		const undelivered =
+			input.undelivered && input.undelivered.length > 0
+				? input.undelivered.map((path) => `  - ${path}`)
+				: [];
+		const cut = input.patchTruncated
+			? `\n(the patch was cut at ${this.patchLimit} characters; this review covers a part of the change. The working directory holds the files of the scope, but not every change of them.${
+					undelivered.length > 0
+						? ` The change of these files of the scope was not in the patch and is not reviewed:`
+						: ""
+				}${undelivered.length > 0 ? `\n${undelivered.join("\n")}` : ""})`
+			: "";
+		const withheld =
+			input.withheld && input.withheld.length > 0
+				? [
+						"",
+						"The paths of the scope that the policy of the consultation holds back (their change was not reviewed, and their content was not sent):",
+						...input.withheld.map((path) => `  - ${path}`),
+					]
+				: [];
+		const stagedUncertain =
+			input.stagedUncertain && input.stagedUncertain.length > 0
+				? [
+						"",
+						"The staged change of these files is uncertain: the index of the task start is not known, so the staged part of the patch may also hold a change that was staged before the task started.",
+						...input.stagedUncertain.map((path) => `  - ${path}`),
+					]
+				: [];
+		const notText =
+			input.notTextFiles && input.notTextFiles.length > 0
+				? [
+						"",
+						"The change of these files is not shown as text: a file that is not text cannot be shown as a difference of lines, so the change of these files was not reviewed:",
+						...input.notTextFiles.map((path) => `  - ${path}`),
+					]
+				: [];
+		return [
+			"You are a reviewer of a change of a software project.",
+			"Another author wrote the change, and your job is to find what is wrong with it.",
+			"",
+			"The requirements of the task:",
+			input.requirements.length > 0 ? input.requirements : "(none were given)",
+			"",
+			`The scope of the review: ${input.scopeId}`,
+			"The files of the scope:",
+			...input.files.map((file) => `  - ${file}`),
+			...withheld,
+			...stagedUncertain,
+			...notText,
+			"",
+			"The manifest of the change (the path, what the task did, the lines added and removed):",
+			...(input.manifest.length > 0 ? input.manifest : ["(the change is empty)"]),
+			"",
+			"The patch of the change:",
+			patch.length > 0 ? patch : "(the change is empty)",
+			cut,
+			"",
+			"The files of the scope are in the working directory of this process.",
+			"You may read them, and you may not change them.",
+			"",
+			reviewContractInstruction(input.files),
+		].join("\n");
+	}
+
+	/**
+	 * A refusal: a review that never ran.
+	 */
+	private refuse(_request: ReviewRequest, diagnostic: string): ReviewStart {
+		this.log(`[review] refused: ${diagnostic}`);
+		return {
+			jobId: "",
+			status: "refused",
+			diagnostic,
+		};
+	}
+}

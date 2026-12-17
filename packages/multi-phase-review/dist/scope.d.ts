@@ -37,6 +37,32 @@ export interface TaskBaseline {
     revision: string | null;
     /** The content hash of the files that were already changed. */
     dirty: Record<string, string>;
+    /**
+     * The index of the task start.
+     *
+     * The index holds the work that was staged when the task started. A
+     * review that measures the index of now against the revision of the
+     * task start sends that work to the reviewer, and the task did not
+     * make it. The snapshot names the files that were staged, with their
+     * content and their mode, so that the staged part of a review is the
+     * work of the task and not the work that came before it.
+     *
+     * The index agrees with the revision for every file that was not
+     * staged, so only the staged files are named here.
+     */
+    index: Record<string, IndexEntry>;
+}
+/**
+ * The state of a file in the index.
+ *
+ * A file that was staged for deletion has no entry in the index: the
+ * state of such a file is the absence.
+ */
+export interface IndexEntry {
+    /** The content of the file in the index. */
+    blob: string | null;
+    /** The mode of the file in the index. */
+    mode: string | null;
 }
 /**
  * The state of a file that was absent when the task started.
@@ -85,6 +111,19 @@ export declare function stateOfFiles(root: string, files: string[], options?: {
  * deletes it can still be compared with the state it started from.
  */
 export declare function captureBaseline(root: string): TaskBaseline;
+/**
+ * The files that were staged when the task started.
+ *
+ * The index of the task start agrees with the revision for every file
+ * that was not staged, so only the staged files have to be named. The
+ * names come from the difference between the index and the revision, and
+ * the entries come from the index itself. A file that was staged for
+ * deletion is not in the index at all: the state of it is the absence.
+ *
+ * The names are read with the NUL delimiter, so a name that holds a
+ * character outside the ASCII range stays as it is.
+ */
+export declare function stagedEntries(root: string, revision: string | null): Record<string, IndexEntry>;
 /** The scope of the review. */
 export interface ScopeResult {
     files: string[];

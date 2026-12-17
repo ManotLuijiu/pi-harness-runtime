@@ -11,7 +11,7 @@ export type { TodoLike } from "./classify.js";
 export { DEFAULT_REVIEW_TOOL_PATTERNS, DEFAULT_REVIEW_COMMAND_PATTERNS, parseExtraPatterns, isComprehensiveReviewTool, isReviewCommand, dispatchAgentName, detectReviewInvocation, explicitReviewRequest, extractFiles, signalKey, mergeSignals, summarizeSignals, } from "./signals.js";
 export type { ReviewInvocation, SignalSummary } from "./signals.js";
 export { EXCLUDED_SCOPE_PREFIXES, DEFAULT_CHUNK_SIZE, isReviewablePath, isGitRepository, currentRevision, revisionExists, moduleKey, countModules, parseNumstat, collectScope, chunkScope, shouldChunkScope, } from "./scope.js";
-export type { ScopeMetrics, ScopeResult } from "./scope.js";
+export type { ScopeMetrics, ScopeResult, IndexEntry } from "./scope.js";
 export { TWO_PHASE_STATE_DIR, createState, safeFileName, normalizeState, TwoPhaseStateStore, moveToPhase, recordSignal, transitionToReviewPending, startReview, markChunkDone, recordFinding, transitionToReviewFixes, transitionToTestPending, allChunksDone, markComplete, completeWithoutReview, hasQueuedReview, } from "./state.js";
 export { TWO_PHASE_CONTRACT, buildPhaseView, buildPhaseInstruction, buildReviewTodoSubject, buildReviewTodoDescription, buildChunkTodoSubject, buildChunkTodoDescription, isChunkTodo, syncChunkStatus, formatPhaseStatus, buildDeferralReason, } from "./rules.js";
 export type { PhaseView } from "./rules.js";

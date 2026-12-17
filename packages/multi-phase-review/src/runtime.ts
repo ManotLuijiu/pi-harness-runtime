@@ -191,7 +191,14 @@ function stateWithBaseline(current: TwoPhaseState, root: string): TwoPhaseState 
 	if (current.startRevision) return current;
 	const baseline = captureBaseline(root);
 	if (!baseline.revision) return current;
-	return { ...current, startRevision: baseline.revision };
+	// The index of the task start travels with the revision: the work that
+	// was staged before the task began is not the work of the task, and a
+	// review may only compare the index of now with that snapshot.
+	return {
+		...current,
+		startRevision: baseline.revision,
+		baselineIndex: baseline.index,
+	};
 }
 
 /**
@@ -227,6 +234,7 @@ function stateWithNextBaseline(current: TwoPhaseState, root: string): TwoPhaseSt
 		...current,
 		startRevision: baseline.revision,
 		baselineFiles: baseline.dirty,
+		baselineIndex: baseline.index,
 	};
 }
 
@@ -271,6 +279,7 @@ function workState(current: TwoPhaseState, todos: TodoLike[]): TwoPhaseState {
 	fresh.taskIdentity = identity;
 	fresh.startRevision = current.startRevision;
 	fresh.baselineFiles = current.baselineFiles;
+	fresh.baselineIndex = current.baselineIndex;
 	return fresh;
 }
 

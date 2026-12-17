@@ -110,6 +110,27 @@ describe("collectScope", () => {
 		});
 	});
 
+	it("reads a name with a character outside the ASCII range", () => {
+		withRepository((root) => {
+			mkdirSync(join(root, "packages", "notification"), { recursive: true });
+			writeFileSync(join(root, "packages", "notification", "index.ts"), "export const a = 1;\n");
+			git(root, "add", "-A");
+			git(root, "commit", "-qm", "base");
+			const start = currentRevision(root);
+
+			// Git quotes the name of a file that holds a character outside
+			// the ASCII range, and a quoted name is not the name of the
+			// file: the file would be missing from the scope.
+			const name = "packages/notification/café.ts";
+			writeFileSync(join(root, name), "export const c = 1;\n");
+			writeFileSync(join(root, "packages", "notification", "naïve.ts"), "export const n = 1;\n");
+
+			const scope = collectScope(root, start);
+			expect(scope.files).toContain(name);
+			expect(scope.files).toContain("packages/notification/naïve.ts");
+		});
+	});
+
 	it("ignores the build output", () => {
 		withRepository((root) => {
 			mkdirSync(join(root, "dist"), { recursive: true });

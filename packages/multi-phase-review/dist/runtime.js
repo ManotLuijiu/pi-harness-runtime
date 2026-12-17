@@ -80,7 +80,14 @@ function stateWithBaseline(current, root) {
     const baseline = captureBaseline(root);
     if (!baseline.revision)
         return current;
-    return { ...current, startRevision: baseline.revision };
+    // The index of the task start travels with the revision: the work that
+    // was staged before the task began is not the work of the task, and a
+    // review may only compare the index of now with that snapshot.
+    return {
+        ...current,
+        startRevision: baseline.revision,
+        baselineIndex: baseline.index,
+    };
 }
 /**
  * The lines that tell the reviewer how to see the change of the task.
@@ -116,6 +123,7 @@ function stateWithNextBaseline(current, root) {
         ...current,
         startRevision: baseline.revision,
         baselineFiles: baseline.dirty,
+        baselineIndex: baseline.index,
     };
 }
 /**
@@ -160,6 +168,7 @@ function workState(current, todos) {
     fresh.taskIdentity = identity;
     fresh.startRevision = current.startRevision;
     fresh.baselineFiles = current.baselineFiles;
+    fresh.baselineIndex = current.baselineIndex;
     return fresh;
 }
 /**

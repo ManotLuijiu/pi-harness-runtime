@@ -17,6 +17,8 @@ import {
 	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import type { AgentCommunicationRuntime } from "./runtime.ts";
+import type { ReviewRecord } from "./review/store.ts";
+import { reviewText } from "./review/tools.ts";
 import type { ConsultResult, ConsultSender } from "./types.ts";
 import { CONSULT_TARGETS, isConsultTarget } from "./types.ts";
 
@@ -67,6 +69,15 @@ export interface AgentCommunicationToolOptions {
 	workspace: () => string;
 	/** How long a tool call waits for the answer. */
 	waitMs?: number;
+	/**
+	 * The reviews of the session.
+	 *
+	 * The status of a job shows the review of that job when the job is a
+	 * review: the review is the answer of the job.
+	 */
+	review?: {
+		status: (jobId: string) => ReviewRecord | undefined;
+	};
 }
 
 /**
@@ -249,11 +260,18 @@ export function agentJobStatusTool(
 					details: { jobId: params.jobId, status: "unknown", target: "" },
 				};
 			}
+			// A job of a review carries the review and not the raw answer of
+			// the worker: the review is what the caller has to read.
+			const review = options.review?.status(params.jobId);
+			const text = review ? reviewText(review) : resultText(result);
 			return {
-				content: [{ type: "text", text: resultText(result) }],
+				content: [{ type: "text", text }],
 				details: {
 					jobId: result.jobId,
-					status: result.status,
+					// The record of a review is the truth of the review: a
+					// reply that is not a review is a failed review, even
+					// when the worker of the consultation exited well.
+					status: review?.status ?? result.status,
 					target: result.target,
 				},
 			};

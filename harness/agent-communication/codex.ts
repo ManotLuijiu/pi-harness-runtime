@@ -17,6 +17,11 @@
 
 import { classifyWorkerFailure, firstLine } from "./diagnose.ts";
 import { codexBridgeArgs, type BridgeConfig } from "./bridge-config.ts";
+import {
+	listMcpServers,
+	mcpServerDisables,
+	verifyMcpServersDisabled,
+} from "./mcp-servers.ts";
 import type {
 	ConsultAdapter,
 	ConsultStatus,
@@ -60,12 +65,12 @@ export const CODEX_ARGV = [
 	// The hooks of the user do not run for the worker.
 	"-c",
 	"features.hooks=false",
-	// The MCP servers of the worker are off: the worker may not call the
-	// harness again. The configuration of the user is not ignored: it
-	// carries the model, the provider and the trust of the project, and
-	// without it the worker cannot read anything in this machine.
-	"-c",
-	"mcp_servers={}",
+	// The MCP servers of the worker are switched off by the adapter, one
+	// by one: the worker may not call the harness again, and a server of
+	// the user may reach the machine of the user. The configuration of
+	// the user is not ignored, because it carries the model, the provider
+	// and the trust of the project, and without it the worker cannot
+	// read anything in this machine.
 	"--json",
 	"-",
 ] as const;
@@ -107,10 +112,8 @@ export const CODEX_ARGV_CONTAINED = [
 	// The hooks of the user do not run for the worker.
 	"-c",
 	"features.hooks=false",
-	// The MCP servers of the worker are off: the worker may not call the
-	// harness again.
-	"-c",
-	"mcp_servers={}",
+	// The MCP servers of the worker are switched off by the adapter, one
+	// by one: the worker may not call the harness again.
 	"--json",
 	"-",
 ] as const;
@@ -144,13 +147,63 @@ export const CODEX_ARGV_WRITE = [
 	// The hooks of the user do not run for the worker.
 	"-c",
 	"features.hooks=false",
-	// The MCP servers of the worker are off: the worker may not call the
-	// harness again.
-	"-c",
-	"mcp_servers={}",
+	// The MCP servers of the worker are switched off by the adapter, one
+	// by one: the worker may not call the harness again.
 	"--json",
 	"-",
 ] as const;
+
+/**
+ * The arguments of one consultation, with the servers of the machine
+ * switched off.
+ *
+ * The disables go before the tail of the arguments, which holds the
+ * format of the answer and the question of the worker.
+ */
+export function codexArgv(
+	base: readonly string[],
+	disables: readonly string[],
+): string[] {
+	const at = base.indexOf("--json");
+	if (at === -1) return [...base, ...disables];
+	return [...base.slice(0, at), ...disables, ...base.slice(at)];
+}
+
+/**
+ * The arguments that switch the servers of the machine off.
+ *
+ * The CLI of the vendor is the authority on the servers, and the list is
+ * asked in the copy of the workspace, which is where the worker runs: the
+ * names are then the names of the servers that the worker would hold. A
+ * name that the worker does not hold would break the worker itself, so
+ * the list is not collected anywhere else.
+ *
+ * The promise is proved by the CLI itself: the list is asked a second
+ * time with the arguments of the harness, and the worker only runs when
+ * every server of that list is off.
+ *
+ * A machine without the CLI of the worker holds no server of the worker:
+ * the consultation fails later, on the worker itself.
+ */
+async function codexMcpDisables(
+	options: { binary?: string; cwd: string },
+	env: Record<string, string | undefined>,
+): Promise<string[]> {
+	if (!options.binary) return [];
+	const servers = await listMcpServers({
+		binary: options.binary,
+		cwd: options.cwd,
+		env,
+	});
+	const disables = mcpServerDisables(servers);
+	await verifyMcpServersDisabled({
+		binary: options.binary,
+		cwd: options.cwd,
+		env,
+		disables,
+	});
+	return disables;
+}
 
 /**
  * The events of Codex that carry the answer.
@@ -159,8 +212,9 @@ export const CODEX_ARGV_WRITE = [
  * shapes are read: an item of type `agent_message` and a message of type
  * `agent_message`. An event that carries neither is not the answer.
  */
-function answerFromEvents(stdout: string): string {
+function answerFromEvents(stdout: string): { answer: string; model?: string } {
 	const parts: string[] = [];
+	let model: string | undefined;
 	for (const line of stdout.split("\n")) {
 		const trimmed = line.trim();
 		if (!trimmed.startsWith("{")) continue;
@@ -170,17 +224,33 @@ function answerFromEvents(stdout: string): string {
 		} catch {
 			continue;
 		}
+		// The worker names the model it used in its events. The name is a
+		// fact of the reply: a review records it, so a reader knows which
+		// model answered.
+		if (!model && typeof event.model === "string" && event.model.length > 0) {
+			model = event.model;
+		}
 		const item = event.item as Record<string, unknown> | undefined;
-		if (item && item.type === "agent_message" && typeof item.text === "string") {
-			parts.push(item.text);
-			continue;
+		if (item) {
+			if (!model && typeof item.model === "string" && item.model.length > 0) {
+				model = item.model;
+			}
+			if (item.type === "agent_message" && typeof item.text === "string") {
+				parts.push(item.text);
+				continue;
+			}
 		}
 		const msg = event.msg as Record<string, unknown> | undefined;
-		if (msg && msg.type === "agent_message" && typeof msg.message === "string") {
-			parts.push(msg.message);
+		if (msg) {
+			if (!model && typeof msg.model === "string" && msg.model.length > 0) {
+				model = msg.model;
+			}
+			if (msg.type === "agent_message" && typeof msg.message === "string") {
+				parts.push(msg.message);
+			}
 		}
 	}
-	return parts.join("\n").trim();
+	return { answer: parts.join("\n").trim(), model };
 }
 
 /**
@@ -190,6 +260,8 @@ export function readCodexAnswer(run: WorkerRun): {
 	status: ConsultStatus;
 	answer: string;
 	diagnostic?: string;
+	/** The model that answered, when the worker named it. */
+	model?: string;
 } {
 	if (run.spawnError) {
 		return {
@@ -212,9 +284,9 @@ export function readCodexAnswer(run: WorkerRun): {
 			diagnostic: "codex was stopped on purpose",
 		};
 	}
-	const answer = answerFromEvents(run.stdout);
-	if (run.exitCode === 0 && answer.length > 0) {
-		return { status: "completed", answer };
+	const events = answerFromEvents(run.stdout);
+	if (run.exitCode === 0 && events.answer.length > 0) {
+		return { status: "completed", answer: events.answer, model: events.model };
 	}
 	// The worker wrote something that is not an answer: the reason is in
 	// what it wrote. A reason that is understood is named: a worker that
@@ -269,6 +341,20 @@ export function codexAdapter(
 		fallbackArgv: CODEX_ARGV_CONTAINED,
 		writeArgv: CODEX_ARGV_WRITE,
 		bridgeArgv: codexBridgeArgv,
+		// The servers of the machine are switched off before the worker
+		// runs: a worker that may call a server of the user may read the
+		// machine of the user, and the review sends it a diff.
+		argvFor: async (options) => {
+			const disables = await codexMcpDisables(options, env);
+			const strictBase = options.bridge
+				? codexBridgeArgv(options.bridge)
+				: CODEX_ARGV;
+			return {
+				argv: codexArgv(strictBase, disables),
+				fallbackArgv: codexArgv(CODEX_ARGV_CONTAINED, disables),
+				writeArgv: codexArgv(CODEX_ARGV_WRITE, disables),
+			};
+		},
 		env,
 		read: readCodexAnswer,
 	};

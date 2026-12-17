@@ -64,7 +64,7 @@ export {
 	chunkScope,
 	shouldChunkScope,
 } from "./scope.js";
-export type { ScopeMetrics, ScopeResult } from "./scope.js";
+export type { ScopeMetrics, ScopeResult, IndexEntry } from "./scope.js";
 
 export {
 	TWO_PHASE_STATE_DIR,
