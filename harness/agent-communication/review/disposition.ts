@@ -18,10 +18,14 @@
  */
 
 import { REVIEW_FIX_PREFIX } from "../../../packages/multi-phase-review/dist/classify.js";
-import { findingKey } from "./contract.ts";
+import { findingKey, sameLine } from "./contract.ts";
 import type { ReviewFinding } from "./contract.ts";
 import { hashText } from "./digest.ts";
-import type { FindingDisposition, ReviewStore } from "./store.ts";
+import type {
+	FindingDisposition,
+	ReviewStore,
+	WorkspaceCheck,
+} from "./store.ts";
 
 /**
  * What the agent decided about a finding.
@@ -38,6 +42,21 @@ export const DISPOSITIONS: readonly DispositionKind[] = [
 ];
 
 /**
+ * A todo of the list of the session, as the lookup finds it.
+ *
+ * The id of a todo is not the identity of the item of repair: the
+ * identity is the issue that the metadata of the todo names. A todo that
+ * carries no issue metadata is a todo that the agent wrote by hand, and
+ * it belongs to the issue that looks for it by the subject of the place.
+ */
+export interface TodoMatch {
+	/** The id of the todo in the list of the session. */
+	id: number;
+	/** The issue that the metadata of the todo names, when it names one. */
+	issueKey?: string;
+}
+
+/**
  * The request of a disposition.
  */
 export interface DispositionRequest {
@@ -49,9 +68,24 @@ export interface DispositionRequest {
 	disposition: DispositionKind;
 	/** Why the agent decided that. */
 	note?: string;
+	/**
+	 * The check of the finding against the code of the workspace.
+	 *
+	 * A confirmed finding needs one: the confirmation is a claim about
+	 * the code of the workspace, and the check is the evidence of it.
+	 */
+	check?: WorkspaceCheck;
 	/** The subject of the todo of a confirmed finding. */
 	subject?: string;
 }
+/**
+ * The results a check of the workspace may report.
+ */
+const CHECK_RESULTS: readonly string[] = [
+	"defect",
+	"not-a-defect",
+	"unknown",
+];
 
 /**
  * The todo the list of the session is asked to write.
@@ -121,8 +155,15 @@ export interface DispositionOptions {
 	 * The list is the place where the id of an item of repair is: the
 	 * answer of the list may not report the todo that was written, and
 	 * the id of it is then looked for by the subject of the item.
+	 *
+	 * The issue is a part of the lookup: a todo that another issue owns
+	 * is not the item of repair of this issue, even when it holds the
+	 * same subject.
 	 */
-	findTodo?: (subjects: readonly string[]) => Promise<number | undefined>;
+	findTodo?: (
+		subjects: readonly string[],
+		issueKey: string,
+	) => Promise<TodoMatch | undefined>;
 	/**
 	 * Is the review that named the finding current any more?
 	 *
@@ -135,6 +176,105 @@ export interface DispositionOptions {
 	now?: () => number;
 }
 
+/**
+ * The problem of a check of the workspace, when the check does not hold.
+ *
+ * A confirmation is a claim about the code of the workspace, and the
+ * check is the evidence of the claim: the file of the scope that was
+ * read, the line of it that was read, and what the read found there.
+ *
+ * A check of another place is not the check of that finding, and a
+ * check of a file outside the scope of the review is not a check of
+ * the workspace of the review at all.
+ *
+ * A rejected or a not-yet-known finding does not need a check: it must
+ * not be made to invent one. A check that it carries anyway has to hold
+ * like every other check.
+ */
+function checkProblem(
+	request: DispositionRequest,
+	finding: ReviewFinding,
+	scopeFiles: readonly string[],
+): string | undefined {
+	const check = request.check;
+	if (check === undefined) {
+		if (request.disposition === "confirmed") {
+			return "A confirmed finding needs the record of the check against the code of the workspace: the file of the scope that was read, the line of it that was read, and what the read found there.";
+		}
+		return undefined;
+	}
+	return (
+		checkFileProblem(check, finding, scopeFiles) ??
+		checkLineProblem(check, finding) ??
+		checkResultProblem(check, request.disposition)
+	);
+}
+/**
+ * The problem of the file of a check, when the file does not hold.
+ *
+ * The file of a check is a file of the scope of the review, and it is
+ * the file of the finding: a check of another file is not the check of
+ * that finding.
+ */
+function checkFileProblem(
+	check: WorkspaceCheck,
+	finding: ReviewFinding,
+	scopeFiles: readonly string[],
+): string | undefined {
+	if (typeof check.path !== "string" || check.path.trim().length === 0) {
+		return "The check of the code of the workspace names no file.";
+	}
+	const path = check.path.trim();
+	if (!scopeFiles.includes(path)) {
+		return `The check of the code of the workspace names ${path}, which is not a file of the scope of the review: ${scopeFiles.join(", ") || "the scope of the review has no file"}.`;
+	}
+	if (path !== finding.path) {
+		return `The check of the code of the workspace names ${path}, which is not the file of the finding (${finding.path}).`;
+	}
+	return undefined;
+}
+/**
+ * The problem of the line of a check, when the line does not hold.
+ *
+ * A check that names no line holds at every place of the file. A check
+ * that names a line names the place of the finding: the tolerance of
+ * the place of the finding is the tolerance of the check.
+ */
+function checkLineProblem(
+	check: WorkspaceCheck,
+	finding: ReviewFinding,
+): string | undefined {
+	if (check.line === undefined) return undefined;
+	if (
+		typeof check.line !== "number" ||
+		!Number.isInteger(check.line) ||
+		check.line < 0
+	) {
+		return `The check of the code of the workspace names the line ${String(check.line)}, which is not a line of a file.`;
+	}
+	if (!sameLine(check.line, finding.line)) {
+		return `The check of the code of the workspace names the line ${check.line}, which is not the place of the finding (${finding.path}${finding.line === undefined ? "" : `:${finding.line}`}).`;
+	}
+	return undefined;
+}
+/**
+ * The problem of the result of a check, when the result does not hold.
+ *
+ * A confirmation is a claim that the code of the workspace holds the
+ * defect, and a check that found no defect does not support it.
+ */
+function checkResultProblem(
+	check: WorkspaceCheck,
+	disposition: DispositionKind,
+): string | undefined {
+	if (!CHECK_RESULTS.includes(check.result)) {
+		return `The check of the code of the workspace reports ${String(check.result)}, which is not one of ${CHECK_RESULTS.join(", ")}.`;
+	}
+	if (disposition === "confirmed" && check.result !== "defect") {
+		return `The check of the code of the workspace reports ${check.result}, and a confirmation needs a check that found the defect.`;
+	}
+	return undefined;
+}
 /**
  * The subject of the todo of a confirmed finding.
  *
@@ -279,9 +419,7 @@ function subjectsOf(
 		// place holds it.
 		...(samePlace ? [] : [plainSubject(issue.path, issue.line)]),
 	].filter((value): value is string => typeof value === "string");
-	return [...new Set(candidates)].filter(
-		(value) => value === issue.subject || !held.has(value),
-	);
+	return [...new Set(candidates)].filter((value) => !held.has(value));
 }
 
 /**
@@ -298,8 +436,95 @@ async function confirmFinding(
 	finding: ReviewFinding,
 	subject: string,
 ): Promise<DispositionOutcome> {
-	const store = options.store;
 	const issueKey = base.issueKey ?? findingKey(finding);
+	// Two confirmations of the same issue that overlap in time would write
+	// two items of repair for one issue. The lock of the issue makes the
+	// second wait for the first, and the second finds the item of repair
+	// that the first wrote.
+	return creationLock(issueKey, finding.line).run(() =>
+		confirmFindingLocked(options, base, finding, subject, issueKey),
+	);
+}
+
+/**
+ * The creations of the items of repair that are in flight.
+ *
+ * The key is the identity of the issue: the file and the words of the
+ * finding. Two confirmations of the same issue wait for each other, and
+ * the second one finds the item of repair that the first one wrote.
+ */
+const creations = new Map<string, Promise<unknown>>();
+
+/**
+ * The lock of the creation of the item of repair of an issue.
+ */
+function creationLock(
+	issueKey: string,
+	line: number | undefined,
+): { run<T>(work: () => Promise<T>): Promise<T> } {
+	const key = `${issueKey}|${line ?? ""}`;
+	const previous = creations.get(key) ?? Promise.resolve();
+	let release: () => void = () => {};
+	const held = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	const chain = previous.then(() => held);
+	creations.set(key, chain);
+	return {
+		async run<T>(work: () => Promise<T>): Promise<T> {
+			await previous;
+			try {
+				return await work();
+			} finally {
+				release();
+				if (creations.get(key) === chain) creations.delete(key);
+			}
+		},
+	};
+}
+
+/**
+ * How long a claim of the creation of an item of repair is respected.
+ *
+ * The claim is written before the todo, so that another process that
+ * confirms the same issue does not write a second item of repair. A
+ * process that dies leaves the claim behind, and a claim that is older
+ * than this is taken over.
+ */
+const CLAIM_TTL_MS = 60_000;
+
+/**
+ * The claim of the creation of the item of repair of an issue.
+ *
+ * The claim is a fact of the store: the last disposition of the finding
+ * holds it while the todo is written, and the disposition with the id of
+ * the todo replaces it.
+ */
+function claimOf(
+	store: ReviewStore,
+	issueKey: string,
+	line: number | undefined,
+	now: number,
+): FindingDisposition | undefined {
+	for (const disposition of store.issueDispositions(issueKey, line)) {
+		if (disposition.claimed !== true) continue;
+		if (now - disposition.at < CLAIM_TTL_MS) return disposition;
+	}
+	return undefined;
+}
+
+/**
+ * The confirmation of a finding, with the lock of the issue held.
+ */
+async function confirmFindingLocked(
+	options: DispositionOptions,
+	base: FindingDisposition,
+	finding: ReviewFinding,
+	subject: string,
+	issueKey: string,
+): Promise<DispositionOutcome> {
+	const store = options.store;
+	const now = options.now ?? Date.now;
 	const known = store.confirmedOfIssue(issueKey, finding.line);
 	if (known && known.todoId !== undefined) {
 		return outcomeOf(base, {
@@ -310,22 +535,29 @@ async function confirmFinding(
 		});
 	}
 	if (options.findTodo) {
-		const found = await options.findTodo(
+		const match = await options.findTodo(
 			subjectsOf(store, {
 				key: issueKey,
 				path: finding.path,
 				line: finding.line,
 				subject,
 			}),
+			issueKey,
 		);
-		if (found !== undefined) {
-			store.writeDisposition({ ...base, todoId: found, todoSubject: subject });
-			return outcomeOf(base, {
-				todoId: found,
-				todoSubject: subject,
-				reused: true,
-				reason: `The issue already has its item of repair: todo #${found}. A retry of the review does not create a second one.`,
-			});
+		if (match !== undefined) {
+			// The identity of the item of repair is the issue that the
+			// metadata of the todo names. A todo of another issue is not
+			// the item of repair of this one, even when it holds the same
+			// subject.
+			if (match.issueKey === undefined || match.issueKey === issueKey) {
+				store.writeDisposition({ ...base, todoId: match.id, todoSubject: subject });
+				return outcomeOf(base, {
+					todoId: match.id,
+					todoSubject: subject,
+					reused: true,
+					reason: `The issue already has its item of repair: todo #${match.id}. A retry of the review does not create a second one.`,
+				});
+			}
 		}
 	}
 	// The review is not current any more: the input of it changed after
@@ -339,6 +571,18 @@ async function confirmFinding(
 				"The decision is recorded, but the review is not current any more: the input of it changed after it was captured, so it does not describe the code of today. No new item of repair is created from it. Ask the review again and dispose of the finding then.",
 		});
 	}
+	// Another process may be writing the item of repair of this issue at
+	// this very moment. The claim of the creation is written before the
+	// todo, and a claim that is still fresh is respected: the item of
+	// repair of an issue is one item, however many processes confirm it.
+	const claim = claimOf(store, issueKey, finding.line, now());
+	if (claim !== undefined) {
+		return outcomeOf(base, {
+			reason:
+				"The decision is recorded, and the item of repair of this issue is being written by another confirmation of it. Look for the item of the repair in the list of the session before writing a second one.",
+		});
+	}
+	store.writeDisposition({ ...base, claimed: true });
 	const created = await options.createTodo({
 		subject,
 		description: descriptionOf(finding.evidence, finding.fix, options.request.note),
@@ -352,6 +596,10 @@ async function confirmFinding(
 		},
 	});
 	if (created.id === undefined) {
+		// The claim is released: the list of the session did not write the
+		// item of repair, and the next attempt of the agent has to be
+		// able to write it.
+		store.writeDisposition(base);
 		return outcomeOf(base, {
 			reason: `The disposition is recorded, but the list of the session did not report the item of repair, so the disposition holds no id of it: ${created.error ?? "the list of the session did not report the todo"}. Look for the subject in the list before writing one: ${subject}`,
 		});
@@ -403,6 +651,13 @@ export async function disposeFinding(
 	}
 	const issueKey = findingKey(finding);
 	const subject = subjectOf(request, finding, issueKey);
+	const problem = checkProblem(request, finding, record.scopeFiles);
+	if (problem !== undefined) {
+		return {
+			ok: false,
+			problem,
+		};
+	}
 	const base: FindingDisposition = {
 		jobId: request.jobId,
 		findingId: finding.id,
@@ -412,6 +667,7 @@ export async function disposeFinding(
 		issueKey,
 		disposition: request.disposition,
 		note: request.note,
+		...(request.check === undefined ? {} : { check: request.check }),
 		...(request.disposition === "confirmed" ? { todoSubject: subject } : {}),
 		at: now(),
 	};

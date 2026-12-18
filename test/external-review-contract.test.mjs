@@ -141,6 +141,86 @@ test("the capture names the added, the modified and the deleted file", () => {
 	}
 });
 
+test("the patch of the capture describes the content that was hashed", () => {
+	const repo = repository();
+	const tools = temporary();
+	const target = join(repo.dir, "src", "a.ts");
+	// The state of the task start is stored in the repository, so the
+	// capture can measure the change against it.
+	const baseline = execFileSync("git", ["hash-object", "-w", "src/a.ts"], {
+		cwd: repo.dir,
+		encoding: "utf8",
+	}).trim();
+	// A difference that changes the file of the working directory before
+	// it is rendered: the change lands between the read of the file and
+	// the difference that the capture renders.
+	const real = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+	writeFileSync(
+		join(tools.dir, "git"),
+		`#!/bin/sh
+case "$*" in
+  *diff*--no-index*)
+    if [ ! -f "${join(tools.dir, "changed")}" ]; then
+      : > "${join(tools.dir, "changed")}"
+      printf 'export const a = 99;\\nexport const b = 98;\\n' > "${target}"
+    fi
+    ;;
+esac
+exec "${real}" "$@"
+`,
+		{ mode: 0o755 },
+	);
+	// The capture runs in a child process: the child starts with the
+	// difference above in front of its path, so the change of the file
+	// lands while the capture renders its difference.
+	const child = join(tools.dir, "capture.mjs");
+	writeFileSync(
+		child,
+		`import { captureScope } from "${new URL(
+			"../harness/agent-communication/review/capture.ts",
+			import.meta.url,
+		).pathname}";
+const root = process.argv[2];
+const baseline = process.argv[3];
+const capture = captureScope(root, ["src/a.ts"], {
+	baselineFiles: { "src/a.ts": baseline },
+});
+console.log(JSON.stringify({ patch: capture.patch, manifest: capture.manifest }));
+`,
+	);
+	try {
+		writeFileSync(target, "export const a = 11;\n");
+		const out = execFileSync(process.execPath, [child, repo.dir, baseline], {
+			cwd: repo.dir,
+			encoding: "utf8",
+			env: {
+				...process.env,
+				PATH: `${tools.dir}:${process.env.PATH ?? ""}`,
+			},
+		});
+		const capture = JSON.parse(out);
+		assert.ok(
+			capture.patch.includes("export const a = 11;"),
+			"the patch describes the content that was read",
+		);
+		assert.ok(
+			!capture.patch.includes("export const a = 99;"),
+			"the patch does not describe the content that arrived later",
+		);
+		assert.ok(
+			capture.manifest.some((line) => line.includes("+1 -1")),
+			"the counts describe the content that was read",
+		);
+		assert.ok(
+			!capture.manifest.some((line) => line.includes("+2 -1")),
+			"the counts do not describe the content that arrived later",
+		);
+	} finally {
+		tools.cleanup();
+		repo.cleanup();
+	}
+});
+
 test("a file that was staged before the task leaves the review", () => {
 	const repo = repository();
 	try {
@@ -193,6 +273,41 @@ test("a file that was staged before the task leaves the review", () => {
 			stagedFiles(repo.dir, revision, index),
 			["src/a.ts"],
 			"the staged files of the task are the files whose index moved",
+		);
+	} finally {
+		repo.cleanup();
+	}
+});
+
+test("a file that the index held at the task start and that the task unstaged is in the review", () => {
+	const repo = repository();
+	try {
+		// Before the task begins the file is staged and the working
+		// directory does not hold it: the state of the task starts here.
+		writeFileSync(join(repo.dir, "src", "new.ts"), "export const added = 1;\n");
+		git(repo.dir, ["add", "--", "src/new.ts"]);
+		rmSync(join(repo.dir, "src", "new.ts"), { force: true });
+		const revision = git(repo.dir, ["rev-parse", "HEAD"]).trim();
+		const index = stagedEntries(repo.dir, revision);
+		assert.ok(
+			Object.hasOwn(index, "src/new.ts"),
+			"the snapshot of the index names the file that was staged",
+		);
+		// The task unstages the file: the index does not hold it any more
+		// and the working directory never held it.
+		git(repo.dir, ["update-index", "--force-remove", "--", "src/new.ts"]);
+		const capture = captureScope(repo.dir, ["src/new.ts"], {
+			baselineFiles: {},
+			baselineRevision: revision,
+			baselineIndex: index,
+		});
+		assert.ok(
+			capture.files.some((file) => file.path === "src/new.ts"),
+			"the file that the task unstaged is a file of the review",
+		);
+		assert.ok(
+			capture.manifest.some((line) => line.startsWith("src/new.ts")),
+			"the manifest names the file that the task unstaged",
 		);
 	} finally {
 		repo.cleanup();
@@ -341,6 +456,25 @@ test("a change that was staged before the task began is not the work of the task
 			baselineRevision: revision,
 			baselineIndex: index,
 		});
+		// The patch has to carry the change of the task. An assertion
+		// that only reads the part of the working directory passes when
+		// the patch is empty, so the staged part is read first.
+		const staged =
+			capture.patch.split("change of the working directory:")[0] ?? "";
+		assert.match(
+			staged,
+			/-export const b = 22;/,
+			"the staged part shows the state the task started at",
+		);
+		assert.match(
+			staged,
+			/\+export const b = 23;/,
+			"the staged part shows the edit of the task",
+		);
+		assert.ok(
+			!capture.patch.includes("change of the working directory:"),
+			"the working directory holds the state the task started from, so it has no change of its own",
+		);
 		const worktree =
 			capture.patch.split("change of the working directory:")[1] ?? "";
 		assert.doesNotMatch(
@@ -371,11 +505,28 @@ test("the staged change of a file that is not text is not shown as text", () => 
 		const revision = git(repo.dir, ["rev-parse", "HEAD"]).trim();
 		const index = stagedEntries(repo.dir, revision);
 		git(repo.dir, ["add", "--", "src/bin.ts"]);
+		// The working directory copy is removed after the staging, so
+		// the working directory holds no bytes of the file. The
+		// classification of the file then comes from the staged part
+		// alone, and a patch that omits it cannot pass the test.
+		rmSync(join(repo.dir, "src", "bin.ts"));
 		const capture = captureScope(repo.dir, ["src/bin.ts"], {
 			baselineFiles: repo.baselineFiles,
 			baselineRevision: revision,
 			baselineIndex: index,
 		});
+		const staged =
+			capture.patch.split("change of the working directory:")[0] ?? "";
+		assert.match(
+			staged,
+			/--- src\/bin\.ts/,
+			"the staged part names the file whose change was not shown as text",
+		);
+		assert.match(
+			staged,
+			/the file is not text: the change of a file that is not text is not shown as text/,
+			"the staged part says that the change of the file was not shown as text",
+		);
 		assert.deepEqual(
 			capture.notTextFiles,
 			["src/bin.ts"],
@@ -460,6 +611,13 @@ test("a file whose text holds the sentence of a file that is not text is a text 
 		const capture = captureScope(repo.dir, ["src/a.ts"], {
 			baselineFiles: repo.baselineFiles,
 		});
+		// The patch has to carry the added line before its classification
+		// is read: a patch that omits the line passes a test that only
+		// looks at the absence of a classification.
+		assert.ok(
+			capture.patch.includes(`+// ${sentence}`),
+			"the patch shows the added line that holds the sentence",
+		);
 		assert.deepEqual(
 			capture.notTextFiles,
 			undefined,

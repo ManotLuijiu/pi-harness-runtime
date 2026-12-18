@@ -21,6 +21,34 @@ import type { IndependenceStatus } from "./authorship.ts";
 import type { ConsultStatus, ConsultTarget } from "../types.ts";
 
 /**
+ * The check of a finding against the code of the workspace.
+ *
+ * A confirmation is a claim about the code: the agent says that the
+ * defect is in the workspace. The check is the evidence of that claim:
+ * the file of the scope that was read, the line of it that was read,
+ * and what the read found there.
+ *
+ * The check names a place and a result. It holds no copy of the code:
+ * the code is in the workspace, and the record keeps the facts of the
+ * read, not the content of it.
+ */
+export interface WorkspaceCheck {
+	/** The file of the scope that was read. */
+	path: string;
+	/** The line of it that was read, when the read named one. */
+	line?: number;
+	/**
+	 * What the read found there.
+	 *
+	 * - `defect`: the defect of the finding is in the workspace.
+	 * - `not-a-defect`: the code of the workspace is right there.
+	 * - `unknown`: the read did not tell.
+	 */
+	result: "defect" | "not-a-defect" | "unknown";
+	/** Why the read found that. */
+	note?: string;
+}
+/**
  * The disposition of a finding of a review.
  *
  * The disposition is the answer of the agent about one finding: the
@@ -46,10 +74,25 @@ export interface FindingDisposition {
 	disposition: "confirmed" | "rejected" | "needs_check";
 	/** Why the agent decided that. */
 	note?: string;
+	/**
+	 * The check of the finding against the code of the workspace.
+	 *
+	 * A confirmed finding holds one: the confirmation is a claim about
+	 * the code, and the check is the evidence of it.
+	 */
+	check?: WorkspaceCheck;
 	/** The todo that holds the issue, when it is confirmed. */
 	todoId?: number;
 	/** The subject of that todo. */
 	todoSubject?: string;
+	/**
+	 * Is the item of repair of the issue being written at this moment?
+	 *
+	 * The claim is written before the todo, so that another confirmation
+	 * of the same issue does not write a second item of repair. The
+	 * disposition that holds the id of the todo replaces it.
+	 */
+	claimed?: boolean;
 	/** When the disposition was made. */
 	at: number;
 }

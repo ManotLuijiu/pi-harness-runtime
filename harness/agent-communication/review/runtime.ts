@@ -44,6 +44,7 @@ import {
 	disposeFinding as disposeFindingOf,
 	type DispositionOutcome,
 	type DispositionRequest,
+	type TodoMatch,
 	type TodoOutcome,
 	type TodoRequest,
 } from "./disposition.ts";
@@ -389,7 +390,10 @@ export class ReviewRuntime {
 	async disposeFinding(
 		request: DispositionRequest,
 		createTodo: (todo: TodoRequest) => Promise<TodoOutcome>,
-		findTodo?: (subjects: readonly string[]) => Promise<number | undefined>,
+		findTodo?: (
+			subjects: readonly string[],
+			issueKey: string,
+		) => Promise<TodoMatch | undefined>,
 	): Promise<DispositionOutcome> {
 		// The input of the review may have changed after it was captured:
 		// a repair is work for the code of today, and a review that does

@@ -363,6 +363,47 @@ function quietTodoList() {
 }
 
 /**
+ * A list of the session that refuses the item of repair.
+ *
+ * The list answers the read of it, and it refuses the write of an item
+ * of repair: the call fails, and no task is inserted. The test turns the
+ * refusal off to see the later attempt of the agent.
+ */
+function refusingTodoList() {
+	const tasks = [];
+	const list = {
+		tasks,
+		refuse: true,
+		async executeTool(name, args) {
+			if (name !== "todo") return { isError: true };
+			if (args.action === "list") {
+				return {
+					isError: false,
+					result: { details: { nextId: tasks.length + 1, tasks: [...tasks] } },
+				};
+			}
+			if (args.action !== "create") return { isError: true };
+			// The list refuses the write: the call fails and no task is
+			// inserted.
+			if (list.refuse) return { isError: true };
+			const id = tasks.length + 1;
+			tasks.push({
+				id,
+				subject: args.subject,
+				description: args.description,
+				metadata: args.metadata,
+				status: "pending",
+			});
+			return {
+				isError: false,
+				result: { details: { nextId: id + 1, tasks: [...tasks] } },
+			};
+		},
+	};
+	return list;
+}
+
+/**
  * The sender of a request.
  */
 const SENDER = {
@@ -3836,6 +3877,7 @@ test("a confirmed finding holds one item of repair", async () => {
 				jobId: record.jobId,
 				findingId: "F1",
 				disposition: "confirmed",
+				check: { path: "src/app.ts", line: 1, result: "defect" },
 				note: "the value is not the value the caller asked for",
 			},
 			undefined,
@@ -3920,6 +3962,7 @@ test("a retry of the review reuses the item of repair of the issue", async () =>
 				jobId: firstRecord.jobId,
 				findingId: "F1",
 				disposition: "confirmed",
+				check: { path: "src/app.ts", line: 1, result: "defect" },
 			},
 			undefined,
 			undefined,
@@ -3935,6 +3978,7 @@ test("a retry of the review reuses the item of repair of the issue", async () =>
 				jobId: secondRecord.jobId,
 				findingId: "F1",
 				disposition: "confirmed",
+				check: { path: "src/app.ts", line: 1, result: "defect" },
 			},
 			undefined,
 			undefined,
@@ -3988,6 +4032,7 @@ test("a list that does not report the item of repair does not get a second one",
 				jobId: firstRecord.jobId,
 				findingId: "F1",
 				disposition: "confirmed",
+				check: { path: "src/app.ts", line: 1, result: "defect" },
 			},
 			undefined,
 			undefined,
@@ -4021,6 +4066,7 @@ test("a list that does not report the item of repair does not get a second one",
 				jobId: secondRecord.jobId,
 				findingId: "F1",
 				disposition: "confirmed",
+				check: { path: "src/app.ts", line: 1, result: "defect" },
 			},
 			undefined,
 			undefined,
@@ -4077,6 +4123,7 @@ test("a todo that was written by hand is the item of repair of the issue", async
 				jobId: record.jobId,
 				findingId: "F1",
 				disposition: "confirmed",
+				check: { path: "src/app.ts", line: 1, result: "defect" },
 			},
 			undefined,
 			undefined,
@@ -4181,6 +4228,7 @@ test("a review that is not current any more creates no item of repair", async ()
 				jobId: record.jobId,
 				findingId: "F1",
 				disposition: "confirmed",
+				check: { path: "src/app.ts", line: 1, result: "defect" },
 				note: "the value is not the value the caller asked for",
 			},
 			undefined,
@@ -4262,14 +4310,24 @@ test("two defects of one place have an item of repair each", async () => {
 		});
 		await tool.execute(
 			"call-1",
-			{ jobId: record.jobId, findingId: "F1", disposition: "confirmed" },
+			{
+				jobId: record.jobId,
+				findingId: "F1",
+				disposition: "confirmed",
+				check: { path: "src/app.ts", line: 1, result: "defect" },
+			},
 			undefined,
 			undefined,
 			{ executeTool: list.executeTool },
 		);
 		await tool.execute(
 			"call-2",
-			{ jobId: record.jobId, findingId: "F2", disposition: "confirmed" },
+			{
+				jobId: record.jobId,
+				findingId: "F2",
+				disposition: "confirmed",
+				check: { path: "src/app.ts", line: 1, result: "defect" },
+			},
 			undefined,
 			undefined,
 			{ executeTool: list.executeTool },
@@ -4284,6 +4342,169 @@ test("two defects of one place have an item of repair each", async () => {
 			list.tasks[1].subject,
 			"the two items of repair are two items",
 		);
+	} finally {
+		fixture.cleanup();
+		repo.cleanup();
+	}
+});
+
+test("two findings that hold the same subject have an item of repair each", async () => {
+	// The subject of an item of repair is a text and not the identity of
+	// the item: two defects of two places may be given the same subject.
+	// The identity of the item of repair is the issue that its metadata
+	// names, so the second defect never takes the item of the first.
+	const repo = repository();
+	const fixture = makeReview({
+		scope: () =>
+			taskScope(repo.revision, [{ id: "chunk-1", files: ["src/app.ts"] }]),
+		sessionFamily: () => "minimax",
+	});
+	try {
+		writeFileSync(
+			join(repo.root, "src/app.ts"),
+			"export const value = 1;\nexport const extra = 2;\n",
+		);
+		writeFileSync(
+			fixture.codex + ".answer",
+			codexAnswer(
+				reviewPayload({
+					findings: [
+						{
+							id: "F1",
+							severity: "high",
+							path: "src/app.ts",
+							line: 1,
+							evidence: "export const value = 1;",
+							fix: "Return the value that the caller asked for.",
+						},
+						{
+							id: "F2",
+							severity: "high",
+							path: "src/app.ts",
+							line: 2,
+							evidence: "export const extra = 2;",
+							fix: "Remove the value that nobody reads.",
+						},
+					],
+				}),
+			),
+			"utf8",
+		);
+		const started = askForChunk(fixture.review, repo.root);
+		const record = await fixture.review.wait(started.jobId, 30_000);
+		assert.equal(record.status, "completed");
+
+		const list = todoList();
+		const tool = agentReviewDispositionTool({
+			runtime: fixture.review,
+			sender: () => SENDER,
+			workspace: () => repo.root,
+		});
+		const subject = "[REVIEW-FIX] Repair the value that is wrong";
+		await tool.execute(
+			"call-1",
+			{
+				jobId: record.jobId,
+				findingId: "F1",
+				disposition: "confirmed",
+				check: { path: "src/app.ts", line: 1, result: "defect" },
+				subject,
+			},
+			undefined,
+			undefined,
+			{ executeTool: list.executeTool },
+		);
+		await tool.execute(
+			"call-2",
+			{
+				jobId: record.jobId,
+				findingId: "F2",
+				disposition: "confirmed",
+				check: { path: "src/app.ts", line: 2, result: "defect" },
+				subject,
+			},
+			undefined,
+			undefined,
+			{ executeTool: list.executeTool },
+		);
+		assert.equal(
+			list.tasks.length,
+			2,
+			"the two defects hold two items of repair",
+		);
+		const owners = list.tasks.map((task) => task.metadata?.issueKey);
+		assert.equal(
+			new Set(owners).size,
+			2,
+			"the two items of repair belong to two issues",
+		);
+	} finally {
+		fixture.cleanup();
+		repo.cleanup();
+	}
+});
+
+test("two confirmations of one issue that overlap in time write one item of repair", async () => {
+	// The item of repair of an issue is one item, however many
+	// confirmations of the issue arrive at the same time. The second
+	// confirmation waits for the first and finds the item that it wrote.
+	const repo = repository();
+	const fixture = makeReview({
+		scope: () =>
+			taskScope(repo.revision, [{ id: "chunk-1", files: ["src/app.ts"] }]),
+		sessionFamily: () => "minimax",
+	});
+	try {
+		writeFileSync(
+			join(repo.root, "src/app.ts"),
+			"export const value = 1;\nexport const extra = 2;\n",
+		);
+		writeFileSync(
+			fixture.codex + ".answer",
+			codexAnswer(reviewPayload()),
+			"utf8",
+		);
+		const started = askForChunk(fixture.review, repo.root);
+		const record = await fixture.review.wait(started.jobId, 30_000);
+		assert.equal(record.status, "completed");
+
+		const list = todoList();
+		const tool = agentReviewDispositionTool({
+			runtime: fixture.review,
+			sender: () => SENDER,
+			workspace: () => repo.root,
+		});
+		const call = () =>
+			tool.execute(
+				"call-1",
+				{
+					jobId: record.jobId,
+					findingId: "F1",
+					disposition: "confirmed",
+					check: { path: "src/app.ts", line: 1, result: "defect" },
+				},
+				undefined,
+				undefined,
+				{ executeTool: list.executeTool },
+			);
+		const outcomes = await Promise.all([call(), call()]);
+		assert.equal(
+			list.tasks.length,
+			1,
+			"the two confirmations of the issue write one item of repair",
+		);
+		const ids = outcomes.map((outcome) =>
+			(outcome.details ?? {}).status === "recorded" ? 1 : 0,
+		);
+		assert.equal(
+			ids.filter((id) => id === 1).length,
+			2,
+			"both confirmations are recorded",
+		);
+		const named = outcomes.map((outcome) => outcome.content[0].text);
+		for (const text of named) {
+			assert.match(text, /todo #1/, "both confirmations name the same item of repair");
+		}
 	} finally {
 		fixture.cleanup();
 		repo.cleanup();
@@ -4390,6 +4611,513 @@ test("the model output alone leaves the list of the session untouched", async ()
 			fixture.store.dispositions().length,
 			0,
 			"the answer of the reviewer never disposes of anything",
+		);
+	} finally {
+		fixture.cleanup();
+		repo.cleanup();
+	}
+});
+/**
+ * A review of one chunk, with the tool of the disposition.
+ *
+ * The helper writes the answer of the reviewer, waits for the review
+ * and hands the tool of the disposition to the test: the test then
+ * disposes of the finding F1 of that review.
+ *
+ * The list of the session is the one of the test when the test gives
+ * one: a list that refuses the item of repair is the seam of the test
+ * that proves that the decision of the agent survives the refusal.
+ */
+async function reviewedChunk(options = {}) {
+	const repo = repository();
+	const fixture = makeReview({
+		scope: () =>
+			taskScope(repo.revision, [
+				{ id: "chunk-1", files: options.files ?? ["src/app.ts"] },
+			]),
+		sessionFamily: () => "minimax",
+	});
+	writeFileSync(
+		join(repo.root, "src/app.ts"),
+		"export const value = 1;\nexport const extra = 2;\n",
+	);
+	writeFileSync(
+		fixture.codex + ".answer",
+		codexAnswer(reviewPayload(options.payload)),
+		"utf8",
+	);
+	const started = askForChunk(fixture.review, repo.root);
+	const record = await fixture.review.wait(started.jobId, 30_000);
+	assert.equal(record.status, "completed");
+	const list = options.list ?? todoList();
+	const tool = agentReviewDispositionTool({
+		runtime: fixture.review,
+		sender: () => SENDER,
+		workspace: () => repo.root,
+	});
+	const dispose = async (params) =>
+		tool.execute(
+			"call-1",
+			{
+				jobId: record.jobId,
+				findingId: "F1",
+				disposition: "confirmed",
+				...params,
+			},
+			undefined,
+			undefined,
+			{ executeTool: list.executeTool },
+		);
+	return { repo, fixture, record, list, tool, dispose };
+}
+test("a confirmation without the check of the workspace is refused", async () => {
+	const { repo, fixture, list, dispose } = await reviewedChunk();
+	try {
+		const outcome = await dispose({
+			disposition: "confirmed",
+			note: "the value is not the value the caller asked for",
+		});
+		assert.equal(
+			outcome.details.status,
+			"failed",
+			"a confirmation without the check of the workspace is not recorded",
+		);
+		assert.match(
+			outcome.content[0].text,
+			/needs the record of the check against the code of the workspace/,
+			"the answer names the evidence that is missing",
+		);
+		assert.equal(
+			list.tasks.length,
+			0,
+			"a confirmation without the check of the workspace holds no item of repair",
+		);
+		assert.equal(
+			fixture.store.dispositions().length,
+			0,
+			"a confirmation without the check of the workspace is not durable",
+		);
+	} finally {
+		fixture.cleanup();
+		repo.cleanup();
+	}
+});
+test("a check of a file outside the scope of the review is refused", async () => {
+	const { repo, fixture, list, dispose } = await reviewedChunk();
+	try {
+		const outcome = await dispose({
+			check: { path: "src/absent.ts", line: 1, result: "defect" },
+		});
+		assert.equal(
+			outcome.details.status,
+			"failed",
+			"a check of a file outside the scope is not recorded",
+		);
+		assert.match(
+			outcome.content[0].text,
+			/not a file of the scope of the review/,
+			"the answer names the scope of the review",
+		);
+		assert.equal(
+			fixture.store.dispositions().length,
+			0,
+			"a check of a file outside the scope is not durable",
+		);
+		assert.equal(list.tasks.length, 0);
+	} finally {
+		fixture.cleanup();
+		repo.cleanup();
+	}
+});
+test("a check of another file of the scope is not the check of the finding", async () => {
+	const { repo, fixture, dispose } = await reviewedChunk({
+		files: ["src/app.ts", "src/other.ts"],
+	});
+	try {
+		const outcome = await dispose({
+			check: { path: "src/other.ts", line: 1, result: "defect" },
+		});
+		assert.equal(
+			outcome.details.status,
+			"failed",
+			"a check of another file of the scope is not the check of the finding",
+		);
+		assert.match(
+			outcome.content[0].text,
+			/not the file of the finding/,
+			"the answer names the file of the finding",
+		);
+		assert.equal(
+			fixture.store.dispositions().length,
+			0,
+			"a check of another file of the scope is not durable",
+		);
+	} finally {
+		fixture.cleanup();
+		repo.cleanup();
+	}
+});
+test("a check of another place of the file is refused", async () => {
+	const { repo, fixture, dispose } = await reviewedChunk();
+	try {
+		const outcome = await dispose({
+			check: { path: "src/app.ts", line: 40, result: "defect" },
+		});
+		assert.equal(
+			outcome.details.status,
+			"failed",
+			"a check of another place of the file is not recorded",
+		);
+		assert.match(
+			outcome.content[0].text,
+			/not the place of the finding/,
+			"the answer names the place of the finding",
+		);
+		const broken = await dispose({
+			check: { path: "src/app.ts", line: 1.5, result: "defect" },
+		});
+		assert.equal(
+			broken.details.status,
+			"failed",
+			"a check of a line that is not a line is not recorded",
+		);
+		assert.equal(
+			fixture.store.dispositions().length,
+			0,
+			"a refused check is not durable",
+		);
+	} finally {
+		fixture.cleanup();
+		repo.cleanup();
+	}
+});
+test("a check that found no defect does not confirm the finding", async () => {
+	const { repo, fixture, dispose } = await reviewedChunk();
+	try {
+		for (const result of ["not-a-defect", "unknown"]) {
+			const outcome = await dispose({
+				check: { path: "src/app.ts", line: 1, result },
+			});
+			assert.equal(
+				outcome.details.status,
+				"failed",
+				`a check that reports ${result} does not confirm the finding`,
+			);
+			assert.match(
+				outcome.content[0].text,
+				/a confirmation needs a check that found the defect/,
+				"the answer names the result a confirmation needs",
+			);
+		}
+		const unknown = await dispose({
+			check: { path: "src/app.ts", line: 1, result: "perhaps" },
+		});
+		assert.equal(
+			unknown.details.status,
+			"failed",
+			"a check that reports an unknown result is not recorded",
+		);
+		assert.equal(
+			fixture.store.dispositions().length,
+			0,
+			"a confirmation without the defect is not durable",
+		);
+	} finally {
+		fixture.cleanup();
+		repo.cleanup();
+	}
+});
+test("the durable record keeps the check of the confirmation", async () => {
+	const { repo, fixture, dispose } = await reviewedChunk();
+	try {
+		const outcome = await dispose({
+			check: { path: "src/app.ts", line: 1, result: "defect" },
+			note: "the value is not the value the caller asked for",
+		});
+		assert.equal(outcome.details.status, "recorded");
+		const dispositions = fixture.store.dispositions();
+		assert.equal(dispositions.length, 1);
+		assert.deepEqual(
+			dispositions[0].check,
+			{ path: "src/app.ts", line: 1, result: "defect" },
+			"the durable record keeps the check of the confirmation",
+		);
+		// The check is on the disk, not only in the memory of the store.
+		const reloaded = new ReviewStore(fixture.home.dir).dispositions();
+		assert.equal(reloaded.length, 1);
+		assert.deepEqual(
+			reloaded[0].check,
+			{ path: "src/app.ts", line: 1, result: "defect" },
+			"the check survives the reading of the durable record",
+		);
+	} finally {
+		fixture.cleanup();
+		repo.cleanup();
+	}
+});
+test("a rejected finding needs no check and keeps one that it carries", async () => {
+	const { repo, fixture, dispose } = await reviewedChunk();
+	try {
+		const outcome = await dispose({
+			disposition: "rejected",
+			check: { path: "src/app.ts", line: 1, result: "not-a-defect" },
+			note: "the value is the value the caller asked for",
+		});
+		assert.equal(
+			outcome.details.status,
+			"recorded",
+			"a rejected finding keeps the check that it carries",
+		);
+		const dispositions = fixture.store.dispositions();
+		assert.equal(dispositions.length, 1);
+		assert.deepEqual(
+			dispositions[0].check,
+			{ path: "src/app.ts", line: 1, result: "not-a-defect" },
+			"the durable record keeps the check of the rejection",
+		);
+	} finally {
+		fixture.cleanup();
+		repo.cleanup();
+	}
+});
+
+/**
+ * A confirmation that the list of the session refused is durable.
+ *
+ * The list of the session is the place where the id of the item of
+ * repair is, and a list that refuses the write of it leaves the
+ * confirmation of the agent without an id. The confirmation is a fact of
+ * the store: it survives the refusal, and a later attempt of the agent
+ * finds it and writes the item of repair then.
+ */
+test("a confirmation that the list of the session refused is durable, and a later attempt writes the item of repair", async () => {
+	const list = refusingTodoList();
+	const { repo, fixture, record, dispose } = await reviewedChunk({ list });
+	try {
+		const refused = await dispose({
+			check: { path: "src/app.ts", line: 1, result: "defect" },
+			note: "the value is not the value the caller asked for",
+		});
+		assert.equal(
+			refused.details.status,
+			"recorded",
+			"the decision of the agent is recorded, though the list refused the item of repair",
+		);
+		assert.match(
+			refused.content[0].text,
+			/the todo tool refused the call/,
+			"the answer names the refusal of the list",
+		);
+		assert.equal(
+			list.tasks.length,
+			0,
+			"the list that refused the call holds no item of repair",
+		);
+		// The store is opened again: the confirmation is a durable fact,
+		// and it holds no id of an item of repair.
+		const reopened = new ReviewStore(fixture.home.dir);
+		const durable = reopened.dispositions();
+		assert.equal(durable.length, 1, "the decision of the agent is one fact");
+		const confirmation = durable[0];
+		assert.equal(confirmation.jobId, record.jobId);
+		assert.equal(confirmation.findingId, "F1");
+		assert.equal(confirmation.disposition, "confirmed");
+		assert.equal(
+			confirmation.todoId,
+			undefined,
+			"the durable confirmation holds no id of an item of repair",
+		);
+		assert.ok(
+			confirmation.issueKey,
+			"the durable confirmation holds the identity of the issue",
+		);
+		assert.ok(
+			confirmation.todoSubject,
+			"the durable confirmation holds the subject of the item of repair",
+		);
+		assert.equal(
+			confirmation.note,
+			"the value is not the value the caller asked for",
+			"the durable confirmation holds the note of the agent",
+		);
+		assert.notEqual(
+			confirmation.claimed,
+			true,
+			"the durable confirmation holds no claim: the item of repair was not written",
+		);
+		assert.deepEqual(
+			confirmation.check,
+			{ path: "src/app.ts", line: 1, result: "defect" },
+			"the durable confirmation holds the check against the code of the workspace",
+		);
+		// The list of the session works again: the later attempt of the
+		// agent writes the item of repair, and the confirmation names it.
+		list.refuse = false;
+		const again = await dispose({
+			check: { path: "src/app.ts", line: 1, result: "defect" },
+			note: "the value is not the value the caller asked for",
+		});
+		assert.equal(again.details.status, "recorded");
+		assert.equal(
+			list.tasks.length,
+			1,
+			"the later attempt writes one item of repair",
+		);
+		const after = new ReviewStore(fixture.home.dir).dispositions();
+		assert.equal(
+			after.length,
+			1,
+			"the decision of the agent about one finding is one fact",
+		);
+		assert.equal(
+			after[0].todoId,
+			list.tasks[0].id,
+			"the durable confirmation names the item of repair of the issue",
+		);
+	} finally {
+		fixture.cleanup();
+		repo.cleanup();
+	}
+});
+
+/**
+ * Two findings of one place do not share the item of repair of the other.
+ *
+ * The item of repair that the agent wrote by hand holds the plain
+ * subject of the place, and it names no issue. The first finding of the
+ * place takes it, and the second finding of the place has an item of
+ * repair of its own: a defect that is not the defect of the other has
+ * work of its own.
+ */
+test("two findings of one place do not share the item of repair that was written by hand", async () => {
+	const list = todoList();
+	// The agent wrote the item of repair by hand: the subject is the
+	// plain subject of the place, and the todo names no issue.
+	list.tasks.push({
+		id: 1,
+		subject: "[REVIEW-FIX] Fix the confirmed defect of src/app.ts:1",
+		metadata: { kind: "review_fix" },
+		status: "pending",
+	});
+	const { repo, fixture, dispose } = await reviewedChunk({
+		list,
+		payload: {
+			findings: [
+				{
+					id: "F1",
+					severity: "high",
+					path: "src/app.ts",
+					line: 1,
+					evidence: "export const value = 1;",
+					fix: "Return the value that the caller asked for.",
+				},
+				{
+					id: "F2",
+					severity: "high",
+					path: "src/app.ts",
+					line: 1,
+					evidence: "export const extra = 2;",
+					fix: "Remove the value that nobody reads.",
+				},
+			],
+		},
+	});
+	try {
+		await dispose({
+			findingId: "F1",
+			check: { path: "src/app.ts", line: 1, result: "defect" },
+		});
+		await dispose({
+			findingId: "F2",
+			check: { path: "src/app.ts", line: 1, result: "defect" },
+		});
+		const durable = fixture.store.dispositions();
+		const first = durable.find((one) => one.findingId === "F1");
+		const second = durable.find((one) => one.findingId === "F2");
+		assert.ok(first, "the first finding holds a decision");
+		assert.ok(second, "the second finding holds a decision");
+		assert.equal(
+			first.todoId,
+			1,
+			"the first finding takes the item of repair that was written by hand",
+		);
+		assert.notEqual(
+			second.todoId,
+			first.todoId,
+			"the second finding of the place does not take the item of repair of the first",
+		);
+		assert.equal(
+			second.todoId,
+			2,
+			"the second finding of the place writes an item of repair of its own",
+		);
+		assert.equal(
+			list.tasks.length,
+			2,
+			"the two findings of the place hold two items of repair",
+		);
+	} finally {
+		fixture.cleanup();
+		repo.cleanup();
+	}
+});
+
+/**
+ * A review that was invalidated stays invalid when the reviewed bytes
+ * come back.
+ *
+ * The bytes that the reviewer read are the input of the review, and a
+ * workspace that holds them again is the input of a review again. The
+ * review that was invalidated stays invalid all the same: nobody looked
+ * at the change again, and the decision that was taken on the code of
+ * that moment may not be taken on the code of today.
+ */
+test("a review that was invalidated stays invalid when the reviewed bytes come back", async () => {
+	const repo = repository();
+	const fixture = makeReview({
+		scope: () =>
+			taskScope(repo.revision, [{ id: "chunk-1", files: ["src/app.ts"] }]),
+		sessionFamily: () => "minimax",
+	});
+	try {
+		const file = join(repo.root, "src/app.ts");
+		writeFileSync(file, "export const value = 1;\nexport const extra = 2;\n");
+		writeFileSync(fixture.codex + ".answer", codexAnswer(reviewPayload()), "utf8");
+		const started = askForChunk(fixture.review, repo.root);
+		const record = await fixture.review.wait(started.jobId, 30_000);
+		assert.ok(record);
+		assert.equal(record.status, "completed");
+		assert.equal(record.stale, false);
+		// The bytes that the reviewer read.
+		const reviewed = readFileSync(file, "utf8");
+		assert.equal(reviewed, "export const value = 1;\nexport const extra = 2;\n");
+		// The change of the scope invalidates the review.
+		writeFileSync(file, "export const value = 3;\nexport const extra = 4;\n");
+		const stale = fixture.review.status(started.jobId);
+		assert.equal(
+			stale?.stale,
+			true,
+			"the edit of the scope makes the review stale",
+		);
+		// The exact bytes that the reviewer read come back: the workspace
+		// is the input of a review again, and the review stays invalid.
+		writeFileSync(file, reviewed);
+		const restored = fixture.review.status(started.jobId);
+		assert.equal(
+			restored?.stale,
+			true,
+			"a review that was invalidated does not become current again",
+		);
+		// A new review of the same scope is current: the workspace is the
+		// input of a review again, so the invalidation of the old review
+		// is its own fact and not the state of the workspace.
+		const second = askForChunk(fixture.review, repo.root);
+		const secondRecord = await fixture.review.wait(second.jobId, 30_000);
+		assert.equal(secondRecord.status, "completed");
+		assert.equal(
+			secondRecord.stale,
+			false,
+			"the workspace holds the reviewed bytes again",
 		);
 	} finally {
 		fixture.cleanup();

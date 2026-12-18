@@ -24,6 +24,7 @@ import {
 	DISPOSITIONS,
 	type DispositionKind,
 	type DispositionOutcome,
+	type TodoMatch,
 	type TodoOutcome,
 	type TodoRequest,
 } from "./disposition.ts";
@@ -410,7 +411,7 @@ function writtenTodoId(details: unknown, subject: string): number | undefined {
 }
 
 /**
- * The id of the todo of the list that carries one of the subjects.
+ * The todo of the list that carries one of the subjects.
  *
  * The list is the place where the id of an item of repair is: a list
  * that does not report the todo that was written leaves the subject as
@@ -420,7 +421,8 @@ function writtenTodoId(details: unknown, subject: string): number | undefined {
 function todoIdOfSubject(
 	details: unknown,
 	subjects: readonly string[],
-): number | undefined {
+	issueKey: string,
+): TodoMatch | undefined {
 	if (!details || typeof details !== "object") return undefined;
 	const tasks = (details as { tasks?: unknown }).tasks;
 	if (!Array.isArray(tasks)) return undefined;
@@ -432,9 +434,29 @@ function todoIdOfSubject(
 		const named = (task as { subject?: unknown }).subject;
 		if (typeof named !== "string") continue;
 		if (!wanted.includes(named.trim())) continue;
-		return id;
+		// The identity of the item of repair is the issue that the
+		// metadata of the todo names. A todo of another issue is not the
+		// item of repair of this one, even when it holds the same subject.
+		const owner = issueKeyOfTask(task);
+		if (owner !== undefined && owner !== issueKey) continue;
+		return owner === undefined ? { id } : { id, issueKey: owner };
 	}
 	return undefined;
+}
+
+/**
+ * The issue that the metadata of a todo names.
+ *
+ * A todo without issue metadata is a todo that the agent wrote by hand,
+ * and it belongs to the issue that looks for it by the subject of the
+ * place.
+ */
+function issueKeyOfTask(task: unknown): string | undefined {
+	if (!task || typeof task !== "object") return undefined;
+	const metadata = (task as { metadata?: unknown }).metadata;
+	if (!metadata || typeof metadata !== "object") return undefined;
+	const issueKey = (metadata as { issueKey?: unknown }).issueKey;
+	return typeof issueKey === "string" ? issueKey : undefined;
 }
 
 /**
@@ -457,6 +479,36 @@ const dispositionParameters = Type.Object({
 	note: Type.Optional(
 		Type.String({
 			description: "Why you decided that, in one sentence.",
+		}),
+	),
+	check: Type.Optional(
+		Type.Object({
+			path: Type.String({
+				description:
+					"The file of the scope of the review that you read to check the finding.",
+			}),
+			line: Type.Optional(
+				Type.Number({
+					description: "The line of that file that you read.",
+				}),
+			),
+			result: Type.Union(
+				[
+					Type.Literal("defect"),
+					Type.Literal("not-a-defect"),
+					Type.Literal("unknown"),
+				],
+				{
+					description:
+						"What your read found there: defect (the defect is in the code), " +
+						"not-a-defect (the code is right there), unknown (the read did not tell).",
+				},
+			),
+			note: Type.Optional(
+				Type.String({
+					description: "Why your read found that, in one sentence.",
+				}),
+			),
 		}),
 	),
 	subject: Type.Optional(
@@ -542,9 +594,10 @@ export function agentReviewDispositionTool(
 			};
 			const findTodo = async (
 				subjects: readonly string[],
-			): Promise<number | undefined> => {
+				issueKey: string,
+			): Promise<TodoMatch | undefined> => {
 				const details = await listTodos();
-				return todoIdOfSubject(details, subjects);
+				return todoIdOfSubject(details, subjects, issueKey);
 			};
 			const createTodo = async (todo: TodoRequest): Promise<TodoOutcome> => {
 				if (typeof caller?.executeTool !== "function") {
@@ -576,8 +629,12 @@ export function agentReviewDispositionTool(
 				// The list may not report the todo that was written, but the
 				// list still holds it: the id of it is looked for by the
 				// subject of the item of repair.
-				const found = await findTodo([todo.subject]);
-				if (found !== undefined) return { id: found };
+				const issueKey = todo.metadata?.issueKey;
+				const found = await findTodo(
+					[todo.subject],
+					typeof issueKey === "string" ? issueKey : "",
+				);
+				if (found !== undefined) return { id: found.id };
 				return {
 					error:
 						"the list of the session did not report the todo that was written",
@@ -589,6 +646,7 @@ export function agentReviewDispositionTool(
 					findingId: params.findingId,
 					disposition: params.disposition as DispositionKind,
 					note: params.note,
+					check: params.check,
 					subject: params.subject,
 				},
 				createTodo,

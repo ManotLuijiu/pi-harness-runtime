@@ -17,9 +17,14 @@ import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
 	chmodSync,
+	closeSync,
+	constants,
+	fstatSync,
 	lstatSync,
+	openSync,
 	readFileSync,
 	readlinkSync,
+	readSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
@@ -199,25 +204,6 @@ function revisionMode(
 }
 
 /**
- * The mode of a file in the working directory.
- *
- * Git knows two modes for a file: it is a file or it is executable. The
- * mode of the working directory is one of the two.
- */
-function worktreeMode(root: string, path: string): string | null {
-	try {
-		// A link is a link: the mode of the file it points at is not the
-		// mode of the link.
-		const stats = lstatSync(join(root, path));
-		if (stats.isSymbolicLink()) return "120000";
-		if (!stats.isFile()) return null;
-		return stats.mode & 0o100 ? "100755" : "100644";
-	} catch {
-		return null;
-	}
-}
-
-/**
  * The blob of a file in the revision the task started at.
  *
  * The snapshot of the task holds the files that were already changed when
@@ -252,49 +238,9 @@ function revisionBlob(
 	}
 }
 
-/**
- * Is the path there, without following a link?
- *
- * A link that points at nothing is a file of the working directory: the
- * link is what the task changed, and a difference that shows its
- * deletion is a lie.
- */
-function isPresent(path: string): boolean {
-	try {
-		lstatSync(path);
-		return true;
-	} catch {
-		return false;
-	}
-}
 
 /**
- * The git blob of the content of a file.
- *
- * The blob is the identity of the content inside the repository, so it
- * can be compared with the state the task started from.
- */
-function blobOf(root: string, path: string): string | null {
-	const full = join(root, path);
-	// The presence of a file is asked with lstat: a link that points at
-	// nothing is still a file of the working directory, and the link is
-	// what the task changed.
-	if (!isPresent(full)) return null;
-	try {
-		// A link is the text of its target: git stores it the same way,
-		// and a link that points at nothing has no content to hash.
-		if (lstatSync(full).isSymbolicLink()) {
-			return blobOfText(root, readlinkSync(full));
-		}
-	} catch {
-		return null;
-	}
-	const out = gitOut(root, ["hash-object", "--", path]).trim();
-	return out.length > 0 ? out : null;
-}
-
-/**
- * The git blob of a text.
+ * The git blob of bytes.
  *
  * The identity of a file in the repository is the blob ID of git, and
  * the identity of the revision is a blob ID as well: the two can only
@@ -303,16 +249,17 @@ function blobOf(root: string, path: string): string | null {
  * never matches the revision, so a link that the task did not change
  * would be read as a change of the task.
  *
- * The text of a link is hashed as git stores it: the target of the
- * link, without a newline of its own. The hash of the content the link
- * points at is the hash of another file, and git reads the target of a
- * link when it is asked for the hash of the path.
+ * The bytes are hashed as git stores them: the target of a link without
+ * a newline of its own, and the content of a file as it is on the disk.
+ * The hash of the content a link points at is the hash of another file,
+ * and git reads the target of a link when it is asked for the hash of
+ * the path.
  */
-function blobOfText(root: string, text: string): string | null {
+function blobOfBytes(root: string, bytes: Buffer): string | null {
 	try {
 		const out = execFileSync("git", ["hash-object", "--stdin"], {
 			cwd: root,
-			input: Buffer.from(text),
+			input: bytes,
 			encoding: "utf8",
 			maxBuffer: 1024 * 1024,
 			stdio: ["pipe", "pipe", "pipe"],
@@ -367,13 +314,7 @@ function blobBytes(root: string, blob: string): Buffer | null {
  * executable without the executable bit would make the difference name
  * the mode of the snapshot instead of the mode of the file.
  */
-function snapshotFile(
-	root: string,
-	blob: string,
-	mode?: string | null,
-): string | null {
-	const content = blobBytes(root, blob);
-	if (content === null) return null;
+function snapshotOfBytes(content: Buffer, mode?: string | null): string | null {
 	const path = join(tmpdir(), `review-snapshot-${randomUUID()}`);
 	try {
 		// The snapshot holds the content of a file of the workspace: it
@@ -387,6 +328,19 @@ function snapshotFile(
 		return null;
 	}
 	return path;
+}
+
+/**
+ * The snapshot of a blob of the repository.
+ */
+function snapshotFile(
+	root: string,
+	blob: string,
+	mode?: string | null,
+): string | null {
+	const content = blobBytes(root, blob);
+	if (content === null) return null;
+	return snapshotOfBytes(content, mode);
 }
 
 /**
@@ -451,6 +405,91 @@ function contentHash(directory: string, path: string): string | null {
 	} catch {
 		return null;
 	}
+}
+
+/**
+ * The state of a file of the working directory, read once.
+ *
+ * The capture is one moment: the hash of the content, the mode and the
+ * bytes the difference is rendered from have to be the same file. The
+ * descriptor that is inspected is the descriptor that is read, so a
+ * file that changes between the check and the read cannot make the
+ * capture describe another file than the one it names.
+ */
+interface WorktreeState {
+	/** The hash of the content of the file. */
+	hash: string | null;
+	/** The mode of the file in the working directory. */
+	mode: string | null;
+	/** The bytes that stand for the content of the file. */
+	bytes: Buffer | null;
+	/** The target of the link, when the path is a link. */
+	link: string | null;
+}
+
+/**
+ * The state of a file of the working directory.
+ */
+function worktreeState(root: string, path: string): WorktreeState {
+	const full = join(root, path);
+	try {
+		const stats = lstatSync(full);
+		if (stats.isSymbolicLink()) {
+			// A link is a link: the content of a link is the text of its
+			// target, and the target is the change the task made.
+			const target = readlinkSync(full);
+			const bytes = Buffer.from(target);
+			return { hash: hashOf(bytes), mode: "120000", bytes, link: target };
+		}
+		if (!stats.isFile()) {
+			return { hash: null, mode: null, bytes: null, link: null };
+		}
+		let handle: number | null = null;
+		try {
+			handle = openSync(full, constants.O_RDONLY);
+			const opened = fstatSync(handle);
+			if (!opened.isFile()) {
+				return { hash: null, mode: null, bytes: null, link: null };
+			}
+			const bytes = readBytes(handle, opened.size);
+			return {
+				hash: hashOf(bytes),
+				mode: opened.mode & 0o100 ? "100755" : "100644",
+				bytes,
+				link: null,
+			};
+		} catch {
+			return { hash: null, mode: null, bytes: null, link: null };
+		} finally {
+			if (handle !== null) {
+				try {
+					closeSync(handle);
+				} catch {
+					// The descriptor is gone: there is nothing to close.
+				}
+			}
+		}
+	} catch {
+		return { hash: null, mode: null, bytes: null, link: null };
+	}
+}
+
+/**
+ * The bytes of a file, read through its descriptor.
+ *
+ * The size of the file is the size of the descriptor, and the bytes are
+ * read until the file ends: the content that is read is the content the
+ * capture names.
+ */
+function readBytes(handle: number, size: number): Buffer {
+	const bytes = Buffer.alloc(Math.max(size, 0));
+	let read = 0;
+	while (read < bytes.length) {
+		const count = readSync(handle, bytes, read, bytes.length - read, null);
+		if (count <= 0) break;
+		read += count;
+	}
+	return bytes.subarray(0, read);
 }
 
 /**
@@ -578,8 +617,13 @@ function captureFile(
 	},
 ): CapturedFile {
 	const index = indexEntry(root, path);
-	const worktree = contentHash(root, path);
-	const blob = blobOf(root, path);
+	// The file of the working directory is read once: the hash of its
+	// content, its mode and the bytes the difference is rendered from
+	// have to be the same file, or the patch of the review describes
+	// another content than the scope names.
+	const worktreeFile = worktreeState(root, path);
+	const worktree = worktreeFile.hash;
+	const blob = worktreeFile.bytes ? blobOfBytes(root, worktreeFile.bytes) : null;
 	// The state the task started from: the snapshot of the task when it
 	// knows the file, and the revision of the task otherwise.
 	const baseline =
@@ -592,11 +636,6 @@ function captureFile(
 	const unknown = baseline === UNKNOWN_STATE;
 	const hasBaseline =
 		!absent && !unknown && typeof baseline === "string" && baseline.length > 0;
-	if (worktree === null && !hasBaseline && index.blob === null) {
-		// The file is gone, it was not there when the task started and
-		// the index does not hold it: the task did not touch it.
-		return {};
-	}
 	// The index and the worktree both have to hold what they held when
 	// the task started: a file whose index holds a staged change is a
 	// change of the task, even when the working directory was restored.
@@ -604,6 +643,11 @@ function captureFile(
 	// is compared with the index the task started at. The snapshot of the
 	// index names the files that were staged, and the index agrees with
 	// the revision for every other file.
+	//
+	// The state of the index of the task start is resolved before the
+	// file is let go: a path that the index held when the task started
+	// and that the task unstaged afterwards is a change of the task, and
+	// the early return below must not drop it.
 	const head = revisionBlob(root, options.revision, path);
 	const headMode = revisionMode(root, options.revision, path);
 	const start = options.baselineIndex?.[path];
@@ -613,9 +657,14 @@ function captureFile(
 		index.blob === null
 			? startIndex === null
 			: index.blob === startIndex && index.mode === startMode;
+	if (worktree === null && !hasBaseline && indexSame) {
+		// The file is gone, it was not there when the task started and
+		// the index does not hold it: the task did not touch it.
+		return {};
+	}
 	// The mode of the working directory is part of the file as well: a
 	// file that became executable is another file.
-	const modeNow = worktreeMode(root, path);
+	const modeNow = worktreeFile.mode;
 	const modeSame = modeNow === null || headMode === null || modeNow === headMode;
 	if (
 		worktree !== null &&
@@ -638,90 +687,110 @@ function captureFile(
 	// task, and a file whose state could not be read is a file the task
 	// may have changed.
 	else if (hasBaseline || unknown) kind = "modified";
-	const counts = lineCounts(root, path, {
-		baseline: hasBaseline ? baseline : undefined,
-		revision: options.revision,
-		tracked: index.blob !== null,
-		// A file that was absent when the task started is added by the
-		// task: every line of it is an addition.
-		absentAtStart: absent && worktree !== null,
-	});
-	// The counts of the staged part are measured against the index of
-	// the task start: a change that the task staged and then took out of
-	// the working directory is a change of the task, and the counts of
-	// the working directory do not show it.
-	const stagedCounts = indexSame
-		? null
-		: stagedCountsOf(root, startIndex, index.blob);
-	const link = linkTarget(root, path);
-	const state: ScopedFileState = {
-		path,
-		kind,
-		mode: index.mode,
-		// A link is a link: the target is the content of it.
-		...(link !== null ? { link } : {}),
-		// The mode of the working directory: a file that became
-		// executable is another file, and the index may not know it.
-		...(modeNow !== null ? { worktreeMode: modeNow } : {}),
-		index: index.blob,
-		worktree,
-		// The state the task started from: two baselines that hold the
-		// same number of lines are two different inputs.
-		...(hasBaseline ? { baseline } : {}),
-		additions: counts.additions,
-		deletions: counts.deletions,
-		// The state of the file at the task start could not be read: the
-		// patch of the file is the best that the capture can show.
-		...(unknown ? { baselineUnknown: true } : {}),
-	};
-	const differs =
-		index.blob !== null && worktree !== null && index.blob !== blob;
-	const modeChanged =
-		(index.mode !== null && headMode !== null && index.mode !== headMode) ||
-		(modeNow !== null && headMode !== null && modeNow !== headMode);
-	const patch = patchOf(root, path, {
-		baseline: hasBaseline ? baseline : undefined,
-		revision: options.revision,
-		index: index.blob,
-		indexMode: index.mode,
-		worktree,
-		head,
-		headMode,
-		// The state of the file in the index when the task started: the
-		// staged part of the file is measured against it.
-		startIndex,
-		startIndexMode: startMode,
-		// Is the index of the task start known? A review without the
-		// snapshot cannot tell whether the staged part of the file holds
-		// work that was staged before the task began.
-		indexKnown: options.baselineIndex !== undefined,
-		// The file was absent when the task started: the task added it,
-		// even when the index tracks it and the content of the file is
-		// the content of the revision.
-		absentAtStart: absent && worktree !== null,
-	});
-	return {
-		state,
-		patch: patch.text,
-		// The staged part of the file is compared with the revision the
-		// task started at and not with the index the task started at, so
-		// it may also hold a change that was staged before the task.
-		...(patch.stagedUncertain ? { stagedUncertain: true } : {}),
-		...(patch.notText ? { notText: true } : {}),
-		manifest: `${path} ${kind} +${counts.additions} -${counts.deletions}${
-			differs ? " (index and worktree differ)" : ""
-		}${
-			stagedCounts &&
-			(stagedCounts.additions !== counts.additions ||
-				stagedCounts.deletions !== counts.deletions)
-				? ` (the index holds +${stagedCounts.additions} -${stagedCounts.deletions})`
-				: ""
-		}${modeChanged ? " (the mode changed)" : ""}${
-			patch.stagedUncertain
-				? " (the staged change is uncertain: the index of the task start is not known)"
-				: ""
-		}${patch.notText ? " (the change is not shown as text: the file is not text)" : ""}`,
-	};
+	// The bytes that were read are written to a temporary file: the
+	// difference of the working directory is rendered against that file
+	// and not against the file of the working directory, so the patch
+	// and the hash of the content describe the same file.
+	const snapshot = worktreeFile.bytes
+		? snapshotOfBytes(worktreeFile.bytes, modeNow)
+		: null;
+	try {
+		const counts = lineCounts(root, path, {
+			baseline: hasBaseline ? baseline : undefined,
+			revision: options.revision,
+			tracked: index.blob !== null,
+			// A file that was absent when the task started is added by the
+			// task: every line of it is an addition.
+			absentAtStart: absent && worktree !== null,
+			// The snapshot of the bytes that were read: the counts and the
+			// hash of the content describe the same file.
+			worktreeSnapshot: snapshot,
+		});
+		// The counts of the staged part are measured against the index of
+		// the task start: a change that the task staged and then took out of
+		// the working directory is a change of the task, and the counts of
+		// the working directory do not show it.
+		const stagedCounts = indexSame
+			? null
+			: stagedCountsOf(root, startIndex, index.blob);
+		const link = worktreeFile.link;
+		const state: ScopedFileState = {
+			path,
+			kind,
+			mode: index.mode,
+			// A link is a link: the target is the content of it.
+			...(link !== null ? { link } : {}),
+			// The mode of the working directory: a file that became
+			// executable is another file, and the index may not know it.
+			...(modeNow !== null ? { worktreeMode: modeNow } : {}),
+			index: index.blob,
+			worktree,
+			// The state the task started from: two baselines that hold the
+			// same number of lines are two different inputs.
+			...(hasBaseline ? { baseline } : {}),
+			additions: counts.additions,
+			deletions: counts.deletions,
+			// The state of the file at the task start could not be read: the
+			// patch of the file is the best that the capture can show.
+			...(unknown ? { baselineUnknown: true } : {}),
+		};
+		const differs =
+			index.blob !== null && worktree !== null && index.blob !== blob;
+		const modeChanged =
+			(index.mode !== null && headMode !== null && index.mode !== headMode) ||
+			(modeNow !== null && headMode !== null && modeNow !== headMode);
+		const patch = patchOf(root, path, {
+			baseline: hasBaseline ? baseline : undefined,
+			revision: options.revision,
+			index: index.blob,
+			indexMode: index.mode,
+			worktree,
+			head,
+			headMode,
+			// The state of the file in the index when the task started: the
+			// staged part of the file is measured against it.
+			startIndex,
+			startIndexMode: startMode,
+			// Is the index of the task start known? A review without the
+			// snapshot cannot tell whether the staged part of the file holds
+			// work that was staged before the task began.
+			indexKnown: options.baselineIndex !== undefined,
+			// The file was absent when the task started: the task added it,
+			// even when the index tracks it and the content of the file is
+			// the content of the revision.
+			absentAtStart: absent && worktree !== null,
+			// The snapshot of the bytes that were read and the target of the
+			// link: the patch and the hash of the content describe the same
+			// file.
+			worktreeSnapshot: snapshot,
+			link,
+		});
+		return {
+			state,
+			patch: patch.text,
+			// The staged part of the file is compared with the revision the
+			// task started at and not with the index the task started at, so
+			// it may also hold a change that was staged before the task.
+			...(patch.stagedUncertain ? { stagedUncertain: true } : {}),
+			...(patch.notText ? { notText: true } : {}),
+			manifest: `${path} ${kind} +${counts.additions} -${counts.deletions}${
+				differs ? " (index and worktree differ)" : ""
+			}${
+				stagedCounts &&
+				(stagedCounts.additions !== counts.additions ||
+					stagedCounts.deletions !== counts.deletions)
+					? ` (the index holds +${stagedCounts.additions} -${stagedCounts.deletions})`
+					: ""
+			}${modeChanged ? " (the mode changed)" : ""}${
+				patch.stagedUncertain
+					? " (the staged change is uncertain: the index of the task start is not known)"
+					: ""
+			}${patch.notText ? " (the change is not shown as text: the file is not text)" : ""}`,
+		};
+	} finally {
+		if (snapshot) rmSync(snapshot, { force: true });
+	}
+
 }
 
 /**
@@ -901,8 +970,13 @@ function lineCounts(
 		revision: string;
 		tracked: boolean;
 		absentAtStart?: boolean;
+		worktreeSnapshot?: string | null;
 	},
 ): { additions: number; deletions: number } {
+	// The current side of the difference is the snapshot of the bytes
+	// that were read: the counts and the hash of the content describe the
+	// same file.
+	const current = options.worktreeSnapshot ?? "/dev/null";
 	let output = "";
 	if (options.absentAtStart) {
 		// The file was absent when the task started: the task added the
@@ -911,7 +985,7 @@ function lineCounts(
 		// of the revision: the task still added it.
 		output = gitOut(
 			root,
-			["diff", "--numstat", "--no-index", "--", "/dev/null", path],
+			["diff", "--numstat", "--no-index", "--", "/dev/null", current],
 			{ allowExit: [0, 1] },
 		);
 	} else if (options.baseline) {
@@ -922,7 +996,7 @@ function lineCounts(
 			try {
 				output = gitOut(
 					root,
-					["diff", "--no-index", "--numstat", "--", snapshot, path],
+					["diff", "--numstat", "--no-index", "--", snapshot, current],
 					{ allowExit: [0, 1] },
 				);
 			} finally {
@@ -932,16 +1006,37 @@ function lineCounts(
 		if (output.trim().length === 0 && !options.tracked) {
 			output = gitOut(
 				root,
-				["diff", "--numstat", "--no-index", "--", "/dev/null", path],
+				["diff", "--numstat", "--no-index", "--", "/dev/null", current],
 				{ allowExit: [0, 1] },
 			);
 		}
 	} else if (options.tracked) {
-		output = gitOut(root, ["diff", "--numstat", options.revision, "--", literal(path)]);
+		// The revision and the snapshot of the bytes that were read: the
+		// counts describe the same file as the hash of the content.
+		const base = revisionBlob(root, options.revision, path);
+		const snapshot = base
+			? snapshotFile(root, base, revisionMode(root, options.revision, path))
+			: null;
+		try {
+			output = gitOut(
+				root,
+				[
+					"diff",
+					"--numstat",
+					"--no-index",
+					"--",
+					snapshot ?? "/dev/null",
+					current,
+				],
+				{ allowExit: [0, 1] },
+			);
+		} finally {
+			if (snapshot) rmSync(snapshot, { force: true });
+		}
 	} else {
 		output = gitOut(
 			root,
-			["diff", "--numstat", "--no-index", "--", "/dev/null", path],
+			["diff", "--numstat", "--no-index", "--", "/dev/null", current],
 			{ allowExit: [0, 1] },
 		);
 	}
@@ -983,6 +1078,8 @@ function patchOf(
 		startIndexMode?: string | null;
 		indexKnown?: boolean;
 		absentAtStart?: boolean;
+		worktreeSnapshot?: string | null;
+		link?: string | null;
 	},
 ): { text: string; stagedUncertain: boolean; notText: boolean } {
 	const parts: string[] = [];
@@ -1285,8 +1382,14 @@ function worktreePatchOf(
 		revision: string;
 		headMode?: string | null;
 		absentAtStart?: boolean;
+		worktreeSnapshot?: string | null;
+		link?: string | null;
 	},
 ): { text: string; notText: boolean } {
+	// The current side of the difference is the snapshot of the bytes
+	// that were read: the patch and the hash of the content describe the
+	// same file.
+	const current = options.worktreeSnapshot ?? null;
 	if (options.baseline) {
 		// The snapshot of the task is a blob: the difference against the
 		// working directory is shown with a temporary file. A file that
@@ -1301,20 +1404,25 @@ function worktreePatchOf(
 			// A link is the text of its target: a link whose target
 			// changed is a change of the link, and a difference of two
 			// files cannot show it.
-			const linkChange = linkChangeOf(root, path, options.baseline);
+			const linkChange = linkChangeOf(
+				root,
+				path,
+				options.baseline,
+				options.link,
+			);
 			if (linkChange) return { text: linkChange, notText: false };
 			// A file that is not text is not shown as text: the bytes of
 			// such a file do not survive a difference, and a digest may
 			// not bind another text than the content of the file.
-			const present = isPresent(join(root, path));
+			const present = current !== null;
 			if (
 				present &&
-				((snapshot && !isTextFile(snapshot)) || !isTextFile(join(root, path)))
+				((snapshot && !isTextFile(snapshot)) || !isTextFile(current))
 			) {
 				return { text: NOT_TEXT_PATCH, notText: true };
 			}
 			if (snapshot) {
-				const other = present ? path : "/dev/null";
+				const other = present ? current : "/dev/null";
 				const diff = gitOut(
 					root,
 					["diff", "--no-index", "--", snapshot, other],
@@ -1343,28 +1451,43 @@ function worktreePatchOf(
 	// that is not text is not shown as text either, and the bytes of it
 	// do not survive a difference of lines.
 	if (!options.baseline) {
-		const full = join(root, path);
-		if (
-			isPresent(full) &&
-			linkTarget(root, path) === null &&
-			!isTextFile(full)
-		) {
+		if (current !== null && options.link === null && !isTextFile(current)) {
 			return { text: NOT_TEXT_PATCH, notText: true };
 		}
 	}
 	const tracked = gitOk(root, ["ls-files", "--error-unmatch", "--", literal(path)]);
 	if (tracked && !options.absentAtStart) {
-		const diff = gitOut(root, ["diff", options.revision, "--", literal(path)]);
-		if (diff.trim().length > 0) {
-			return { text: nameInHead(diff, path).replace(/\n+$/, ""), notText: false };
+		// The revision and the snapshot of the bytes that were read: the
+		// difference describes the same file as the hash of the content.
+		const base = revisionBlob(root, options.revision, path);
+		const snapshot = base
+			? snapshotFile(root, base, revisionMode(root, options.revision, path))
+			: null;
+		try {
+			const diff = gitOut(
+				root,
+				[
+					"diff",
+					"--no-index",
+					"--",
+					snapshot ?? "/dev/null",
+					current ?? "/dev/null",
+				],
+				{ allowExit: [0, 1] },
+			);
+			if (diff.trim().length > 0) {
+				return { text: nameInHead(diff, path).replace(/\n+$/, ""), notText: false };
+			}
+			// The file is in the index and the working directory holds the
+			// revision: the file is not an addition of the whole file.
+			return { text: "", notText: false };
+		} finally {
+			if (snapshot) rmSync(snapshot, { force: true });
 		}
-		// The file is in the index and the working directory holds the
-		// revision: the file is not an addition of the whole file.
-		return { text: "", notText: false };
 	}
 	const untracked = gitOut(
 		root,
-		["diff", "--no-index", "--", "/dev/null", path],
+		["diff", "--no-index", "--", "/dev/null", current ?? "/dev/null"],
 		{ allowExit: [0, 1] },
 	);
 	if (untracked.trim().length > 0) {
@@ -1415,16 +1538,28 @@ function linkChangeOf(
 	root: string,
 	path: string,
 	baseline: string,
+	target?: string | null,
 ): string | null {
 	const full = join(root, path);
-	try {
-		if (!lstatSync(full).isSymbolicLink()) return null;
-	} catch {
-		return null;
+	let after: string | null;
+	if (target === undefined) {
+		// The link is not part of the state of the file: it is read from
+		// the working directory.
+		try {
+			if (!lstatSync(full).isSymbolicLink()) return null;
+			after = readlinkSync(full);
+		} catch {
+			return null;
+		}
+	} else {
+		// The target is part of the state of the file: the change of the
+		// link is the change of the target that was read. A path that is
+		// not a link has no target.
+		if (target === null) return null;
+		after = target;
 	}
 	const before = blobContent(root, baseline);
 	if (before === null) return null;
-	const after = readlinkSync(full);
 	if (before === after) return null;
 	return `the target of the link changed: ${before.trim()} -> ${after}`;
 }
