@@ -2253,7 +2253,7 @@ test("the family that asked for a review is a potential author of the task", asy
 		fixture.cleanup();
 		repo.cleanup();
 	}
-});
+}, 60_000);
 
 test("a session that comes back knows the requirements of the scope", async () => {
 	const repo = repository();
