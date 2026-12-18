@@ -2221,7 +2221,7 @@ test("the authorship of a delegated write belongs to its task", async () => {
 	}
 });
 
-test("the family that asked for a review is a potential author of the task", async () => {
+test("the family that asked for a review is a potential author of the task", { timeout: 60_000 }, async () => {
 	const repo = repository();
 	const fixture = makeReview({
 		scope: () => taskScope(repo.revision, [
@@ -2253,7 +2253,7 @@ test("the family that asked for a review is a potential author of the task", asy
 		fixture.cleanup();
 		repo.cleanup();
 	}
-}, 60_000);
+});
 
 test("a session that comes back knows the requirements of the scope", async () => {
 	const repo = repository();
