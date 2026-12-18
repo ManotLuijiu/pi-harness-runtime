@@ -6,6 +6,8 @@
  * review signal that arrives during Phase 1 is recorded, never executed.
  */
 
+import type { IndexEntry } from "./scope.js";
+
 /** The phase the task currently is in. */
 export type TwoPhasePhase =
 	| "implementation"
@@ -85,6 +87,15 @@ export interface TwoPhaseState {
 	 * again is not part of the scope of the review.
 	 */
 	baselineFiles?: Record<string, string>;
+	/**
+	 * The index of the task start: the files that were staged when the
+	 * task started, with their content and their mode.
+	 *
+	 * The work that was staged before the task began is not the work of
+	 * the task. A review compares the index of now with this snapshot, so
+	 * that work stays out of the review.
+	 */
+	baselineIndex?: Record<string, IndexEntry>;
 	/** The files the review covers. */
 	scopeFiles: string[];
 	/** The review chunks the scope was split into. */

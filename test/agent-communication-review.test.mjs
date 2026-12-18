@@ -50,6 +50,38 @@ function temporary() {
 }
 
 /**
+ * The answer of the stand-in to the list of the MCP servers.
+ *
+ * The CLI of the vendor is the authority on the servers of the machine,
+ * and the harness asks it before the worker runs: a worker that may call
+ * a server of the user may read the machine of the user. The stand-in
+ * answers with the file next to it, so the test decides what the machine
+ * holds.
+ */
+const MCP_LIST = `const mcpArgs = process.argv.slice(2);
+const mcpAt = mcpArgs.indexOf("mcp");
+if (mcpAt !== -1 && mcpArgs[mcpAt + 1] === "list") {
+	const fs = require("node:fs");
+	const self = process.argv[1];
+	let raw = "[]";
+	if (fs.existsSync(self + ".mcp")) raw = fs.readFileSync(self + ".mcp", "utf8");
+	let list;
+	try { list = JSON.parse(raw); } catch (error) {
+		process.stderr.write("the list of the servers is not JSON");
+		process.exit(1);
+	}
+	const off = new Set();
+	for (const value of mcpArgs) {
+		if (typeof value === "string" && value.startsWith("mcp_servers.") && value.endsWith(".enabled=false")) {
+			off.add(value.slice("mcp_servers.".length, -".enabled=false".length));
+		}
+	}
+	process.stdout.write(JSON.stringify(list.map((server) => (off.has(server.name) ? { ...server, enabled: false } : server))));
+	process.exit(0);
+}
+`;
+
+/**
  * A stand-in of a vendored CLI.
  *
  * The program answers the probe of the sandbox, so the stand-in stands
@@ -59,7 +91,7 @@ function standIn(dir, name, body) {
 	const path = join(dir, name);
 	writeFileSync(
 		path,
-		`#!/usr/bin/env node\nif (process.argv[2] === "sandbox") { process.exit(0); }\n${body}\n`,
+		`#!/usr/bin/env node\nif (process.argv[2] === "sandbox") { process.exit(0); }\n${MCP_LIST}${body}\n`,
 		"utf8",
 	);
 	chmodSync(path, 0o755);
@@ -76,7 +108,7 @@ function standInWithoutSandbox(dir, name, body) {
 	const path = join(dir, name);
 	writeFileSync(
 		path,
-		`#!/usr/bin/env node\nif (process.argv[2] === "sandbox") { process.exit(1); }\n${body}\n`,
+		`#!/usr/bin/env node\nif (process.argv[2] === "sandbox") { process.exit(1); }\n${MCP_LIST}${body}\n`,
 		"utf8",
 	);
 	chmodSync(path, 0o755);

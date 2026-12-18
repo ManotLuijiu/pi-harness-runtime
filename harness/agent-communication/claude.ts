@@ -69,6 +69,7 @@ function answerFromResult(stdout: string): {
 	answer: string;
 	failed: boolean;
 	text: string;
+	model?: string;
 } {
 	const trimmed = stdout.trim();
 	if (trimmed.length === 0) {
@@ -82,7 +83,13 @@ function answerFromResult(stdout: string): {
 			parsed.is_error === true ||
 			(typeof parsed.subtype === "string" && parsed.subtype !== "success");
 		const errorText = errorTextOf(parsed, failed);
-		return { answer, failed, text: errorText };
+		// The worker names the model it used when it names one. The name is
+		// a fact of the reply, and a review records it.
+		const model =
+			typeof parsed.model === "string" && parsed.model.length > 0
+				? parsed.model
+				: undefined;
+		return { answer, failed, text: errorText, model };
 	} catch {
 		return { answer: "", failed: true, text: trimmed };
 	}
@@ -111,6 +118,8 @@ export function readClaudeAnswer(run: WorkerRun): {
 	status: ConsultStatus;
 	answer: string;
 	diagnostic?: string;
+	/** The model that answered, when the worker named it. */
+	model?: string;
 } {
 	if (run.spawnError) {
 		return {
@@ -135,7 +144,7 @@ export function readClaudeAnswer(run: WorkerRun): {
 	}
 	const result = answerFromResult(run.stdout);
 	if (!result.failed && result.answer.length > 0) {
-		return { status: "completed", answer: result.answer };
+		return { status: "completed", answer: result.answer, model: result.model };
 	}
 	// The worker wrote something that is not an answer: the reason is in
 	// what it wrote. A reason that is understood is named: a worker that

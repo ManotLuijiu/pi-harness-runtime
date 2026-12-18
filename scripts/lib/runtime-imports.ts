@@ -24,9 +24,12 @@
  *        - the TypeScript source of a `.js` specifier (`./x.js` -> `x.ts`),
  *          because the compiler and the Bun runtime map it, or
  *        - a directory entry point (`./x` -> `x/index.js`).
- *   4. A compiled file (`.js`) must reach a file that is PUBLISHED. A
- *      TypeScript source (`.ts`) is resolved at compile time, so it may
- *      reach a source file in the repository.
+ *   4. A PUBLISHED importer must reach a file that is PUBLISHED: a
+ *      consumer never sees the repository. The harness tree ships as
+ *      TypeScript source, so a published `.ts` file is a runtime artifact
+ *      like a compiled one. A TypeScript source that is NOT published is
+ *      resolved by the compiler before it ships, so it may reach a source
+ *      file in the repository.
  *   5. A bare import that names a WORKSPACE package cannot resolve: the
  *      workspace packages ship inside this one tarball and are never
  *      installed as separate packages, so the name does not exist at
@@ -133,7 +136,18 @@ export function stripComments(source: string): string {
 /** The STATIC import forms that carry a specifier. */
 const STATIC_IMPORT_PATTERNS: RegExp[] = [
 	// import ... from "..." / export ... from "..."
-	/(?:^|[\n;])[ \t]*(import|export)\s+(type\s+)?[^;\n]*?from\s*["']([^"']+)["']/g,
+	//
+	// The clause of an import may span several lines: the named bindings
+	// stand in braces, and the braces may hold newlines. The clause is
+	// read as a sequence of two kinds of pieces:
+	//
+	//   - a block of braces, which may hold newlines,
+	//   - one ordinary character, which may not be a newline.
+	//
+	// A newline outside the braces ends the clause, so it never reaches
+	// into the statement that follows: an `export const x = 1` is not an
+	// export that a later `from` belongs to.
+	/(?:^|[\n;])[ \t]*(import|export)\s+(type\s+)?(?:\{[^}]*\}|[^;{}"'\n])*?from\s*["']([^"']+)["']/g,
 	// import "..." (side effect)
 	/(?:^|[\n;])[ \t]*import\s*["']([^"']+)["']/g,
 ];
@@ -439,10 +453,14 @@ export function resolveRelativeImport({
 		return { ok: false, reason: "the target does not exist" };
 	}
 	// A compiled file has to reach a published file: a consumer never sees
-	// the repository. A TypeScript source is resolved by the compiler, so it
-	// may point at a source file in the repository.
+	// the repository. A published TypeScript source is a runtime artifact
+	// too - the harness tree ships as TypeScript source - so it has to
+	// reach a published file as well. A TypeScript source that is not
+	// published is resolved by the compiler before it ships, so it may
+	// point at a source file in the repository.
 	const isCompiled = /\.(js|mjs|cjs)$/.test(importer);
-	if (isCompiled && !isPublished(found)) {
+	const isRuntimeArtifact = isCompiled || isPublished(importer);
+	if (isRuntimeArtifact && !isPublished(found)) {
 		return { ok: false, target: found, reason: "the target is not published" };
 	}
 	return { ok: true, target: found };

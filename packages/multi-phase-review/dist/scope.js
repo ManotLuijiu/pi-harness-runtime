@@ -191,6 +191,17 @@ function stateOfFile(root, file, options) {
     return hash ? hash : UNKNOWN_STATE;
 }
 /**
+ * The names that Git printed, with the NUL delimiter.
+ *
+ * Git quotes the name of a file that holds a character outside the ASCII
+ * range, and a quoted name is not the name of the file: the file is then
+ * missing from the scope of a review without a word. The names are
+ * therefore read with the NUL delimiter, which keeps every name as it is.
+ */
+function namesOf(stdout) {
+    return stdout.split("\0").filter((name) => name.length > 0);
+}
+/**
  * The files that are changed in the workspace.
  *
  * The changes against the revision cover the committed and the uncommitted
@@ -201,22 +212,29 @@ function changedFiles(root, revision) {
     // The rename detection of Git reports a rename as one path, so the
     // path that is gone would not be part of the scope. The paths are
     // reported without the detection: a rename is a deletion and an
-    // addition, and both have to be reviewed.
-    const diff = runGit(root, ["diff", "--no-renames", "--name-only", revision ?? "HEAD"]);
+    // addition, and both have to be reviewed. The names are read with the
+    // NUL delimiter, so that a name with a character outside the ASCII
+    // range is the name of the file and not a quoted name.
+    const diff = runGit(root, [
+        "diff",
+        "--no-renames",
+        "--name-only",
+        "-z",
+        revision ?? "HEAD",
+    ]);
     if (diff.ok) {
-        for (const line of diff.stdout.split("\n")) {
-            const file = line.trim();
-            if (file)
-                files.add(file);
-        }
+        for (const file of namesOf(diff.stdout))
+            files.add(file);
     }
-    const untracked = runGit(root, ["ls-files", "--others", "--exclude-standard"]);
+    const untracked = runGit(root, [
+        "ls-files",
+        "--others",
+        "--exclude-standard",
+        "-z",
+    ]);
     if (untracked.ok) {
-        for (const line of untracked.stdout.split("\n")) {
-            const file = line.trim();
-            if (file)
-                files.add(file);
-        }
+        for (const file of namesOf(untracked.stdout))
+            files.add(file);
     }
     return [...files];
 }
@@ -233,7 +251,7 @@ function changedFiles(root, revision) {
  */
 export function captureBaseline(root) {
     if (!isGitRepository(root))
-        return { revision: null, dirty: {} };
+        return { revision: null, dirty: {}, index: {} };
     const revision = currentRevision(root);
     const dirty = {};
     // The state of every file that was already changed is kept, also the
@@ -242,7 +260,53 @@ export function captureBaseline(root) {
     const states = stateOfFiles(root, changedFiles(root, revision), { write: true });
     for (const [file, state] of states)
         dirty[file] = state;
-    return { revision, dirty };
+    return { revision, dirty, index: stagedEntries(root, revision) };
+}
+/**
+ * The files that were staged when the task started.
+ *
+ * The index of the task start agrees with the revision for every file
+ * that was not staged, so only the staged files have to be named. The
+ * names come from the difference between the index and the revision, and
+ * the entries come from the index itself. A file that was staged for
+ * deletion is not in the index at all: the state of it is the absence.
+ *
+ * The names are read with the NUL delimiter, so a name that holds a
+ * character outside the ASCII range stays as it is.
+ */
+export function stagedEntries(root, revision) {
+    const entries = {};
+    if (!revision)
+        return entries;
+    const names = namesOf(runGit(root, ["diff", "--cached", "--name-only", "-z", revision]).stdout);
+    if (names.length === 0)
+        return entries;
+    const chunkSize = 100;
+    for (let start = 0; start < names.length; start += chunkSize) {
+        const chunk = names.slice(start, start + chunkSize);
+        const listing = runGit(root, ["ls-files", "-s", "-z", "--", ...chunk]).stdout;
+        // The entry of a file is "<mode> <content> <stage>", and the name
+        // of the file follows it after a tab.
+        for (const record of listing.split("\0")) {
+            if (!record)
+                continue;
+            const tab = record.indexOf("\t");
+            if (tab === -1)
+                continue;
+            const fields = record.slice(0, tab).split(" ");
+            const path = record.slice(tab + 1);
+            if (fields.length < 3 || !path)
+                continue;
+            entries[path] = { blob: fields[1] || null, mode: fields[0] || null };
+        }
+    }
+    // A file that was staged for deletion is not in the index: the state
+    // of it is the absence.
+    for (const name of names) {
+        if (!(name in entries))
+            entries[name] = { blob: null, mode: null };
+    }
+    return entries;
 }
 /** The module a file belongs to (the review chunk it is grouped in). */
 export function moduleKey(file) {
@@ -362,25 +426,27 @@ export function collectScope(root, startRevision, baselineFiles) {
  */
 function candidateFiles(root, revision, baselineFiles) {
     const files = new Set();
-    const diff = runGit(root, ["diff", "--no-renames", "--name-only", revision]);
+    // The names are read with the NUL delimiter, so that a name with a
+    // character outside the ASCII range is the name of the file and not a
+    // quoted name.
+    const diff = runGit(root, ["diff", "--no-renames", "--name-only", "-z", revision]);
     if (!diff.ok) {
         return { files: [], reason: `the diff against ${revision} could not be read` };
     }
-    for (const line of diff.stdout.split("\n")) {
-        const file = line.trim();
-        if (file)
-            files.add(file);
-    }
-    const untracked = runGit(root, ["ls-files", "--others", "--exclude-standard"]);
+    for (const file of namesOf(diff.stdout))
+        files.add(file);
+    const untracked = runGit(root, [
+        "ls-files",
+        "--others",
+        "--exclude-standard",
+        "-z",
+    ]);
     if (!untracked.ok) {
         // Without the untracked files the scope would miss new work.
         return { files: [], reason: "the untracked files of the workspace could not be read" };
     }
-    for (const line of untracked.stdout.split("\n")) {
-        const file = line.trim();
-        if (file)
-            files.add(file);
-    }
+    for (const file of namesOf(untracked.stdout))
+        files.add(file);
     for (const file of Object.keys(baselineFiles ?? {}))
         files.add(file);
     return { files: [...files] };

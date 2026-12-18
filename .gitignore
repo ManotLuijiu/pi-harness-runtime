@@ -47,12 +47,16 @@ harness/skills-plan/ACTION-PLAN-DAYS-3-PLUS.md
 .pi/skills/release/*
 .pi-glla/
 
-# The package ships exactly one skill: its own, `skills/harness-runtime/`.
-# Every other skill payload lives in the user's own Qdrant collection and in
-# the installation-local skill store, so it is never committed.
+# The package ships two skills of its own: `skills/harness-runtime/`, which
+# tells an installed agent what the harness is, and
+# `skills/browser-fallback/`, which routes interactive browser work when
+# Playwright is unavailable. Every other skill payload lives in the user's
+# own Qdrant collection and in the installation-local skill store, so it is
+# never committed.
 # The runtime implementation lives in packages/skills/ and stays tracked.
 /skills/*
 !/skills/harness-runtime/
+!/skills/browser-fallback/
 /.agents/skills/
 /.claude/skills/
 

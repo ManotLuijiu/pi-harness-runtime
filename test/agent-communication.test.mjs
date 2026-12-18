@@ -98,6 +98,38 @@ function temporary() {
 }
 
 /**
+ * The answer of the stand-in to the list of the MCP servers.
+ *
+ * The CLI of the vendor is the authority on the servers of the machine,
+ * and the harness asks it before the worker runs: a worker that may call
+ * a server of the user may read the machine of the user. The stand-in
+ * answers with the file next to it, so the test decides what the machine
+ * holds.
+ */
+const MCP_LIST = `const mcpArgs = process.argv.slice(2);
+const mcpAt = mcpArgs.indexOf("mcp");
+if (mcpAt !== -1 && mcpArgs[mcpAt + 1] === "list") {
+	const fs = require("node:fs");
+	const self = process.argv[1];
+	let raw = "[]";
+	if (fs.existsSync(self + ".mcp")) raw = fs.readFileSync(self + ".mcp", "utf8");
+	let list;
+	try { list = JSON.parse(raw); } catch (error) {
+		process.stderr.write("the list of the servers is not JSON");
+		process.exit(1);
+	}
+	const off = new Set();
+	for (const value of mcpArgs) {
+		if (typeof value === "string" && value.startsWith("mcp_servers.") && value.endsWith(".enabled=false")) {
+			off.add(value.slice("mcp_servers.".length, -".enabled=false".length));
+		}
+	}
+	process.stdout.write(JSON.stringify(list.map((server) => (off.has(server.name) ? { ...server, enabled: false } : server))));
+	process.exit(0);
+}
+`;
+
+/**
  * A stand-in of a vendored CLI.
  *
  * The program is what the worker would do: it writes to stdout, to
@@ -108,7 +140,7 @@ function standIn(dir, name, body) {
 	const path = join(dir, name);
 	writeFileSync(
 		path,
-		`#!/usr/bin/env node\nif (process.argv[2] === "sandbox") { process.exit(0); }\n${body}\n`,
+		`#!/usr/bin/env node\nif (process.argv[2] === "sandbox") { process.exit(0); }\n${MCP_LIST}${body}\n`,
 		"utf8",
 	);
 	chmodSync(path, 0o755);
@@ -125,9 +157,23 @@ function standInWithoutSandbox(dir, name, body) {
 	const path = join(dir, name);
 	writeFileSync(
 		path,
-		`#!/usr/bin/env node\nif (process.argv[2] === "sandbox") { process.exit(1); }\n${body}\n`,
+		`#!/usr/bin/env node\nif (process.argv[2] === "sandbox") { process.exit(1); }\n${MCP_LIST}${body}\n`,
 		"utf8",
 	);
+	chmodSync(path, 0o755);
+	return path;
+}
+
+/**
+ * A stand-in of a vendored CLI that cannot be started.
+ *
+ * The file is on the machine and it may be run, but the interpreter of
+ * the file is not there: the process is never created. The fact is the
+ * same on every machine.
+ */
+function standInWithoutInterpreter(dir, name) {
+	const path = join(dir, name);
+	writeFileSync(path, "#!/nonexistent/interpreter-for-the-test\n", "utf8");
 	chmodSync(path, 0o755);
 	return path;
 }
@@ -922,7 +968,12 @@ test("the consult of Codex asks for nothing and reaches no server", () => {
 	assert.match(argv, /approval_policy="never"/);
 	assert.match(argv, /approvals_reviewer="user"/);
 	assert.match(argv, /features\.hooks=false/);
-	assert.match(argv, /mcp_servers=\{\}/);
+	// An empty table does not clear the servers of the user: the table is
+	// merged and not replaced, so the servers are switched off one by one
+	// by name. The measured leak is the proof: the CLI of the installed
+	// version listed every server of the user as enabled with that
+	// argument in the command.
+	assert.ok(!argv.includes("mcp_servers={}"));
 	assert.ok(!argv.includes("workspace-write"));
 	assert.ok(!argv.includes("--ignore-user-config"));
 	assert.ok(!argv.includes("dangerously"));
@@ -952,7 +1003,9 @@ test("the contained arguments of Codex keep the restrictions of the strict ones"
 	assert.match(argv, /approval_policy="never"/);
 	assert.match(argv, /approvals_reviewer="user"/);
 	assert.match(argv, /features\.hooks=false/);
-	assert.match(argv, /mcp_servers=\{\}/);
+	// The servers of the machine are switched off by name, and not by an
+	// empty table that the CLI of the vendor ignores.
+	assert.ok(!argv.includes("mcp_servers={}"));
 	assert.ok(!argv.includes("workspace-write"));
 	assert.ok(!argv.includes("auto_review"));
 });
@@ -989,6 +1042,97 @@ process.stdin.on("end", () => {
 		assert.equal(result.status, "blocked-approval");
 		assert.match(result.diagnostic, /sandbox of the machine cannot start/);
 		assert.equal(result.answer, "");
+	} finally {
+		await runtime.stop();
+		cleanup();
+		dir.cleanup();
+	}
+});
+
+/**
+ * A worker that is on the machine and cannot be started.
+ *
+ * The binary is there and it may be run, but the process is never
+ * created. This is not a question of approval and not a failure of the
+ * services of the machine: the worker failed to start, and the job says
+ * so with the words of the machine.
+ */
+test("a worker that cannot be started is a failure, not a block", async () => {
+	const dir = temporary();
+	const { runtime, cleanup } = makeRuntime({ env: pathWith(dir.dir) });
+	try {
+		const path = standInWithoutInterpreter(dir.dir, "codex");
+		const started = runtime.start({
+			target: "codex",
+			prompt: "the question",
+			workspace: dir.dir,
+			sender: SENDER,
+		});
+		assert.equal(started.status, "running");
+		const result = await runtime.wait(started.jobId, 20_000);
+		assert.ok(result);
+		assert.equal(result.status, "failed");
+		assert.match(
+			result.diagnostic ?? "",
+			/codex could not be started/,
+			"the reason names the worker that could not be started",
+		);
+		assert.match(
+			result.diagnostic ?? "",
+			/ENOENT/,
+			"the reason keeps the words of the machine",
+		);
+		assert.ok(
+			(result.diagnostic ?? "").includes(path),
+			"the reason names the binary of the worker",
+		);
+		assert.ok(
+			!result.refused,
+			"a worker that failed to start is not a refusal",
+		);
+		assert.equal(result.answer, "");
+	} finally {
+		await runtime.stop();
+		cleanup();
+		dir.cleanup();
+	}
+});
+
+/**
+ * A list of servers that is not a list.
+ *
+ * The worker is on the machine and it starts, but the services of the
+ * machine cannot be switched off for it. The job is blocked: the worker
+ * never ran, and the machine has no boundary for it.
+ */
+test("a list of servers that is not a list is a block, not a failure", async () => {
+	const dir = temporary();
+	const { runtime, cleanup } = makeRuntime({ env: pathWith(dir.dir) });
+	try {
+		const path = standIn(
+			dir.dir,
+			"codex",
+			`let data = "";
+process.stdin.on("data", (chunk) => { data += chunk; });
+process.stdin.on("end", () => {
+	process.stdout.write(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "the answer" } }));
+});`,
+		);
+		writeFileSync(path + ".mcp", "not a list", "utf8");
+		const started = runtime.start({
+			target: "codex",
+			prompt: "the question",
+			workspace: dir.dir,
+			sender: SENDER,
+		});
+		const result = await runtime.wait(started.jobId, 20_000);
+		assert.ok(result);
+		assert.equal(result.status, "blocked-approval");
+		assert.match(
+			result.diagnostic ?? "",
+			/services of the machine could not be switched off/,
+			"the reason names the services of the machine",
+		);
 	} finally {
 		await runtime.stop();
 		cleanup();

@@ -193,6 +193,34 @@ test("a string that looks like a comment is not a comment", () => {
 	assert.deepEqual(extractRelativeValueImports(source), ["./real.js"]);
 });
 
+test("an import that spans several lines is a runtime import", () => {
+	// The clause of an import may span several lines. A parser that reads
+	// the clause as one line never sees these imports, so a published
+	// importer can reach a target that no scan ever checked.
+	const source = [
+		"import {",
+		"\tapplyToolCallBudgetForTool,",
+		"\tresolveScopeFacts,",
+		'} from "./harness/tool-budget-wiring.ts";',
+		'import { single } from "./single.ts";',
+	].join("\n");
+	assert.deepEqual(extractRelativeValueImports(source), [
+		"./harness/tool-budget-wiring.ts",
+		"./single.ts",
+	]);
+});
+
+test("a statement that is not an import does not reach the from of another statement", () => {
+	// The clause of an import ends with its statement. An `export` that is
+	// not a re-export must not borrow the `from` of the statement that
+	// follows it.
+	const source = [
+		"export const answer = 42;",
+		'import { later } from "./later.ts";',
+	].join("\n");
+	assert.deepEqual(extractRelativeValueImports(source), ["./later.ts"]);
+});
+
 test("a type-only import is not a runtime import", () => {
 	const source = [
 		'import type { JobStateMachine } from "../../harness/job-state-machine.js";',
@@ -285,6 +313,46 @@ test("a compiled file must reach a published file", () => {
 		isPublished: () => false,
 	});
 	assert.equal(source.ok, true);
+});
+
+test("a published TypeScript source must reach a published file", () => {
+	const dir = mkdtempSync(join(tmpdir(), "runtime-imports-"));
+	writeFileSync(join(dir, "published.ts"), "");
+	writeFileSync(join(dir, "private.ts"), "");
+	const importer = join(dir, "importer.ts");
+	const source = join(dir, "source.ts");
+	const isPublished = (candidate) =>
+		candidate === importer || candidate === join(dir, "published.ts");
+
+	// The harness tree ships as TypeScript source, so a published `.ts`
+	// file is a runtime artifact: a consumer runs it as it is. It has to
+	// reach a published target, exactly like a compiled file.
+	const published = resolveRelativeImport({
+		importer,
+		specifier: "./published.ts",
+		exists: existsSync,
+		isPublished,
+	});
+	assert.equal(published.ok, true);
+
+	const privateTarget = resolveRelativeImport({
+		importer,
+		specifier: "./private.ts",
+		exists: existsSync,
+		isPublished,
+	});
+	assert.equal(privateTarget.ok, false);
+	assert.match(privateTarget.reason, /not published/);
+
+	// The same import from a source file that is NOT published is
+	// resolved by the compiler before it ships and may reach a source.
+	const unpublished = resolveRelativeImport({
+		importer: source,
+		specifier: "./private.ts",
+		exists: existsSync,
+		isPublished,
+	});
+	assert.equal(unpublished.ok, true);
 });
 
 test("an import inside a template literal is documentation, not an import", () => {

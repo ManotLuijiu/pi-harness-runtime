@@ -27,9 +27,10 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { filteredEnv, runCli } from "./cli-runner.ts";
+import { filteredEnv, runCli, WorkerSpawnError } from "./cli-runner.ts";
 import { claudeAdapter } from "./claude.ts";
 import { bridgeConfig, bridgeRequested } from "./bridge-config.ts";
+import type { BridgeConfig } from "./bridge-config.ts";
 import { codexAdapter } from "./codex.ts";
 import { resolveBinary, sandboxAvailableAsync, unsandboxedAuthorized } from "./detect.ts";
 import { stageWorkspace } from "./staging.ts";
@@ -166,6 +167,29 @@ export interface ConsultInput {
 	 * named the files, and the worker writes them into the copy.
 	 */
 	mode?: "read" | "write";
+	/**
+	 * Keep the answer of the worker in the store?
+	 *
+	 * A review keeps the validated review and not the raw answer of the
+	 * worker.
+	 */
+	persistAnswer?: boolean;
+	/**
+	 * May the worker address the session through the reverse bridge?
+	 *
+	 * A review does not need the bridge: the reviewer answers about a
+	 * patch and does not address the session that asked.
+	 */
+	disableBridge?: boolean;
+	/**
+	 * May the path of the workspace be rewritten in the question?
+	 *
+	 * The copy of the workspace has another path, and the question of a
+	 * worker names the path of the copy. A review binds the exact patch
+	 * it sends, so a patch that holds the path of the workspace is sent
+	 * as it is.
+	 */
+	mapWorkspacePaths?: boolean;
 }
 
 /**
@@ -218,6 +242,14 @@ export const DEFAULT_MAX_PER_TARGET = 1;
 export const CONSULT_HOP_LIMIT = 1;
 
 /**
+ * How many results of finished jobs the memory of a session keeps.
+ *
+ * The memory holds the answer of a job that does not persist it, so a
+ * session that comes back to a job it asked for still finds it.
+ */
+export const RECENT_RESULTS = 64;
+
+/**
  * The runtime of the consultations.
  */
 export class AgentCommunicationRuntime {
@@ -244,6 +276,15 @@ export class AgentCommunicationRuntime {
 	private readonly onJobEnd?: (job: ConsultJobEvent) => void;
 	/** The jobs that are running right now. */
 	private readonly running = new Map<string, RunningJob>();
+	/**
+	 * The results of the jobs that finished in this session.
+	 *
+	 * A job that does not persist its answer has no answer on the disk,
+	 * and the session that asked may still read it: the memory of the
+	 * session keeps the result of the jobs that finished, for as long as
+	 * the session lives.
+	 */
+	private readonly recent = new Map<string, ConsultResult>();
 	/** The environment of the workers, read once. */
 	private env?: Record<string, string>;
 
@@ -311,24 +352,43 @@ export class AgentCommunicationRuntime {
 	private async argvFor(
 		adapter: ConsultAdapter,
 		request: ConsultRequest,
+		cwd: string,
 	): Promise<{
 		argv: readonly string[];
 		note?: string;
 		blocked?: string;
+		/** The worker could not be started at all. */
+		spawnError?: string;
 	}> {
 		// The reverse bridge lets the worker address a live Pi session. The
 		// human asks for it by name, and the workspace of the user is
 		// given to the bridge: the worker works in a copy, and the copy is
 		// not the workspace of the user.
-		const bridge = bridgeRequested(this.envSource)
-			? bridgeConfig(request.workspace, { env: this.envSource })
-			: undefined;
+		const bridge =
+			!request.disableBridge && bridgeRequested(this.envSource)
+				? bridgeConfig(request.workspace, { env: this.envSource })
+				: undefined;
+		// The services of the machine are switched off before the worker
+		// runs: a worker that may call a server of the user may read the
+		// machine of the user, and a review sends it a diff of the
+		// project.
+		const { prepared, blocked, spawnError } = await this.prepareArgv(
+			adapter,
+			cwd,
+			bridge,
+		);
+		if (blocked) return { argv: adapter.argv, blocked };
+		// The worker could not be started at all: the machine has no
+		// boundary to ask about, and no question of approval is open.
+		// The worker never ran, so the job fails and says why.
+		if (spawnError) return { argv: adapter.argv, spawnError };
 		const strictArgv =
-			bridge && adapter.bridgeArgv ? adapter.bridgeArgv(bridge) : adapter.argv;
+			prepared?.argv ??
+			(bridge && adapter.bridgeArgv ? adapter.bridgeArgv(bridge) : adapter.argv);
 		if (request.mode === "write") {
-			return this.writeArgvFor(adapter, strictArgv);
+			return this.writeArgvFor(adapter, strictArgv, prepared?.writeArgv);
 		}
-		const fallbackArgv = adapter.fallbackArgv;
+		const fallbackArgv = prepared?.fallbackArgv ?? adapter.fallbackArgv;
 		if (!fallbackArgv) return { argv: strictArgv };
 		// The probe measures the machine with the CLI of the vendor, the
 		// one the machine itself has. A stand-in of a test is not asked:
@@ -364,11 +424,60 @@ export class AgentCommunicationRuntime {
 	 * writes into the copy, and the harness applies the files that the
 	 * human named.
 	 */
+	/**
+	 * The arguments of the adapter, with the services of the machine
+	 * switched off.
+	 *
+	 * The adapter asks the CLI of the vendor in the copy of the
+	 * workspace, which is where the worker runs, so that the names are
+	 * the names of the services that the worker would hold.
+	 *
+	 * A worker whose services cannot be switched off may not run: the
+	 * job is refused instead of being started next to the services of
+	 * the machine.
+	 */
+	private async prepareArgv(
+		adapter: ConsultAdapter,
+		cwd: string,
+		bridge?: BridgeConfig,
+	): Promise<{
+		prepared?: {
+			argv: readonly string[];
+			fallbackArgv?: readonly string[];
+			writeArgv?: readonly string[];
+		};
+		blocked?: string;
+		/** The worker could not be started at all. */
+		spawnError?: string;
+	}> {
+		if (!adapter.argvFor) return {};
+		try {
+			const prepared = await adapter.argvFor({
+				binary: adapter.binary,
+				cwd,
+				bridge,
+			});
+			return { prepared };
+		} catch (error) {
+			// The worker could not be started: the binary is on the
+			// machine, but the process was never created. This is not a
+			// question of approval and not a failure of the services of the
+			// machine, so the words of the machine are kept.
+			if (error instanceof WorkerSpawnError) {
+				return { spawnError: error.spawnError };
+			}
+			return {
+				blocked: `the services of the machine could not be switched off for the worker ${adapter.target}, so the worker was not started: ${error instanceof Error ? error.message : String(error)}`,
+			};
+		}
+	}
+
 	private async writeArgvFor(
 		adapter: ConsultAdapter,
 		strictArgv: readonly string[],
+		preparedWriteArgv?: readonly string[],
 	): Promise<{ argv: readonly string[]; note?: string; blocked?: string }> {
-		const writeArgv = adapter.writeArgv;
+		const writeArgv = preparedWriteArgv ?? adapter.writeArgv;
 		if (!writeArgv) {
 			return {
 				argv: strictArgv,
@@ -479,6 +588,9 @@ export class AgentCommunicationRuntime {
 			sender: input.sender,
 			keepStaging: input.keepStaging,
 			mode: input.mode ?? "read",
+			persistAnswer: input.persistAnswer,
+			disableBridge: input.disableBridge,
+			mapWorkspacePaths: input.mapWorkspacePaths,
 		};
 		const abort = new AbortController();
 		const record: JobRecord = {
@@ -625,8 +737,25 @@ export class AgentCommunicationRuntime {
 			// The arguments are read inside the block that throws the copy
 			// away: a probe that fails must not leave a copy of the
 			// project of the user in the temporary directory.
-			const argv = await this.argvFor(adapter, request);
+			const argv = await this.argvFor(adapter, request, staged.path);
 			note = argv.note;
+			if (argv.spawnError) {
+				// The worker could not be started at all: the binary is on
+				// the machine, but the process was never created. This is
+				// not a question of approval: the worker failed to start,
+				// and the job says so with the words of the machine.
+				return this.finish(request, {
+					jobId: request.jobId,
+					correlationId: request.correlationId,
+					target: request.target,
+					workspace: request.workspace,
+					status: "failed",
+					answer: "",
+					diagnostic: `${adapter.target} could not be started: ${argv.spawnError}`,
+					durationMs: this.now() - request.startedAt,
+					changedFiles: [],
+				});
+			}
 			if (argv.blocked) {
 				// The worker was never started: the machine has no boundary
 				// for it and the human did not ask for that mode.
@@ -648,7 +777,10 @@ export class AgentCommunicationRuntime {
 				binary: adapter.binary,
 				argv: argv.argv,
 				cwd: staged.path,
-				stdin: staged.mapPrompt(request.prompt),
+				stdin:
+					request.mapWorkspacePaths === false
+						? request.prompt
+						: staged.mapPrompt(request.prompt),
 				timeoutMs: request.timeoutMs,
 				signal: job.abort.signal,
 				env: adapter.env,
@@ -682,8 +814,12 @@ export class AgentCommunicationRuntime {
 			workspace: request.workspace,
 			status: read.status,
 			answer: staged.mapAnswer(read.answer),
+			model: read.model,
 			diagnostic,
 			exitCode: run.exitCode,
+			// The runner knows when it cut the output of the worker off:
+			// an answer that was cut off is not the answer of the worker.
+			truncated: run.truncated,
 			durationMs: run.durationMs,
 			changedFiles,
 			stagedPath: request.keepStaging ? staged.path : undefined,
@@ -709,9 +845,13 @@ export class AgentCommunicationRuntime {
 			target: request.target,
 			workspace: request.workspace,
 			status: result.status,
-			answer: result.answer,
+			// The answer of a job that does not keep it is not written to the
+			// disk: a review keeps its validated review and not the raw text
+			// of another model.
+			answer: request.persistAnswer === false ? "" : result.answer,
 			diagnostic: result.diagnostic,
 			exitCode: result.exitCode,
+			truncated: result.truncated,
 			refused: result.refused,
 			durationMs: result.durationMs,
 			changedFiles: result.changedFiles,
@@ -721,6 +861,7 @@ export class AgentCommunicationRuntime {
 			timeoutMs: request.timeoutMs,
 		});
 		this.running.delete(request.jobId);
+		this.remember(result);
 		this.onJobEnd?.({
 			jobId: request.jobId,
 			target: request.target,
@@ -731,6 +872,22 @@ export class AgentCommunicationRuntime {
 			`[agent] ${request.target} ${result.status} in ${result.durationMs}ms (${request.jobId})`,
 		);
 		return result;
+	}
+
+	/**
+	 * Keep the result of a job in the memory of the session.
+	 *
+	 * The memory is bounded: the oldest results go when the session has
+	 * more of them than it needs.
+	 */
+	private remember(result: ConsultResult): void {
+		this.recent.delete(result.jobId);
+		this.recent.set(result.jobId, result);
+		while (this.recent.size > RECENT_RESULTS) {
+			const oldest = this.recent.keys().next();
+			if (oldest.done) break;
+			this.recent.delete(oldest.value);
+		}
 	}
 
 	/**
@@ -749,6 +906,10 @@ export class AgentCommunicationRuntime {
 				durationMs: 0,
 			};
 		}
+		// The result of a job that finished in this session is in the
+		// memory: it holds the answer of a job that does not persist it.
+		const recent = this.recent.get(jobId);
+		if (recent) return recent;
 		const record = this.store.read(jobId);
 		if (!record) return undefined;
 		return {
@@ -760,6 +921,7 @@ export class AgentCommunicationRuntime {
 			answer: record.answer ?? "",
 			diagnostic: record.diagnostic,
 			exitCode: record.exitCode,
+			truncated: record.truncated,
 			refused: record.refused,
 			durationMs: record.durationMs ?? 0,
 			changedFiles: record.changedFiles,

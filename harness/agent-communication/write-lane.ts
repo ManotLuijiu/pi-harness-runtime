@@ -42,6 +42,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import type { ConsultSender, ConsultTarget } from "./types.ts";
 import type { AgentCommunicationRuntime } from "./runtime.ts";
+import { REVIEWER_FAMILIES, type AuthorshipRegistry } from "./review/authorship.ts";
 
 /**
  * The request of the write lane.
@@ -64,6 +65,23 @@ export interface WriteLaneRequest {
 	sender: ConsultSender;
 	/** How long the worker may take. */
 	timeoutMs?: number;
+	/**
+	 * The registry of the authorship.
+	 *
+	 * The lane writes the files of a worker of another vendor into the
+	 * workspace of the user. The registry remembers who wrote them, so a
+	 * review knows that the worker may not review its own work.
+	 */
+	authors?: AuthorshipRegistry;
+	/**
+	 * The task the write belongs to.
+	 *
+	 * The authorship of a delegated write belongs to the task that asked
+	 * for it: a task of the same workspace that changed the same file on
+	 * its own is not the work of that worker, and its review may go to
+	 * the same reviewer.
+	 */
+	taskId?: string;
 }
 
 /**
@@ -852,6 +870,14 @@ export async function writeThroughWorker(
 				diagnostic: "the worker wrote nothing that was named",
 			};
 		}
+		// The worker of another vendor wrote these files: the registry
+		// remembers it, so a review of them does not go to the same
+		// family.
+		request.authors?.note(
+			REVIEWER_FAMILIES[request.target],
+			applied.map((file) => file.path),
+			{ workspace: request.workspace, taskId: request.taskId },
+		);
 		return {
 			status: "written",
 			applied,

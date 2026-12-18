@@ -14,8 +14,10 @@
  * The plugin now lives in `plugins/`, which is committed and published.
  *
  * `skills/harness-runtime/` stays: it is the skill of the package itself, it
- * is written for every user of the package, and it is public content. Every
- * other directory under `skills/` belongs to a user and is never committed.
+ * is written for every user of the package, and it is public content.
+ * `skills/browser-fallback/` stays for the same reason: it routes interactive
+ * browser work for every user of the package. Every other directory under
+ * `skills/` belongs to a user and is never committed.
  *
  * The boundary itself is checked against the exact file list npm produces.
  * The allowlist in the manifest is an intention; the tarball is the fact.
@@ -41,11 +43,52 @@ const FORBIDDEN_PREFIXES = [
 	".claude/skills/",
 ];
 
-/** The one skill directory the package owns and publishes. */
-const PACKAGE_SKILL_DIR = "skills/harness-runtime/";
+/** The skill directories the package owns and publishes. */
+const PACKAGE_SKILL_DIRS = ["skills/harness-runtime/", "skills/browser-fallback/"];
 
 /** The skill files the package must ship. */
-const REQUIRED_SKILL_FILES = ["skills/harness-runtime/SKILL.md"];
+const REQUIRED_SKILL_FILES = [
+	"skills/harness-runtime/SKILL.md",
+	"skills/browser-fallback/SKILL.md",
+];
+
+/**
+ * The runnable entry points the skills of the package document.
+ *
+ * A skill that tells an agent to run a file must ship that file. The
+ * boundary check above only proves that the skill DOCUMENT is published;
+ * without this list the tarball could carry the document and lose the
+ * command it names, and the failure would appear in an installation.
+ */
+const REQUIRED_SKILL_ENTRY_POINTS = {
+	"skills/browser-fallback/SKILL.md": [
+		"harness/browser/route.ts",
+		"harness/browser/shoulder-request.ts",
+	],
+	"skills/harness-runtime/SKILL.md": [
+		"packages/auth/src/run-minimax-auth.ts",
+		// The skill ships a runnable TypeScript example that imports
+		// these two files of the harness tree. An installed agent that
+		// runs the example needs them, so the contract names them.
+		"harness/pty-probe.ts",
+		"harness/tool-budget.ts",
+	],
+};
+
+/**
+ * The files the browser entry points reach at runtime.
+ *
+ * The entry points are Bun programs that import their siblings. A tarball
+ * that carries the command but not its sibling carries a command that
+ * cannot load, so the siblings are required as well.
+ */
+const BROWSER_RUNTIME_DEPENDENCIES = [
+	"harness/browser/authorization.ts",
+	"harness/browser/failure.ts",
+	"harness/browser/fallback.ts",
+	"harness/browser/playwright.ts",
+	"harness/browser/shoulder.ts",
+];
 
 /** The plugin files the package must ship. */
 const REQUIRED_PLUGIN_FILES = [
@@ -101,6 +144,7 @@ const ALLOWED_PUBLISHED_MARKDOWN = new Set([
 	"prompts/slash-commands.md",
 	"prompts/write-review.md",
 	"skills/harness-runtime/SKILL.md",
+	"skills/browser-fallback/SKILL.md",
 ]);
 
 function trackedFiles() {
@@ -114,7 +158,7 @@ function trackedFiles() {
 /** Whether a path is a skill payload the package must not publish. */
 function isForbiddenSkillPath(file) {
 	if (!file.startsWith("skills/")) return false;
-	return !file.startsWith(PACKAGE_SKILL_DIR);
+	return !PACKAGE_SKILL_DIRS.some((dir) => file.startsWith(dir));
 }
 
 /** The exact file list npm would publish. */
@@ -143,14 +187,14 @@ test("the package allowlist ships the plugin and the package's own skill", () =>
 		files.some((entry) => entry === "/plugins/**/*" || entry === "plugins/**/*"),
 		"the plugin directory must be in the files allowlist",
 	);
-	assert.ok(
-		files.some(
-			(entry) =>
-				entry === "/skills/harness-runtime/**/*" ||
-				entry === "skills/harness-runtime/**/*",
-		),
-		"the package's own skill must be in the files allowlist",
-	);
+	for (const dir of PACKAGE_SKILL_DIRS) {
+		assert.ok(
+			files.some(
+				(entry) => entry === `/${dir}**/*` || entry === `${dir}**/*`,
+			),
+			`the package's own skill ${dir} must be in the files allowlist`,
+		);
+	}
 	assert.ok(
 		!files.some((entry) => entry.startsWith(".pi/")),
 		"the .pi directory must not be in the files allowlist",
@@ -192,7 +236,7 @@ test("the package allowlist does not use a basename-only markdown pattern", () =
 
 test("the package declares the skill directory to pi", () => {
 	// `pi.skills` tells pi where to find the skills of the package. The
-	// package ships exactly one, and this is where it lives.
+	// package ships its own skills, and this is where they live.
 	assert.deepEqual(
 		manifest.pi?.skills,
 		["./skills"],
@@ -281,12 +325,15 @@ test("the ignore rules keep the local directories out of the index", () => {
 	}
 });
 
-test("the ignore rules let the package's own skill through", () => {
+test("the ignore rules let the package's own skills through", () => {
 	const gitignore = readFileSync(join(ROOT, ".gitignore"), "utf8");
-	assert.ok(
-		gitignore.split("\n").map((line) => line.trim()).includes("!/skills/harness-runtime/"),
-		"the .gitignore must un-ignore the package's own skill",
-	);
+	const rules = gitignore.split("\n").map((line) => line.trim());
+	for (const dir of PACKAGE_SKILL_DIRS) {
+		assert.ok(
+			rules.includes(`!/${dir}`),
+			`the .gitignore must un-ignore the package's own skill ${dir}`,
+		);
+	}
 });
 
 test("the ignore rules still protect the private release skill", () => {
@@ -341,6 +388,70 @@ test("the published tarball still ships the skill and the plugin", () => {
 	const files = new Set(publishedFiles());
 	for (const required of [...REQUIRED_SKILL_FILES, ...REQUIRED_PLUGIN_FILES]) {
 		assert.ok(files.has(required), `${required} must be in the tarball`);
+	}
+});
+
+test("the published tarball ships the commands the skills tell an agent to run", () => {
+	const files = new Set(publishedFiles());
+
+	for (const [skill, entryPoints] of Object.entries(
+		REQUIRED_SKILL_ENTRY_POINTS,
+	)) {
+		for (const entryPoint of entryPoints) {
+			assert.ok(
+				files.has(entryPoint),
+				`${entryPoint} must be in the tarball - ${skill} tells an installed agent to run it`,
+			);
+		}
+	}
+});
+
+test("the published tarball ships the runtime dependencies of the browser commands", () => {
+	const files = new Set(publishedFiles());
+
+	for (const dependency of BROWSER_RUNTIME_DEPENDENCIES) {
+		assert.ok(
+			files.has(dependency),
+			`${dependency} must be in the tarball - the browser commands import it`,
+		);
+	}
+});
+
+test("the skills document exactly the entry points the package requires", () => {
+	// The list above is the contract, and the documents are the fact. A
+	// skill that names a command the contract does not require would ship
+	// a command the package does not guarantee, and a contract entry point
+	// that no skill names is a file nobody is told to run.
+	for (const [skill, entryPoints] of Object.entries(
+		REQUIRED_SKILL_ENTRY_POINTS,
+	)) {
+		const document = readFileSync(join(ROOT, skill), "utf8");
+		for (const entryPoint of entryPoints) {
+			assert.ok(
+				document.includes(entryPoint),
+				`${skill} must document ${entryPoint}`,
+			);
+		}
+	}
+});
+
+test("the contract names every relative import a skill document shows", () => {
+	// The documents of the skills show runnable examples. A relative
+	// import in such an example is a file an installed agent needs, so
+	// the contract has to name it: otherwise the tarball may carry the
+	// document and lose the file the example imports.
+	for (const skill of Object.keys(REQUIRED_SKILL_ENTRY_POINTS)) {
+		const document = readFileSync(join(ROOT, skill), "utf8");
+		const imported = [
+			...document.matchAll(/from\s+["'](\.\.?\/[^"']+)["']/g),
+		].map((match) => match[1].replace(/^\.\//, ""));
+
+		for (const target of imported) {
+			assert.ok(
+				REQUIRED_SKILL_ENTRY_POINTS[skill].includes(target),
+				`${skill} shows the import of ${target}, so the contract has to name it`,
+			);
+		}
 	}
 });
 

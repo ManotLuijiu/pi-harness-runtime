@@ -108,6 +108,11 @@ import {
 	registerAgentCommunication,
 } from "./harness/agent-communication/registration.ts";
 import { registerAgentCommunicationTools } from "./harness/agent-communication/tools.ts";
+import {
+	familyOfProvider,
+} from "./harness/agent-communication/review/authorship.ts";
+import { SessionFamilyRecorder } from "./harness/agent-communication/review/session-family.ts";
+import { registerAgentReviewTool } from "./harness/agent-communication/review/tools.ts";
 import { writeThroughWorker } from "./harness/agent-communication/write-lane.ts";
 import {
 	detectWorkers,
@@ -951,6 +956,14 @@ let agentCommunication:
 	| {
 			runtime: import("./harness/agent-communication/runtime.ts").AgentCommunicationRuntime;
 			sender: () => import("./harness/agent-communication/types.ts").ConsultSender;
+			/**
+			 * The registry of the authorship.
+			 *
+			 * The write lane records the files that a worker of another
+			 * vendor wrote into it, so a review of those files knows
+			 * that the worker may not review its own work.
+			 */
+			authors?: import("./harness/agent-communication/review/authorship.ts").AuthorshipRegistry;
 	  }
 	| null = null;
 
@@ -11610,6 +11623,44 @@ export default async function (pi: ExtensionAPI) {
 				} | null
 			)?.sessionManager?.getSessionId?.(),
 		log: (message: string) => logToFile("[agent-communication]", message),
+		// The outside review needs to know what the task changed, and who
+		// wrote it: the state of the workflow holds the scope of the task,
+		// and the provider of the model of the session holds the family of
+		// the author.
+		scope: () => {
+			const runtime = sharedState.twoPhaseRuntime as
+				| {
+					getState: () => {
+						taskId: string;
+						startRevision?: string | null;
+						baselineFiles?: Record<string, string>;
+						baselineIndex?: Record<
+							string,
+							{ blob: string | null; mode: string | null }
+						>;
+						chunks?: { id: string; files: string[] }[];
+					};
+				  }
+				| null
+				| undefined;
+			const state = runtime?.getState?.();
+			if (!state) return undefined;
+			return {
+				taskId: state.taskId,
+				startRevision: state.startRevision ?? null,
+				baselineFiles: state.baselineFiles ?? {},
+				// The index of the task start: the work that was staged
+				// before the task began is not the work of the task, and a
+				// review measures the staged part of a file against this
+				// snapshot.
+				...(state.baselineIndex ? { baselineIndex: state.baselineIndex } : {}),
+				chunks: (state.chunks ?? []).map((chunk) => ({
+					id: chunk.id,
+					files: chunk.files,
+				})),
+			};
+		},
+		sessionFamily: () => familyOfProvider(lastActiveProvider),
 		onJobStart: (job) => {
 			pendingActions.register({
 				id: agentConsultActionId(job.jobId),
@@ -11627,9 +11678,20 @@ export default async function (pi: ExtensionAPI) {
 	});
 	if (registration) {
 		registerAgentCommunicationTools(pi, registration.tools);
+		// The outside review is part of the consultation: it reaches the
+		// same CLIs of the machine and it is advisory. Its findings never
+		// close a task and they never approve anything.
+		if (registration.review) {
+			registerAgentReviewTool(pi, {
+				runtime: registration.review,
+				sender: registration.sender,
+				workspace: registration.tools.workspace,
+			});
+		}
 		agentCommunication = {
 			runtime: registration.runtime,
 			sender: registration.sender,
+			authors: registration.review?.authorsRegistry,
 		};
 	}
 	// A session that stops leaves no worker behind: a worker that runs on
@@ -14202,6 +14264,17 @@ issue is not authorized work of the current request).
 	/** Active provider for the current/last-seen model. Updated by event handlers. */
 	let lastActiveProvider: ProviderId | null = null;
 
+	/**
+	 * The family of the session, remembered for the task of the session.
+	 *
+	 * The recorder asks for the registry of the authorship every time:
+	 * the registry is assigned when the consultation is registered, and
+	 * that may happen after the first turn of the session.
+	 */
+	const sessionFamilies = new SessionFamilyRecorder(
+		() => agentCommunication?.authors,
+	);
+
 	/** Set the active provider; triggers a footer refresh. */
 	function noteActiveProvider(modelId: string | null | undefined): void {
 		const p = providerFromModelId(modelId);
@@ -14210,6 +14283,14 @@ issue is not authorized work of the current request).
 		// 	"-> provider =",
 		// 	p,
 		// );
+		// The family of the session is an author of the task of the
+		// session: it is written to the registry as soon as the family
+		// and the task are known, and not only when the model changes.
+		// A session that writes a patch and ends before a review is
+		// asked for still leaves the record of the family that wrote it,
+		// and a session that comes back under another model still knows
+		// which family wrote the change.
+		sessionFamilies.note(p, currentTaskId());
 		if (p !== lastActiveProvider) {
 			lastActiveProvider = p;
 			if (footerSetStatus) {
@@ -14222,6 +14303,19 @@ issue is not authorized work of the current request).
 				);
 			}
 		}
+	}
+
+	/**
+	 * The task of the session, when the session has one.
+	 */
+	function currentTaskId(): string | undefined {
+		const state = (
+			sharedState.twoPhaseRuntime as
+				| { getState?: () => { taskId?: string } }
+				| null
+				| undefined
+		)?.getState?.();
+		return state?.taskId;
 	}
 
 	function getMiniMaxUsageSince(sinceMs: number): {
@@ -15129,6 +15223,12 @@ issue is not authorized work of the current request).
 						? question
 						: "Write the plan into the named files.",
 				sender: agentCommunication.sender(),
+				// The worker of another vendor wrote these files: the
+				// registry of the session remembers it, so a review of
+				// them does not go to the same family. The authorship
+				// belongs to the task that asked for the write.
+				authors: agentCommunication.authors,
+				taskId: currentTaskId(),
 			});
 			const lines = [`[WRITE] ${outcome.status}`];
 			for (const file of outcome.applied) {
@@ -15540,6 +15640,22 @@ issue is not authorized work of the current request).
 		if (msg?.role === "user") {
 			hideHarnessBlock();
 		}
+	});
+
+	pi.on("session_start", (_event, ctx) => {
+		// The provider of the session is known before the first turn
+		// ends: a review that is asked in the first turn knows the family
+		// of the session that wrote the change.
+		noteActiveProvider(ctx.model?.id ?? null);
+	});
+
+	pi.on("before_agent_start", (_event, ctx) => {
+		// The provider of the run is known before the run can edit the
+		// task or ask for a review of it: the model that runs the turn
+		// is the model that may have written the change. The handler
+		// returns nothing: it observes the provider, it does not change
+		// the prompt of the run.
+		noteActiveProvider(ctx.model?.id ?? null);
 	});
 
 	pi.on("turn_end", (_event, ctx) => {

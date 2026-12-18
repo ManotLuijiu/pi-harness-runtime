@@ -1,5 +1,11 @@
 # Development Rules
 
+## Wiki File Paths
+
+Whenever you create, update, or deliver a file in `wiki/`, include the exact
+absolute filesystem path of each file in your final response. Show the full path
+as visible text so the user can copy it directly.
+
 ## Single Published App (CRITICAL)
 
 **`pi-harness-runtime` is the ONLY npm package a user installs.** Every internal

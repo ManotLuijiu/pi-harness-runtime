@@ -1,4 +1,4 @@
-## [1.1.562](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.562) (2026-12-15)
+## [1.1.563](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.563) (2026-12-17)
 
 
 ### Features
@@ -59,6 +59,7 @@
 * **reconciliation:** reconcile the request todos before Pi stops ([f1549e5](https://github.com/ManotLuijiu/pi-harness-runtime/commit/f1549e5d078e227e23324206d6db21fde43fd714))
 * **reconciliation:** tell the agent to give every Todo a completion condition ([940f862](https://github.com/ManotLuijiu/pi-harness-runtime/commit/940f86223ef130d9ae1385386d72e47619d3e985))
 * **recovery:** a MiniMax quota exhaustion waits for the captured reset plus ten minutes ([5af08a0](https://github.com/ManotLuijiu/pi-harness-runtime/commit/5af08a0e86c8c93fa5b7ff64a7b08e4514bc68f3))
+* **review:** implement the council-inspired outside code review pilot ([9d974f4](https://github.com/ManotLuijiu/pi-harness-runtime/commit/9d974f4db266a160b8d6389794fb09bc15d3ecd1))
 * **review:** the review starts on its own when the implementation is done ([04f51f5](https://github.com/ManotLuijiu/pi-harness-runtime/commit/04f51f599cd3222b6c74dd8fadb1373bd72d9bd7))
 * **scope:** a marked resume and a backlog that only an approval starts ([19d3320](https://github.com/ManotLuijiu/pi-harness-runtime/commit/19d33204819cf05e678996fddf4c4621f0dd7d2f))
 * **skills:** the OmniGraph source, read-only, with its row in the startup ([cc42e5f](https://github.com/ManotLuijiu/pi-harness-runtime/commit/cc42e5f50edc9be4b8415c039a42a935ecc16072))
@@ -75,6 +76,7 @@
 
 * **approval:** the corrections of the review of the seven findings ([4f13f49](https://github.com/ManotLuijiu/pi-harness-runtime/commit/4f13f49beadf2957acf3a9dd3fc4201bd38d3104))
 * **approval:** the seven findings of the task diff ([7825b1d](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7825b1dc04c54294b6ef474a01bc528bfa399154))
+* **browser:** the browser work stopped when the browser of Playwright could not start; the release hands the work to a read-only Shoulder share only when Playwright cannot do it, and never hides a failure of the application behind a fallback
 * **budget:** bound every tool call with the declared facts of the request ([d355202](https://github.com/ManotLuijiu/pi-harness-runtime/commit/d3552028ed337f31d54740c1539640858cc0634e))
 * **budget:** let the later handlers of a call see the budget of the request ([412a01e](https://github.com/ManotLuijiu/pi-harness-runtime/commit/412a01ec523de6b132e26af8eaeeb7be08c4f89a))
 * **capture:** keep the requested work in the steps and the scope of the request ([4a07e35](https://github.com/ManotLuijiu/pi-harness-runtime/commit/4a07e35398ee7081ddac2fb6ba9a9c7fc6a9fd2f))
@@ -232,6 +234,8 @@
 * **release:** the release scans the tree of the commit it publishes ([7d47a0b](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7d47a0b5406480a1e1d3a52623a76aabd1e2d0ba))
 * **resume:** keep a review-pending request alive when a late resume is suppressed ([3e8cd0c](https://github.com/ManotLuijiu/pi-harness-runtime/commit/3e8cd0c26b07983e6368078fcf5183932ab9a7e1))
 * **resume:** keep the actionable steer of the workflow alive and classify the review todo by its kind ([67a2db5](https://github.com/ManotLuijiu/pi-harness-runtime/commit/67a2db5de53dff3b7cbd399135c8d13ec52e9d56))
+* **review:** the findings of the outside review named no corrected behavior; the release carries the confirmed repairs, the durable record of every disposition, and the check that proves a finding against the workspace
+* **review:** the patch of the capture described another read of the file than the content that was hashed; the capture reads the file once, and the hash, the mode, the counts and the patch come from the same bytes
 * **runtime:** show only the latest installed release in the startup notes ([787ba6c](https://github.com/ManotLuijiu/pi-harness-runtime/commit/787ba6c5bb077161d0b218f38a4f9c3caa811732))
 * **scope:** a session that ends leaves no proposal behind ([9aad01e](https://github.com/ManotLuijiu/pi-harness-runtime/commit/9aad01e1f13446da1d01032e9967cadf66772792))
 * **scope:** the findings of the review of the scope expansion ([92372e5](https://github.com/ManotLuijiu/pi-harness-runtime/commit/92372e51ca31198593025ce8671b226d2ca7182e))

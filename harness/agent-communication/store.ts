@@ -38,6 +38,13 @@ export interface JobRecord {
 	/** The exit code of the worker, when it ran. */
 	exitCode?: number;
 	/**
+	 * Was the output of the worker cut off?
+	 *
+	 * The answer of a worker whose output was cut off is not the answer
+	 * of the worker, and the record has to say so.
+	 */
+	truncated?: boolean;
+	/**
 	 * Was the job refused before the worker started?
 	 *
 	 * A refusal is not a failure of the worker: the worker never ran.

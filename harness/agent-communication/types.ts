@@ -139,6 +139,33 @@ export interface ConsultRequest {
 	 * named the files, and the worker writes them into the copy.
 	 */
 	mode?: "read" | "write";
+	/**
+	 * Keep the answer of the worker in the store?
+	 *
+	 * A consultation keeps its answer, so a session that comes back can
+	 * read it. A review keeps the validated review and not the raw answer
+	 * of the worker: the raw answer is the text of another model, and it
+	 * does not belong in a durable record.
+	 */
+	persistAnswer?: boolean;
+	/**
+	 * May the worker address the session through the reverse bridge?
+	 *
+	 * The bridge lets a worker talk to a live Pi session. A review does
+	 * not need it: the reviewer answers about a patch and does not
+	 * address the session that asked.
+	 */
+	disableBridge?: boolean;
+	/**
+	 * May the path of the workspace be rewritten in the question?
+	 *
+	 * The copy of the workspace has another path, and the question of a
+	 * worker names the path of the copy. A review binds the exact patch
+	 * it sends: a patch that holds the path of the workspace would reach
+	 * the reviewer with another text than the one the digest holds, so a
+	 * review sends its question as it is.
+	 */
+	mapWorkspacePaths?: boolean;
 }
 
 /**
@@ -164,6 +191,15 @@ export interface ConsultResult {
 	answer: string;
 	/** The exit code of the worker, when it ran. */
 	exitCode?: number;
+	/**
+	 * Was the output of the worker cut off?
+	 *
+	 * The runner keeps a bound on what the worker writes. An answer that
+	 * was cut off is not the answer of the worker: it may hold a whole
+	 * payload by chance, and a caller that reads it as a finished answer
+	 * is wrong.
+	 */
+	truncated?: boolean;
 	/**
 	 * Was the job refused before the worker started?
 	 *
@@ -203,6 +239,14 @@ export interface ConsultResult {
 	diagnostic?: string;
 	/** How long the worker took. */
 	durationMs: number;
+	/**
+	 * The model that answered, when the worker named it.
+	 *
+	 * The worker is the CLI of a vendor, and the CLI may name the model
+	 * it used. The name is a fact of the reply, and a review records it:
+	 * a review of an unknown model is a review of nobody.
+	 */
+	model?: string;
 }
 
 /**
@@ -283,6 +327,32 @@ export interface ConsultAdapter {
 	 */
 	readonly bridgeArgv?: (config: BridgeConfig) => readonly string[];
 	/**
+	 * The arguments of one consultation, when the worker has to be asked
+	 * about the machine first.
+	 *
+	 * Some workers hold the services of the machine of the user unless
+	 * they are switched off, and the adapter has to ask the CLI of the
+	 * vendor which of them are enabled. The question is asked in the copy
+	 * of the workspace, which is where the worker runs, so that the names
+	 * are the names of the services that the worker would hold. The answer
+	 * holds every variant of the arguments.
+	 *
+	 * The adapter throws when the question cannot be answered: a worker
+	 * that may hold the services of the machine may not run.
+	 */
+	readonly argvFor?: (options: {
+		/** The binary of the worker, when the machine holds it. */
+		binary?: string;
+		/** The copy of the workspace, where the worker runs. */
+		cwd: string;
+		/** The bridge of the consultation, when the human asked for it. */
+		bridge?: BridgeConfig;
+	}) => Promise<{
+		argv: readonly string[];
+		fallbackArgv?: readonly string[];
+		writeArgv?: readonly string[];
+	}>;
+	/**
 	 * The environment of the worker.
 	 *
 	 * The environment is filtered: the worker is the user's own CLI, so
@@ -301,5 +371,7 @@ export interface ConsultAdapter {
 		status: ConsultStatus;
 		answer: string;
 		diagnostic?: string;
+		/** The model that answered, when the worker named it. */
+		model?: string;
 	};
 }

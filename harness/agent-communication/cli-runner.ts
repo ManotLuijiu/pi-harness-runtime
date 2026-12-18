@@ -75,6 +75,31 @@ export interface CliRunResult {
 }
 
 /**
+ * The worker could not be started.
+ *
+ * The binary is on the machine and it may be run, but the process was
+ * never created: the interpreter of the file is missing, or the file is
+ * not a program the machine runs. The worker never ran, so this is not
+ * a question of approval and not a failure of the answer: it is a
+ * failure of the worker to start at all.
+ *
+ * The error is a type of its own, so the caller tells it apart from
+ * every other failure of the same step. The words of the machine are
+ * kept, so the diagnostic of the caller names the operation and the
+ * path that failed.
+ */
+export class WorkerSpawnError extends Error {
+	/** What the machine said when the process was not created. */
+	readonly spawnError: string;
+
+	constructor(spawnError: string) {
+		super(`the worker could not be started: ${spawnError}`);
+		this.name = "WorkerSpawnError";
+		this.spawnError = spawnError;
+	}
+}
+
+/**
  * The default bound of the output.
  *
  * The answer of a worker is a piece of text, not a file. A megabyte is far

@@ -1,6 +1,6 @@
 {
   "name": "pi-harness-runtime",
-  "version": "1.1.562",
+  "version": "1.1.563",
   "description": "[BETA] Codex-style /usage status + autonomous coding harness for pi. Not production ready — expect breaking changes.",
   "type": "module",
   "scripts": {
@@ -38,6 +38,7 @@
     "/prompts/**/*",
     "/plugins/**/*",
     "/skills/harness-runtime/**/*",
+    "/skills/browser-fallback/**/*",
     "/scripts/copy-plugins.js",
     "/scripts/sync-skills.ts",
     "/scripts/sync-to-qdrant.ts",
