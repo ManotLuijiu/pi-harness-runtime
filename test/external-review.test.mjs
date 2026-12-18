@@ -290,6 +290,20 @@ function makeReview(options = {}) {
 
 
 /**
+ * A worker that is on the machine and cannot be started.
+ *
+ * The file is executable and it is the first on the PATH of the fixture,
+ * but the interpreter of the file is not there: the process is never
+ * created. The failure is the same on every machine, and it does not
+ * depend on what the host has installed.
+ */
+function unstartableWorker(path) {
+	writeFileSync(path, "#!/nonexistent/interpreter-for-the-review\n", "utf8");
+	chmodSync(path, 0o755);
+	return path;
+}
+
+/**
  * A list of todos that stands in for the list of the session.
  *
  * The list answers the way the real one answers: the id that it hands
@@ -2234,12 +2248,41 @@ test("the family that asked for a review is a potential author of the task", { t
 			join(repo.root, "src/app.ts"),
 			"export const value = 1;\nexport const extra = 2;\n",
 		);
-		// The reviewer is not on the machine: the reviewer never runs.
-		rmSync(fixture.codex, { force: true });
+		// The reviewer is on the machine and it cannot be started: the
+		// interpreter of the file is not there. The reviewer never runs,
+		// and the job says so at once instead of waiting for a worker
+		// that will never answer.
+		unstartableWorker(fixture.codex);
 		const started = askForChunk(fixture.review, repo.root);
 		const record = await fixture.review.wait(started.jobId, 30_000);
 		assert.ok(record);
-		assert.notEqual(record.status, "completed");
+		assert.equal(
+			record.status,
+			"failed",
+			"a worker that cannot be started is a failure, not a review",
+		);
+		assert.match(
+			record.diagnostic ?? "",
+			/codex could not be started/,
+			"the reason names the worker that could not be started",
+		);
+		assert.match(
+			record.diagnostic ?? "",
+			/ENOENT/,
+			"the reason keeps the words of the machine",
+		);
+		assert.ok(
+			(record.diagnostic ?? "").includes(fixture.codex),
+			"the reason names the binary of the worker",
+		);
+		assert.ok(
+			(record.durationMs ?? Number.MAX_SAFE_INTEGER) < 10_000,
+			"the job settles at once and not at the end of the wait",
+		);
+		assert.ok(
+			!existsSync(fixture.codex + ".prompt"),
+			"the worker never ran",
+		);
 		// The family of the session is a potential author of the change:
 		// the session that asks for a review is very likely the session
 		// that wrote the code, and a reviewer of that family may not

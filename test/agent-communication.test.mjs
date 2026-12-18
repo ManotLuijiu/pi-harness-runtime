@@ -165,6 +165,20 @@ function standInWithoutSandbox(dir, name, body) {
 }
 
 /**
+ * A stand-in of a vendored CLI that cannot be started.
+ *
+ * The file is on the machine and it may be run, but the interpreter of
+ * the file is not there: the process is never created. The fact is the
+ * same on every machine.
+ */
+function standInWithoutInterpreter(dir, name) {
+	const path = join(dir, name);
+	writeFileSync(path, "#!/nonexistent/interpreter-for-the-test\n", "utf8");
+	chmodSync(path, 0o755);
+	return path;
+}
+
+/**
  * The environment with the stand-ins first.
  */
 function pathWith(dir) {
@@ -1028,6 +1042,97 @@ process.stdin.on("end", () => {
 		assert.equal(result.status, "blocked-approval");
 		assert.match(result.diagnostic, /sandbox of the machine cannot start/);
 		assert.equal(result.answer, "");
+	} finally {
+		await runtime.stop();
+		cleanup();
+		dir.cleanup();
+	}
+});
+
+/**
+ * A worker that is on the machine and cannot be started.
+ *
+ * The binary is there and it may be run, but the process is never
+ * created. This is not a question of approval and not a failure of the
+ * services of the machine: the worker failed to start, and the job says
+ * so with the words of the machine.
+ */
+test("a worker that cannot be started is a failure, not a block", async () => {
+	const dir = temporary();
+	const { runtime, cleanup } = makeRuntime({ env: pathWith(dir.dir) });
+	try {
+		const path = standInWithoutInterpreter(dir.dir, "codex");
+		const started = runtime.start({
+			target: "codex",
+			prompt: "the question",
+			workspace: dir.dir,
+			sender: SENDER,
+		});
+		assert.equal(started.status, "running");
+		const result = await runtime.wait(started.jobId, 20_000);
+		assert.ok(result);
+		assert.equal(result.status, "failed");
+		assert.match(
+			result.diagnostic ?? "",
+			/codex could not be started/,
+			"the reason names the worker that could not be started",
+		);
+		assert.match(
+			result.diagnostic ?? "",
+			/ENOENT/,
+			"the reason keeps the words of the machine",
+		);
+		assert.ok(
+			(result.diagnostic ?? "").includes(path),
+			"the reason names the binary of the worker",
+		);
+		assert.ok(
+			!result.refused,
+			"a worker that failed to start is not a refusal",
+		);
+		assert.equal(result.answer, "");
+	} finally {
+		await runtime.stop();
+		cleanup();
+		dir.cleanup();
+	}
+});
+
+/**
+ * A list of servers that is not a list.
+ *
+ * The worker is on the machine and it starts, but the services of the
+ * machine cannot be switched off for it. The job is blocked: the worker
+ * never ran, and the machine has no boundary for it.
+ */
+test("a list of servers that is not a list is a block, not a failure", async () => {
+	const dir = temporary();
+	const { runtime, cleanup } = makeRuntime({ env: pathWith(dir.dir) });
+	try {
+		const path = standIn(
+			dir.dir,
+			"codex",
+			`let data = "";
+process.stdin.on("data", (chunk) => { data += chunk; });
+process.stdin.on("end", () => {
+	process.stdout.write(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "the answer" } }));
+});`,
+		);
+		writeFileSync(path + ".mcp", "not a list", "utf8");
+		const started = runtime.start({
+			target: "codex",
+			prompt: "the question",
+			workspace: dir.dir,
+			sender: SENDER,
+		});
+		const result = await runtime.wait(started.jobId, 20_000);
+		assert.ok(result);
+		assert.equal(result.status, "blocked-approval");
+		assert.match(
+			result.diagnostic ?? "",
+			/services of the machine could not be switched off/,
+			"the reason names the services of the machine",
+		);
 	} finally {
 		await runtime.stop();
 		cleanup();

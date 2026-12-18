@@ -26,7 +26,7 @@
  * only runs when every server of that list is off.
  */
 
-import { runCli } from "./cli-runner.ts";
+import { runCli, WorkerSpawnError } from "./cli-runner.ts";
 
 /**
  * One server of the list of the CLI.
@@ -219,9 +219,11 @@ export async function listMcpServers(options: {
 		timeoutMs: options.timeoutMs ?? 15_000,
 	});
 	if (run.spawnError) {
-		throw new Error(
-			`the list of the servers could not be started: ${run.spawnError}`,
-		);
+		// The CLI of the worker could not be started at all: the binary is
+		// on the machine and it may be run, but the process was never
+		// created. The caller tells this apart from every other failure
+		// of the list, because the worker never ran at all.
+		throw new WorkerSpawnError(run.spawnError);
 	}
 	if (run.timedOut) {
 		throw new Error("the list of the servers did not come in time");

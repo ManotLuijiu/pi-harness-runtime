@@ -27,7 +27,7 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { filteredEnv, runCli } from "./cli-runner.ts";
+import { filteredEnv, runCli, WorkerSpawnError } from "./cli-runner.ts";
 import { claudeAdapter } from "./claude.ts";
 import { bridgeConfig, bridgeRequested } from "./bridge-config.ts";
 import type { BridgeConfig } from "./bridge-config.ts";
@@ -357,6 +357,8 @@ export class AgentCommunicationRuntime {
 		argv: readonly string[];
 		note?: string;
 		blocked?: string;
+		/** The worker could not be started at all. */
+		spawnError?: string;
 	}> {
 		// The reverse bridge lets the worker address a live Pi session. The
 		// human asks for it by name, and the workspace of the user is
@@ -370,8 +372,16 @@ export class AgentCommunicationRuntime {
 		// runs: a worker that may call a server of the user may read the
 		// machine of the user, and a review sends it a diff of the
 		// project.
-		const { prepared, blocked } = await this.prepareArgv(adapter, cwd, bridge);
+		const { prepared, blocked, spawnError } = await this.prepareArgv(
+			adapter,
+			cwd,
+			bridge,
+		);
 		if (blocked) return { argv: adapter.argv, blocked };
+		// The worker could not be started at all: the machine has no
+		// boundary to ask about, and no question of approval is open.
+		// The worker never ran, so the job fails and says why.
+		if (spawnError) return { argv: adapter.argv, spawnError };
 		const strictArgv =
 			prepared?.argv ??
 			(bridge && adapter.bridgeArgv ? adapter.bridgeArgv(bridge) : adapter.argv);
@@ -437,6 +447,8 @@ export class AgentCommunicationRuntime {
 			writeArgv?: readonly string[];
 		};
 		blocked?: string;
+		/** The worker could not be started at all. */
+		spawnError?: string;
 	}> {
 		if (!adapter.argvFor) return {};
 		try {
@@ -447,6 +459,13 @@ export class AgentCommunicationRuntime {
 			});
 			return { prepared };
 		} catch (error) {
+			// The worker could not be started: the binary is on the
+			// machine, but the process was never created. This is not a
+			// question of approval and not a failure of the services of the
+			// machine, so the words of the machine are kept.
+			if (error instanceof WorkerSpawnError) {
+				return { spawnError: error.spawnError };
+			}
 			return {
 				blocked: `the services of the machine could not be switched off for the worker ${adapter.target}, so the worker was not started: ${error instanceof Error ? error.message : String(error)}`,
 			};
@@ -720,6 +739,23 @@ export class AgentCommunicationRuntime {
 			// project of the user in the temporary directory.
 			const argv = await this.argvFor(adapter, request, staged.path);
 			note = argv.note;
+			if (argv.spawnError) {
+				// The worker could not be started at all: the binary is on
+				// the machine, but the process was never created. This is
+				// not a question of approval: the worker failed to start,
+				// and the job says so with the words of the machine.
+				return this.finish(request, {
+					jobId: request.jobId,
+					correlationId: request.correlationId,
+					target: request.target,
+					workspace: request.workspace,
+					status: "failed",
+					answer: "",
+					diagnostic: `${adapter.target} could not be started: ${argv.spawnError}`,
+					durationMs: this.now() - request.startedAt,
+					changedFiles: [],
+				});
+			}
 			if (argv.blocked) {
 				// The worker was never started: the machine has no boundary
 				// for it and the human did not ask for that mode.
