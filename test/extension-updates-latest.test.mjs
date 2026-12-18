@@ -235,6 +235,64 @@ test("a version without a section omits the notes instead of the history", async
 	);
 });
 
+/**
+ * The entries of the fixes that the task adds to the release.
+ *
+ * The release of the task publishes the browser fallback and the confirmed
+ * repairs of the outside review. The entry of the fixes names what was wrong
+ * and what the release corrects, so a reader of the notes learns what the
+ * release changed and not only that a pilot exists.
+ */
+const TASK_FIX_ENTRY_MARKERS = [
+	"* **browser:** the browser work stopped when the browser of Playwright",
+	"* **review:** the findings of the outside review named no corrected",
+];
+
+test("the notes of the release name the correction of the task", () => {
+	const changelog = readFileSync(join(repoRoot, "CHANGELOG.md"), "utf-8");
+	const notes = readFileSync(
+		join(repoRoot, LATEST_RELEASE_NOTES_FILE),
+		"utf-8",
+	);
+	const version = JSON.parse(
+		readFileSync(join(repoRoot, "package.json"), "utf-8"),
+	).version;
+
+	const section = latestReleaseSection(changelog, version);
+	assert.ok(section, `the changelog has to name the release ${version}`);
+
+	const fixes = section.split("### Bug Fixes")[1] ?? "";
+	for (const marker of TASK_FIX_ENTRY_MARKERS) {
+		assert.ok(
+			fixes.includes(marker),
+			`the fixes of ${version} have to hold the entry of ${marker}`,
+		);
+		assert.ok(
+			notes.includes(marker),
+			`the notes of ${version} have to hold the entry of ${marker}`,
+		);
+	}
+});
+
+test("the notes of the release are the section of the release", () => {
+	const changelog = readFileSync(join(repoRoot, "CHANGELOG.md"), "utf-8");
+	const notes = readFileSync(
+		join(repoRoot, LATEST_RELEASE_NOTES_FILE),
+		"utf-8",
+	);
+	const version = JSON.parse(
+		readFileSync(join(repoRoot, "package.json"), "utf-8"),
+	).version;
+
+	const section = latestReleaseSection(changelog, version);
+	assert.ok(section);
+	assert.equal(
+		notes.trim(),
+		section.trim(),
+		"the notes file is the section of the release, so the two agree",
+	);
+});
+
 test("the release command carries the preset of the changelog", async () => {
 	const { standardVersionCommand } = await import("../scripts/release-all.ts");
 	const command = standardVersionCommand(["--release-as", "patch"]);

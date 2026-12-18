@@ -119,6 +119,7 @@ const ALLOWED_PUBLISHED_MARKDOWN = new Set([
 	"prompts/slash-commands.md",
 	"prompts/write-review.md",
 	"skills/harness-runtime/SKILL.md",
+	"skills/browser-fallback/SKILL.md",
 ]);
 
 /**
@@ -151,30 +152,65 @@ const FORBIDDEN_PACKAGE_PREFIXES = [
 ];
 
 /**
- * The one skill directory the package owns and publishes.
+ * The skill directories the package owns and publishes.
  *
  * `skills/harness-runtime/` is the skill of the package itself: it tells an
  * installed agent what the harness is. It is public content, written for
  * every user of the package, so it ships.
  *
+ * `skills/browser-fallback/` is the routing instruction of the optional
+ * browser fallback: it tells an installed agent that Playwright is the
+ * default and that an authorized local Shoulder session is the fallback. It
+ * is public content too, so it ships.
+ *
  * Every other directory under `skills/` belongs to a user. Such a skill
  * lives in that user's own Qdrant collection and in their installation-local
  * skill store, and it must never reach the published tarball.
  */
-const PACKAGE_SKILL_DIR = "skills/harness-runtime/";
+const PACKAGE_SKILL_DIRS = ["skills/harness-runtime/", "skills/browser-fallback/"];
 
-/** The files the published skill directory must contain. */
-const REQUIRED_SKILL_FILES = ["skills/harness-runtime/SKILL.md"];
+/** The files the published skill directories must contain. */
+const REQUIRED_SKILL_FILES = [
+	"skills/harness-runtime/SKILL.md",
+	"skills/browser-fallback/SKILL.md",
+];
+
+/**
+ * The runnable entry points the skills of the package document.
+ *
+ * A skill that tells an agent to run a file must ship that file. An
+ * installed agent reads the skill and runs the command, so a command whose
+ * target is missing from the tarball fails at the moment the agent runs
+ * it - long after the release.
+ *
+ * The import scan cannot find such a file: it starts from the files that
+ * ARE in the tarball, so a missing entry point is invisible to it. The
+ * check therefore names the entry points explicitly, per skill.
+ */
+const REQUIRED_SKILL_ENTRY_POINTS: Record<string, string[]> = {
+	"skills/browser-fallback/SKILL.md": [
+		"harness/browser/route.ts",
+		"harness/browser/shoulder-request.ts",
+	],
+	"skills/harness-runtime/SKILL.md": [
+		"packages/auth/src/run-minimax-auth.ts",
+		// The skill ships a runnable TypeScript example that imports
+		// these two files of the harness tree. An installed agent that
+		// runs the example needs them, so the contract names them.
+		"harness/pty-probe.ts",
+		"harness/tool-budget.ts",
+	],
+};
 
 /**
  * Whether a path is a skill payload that the package must not publish.
  *
- * A path under `skills/` is forbidden unless it belongs to the package's
- * own skill directory.
+ * A path under `skills/` is forbidden unless it belongs to one of the
+ * package's own skill directories.
  */
 function isForbiddenSkillPath(path: string): boolean {
 	if (!path.startsWith("skills/")) return false;
-	return !path.startsWith(PACKAGE_SKILL_DIR);
+	return !PACKAGE_SKILL_DIRS.some((dir) => path.startsWith(dir));
 }
 
 /** The plugin directory that ships with the package. */
@@ -254,7 +290,7 @@ function checkPackageLayout(): void {
 		if (isForbiddenSkillPath(posix)) {
 			problems.push({
 				kind: "forbidden-path",
-				detail: `${posix} is tracked - only ${PACKAGE_SKILL_DIR} may be committed`,
+				detail: `${posix} is tracked - only ${PACKAGE_SKILL_DIRS.join(", ")} may be committed`,
 			});
 		}
 	}
@@ -272,8 +308,20 @@ function checkPackageLayout(): void {
 		if (!files.includes(required)) {
 			problems.push({
 				kind: "missing-plugin",
-				detail: `${required} is not tracked - the package would ship no skill`,
+				detail: `${required} is not tracked - the package would not ship that skill`,
 			});
+		}
+	}
+	for (const [skill, entryPoints] of Object.entries(
+		REQUIRED_SKILL_ENTRY_POINTS,
+	)) {
+		for (const entryPoint of entryPoints) {
+			if (!files.includes(entryPoint)) {
+				problems.push({
+					kind: "missing-plugin",
+					detail: `${entryPoint} is not tracked - ${skill} tells an installed agent to run it`,
+				});
+			}
 		}
 	}
 }
@@ -915,7 +963,7 @@ function inspectTarball(files: string[]): void {
 		if (isForbiddenSkillPath(posix)) {
 			problems.push({
 				kind: "forbidden-path",
-				detail: `${posix} is in the tarball - only ${PACKAGE_SKILL_DIR} may be published`,
+				detail: `${posix} is in the tarball - only ${PACKAGE_SKILL_DIRS.join(", ")} may be published`,
 			});
 		}
 	}
@@ -935,6 +983,19 @@ function inspectTarball(files: string[]): void {
 				kind: "missing-plugin",
 				detail: `${required} is not in the tarball`,
 			});
+		}
+	}
+
+	for (const [skill, entryPoints] of Object.entries(
+		REQUIRED_SKILL_ENTRY_POINTS,
+	)) {
+		for (const entryPoint of entryPoints) {
+			if (!files.includes(entryPoint)) {
+				problems.push({
+					kind: "missing-plugin",
+					detail: `${entryPoint} is not in the tarball - ${skill} tells an installed agent to run it`,
+				});
+			}
 		}
 	}
 

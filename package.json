@@ -38,6 +38,7 @@
     "/prompts/**/*",
     "/plugins/**/*",
     "/skills/harness-runtime/**/*",
+    "/skills/browser-fallback/**/*",
     "/scripts/copy-plugins.js",
     "/scripts/sync-skills.ts",
     "/scripts/sync-to-qdrant.ts",
