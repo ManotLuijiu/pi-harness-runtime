@@ -155,6 +155,42 @@ function trackedFiles() {
 	return out.split("\n").filter(Boolean);
 }
 
+/**
+ * The repository paths a skill document shows inside a fenced code block.
+ *
+ * A fenced block is where a document shows a command an agent runs or an
+ * example it copies. The paths in such a block are files the package has
+ * to ship. The scope is the fences on purpose: a document also mentions
+ * files in prose (the reference sections name the classes of the harness),
+ * and those mentions are descriptions, not commands. A whole-document scan
+ * would demand files that the package never runs - and some of them are
+ * not even files of the repository.
+ */
+function shownPaths(document) {
+	const blocks = [];
+	let block = null;
+	for (const line of document.split("\n")) {
+		if (/^\s*```/.test(line)) {
+			if (block === null) {
+				block = [];
+			} else {
+				blocks.push(block.join("\n"));
+				block = null;
+			}
+			continue;
+		}
+		if (block !== null) block.push(line);
+	}
+
+	const shown = new Set();
+	const token =
+		/(?:\.{1,2}\/)*((?:harness|packages|scripts|skills)\/[\w./-]*\.(?:ts|mjs|js|cjs))/g;
+	for (const text of blocks) {
+		for (const match of text.matchAll(token)) shown.add(match[1]);
+	}
+	return shown;
+}
+
 /** Whether a path is a skill payload the package must not publish. */
 function isForbiddenSkillPath(file) {
 	if (!file.startsWith("skills/")) return false;
@@ -450,6 +486,25 @@ test("the contract names every relative import a skill document shows", () => {
 			assert.ok(
 				REQUIRED_SKILL_ENTRY_POINTS[skill].includes(target),
 				`${skill} shows the import of ${target}, so the contract has to name it`,
+			);
+		}
+	}
+});
+
+test("the contract names every runnable command a skill document shows", () => {
+	// The two checks above look at the contract and at the imports of the
+	// documents. A RUN COMMAND is neither: it is a path of the repository
+	// that the document tells an agent to execute. Without this check a
+	// skill could name a command the contract does not require, and the
+	// tarball could carry the document and lose the file the command
+	// names - the failure would appear in an installation, long after the
+	// release.
+	for (const skill of Object.keys(REQUIRED_SKILL_ENTRY_POINTS)) {
+		const document = readFileSync(join(ROOT, skill), "utf8");
+		for (const target of shownPaths(document)) {
+			assert.ok(
+				REQUIRED_SKILL_ENTRY_POINTS[skill].includes(target),
+				`${skill} shows the command for ${target}, so the contract has to name it`,
 			);
 		}
 	}
