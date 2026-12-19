@@ -132,12 +132,51 @@ test("the session records its family on every turn and not only when the model c
 	assert.ok(start > -1, "the active provider is noted in the session");
 	const region = indexSource.slice(start, start + 2000);
 	const note = region.indexOf("sessionFamilies.note(");
-	const guard = region.indexOf("if (p !== lastActiveProvider)");
+	const guard = region.indexOf("refreshProviderFooter(p)");
 	assert.ok(note > -1, "the family of the session is recorded");
 	assert.ok(guard > -1, "the change of the model is noticed");
 	assert.ok(
 		note < guard,
 		"the family is recorded before the guard of the change of the model, so the first model of the session is not lost",
+	);
+});
+
+test("the provider of a session that never ran is not an author of the change", () => {
+	// A session that opens with a model and switches it before the first
+	// run wrote nothing: the family of that model is not an author of the
+	// change, and a review of the change may go to a reviewer of it.
+	const at = indexSource.indexOf("observeActiveProvider(ctx.model?.id ?? null)");
+	assert.ok(at > -1, "the provider of the session is observed");
+	// The handler of the session: from the registration of the handler
+	// to its end, so the handlers that follow it are not part of it.
+	const start = indexSource.lastIndexOf('pi.on("session_start"', at);
+	const end = indexSource.indexOf("\n\t});", at);
+	const region = indexSource.slice(start, end > -1 ? end : at + 400);
+	assert.ok(
+		region.includes('pi.on("session_start"'),
+		"the provider of the session is observed in the handler of the session",
+	);
+	assert.ok(
+		!region.includes("noteActiveProvider("),
+		"the provider of a session that never ran is not recorded as an author of the change",
+	);
+});
+
+test("the authorship of a task belongs to the workflow of the task", () => {
+	const start = indexSource.indexOf("function noteActiveProvider(");
+	assert.ok(start > -1, "the active provider is noted in the session");
+	const region = indexSource.slice(start, start + 2000);
+	assert.ok(
+		region.includes("currentWorkflowId()"),
+		"the family of the session is an author of the workflow of the task",
+	);
+	assert.ok(
+		indexSource.includes("taskId: currentWorkflowId()"),
+		"a delegated write belongs to the workflow of the task",
+	);
+	assert.ok(
+		indexSource.includes("workflowId: state.workflowId"),
+		"the scope of the review names the workflow of the task",
 	);
 });
 

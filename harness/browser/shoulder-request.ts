@@ -6,12 +6,10 @@
  * token of the session stays inside the harness: it is never printed, never
  * written to a file and never becomes the argument of a process.
  *
- *   bun harness/browser/shoulder-request.ts state
- *   bun harness/browser/shoulder-request.ts page
- *   bun harness/browser/shoulder-request.ts guide
- *   bun harness/browser/shoulder-request.ts screenshot --out /tmp/shot.png
- *   bun harness/browser/shoulder-request.ts open POST https://example.com
  *   bun harness/browser/shoulder-request.ts --session my-session state
+ *   bun harness/browser/shoulder-request.ts --session my-session page
+ *   bun harness/browser/shoulder-request.ts --session my-session guide
+ *   bun harness/browser/shoulder-request.ts --session my-session screenshot --out /tmp/shot.png
  *   bun harness/browser/shoulder-request.ts --session my-session --failure-file /tmp/playwright-failure.txt state
  *
  * The script only reads and writes through the share of the session, and it
@@ -28,13 +26,24 @@ import { writeFileSync } from "node:fs";
 import { stderr, stdout } from "node:process";
 import { pathToFileURL } from "node:url";
 import { authorizeShoulderRequest } from "./authorization.ts";
-import { observedFailure, sessionOf, withoutSession } from "./fallback.ts";
+import { malformedOption, observedFailure, sessionOf, withoutSession } from "./fallback.ts";
 import { readFailure, withoutFailure } from "./failure.ts";
 import { probePlaywright } from "./playwright.ts";
 import { requestShoulder } from "./shoulder.ts";
 
 /** The endpoint that the guide of the session is served at. */
 const GUIDE_ENDPOINT = "guide";
+
+/**
+ * The methods that a request of the session may use.
+ *
+ * The share of a session of Shoulder is read-only, so the only method of
+ * the harness is the read. A write is refused in Pi, before the share is
+ * contacted, so it never leaves the machine.
+ */
+const SUPPORTED_METHODS = ["GET"] as const;
+
+type RequestMethod = (typeof SUPPORTED_METHODS)[number];
 
 /**
  * The path of the file that a binary answer is written to.
@@ -58,16 +67,41 @@ function withoutOutput(argv: string[]): string[] {
 
 async function main(): Promise<void> {
 	const argv = process.argv.slice(2);
+	// An option that carries no value is a mistake of the caller, not an
+	// omission. The request refuses it before it asks Playwright anything
+	// and before it opens a share.
+	const malformed = malformedOption(argv);
+	if (malformed) {
+		stderr.write(
+			`${JSON.stringify({ error: `the option ${malformed} has no value, so the request cannot read its input.` }, null, 2)}\n`,
+		);
+		process.exitCode = 2;
+		return;
+	}
 	const session = sessionOf(argv);
 	const out = outputPath(argv);
-	const [rawEndpoint, method, body] = withoutOutput(withoutSession(withoutFailure(argv)));
+	const [rawEndpoint, rawMethod, body] = withoutOutput(withoutSession(withoutFailure(argv)));
 	// The guide of the session is served at the base of the share. The
 	// endpoint of the guide is named, so that the agent does not have to
 	// pass an empty argument that the shell would swallow.
 	const endpoint = rawEndpoint === GUIDE_ENDPOINT ? "" : rawEndpoint;
 	if (!rawEndpoint) {
 		stdout.write(
-			"usage: bun harness/browser/shoulder-request.ts --session <name> <endpoint> [GET|POST] [body]\n",
+			"usage: bun harness/browser/shoulder-request.ts --session <name> <endpoint> [GET] [body]\n",
+		);
+		process.exitCode = 2;
+		return;
+	}
+	// The method of the request is the one the agent asked for. A method
+	// that the session does not serve is a mistake of the caller, and it
+	// is refused instead of being read as a read. The share of the session
+	// is read-only, so a write is refused here: the check happens before
+	// the failure is read, before the authorization is derived and before
+	// a share is contacted, so the write never leaves the machine.
+	const method: RequestMethod = rawMethod === undefined ? "GET" : (rawMethod as RequestMethod);
+	if (!SUPPORTED_METHODS.includes(method)) {
+		stderr.write(
+			`${JSON.stringify({ error: `the method ${rawMethod} is refused: the share of the session is read-only, so the harness does not send a write to it (the methods of the harness are ${SUPPORTED_METHODS.join(", ")}).` }, null, 2)}\n`,
 		);
 		process.exitCode = 2;
 		return;
@@ -112,7 +146,7 @@ async function main(): Promise<void> {
 	const answer = await requestShoulder(endpoint, {
 		session,
 		authorization,
-		method: method === "POST" ? "POST" : "GET",
+		method,
 		body: body ?? undefined,
 	});
 	if (!answer.ok) {

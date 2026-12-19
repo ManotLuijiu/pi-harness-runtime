@@ -21,6 +21,7 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readFileSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
@@ -68,6 +69,18 @@ function git(root, args) {
 		encoding: "utf8",
 		stdio: ["ignore", "pipe", "pipe"],
 	});
+}
+
+/**
+ * Whether the file can be read.
+ */
+function readable(path) {
+	try {
+		readFileSync(path);
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 /**
@@ -199,6 +212,21 @@ console.log(JSON.stringify({ patch: capture.patch, manifest: capture.manifest })
 			},
 		});
 		const capture = JSON.parse(out);
+		// The race only happened when the wrapper of git ran: the
+		// wrapper marks the file it replaced, and the file of the
+		// working directory holds the content that arrived later. A
+		// capture that never called git in the form of the wrapper
+		// would leave both facts out, and every assertion below would
+		// hold without the race.
+		assert.ok(
+			existsSync(join(tools.dir, "changed")),
+			"the wrapper of git ran, so the race was exercised",
+		);
+		const replaced = readFileSync(target, "utf8");
+		assert.ok(
+			replaced.includes("export const a = 99;"),
+			`the file of the working directory was replaced while the capture ran: ${replaced}`,
+		);
 		assert.ok(
 			capture.patch.includes("export const a = 11;"),
 			"the patch describes the content that was read",
@@ -308,6 +336,19 @@ test("a file that the index held at the task start and that the task unstaged is
 		assert.ok(
 			capture.manifest.some((line) => line.startsWith("src/new.ts")),
 			"the manifest names the file that the task unstaged",
+		);
+		// The file is in the review because the task unstaged it: the
+		// difference of the index is the deletion of the file, and the
+		// patch carries that difference. A capture that names the file
+		// in the files and in the manifest without showing the deletion
+		// hides the work of the task.
+		assert.ok(
+			capture.patch.includes("src/new.ts"),
+			`the patch names the file that the task unstaged: ${capture.patch}`,
+		);
+		assert.ok(
+			capture.patch.includes("-export const added = 1;"),
+			`the patch shows the deletion that the task staged: ${capture.patch}`,
 		);
 	} finally {
 		repo.cleanup();
@@ -1446,6 +1487,125 @@ test("the capture holds a symbolic link as a link", () => {
 		});
 		assert.equal(capture.files.length, 1);
 		assert.equal(capture.files[0].worktreeMode, "120000");
+	} finally {
+		repo.cleanup();
+	}
+});
+
+test("the patch of an added link names the mode of a link", () => {
+	const repo = repository();
+	try {
+		// The task adds a link: the link is the change, and the mode of
+		// the link is part of the change.
+		symlinkSync("./target.ts", join(repo.dir, "src", "link.ts"));
+		const capture = captureScope(repo.dir, ["src/link.ts"], {
+			baselineFiles: {},
+		});
+		assert.equal(capture.files.length, 1, "the link is part of the change");
+		assert.match(
+			capture.patch,
+			/new file mode 120000/,
+			`the patch names the mode of the link: ${capture.patch}`,
+		);
+		assert.doesNotMatch(
+			capture.patch,
+			/new file mode 100644/,
+			"the patch does not name the mode of a file",
+		);
+	} finally {
+		repo.cleanup();
+	}
+});
+
+test("a file with a clean filter of the repository is not a change of the task", () => {
+	const repo = repository();
+	try {
+		// The repository names a clean filter for the files of the source:
+		// the index holds the content after that filter, and the working
+		// directory holds the content before it. The task did not change
+		// the file.
+		writeFileSync(join(repo.dir, ".gitattributes"), "*.ts text eol=crlf\n");
+		git(repo.dir, ["add", "--", ".gitattributes"]);
+		git(repo.dir, ["commit", "--quiet", "-m", "the attributes"]);
+		rmSync(join(repo.dir, "src", "b.ts"));
+		git(repo.dir, ["checkout", "--", "src/b.ts"]);
+		const capture = captureScope(repo.dir, ["src/b.ts"], {
+			baselineFiles: {},
+		});
+		assert.equal(
+			capture.files.length,
+			0,
+			"the file the task did not change is not a change of the task",
+		);
+		assert.equal(capture.patch, "", "the patch of the task holds no file");
+	} finally {
+		repo.cleanup();
+	}
+});
+
+test("a file that is there but cannot be read is not a deletion", (t) => {
+	const repo = repository();
+	try {
+		// The task changed the file and the file cannot be read any more:
+		// the capture cannot say what the change of the file is, and a
+		// file that is there is not a deletion.
+		writeFileSync(join(repo.dir, "src", "b.ts"), "export const b = 22;\n");
+		chmodSync(join(repo.dir, "src", "b.ts"), 0o000);
+		if (readable(join(repo.dir, "src", "b.ts"))) {
+			t.skip("the file is still readable: the test cannot prove anything");
+			return;
+		}
+		const capture = captureScope(repo.dir, ["src/b.ts"], {
+			baselineFiles: {},
+		});
+		assert.equal(capture.files.length, 0, "the file is not part of the change");
+		assert.equal(
+			capture.problems.length,
+			1,
+			"the capture names the file it could not read",
+		);
+		assert.match(
+			capture.problems[0] ?? "",
+			/src\/b\.ts: the change of the file could not be read/,
+			"the problem names the file",
+		);
+		assert.doesNotMatch(
+			capture.patch,
+			/deleted file mode/,
+			"the patch does not show the deletion of the file",
+		);
+	} finally {
+		repo.cleanup();
+	}
+});
+
+test("a file whose snapshot cannot be written is not a deletion", () => {
+	const repo = repository();
+	try {
+		// The bytes of the file are read, but the snapshot of them cannot
+		// be written: the difference of the file cannot be shown.
+		writeFileSync(join(repo.dir, "src", "b.ts"), "export const b = 22;\n");
+		const before = process.env.TMPDIR;
+		process.env.TMPDIR = join(repo.dir, "no-such-directory");
+		try {
+			const capture = captureScope(repo.dir, ["src/b.ts"], {
+				baselineFiles: {},
+			});
+			assert.equal(capture.files.length, 0, "the file is not part of the change");
+			assert.match(
+				capture.problems[0] ?? "",
+				/src\/b\.ts: the change of the file could not be read/,
+				"the problem names the file",
+			);
+			assert.doesNotMatch(
+				capture.patch,
+				/deleted file mode/,
+				"the patch does not show the deletion of the file",
+			);
+		} finally {
+			if (before === undefined) delete process.env.TMPDIR;
+			else process.env.TMPDIR = before;
+		}
 	} finally {
 		repo.cleanup();
 	}

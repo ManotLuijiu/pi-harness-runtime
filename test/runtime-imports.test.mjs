@@ -210,12 +210,56 @@ test("an import that spans several lines is a runtime import", () => {
 	]);
 });
 
+test("an import whose bindings stand on two lines is a runtime import", () => {
+	// The clause of an import may end a line before its named bindings
+	// start. A reader that ends the clause at every newline outside the
+	// braces never sees this import, so a published importer can reach a
+	// target that no scan ever checked.
+	const source = [
+		"import ToolCallBudget,",
+		'\t{ applyToolCallBudgetForTool } from "./harness/tool-budget.ts";',
+	].join("\n");
+	assert.deepEqual(extractRelativeValueImports(source), [
+		"./harness/tool-budget.ts",
+	]);
+});
+
+test("the clause of an import ends at the statement that follows it", () => {
+	// The clause of an import ends with its statement. A newline before
+	// anything but the bindings of the import or its `from` ends the
+	// clause, so the reader never reaches into the statement that follows.
+	const source = [
+		"import ToolCallBudget",
+		"const answer = 42;",
+	].join("\n");
+	assert.deepEqual(extractRelativeValueImports(source), []);
+
+	// The `from` of the import may stand on the next line: that is the
+	// clause of the same statement.
+	const continued = [
+		"import ToolCallBudget",
+		'from "./harness/tool-budget.ts";',
+	].join("\n");
+	assert.deepEqual(extractRelativeValueImports(continued), [
+		"./harness/tool-budget.ts",
+	]);
+});
+
 test("a statement that is not an import does not reach the from of another statement", () => {
 	// The clause of an import ends with its statement. An `export` that is
 	// not a re-export must not borrow the `from` of the statement that
 	// follows it.
+	//
+	// The type-only import stands between the export and the value import
+	// on purpose. A type-only import is erased by the compiler, so the
+	// right answer is the value import alone. An extractor that runs over
+	// the statement boundary and borrows the `from` of the type-only
+	// statement answers with the target of that statement as well, and the
+	// two answers differ. With a value import directly after the export,
+	// both answers would be the same and the fixture would prove nothing.
 	const source = [
 		"export const answer = 42;",
+		'import type { Later } from "./later-type.ts";',
 		'import { later } from "./later.ts";',
 	].join("\n");
 	assert.deepEqual(extractRelativeValueImports(source), ["./later.ts"]);
@@ -228,6 +272,31 @@ test("a type-only import is not a runtime import", () => {
 		'export type { Options } from "./options.js";',
 	].join("\n");
 	assert.deepEqual(extractRelativeValueImports(source), ["./runner.js"]);
+});
+
+test("a quoted name that holds a brace is an import", () => {
+	// The name of an export may be quoted, and a quoted name may hold a
+	// brace. A matcher that ends the block of the names at the first
+	// closing brace never sees the import, and a published importer may
+	// reach a target that no scan ever checked.
+	const source = [
+		'import { "a}b" as c } from "./quoted.js";',
+		'import { plain } from "./plain.js";',
+	].join("\n");
+	assert.deepEqual(extractRelativeValueImports(source), [
+		"./quoted.js",
+		"./plain.js",
+	]);
+});
+
+test("a template literal that is not an import is not an import", () => {
+	// The clause of an import never reaches into a literal: a template
+	// literal that shows a from is documentation, not an import.
+	const source = [
+		'export const doc = `see import { x } from "./not-an-import.js"`;',
+		'import { run } from "./runner.js";',
+	].join("\n");
+	assert.deepEqual(extractValueImports(source), ["./runner.js"]);
 });
 
 test("a bare specifier is not a relative import", () => {

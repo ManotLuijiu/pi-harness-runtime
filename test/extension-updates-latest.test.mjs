@@ -248,30 +248,130 @@ const TASK_FIX_ENTRY_MARKERS = [
 	"* **review:** the findings of the outside review named no corrected",
 ];
 
-test("the notes of the release name the correction of the task", () => {
-	const changelog = readFileSync(join(repoRoot, "CHANGELOG.md"), "utf-8");
-	const notes = readFileSync(
-		join(repoRoot, LATEST_RELEASE_NOTES_FILE),
-		"utf-8",
-	);
-	const version = JSON.parse(
-		readFileSync(join(repoRoot, "package.json"), "utf-8"),
-	).version;
+/**
+ * The release that published the corrections of the task.
+ *
+ * The corrections of the task belong to the release that shipped them. The
+ * canonical changelog keeps every release, so the release of the task stays
+ * in the history and its entry stays in the section of that release. The
+ * version of the manifest moves on with every release, so it never decides
+ * which release has to name the corrections of the task.
+ */
+const TASK_RELEASE_VERSION = "1.1.563";
 
+/**
+ * The version of a release that comes after the release of the task.
+ *
+ * A patch release after the release of the task publishes its own section.
+ * The corrections of the task stay in the release that shipped them, so a
+ * later release does not have to repeat them.
+ */
+const LATER_RELEASE_VERSION = "1.1.999";
+
+/**
+ * The corrections of the task that a release does not name.
+ *
+ * @param {string} changelog The canonical changelog.
+ * @param {string} version The version of the release to read.
+ * @returns {string[]} The markers the release does not name.
+ */
+function missingTaskEntries(changelog, version) {
 	const section = latestReleaseSection(changelog, version);
-	assert.ok(section, `the changelog has to name the release ${version}`);
-
+	if (!section) return [...TASK_FIX_ENTRY_MARKERS];
 	const fixes = section.split("### Bug Fixes")[1] ?? "";
+	return TASK_FIX_ENTRY_MARKERS.filter((marker) => !fixes.includes(marker));
+}
+
+/**
+ * The canonical changelog with a later release in front of it.
+ *
+ * @param {string} changelog The canonical changelog.
+ * @returns {string} The changelog with a later release before the history.
+ */
+function withLaterRelease(changelog) {
+	const at = changelog.indexOf("\n## ");
+	const later = [
+		"",
+		`## [${LATER_RELEASE_VERSION}](https://example.com/compare/v${TASK_RELEASE_VERSION}...v${LATER_RELEASE_VERSION}) (2026-12-18)`,
+		"",
+		"### Bug Fixes",
+		"",
+		"* **harness:** a release after the release of the task ([abc1234](https://example.com/commit/abc1234))",
+		"",
+	].join("\n");
+	return changelog.slice(0, at) + later + changelog.slice(at);
+}
+
+test("the release of the task names the correction of the task", () => {
+	const changelog = readFileSync(join(repoRoot, "CHANGELOG.md"), "utf-8");
+	assert.deepEqual(
+		missingTaskEntries(changelog, TASK_RELEASE_VERSION),
+		[],
+		`the release ${TASK_RELEASE_VERSION} has to name the corrections of the task`,
+	);
+});
+
+test("the notes of the release of the task name the correction of the task", async () => {
+	const { writeLatestReleaseNotes } = await import("../scripts/release-all.ts");
+	const root = mkdtempSync(join(tmpdir(), "release-notes-task-"));
+	writeFileSync(
+		join(root, "CHANGELOG.md"),
+		withLaterRelease(readFileSync(join(repoRoot, "CHANGELOG.md"), "utf-8")),
+	);
+	writeFileSync(
+		join(root, "package.json"),
+		JSON.stringify(
+			{ name: "pi-harness-runtime", version: LATER_RELEASE_VERSION },
+			null,
+			2,
+		),
+	);
+
+	writeLatestReleaseNotes(TASK_RELEASE_VERSION, root);
+
+	const notes = readFileSync(join(root, LATEST_RELEASE_NOTES_FILE), "utf-8");
 	for (const marker of TASK_FIX_ENTRY_MARKERS) {
 		assert.ok(
-			fixes.includes(marker),
-			`the fixes of ${version} have to hold the entry of ${marker}`,
-		);
-		assert.ok(
 			notes.includes(marker),
-			`the notes of ${version} have to hold the entry of ${marker}`,
+			`the notes of ${TASK_RELEASE_VERSION} have to hold the entry of ${marker}`,
 		);
 	}
+	assert.ok(
+		!notes.includes("a release after the release of the task"),
+		"the notes hold the section of the release of the task, not the later one",
+	);
+});
+
+test("a later release does not have to repeat the correction of the task", async () => {
+	const { writeLatestReleaseNotes } = await import("../scripts/release-all.ts");
+	const root = mkdtempSync(join(tmpdir(), "release-notes-later-"));
+	const changelog = withLaterRelease(
+		readFileSync(join(repoRoot, "CHANGELOG.md"), "utf-8"),
+	);
+	writeFileSync(join(root, "CHANGELOG.md"), changelog);
+	writeFileSync(
+		join(root, "package.json"),
+		JSON.stringify(
+			{ name: "pi-harness-runtime", version: LATER_RELEASE_VERSION },
+			null,
+			2,
+		),
+	);
+
+	writeLatestReleaseNotes(LATER_RELEASE_VERSION, root);
+
+	const notes = readFileSync(join(root, LATEST_RELEASE_NOTES_FILE), "utf-8");
+	for (const marker of TASK_FIX_ENTRY_MARKERS) {
+		assert.ok(
+			!notes.includes(marker),
+			`the notes of ${LATER_RELEASE_VERSION} do not have to repeat ${marker}`,
+		);
+	}
+	assert.deepEqual(
+		missingTaskEntries(changelog, TASK_RELEASE_VERSION),
+		[],
+		"the corrections of the task stay in the release that published them",
+	);
 });
 
 test("the notes of the release are the section of the release", () => {
@@ -280,16 +380,73 @@ test("the notes of the release are the section of the release", () => {
 		join(repoRoot, LATEST_RELEASE_NOTES_FILE),
 		"utf-8",
 	);
-	const version = JSON.parse(
-		readFileSync(join(repoRoot, "package.json"), "utf-8"),
-	).version;
+
+	// The notes file names the release it describes. The version of the
+	// manifest moves on with every release, so it never decides which section
+	// the notes file holds.
+	const named = parseReleaseNotes(notes);
+	assert.equal(named.length, 1, "the notes file names one release");
+	const version = named[0].version;
 
 	const section = latestReleaseSection(changelog, version);
-	assert.ok(section);
+	assert.ok(section, `the changelog has to name the release ${version}`);
 	assert.equal(
 		notes.trim(),
 		section.trim(),
 		"the notes file is the section of the release, so the two agree",
+	);
+});
+
+/**
+ * The pattern of the link to a commit.
+ *
+ * A release that carries a change names the commit of that change, so a
+ * reader of the history can check what really shipped. The link of the
+ * repository is the shape of the link that the release tool writes.
+ */
+const COMMIT_LINK =
+	/\(\[[0-9a-f]{7,40}\]\(https?:\/\/[^)]*\/commit\/[0-9a-f]{7,40}\)\)/;
+
+/**
+ * The entries of a release that name no commit.
+ *
+ * @param {string} markdown The text of a release.
+ * @returns {string[]} The entries that hold no link to a commit.
+ */
+function entriesWithoutCommitLink(markdown) {
+	return markdown
+		.split("\n")
+		.filter((line) => line.startsWith("* "))
+		.filter((line) => !COMMIT_LINK.test(line));
+}
+
+test("every entry of the release of the task names the commit of its change", () => {
+	const changelog = readFileSync(join(repoRoot, "CHANGELOG.md"), "utf-8");
+	const section = latestReleaseSection(changelog, TASK_RELEASE_VERSION);
+	assert.ok(
+		section,
+		`the changelog has to name the release ${TASK_RELEASE_VERSION}`,
+	);
+	const entries = section.split("\n").filter((line) => line.startsWith("* "));
+	assert.ok(entries.length > 0, "the release of the task names its changes");
+	assert.deepEqual(
+		entriesWithoutCommitLink(section),
+		[],
+		`every entry of the release ${TASK_RELEASE_VERSION} names the commit of its change`,
+	);
+});
+
+test("the notes of the release name the commit of every change", () => {
+	const notes = readFileSync(
+		join(repoRoot, LATEST_RELEASE_NOTES_FILE),
+		"utf-8",
+	);
+	const named = parseReleaseNotes(notes);
+	assert.equal(named.length, 1, "the notes file names one release");
+	assert.deepEqual(
+		entriesWithoutCommitLink(notes),
+		[],
+		"every entry of the notes names the commit of its change",
 	);
 });
 

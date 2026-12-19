@@ -1101,18 +1101,29 @@ test("a worker that cannot be started is a failure, not a block", async () => {
 /**
  * A list of servers that is not a list.
  *
- * The worker is on the machine and it starts, but the services of the
- * machine cannot be switched off for it. The job is blocked: the worker
- * never ran, and the machine has no boundary for it.
+ * The CLI of the vendor is on the machine and it starts, but the services
+ * of the machine cannot be switched off for it. The job is blocked: the
+ * worker never ran, and the machine has no boundary for it.
+ *
+ * The proof that the worker never ran is a witness and not a word of the
+ * result: the stand-in of the worker writes the witness when it enters
+ * the body of the execution. The list of the servers and the probe of the
+ * sandbox both leave the body before it, so the witness exists only when
+ * the worker itself ran. The witness is written outside of the copy of
+ * the workspace, because the copy is thrown away with the job and a
+ * witness that goes away with it proves nothing.
  */
 test("a list of servers that is not a list is a block, not a failure", async () => {
 	const dir = temporary();
+	const evidence = temporary();
+	const witness = join(evidence.dir, "the-worker-ran.txt");
 	const { runtime, cleanup } = makeRuntime({ env: pathWith(dir.dir) });
 	try {
 		const path = standIn(
 			dir.dir,
 			"codex",
-			`let data = "";
+			`require("node:fs").writeFileSync(${JSON.stringify(witness)}, "the worker ran\\n");
+let data = "";
 process.stdin.on("data", (chunk) => { data += chunk; });
 process.stdin.on("end", () => {
 	process.stdout.write(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "the answer" } }));
@@ -1133,9 +1144,16 @@ process.stdin.on("end", () => {
 			/services of the machine could not be switched off/,
 			"the reason names the services of the machine",
 		);
+		// The worker never ran: the witness of the stand-in is not there.
+		assert.equal(
+			existsSync(witness),
+			false,
+			"a blocked consult may not start the worker",
+		);
 	} finally {
 		await runtime.stop();
 		cleanup();
+		evidence.cleanup();
 		dir.cleanup();
 	}
 });

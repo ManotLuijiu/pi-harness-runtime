@@ -17,9 +17,9 @@ Playwright is unavailable and an authorized local Shoulder session is ready.
 | Playwright is installed but its browsers are missing | Playwright stays the default. A task can bring its own browser. When the launch fails, hand the failure over. |
 | Playwright is not installed at all, an authorized local Shoulder session is ready | Use the Shoulder share of that session. |
 | Playwright is not installed at all, no session is ready | Report that there is no browser route and ask the operator. |
-| The lookup of the script does not see the Playwright of the task | The lookup is a lookup in the directory of the script. Try the Playwright of the task and hand its failure over. |
+| The lookup of the script does not see the Playwright of the task | The lookup is a lookup in the directory the script runs in. Run the script in the directory of the task and try the Playwright of the task; hand its failure over. |
 | Playwright ran and the application failed (an assertion, a selector, a timeout of the application) | The failure is a finding about the application. Do not fall back. |
-| The route said `shoulder`, but the request has no evidence of its own | The request is refused. Hand the failure of Playwright to the request as well. |
+| The route said `shoulder`, but the request has no evidence of its own | The request is refused when Playwright can still do the work: hand the failure of Playwright to the request as well. It is allowed when the route found that Playwright is not installed at all, because there is no failure to hand over. |
 
 A failure of Playwright is an availability failure only when the browser
 itself is missing or cannot start (the module is not installed, the
@@ -151,14 +151,32 @@ request, so that the request answers for the session of the decision and not
 for another one:
 
 ```bash
+bun "$BROWSER_REQUEST" --session <the name> --failure-file /tmp/playwright-failure.txt guide
+```
+
+The guide comes first: it says what the person allowed, and every other
+endpoint of the session is read after it. The file of the failure is the file
+you handed to the routing script, and **every** command that reads the
+session carries it, so that a command that is copied keeps the proof that
+Playwright cannot do the work:
+
+```bash
+bun "$BROWSER_REQUEST" --session <the name> --failure-file /tmp/playwright-failure.txt guide
+```
+
+After the guide, the state of the session answers what it shares:
+
+```bash
 bun "$BROWSER_REQUEST" --session <the name> --failure-file /tmp/playwright-failure.txt state
 ```
 
-The file of the failure is the file you handed to the routing script. When the
-route answered `route: "shoulder"` because Playwright is not installed at all,
-there is no failure to hand over and the request needs no evidence:
+When the route answered `route: "shoulder"` because Playwright is not
+installed at all, there is no failure to hand over and the request needs no
+evidence. This is the only block without the file of the failure:
 
 ```bash
+# no failure to hand over: Playwright is not installed at all
+bun "$BROWSER_REQUEST" --session <the name> guide
 bun "$BROWSER_REQUEST" --session <the name> state
 ```
 
@@ -226,9 +244,13 @@ whose state does not say that a browser is shared is refused as well: a
 session of a terminal cannot do the browser work of the task.
 
 The endpoints of the session are the ones the upstream serves. **A read-only
-share can only read.** The upstream answers every `POST` of a read-only share
-with the status `403` and the message `this code is read-only: you can look
-at the shared tabs but not act in them`, so the harness never sends one.
+share can only read.** The harness refuses a write itself: the request script
+accepts only `GET`, and it refuses a `POST` before it reads the failure,
+before it derives the authorization and before it contacts the share, so a
+write never leaves the machine. The refusal stops the request with the code
+`2` and names the reason. The upstream refuses it as well: it answers every
+`POST` of a read-only share with the status `403` and the message `this code
+is read-only: you can look at the shared tabs but not act in them`.
 
 | Endpoint | What it does | With the read-only share of the harness |
 | --- | --- | --- |
@@ -236,10 +258,10 @@ at the shared tabs but not act in them`, so the harness never sends one.
 | `GET state` | JSON: the shared tabs, the current one and your access. | Allowed. |
 | `GET page` | The page as readable text, with the actable elements numbered in brackets. | Allowed. |
 | `GET screenshot` | A JPEG of the tab (`?format=png` for a PNG). Name a file for it with `--out <path>`. | Allowed. |
-| `POST open` | Opens the URL of the body in a new tab. | **Refused.** The share is read-only. |
-| `POST focus?tab=t1` | Makes a tab current. | **Refused.** The share is read-only. |
-| `POST close?tab=t2` | Closes a tab that you opened. | **Refused.** The share is read-only. |
-| `POST dialog` | Answers the dialog of the page (`accept` or `dismiss`). | **Refused.** The share is read-only. |
+| `POST open` | Opens the URL of the body in a new tab. | **Refused.** The harness refuses a write before the share is contacted. |
+| `POST focus?tab=t1` | Makes a tab current. | **Refused.** The harness refuses a write before the share is contacted. |
+| `POST close?tab=t2` | Closes a tab that you opened. | **Refused.** The harness refuses a write before the share is contacted. |
+| `POST dialog` | Answers the dialog of the page (`accept` or `dismiss`). | **Refused.** The harness refuses a write before the share is contacted. |
 
 Work that needs an operation the share refuses cannot be done through the
 fallback. Do not ask the operator for a write share and do not act in the
@@ -271,7 +293,9 @@ read-write. Read it before you touch anything.
   with the ordinary limits.
 - **The browser of a person is not a test environment.** Do not buy, send,
   post, delete, accept terms or change settings; do not type a password.
-  Close the tabs that you opened when you are done.
+  The share of the harness is read-only, so it opens no tab and there is no
+  tab of yours to close. A tab that a task opens with Playwright is closed
+  by the task itself.
 
 ## The E2E results and the scrapers
 

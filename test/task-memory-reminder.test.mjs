@@ -66,6 +66,16 @@ test("new requests do not inherit old recovery or activity", () => {
 	assert.equal(reminder.next("s:2"), undefined);
 });
 
+/**
+ * The list of the todos of the session.
+ *
+ * The list may be a function, so a test can change the list while the
+ * harness reads it.
+ */
+function listOf(todos) {
+	return typeof todos === "function" ? todos() : todos;
+}
+
 function runtime(options = {}) {
 	const handlers = new Map();
 	let generation = "1";
@@ -76,7 +86,10 @@ function runtime(options = {}) {
 	registerTaskMemoryReminders(pi, {
 		requestGeneration: () => generation,
 		recoveryText: () => checkpoint,
-		todoList: options.todoList === null ? undefined : async () => todos,
+		todoList: options.todoList === null ? undefined : async () => listOf(todos),
+		workState: options.workState,
+		requestSteps: options.requestSteps,
+		requestText: options.requestText,
 		now: () => now,
 	});
 	const ctx = { signal: undefined, sessionManager: { getSessionId: () => "session" }, getContextUsage: () => ({ tokens: null, contextWindow: 10000 }) };
@@ -90,6 +103,98 @@ function runtime(options = {}) {
 		context() { return handlers.get("context")({ messages }, ctx); },
 	};
 }
+
+test("the state of the work keeps its receiver", async () => {
+	// The options API declares the accessor of the state of the work as
+	// a method, so it may read the state of the object that owns it. A
+	// call that loses the receiver turns the state of the work into an
+	// error, and an error is not a completion: the saved continuation of
+	// a finished request would be replayed.
+	const handlers = new Map();
+	const pi = { on(event, handler) { handlers.set(event, handler); } };
+	const options = {
+		state: "complete",
+		async workState() { return this.state; },
+		requestGeneration: () => "1",
+		recoveryText: () =>
+			"Saved finding: handler at src/example.ts; next: verify its caller.",
+	};
+	registerTaskMemoryReminders(pi, options);
+	const ctx = {
+		signal: undefined,
+		sessionManager: { getSessionId: () => "session" },
+		getContextUsage: () => ({ tokens: null, contextWindow: 10000 }),
+	};
+	const messages = [{ role: "user", content: "Investigate and fix the issue.", timestamp: 1 }];
+	await handlers.get("context")({ messages }, ctx);
+	handlers.get("session_compact")({});
+	const result = await handlers.get("context")({ messages }, ctx);
+	assert.doesNotMatch(result.messages[1].content, /Saved finding: handler at src\/example.ts/);
+});
+
+test("the work of a request that ended is not read by the reminder of that request", async () => {
+	// The state of the work was read asynchronously. A request that began
+	// in between owns the work now: the inputs of the nudge belong to the
+	// request that is running, not to the one that ended.
+	let rt;
+	const reads = [];
+	let reading = false;
+	const workState = async () => {
+		// The request is replaced while the state of the work is read.
+		rt.generation("2");
+		return "unfinished";
+	};
+	rt = runtime({
+		workState,
+		requestSteps: () => {
+			if (reading) reads.push("read");
+			return ["step of the new request"];
+		},
+	});
+	await rt.context();
+	rt.handlers.get("session_compact")({});
+	reading = true;
+	const result = await rt.context();
+	assert.equal(result, undefined);
+	assert.deepEqual(reads, []);
+});
+
+test("the bookkeeping of a request that ended does not touch the request that replaced it", async () => {
+	// The bookkeeping of the shared state of the reminder belongs to the
+	// request that is running. A request that ended while the task list
+	// was read must not leave a fingerprint behind, or the request that
+	// replaced it is nudged about work that it was already reminded of.
+	let rt;
+	let steps = ["step of the first request"];
+	let todos = [];
+	let replaced = false;
+	const list = async () => {
+		if (replaced) return todos;
+		replaced = true;
+		// The request is replaced while the task list is read.
+		rt.generation("2");
+		steps = ["step of the new request"];
+		// The request that replaced it runs while the old one waits: its
+		// own nudge goes out and it remembers the work it named.
+		await rt.context();
+		return todos;
+	};
+	rt = runtime({
+		workState: async () => "unfinished",
+		requestSteps: () => [...steps],
+		todos: list,
+	});
+	rt.handlers.get("session_compact")({});
+	assert.equal(await rt.context(), undefined);
+	// The pause of the nudge passes, so the nudge of the new request is
+	// not held back by the nudge of the old one.
+	rt.advance(200_000);
+	rt.handlers.get("session_compact")({});
+	const text = (await rt.context()).messages[1].content;
+	// The work of the new request was already reminded about, so the
+	// same work does not need the same reminder twice.
+	assert.doesNotMatch(text, /local Todos list/);
+});
 
 test("the runtime appends to the next model call without mutating history or dispatching", async () => {
 	const rt = runtime();
@@ -122,6 +227,71 @@ test("compaction recovery reaches the next call even without a synthetic resume"
 	rt.handlers.get("session_compact")({});
 	assert.match((await rt.context()).messages[1].content, /Saved finding: handler at src\/example.ts/);
 	assert.equal(await rt.context(), undefined);
+});
+
+test("a completed request does not replay the saved checkpoint after a compaction", async () => {
+	const reads = [];
+	const rt = runtime({
+		workState: async () => { reads.push("read"); return "complete"; },
+	});
+	await rt.context();
+	rt.handlers.get("session_compact")({});
+	const text = (await rt.context()).messages[1].content;
+	// The work of the request is done, so the saved continuation of it
+	// goes away instead of sending the agent back into finished work.
+	assert.doesNotMatch(text, /Saved finding: handler at src\/example.ts/);
+	// The recovery is the one occasion that reads the state of the work,
+	// and it reads it once. A counter that never fires would make the
+	// other assertions of this suite blind.
+	assert.deepEqual(reads, ["read"]);
+});
+
+test("an unfinished request keeps the saved checkpoint after a compaction", async () => {
+	const rt = runtime({ workState: async () => "unfinished" });
+	await rt.context();
+	rt.handlers.get("session_compact")({});
+	const text = (await rt.context()).messages[1].content;
+	assert.match(text, /Saved finding: handler at src\/example.ts/);
+	assert.match(text, /recovery/);
+});
+
+test("an unknown state of the work keeps the saved checkpoint after a compaction", async () => {
+	const rt = runtime({ workState: async () => "unknown" });
+	await rt.context();
+	rt.handlers.get("session_compact")({});
+	const text = (await rt.context()).messages[1].content;
+	assert.match(text, /Saved finding: handler at src\/example.ts/);
+});
+
+test("a state of the work that cannot be read keeps the saved checkpoint", async () => {
+	const rt = runtime({ workState: async () => { throw new Error("unreadable"); } });
+	await rt.context();
+	rt.handlers.get("session_compact")({});
+	const text = (await rt.context()).messages[1].content;
+	assert.match(text, /Saved finding: handler at src\/example.ts/);
+});
+
+test("a request without a state of the work keeps the saved checkpoint", async () => {
+	const rt = runtime();
+	await rt.context();
+	rt.handlers.get("session_compact")({});
+	const text = (await rt.context()).messages[1].content;
+	assert.match(text, /Saved finding: handler at src\/example.ts/);
+});
+
+test("a completed request still receives the periodic reminder", async () => {
+	const reads = [];
+	const rt = runtime({
+		workState: async () => { reads.push("read"); return "complete"; },
+	});
+	await rt.context();
+	for (let i = 0; i < 8; i++) rt.handlers.get("turn_end")();
+	// The guard belongs to the recovery of a compaction: the other
+	// occasions of the reminder are not about the saved checkpoint, so
+	// the periodic occasion does not read the state of the work.
+	assert.deepEqual(reads, []);
+	assert.match((await rt.context()).messages[1].content, /periodic/);
+	assert.deepEqual(reads, []);
 });
 
 test("session shutdown disables reminders and session resume restores bounded findings", async () => {

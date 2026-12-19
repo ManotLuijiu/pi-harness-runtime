@@ -21,13 +21,26 @@
 import { stderr, stdout } from "node:process";
 import { pathToFileURL } from "node:url";
 import { mayUseShoulder } from "./authorization.ts";
-import { decideBrowserRoute, observedFailure, sessionOf } from "./fallback.ts";
+import { decideBrowserRoute, malformedOption, observedFailure, sessionOf } from "./fallback.ts";
 import { readFailure } from "./failure.ts";
 import { probePlaywright } from "./playwright.ts";
 import { probeShoulder } from "./shoulder.ts";
 
 async function main(): Promise<void> {
 	const argv = process.argv.slice(2);
+	// An option that carries no value is a mistake of the caller, not an
+	// omission. The route refuses it before it asks Playwright anything
+	// and before it looks for a share: a route that read a broken option
+	// as an absent one would answer with a decision about something the
+	// caller never asked.
+	const malformed = malformedOption(argv);
+	if (malformed) {
+		stderr.write(
+			`${JSON.stringify({ error: `the option ${malformed} has no value, so the route cannot read its input.` }, null, 2)}\n`,
+		);
+		process.exitCode = 2;
+		return;
+	}
 	const session = sessionOf(argv);
 	const input = readFailure(observedFailure(argv));
 	if (!input.ok) {

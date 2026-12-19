@@ -23,7 +23,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
 	chmodSync,
 	existsSync,
@@ -50,13 +50,19 @@ import {
 	parseSessionTransports,
 	parseShareLine,
 	probeShoulder,
+	readShoulderGuide,
 	requestShoulder,
 	resolveLocalHost,
 	runCommand,
 } from "../harness/browser/shoulder.ts";
 import { authorizeShoulderRequest, checkAuthorization } from "../harness/browser/authorization.ts";
 import { readFailure, withoutFailure } from "../harness/browser/failure.ts";
-import { probePlaywright, playwrightBrowserPath, playwrightHeadlessShellPath } from "../harness/browser/playwright.ts";
+import {
+	playwrightBinary,
+	probePlaywright,
+	playwrightBrowserPath,
+	playwrightHeadlessShellPath,
+} from "../harness/browser/playwright.ts";
 import { scanForSkillsSync } from "../packages/skills/dist/index.js";
 
 const repoRoot = join(import.meta.dirname, "..");
@@ -220,6 +226,55 @@ async function startTricklingSession(options = {}) {
 }
 
 /**
+ * The exact file list npm would publish.
+ *
+ * The list is the same for every check, and packing is slow, so it is
+ * taken once.
+ */
+let publishedFileList = null;
+function publishedFiles() {
+	if (publishedFileList) return publishedFileList;
+	const out = execFileSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], {
+		cwd: repoRoot,
+		encoding: "utf8",
+		maxBuffer: 64 * 1024 * 1024,
+	});
+	const parsed = JSON.parse(out);
+	const entries = Array.isArray(parsed) ? parsed : [parsed];
+	publishedFileList = entries
+		.flatMap((entry) => entry?.files ?? [])
+		.map((file) => file.path);
+	return publishedFileList;
+}
+
+/**
+ * The proof that a process is gone.
+ *
+ * A signal of zero answers for a process that waits to be reaped, so the
+ * state of the process is read when the system reports it: a zombie is a
+ * process that is gone. The signal is the proof only where the system
+ * does not report the state.
+ */
+function processIsGone(pid) {
+	let state = null;
+	try {
+		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+		// The name of the process may hold spaces and parentheses, so the
+		// state is the field after the closing parenthesis.
+		state = stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/)[0] ?? null;
+	} catch {
+		state = null;
+	}
+	if (state !== null) return state === "Z";
+	try {
+		process.kill(pid, 0);
+		return false;
+	} catch {
+		return true;
+	}
+}
+
+/**
  * The address of the machine on the network, when it has one.
  *
  * The refusal of a share of the network is proved with it: a server that
@@ -308,7 +363,11 @@ test("Playwright is available, so the browser work stays on Playwright", () => {
 		playwright: { available: true, reason: "Playwright is available." },
 		shoulder: {
 			available: true,
-			session: { transport: "unix", access: "read-only" },
+			// The session is eligible: it has a name and read-only
+			// access. A session that is not eligible is refused before
+			// the precedence is decided, and the test would prove
+			// nothing about it.
+			session: { transport: "unix", access: "read-only", tabs: 1, name: "demo" },
 		},
 	});
 	assert.equal(decision.route, "playwright");
@@ -646,9 +705,10 @@ test("The scanner discovers the routing instruction in the layout of the install
 	// the skill in `skills/` and the scripts in `harness/browser/`, and
 	// the scanner has to find the skill there as well.
 	//
-	// The layout of the package is built from the real files of the
-	// repository, so the proof shows that the packaged layout works and
-	// not that a stub does.
+	// The proof reads the file list of the real tarball: a package that
+	// leaves a script out of the publication is a package whose agent
+	// cannot run the command of its skill, and a test that builds the
+	// layout itself cannot see that.
 	const manifest = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8"));
 	assert.ok(
 		(manifest.files ?? []).includes("/skills/browser-fallback/**/*"),
@@ -662,28 +722,27 @@ test("The scanner discovers the routing instruction in the layout of the install
 		(manifest.pi?.skills ?? []).includes("./skills"),
 		"the package offers its skills to the agent",
 	);
+	// The paths are the ones the skill names, and every one of them has
+	// to be in the tarball.
+	const document = readFileSync(
+		join(repoRoot, "skills", "browser-fallback", "SKILL.md"),
+		"utf8",
+	);
+	const paths = [
+		...document.matchAll(
+			/"<the directory of this skill file>\/\.\.\/\.\.\/(harness\/browser\/[a-z-]+\.ts)"/g,
+		),
+	].map((match) => match[1]);
+	assert.ok(paths.length >= 2, "the skill names the scripts of the harness");
+	const published = new Set(publishedFiles());
+	for (const path of paths) {
+		assert.ok(published.has(path), `the tarball ships ${path}, the script the skill names`);
+	}
+	// The scanner finds the skill in the layout of the package.
 	const root = mkdtempSync(join(tmpdir(), "browser-package-"));
 	const skillDirectory = join(root, "skills", "browser-fallback");
 	mkdirSync(skillDirectory, { recursive: true });
-	mkdirSync(join(root, "harness", "browser"), { recursive: true });
-	writeFileSync(
-		join(skillDirectory, "SKILL.md"),
-		readFileSync(join(repoRoot, "skills", "browser-fallback", "SKILL.md"), "utf8"),
-	);
-	for (const script of [
-		"route.ts",
-		"shoulder-request.ts",
-		"fallback.ts",
-		"playwright.ts",
-		"shoulder.ts",
-		"failure.ts",
-		"authorization.ts",
-	]) {
-		writeFileSync(
-			join(root, "harness", "browser", script),
-			readFileSync(join(repoRoot, "harness", "browser", script), "utf8"),
-		);
-	}
+	writeFileSync(join(skillDirectory, "SKILL.md"), document);
 	try {
 		const result = scanForSkillsSync({ directories: [join(root, "skills")] });
 		const skill = result.skills.find((entry) => entry.path?.includes("browser-fallback"));
@@ -692,21 +751,6 @@ test("The scanner discovers the routing instruction in the layout of the install
 		const description = skill.frontmatter?.description ?? skill.metadata?.description ?? "";
 		assert.match(description, /Playwright/);
 		assert.match(description, /Shoulder/);
-		// The path that the skill names is the path of the package: two
-		// directories above the skill file. The script that the path names
-		// has to be a script of the package, and not a name that resolves
-		// to nothing.
-		const script = join(skillDirectory, "..", "..", "harness", "browser", "route.ts");
-		assert.ok(existsSync(script), "the path of the skill resolves in the packaged layout");
-		assert.match(
-			readFileSync(script, "utf8"),
-			/decideBrowserRoute/,
-			"the packaged script is the routing script of the harness",
-		);
-		// The request script is named the same way, and it has to resolve
-		// in the packaged layout as well.
-		const request = join(skillDirectory, "..", "..", "harness", "browser", "shoulder-request.ts");
-		assert.ok(existsSync(request), "the request script resolves in the packaged layout");
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
@@ -744,6 +788,110 @@ test("A page that the application closed is a finding and never a fallback", () 
 	const failure = { message: "Target page, context or browser has been closed" };
 	assert.equal(classifyPlaywrightFailure(failure), "finding");
 	assert.equal(mayFallBack(failure), false);
+});
+
+test("The real failures of the installed Playwright open the fallback", () => {
+	// The messages below were observed with the installed Playwright
+	// 1.65.2, once under Node and once under Bun, which is the runtime of
+	// the harness. Node names the operation at the front of the message
+	// and Bun names the wrapper of the client of Playwright, so the two
+	// runtimes spell the same failure in two ways.
+	//
+	// The launch of a browser that is not there and the connection to a
+	// browser that is not listening are failures of the browser: the work
+	// cannot stay on Playwright. Before the repair only the spelling of
+	// Node was known, so a real failure under Bun stayed a finding and the
+	// route answered "playwright".
+	const observed = [
+		// The spelling of Node.
+		"browserType.launch: Failed to launch chromium because executable doesn't exist at /tmp/definitely-not-a-browser-xyz",
+		"browserType.launch: Executable doesn't exist at /home/frappe/.cache/ms-playwright/chromium_headless_shell-1255/chrome-headless-shell-linux64/chrome-headless-shell",
+		"browserType.connect: WebSocket error: connect ECONNREFUSED 127.0.0.1:1\nCall log:\n  - <ws connecting> ws://127.0.0.1:1/devtools/browser/x",
+		"browserType.connectOverCDP: WebSocket error: connect ECONNREFUSED 127.0.0.1:1\nCall log:\n  - <ws connecting> ws://127.0.0.1:1/devtools/browser/nonexistent",
+		// The spelling of Bun.
+		"_wrapApiCall: Failed to launch chromium because executable doesn't exist at /tmp/definitely-not-a-browser-xyz",
+		"_wrapApiCall: Executable doesn't exist at /home/frappe/.cache/ms-playwright/chromium_headless_shell-1255/chrome-headless-shell-linux64/chrome-headless-shell",
+		"_wrapApiCall: WebSocket error: ECONNREFUSED",
+		"connectOverCDP: WebSocket error: ECONNREFUSED",
+	];
+	for (const message of observed) {
+		assert.equal(
+			classifyPlaywrightFailure({ message }),
+			"availability",
+			`the availability failure opens the fallback: ${message.split("\n")[0]}`,
+		);
+		assert.equal(mayFallBack({ message }), true);
+	}
+	// The work of the application stays on Playwright: an assertion, a
+	// selector and a timeout of the page are findings. The spelling of Bun
+	// carries them as well, because the wrapper of the client stands in
+	// front of the failures of the page operations too.
+	const findings = [
+		"Error: expect(locator).toBeVisible() failed\n\nLocator: locator('#nothing')\nCall log:\n  - waiting for locator('#nothing')",
+		"Error: Timeout 1500ms exceeded.\nCall log:\n  - waiting for locator('#nothing')",
+		"Error: expect(page).toHaveURL() failed",
+		"page.click: Timeout 1500ms exceeded.\nCall log:\n  - waiting for locator('#nothing')",
+		"_wrapApiCall: Target page, context or browser has been closed",
+		"_wrapApiCall: Timeout 1500ms exceeded.",
+	];
+	for (const message of findings) {
+		assert.equal(
+			classifyPlaywrightFailure({ message }),
+			"finding",
+			`the finding of the application stays on Playwright: ${message.split("\n")[0]}`,
+		);
+		assert.equal(mayFallBack({ message }), false);
+	}
+});
+
+test("The installed Playwright reports the failures that the classifier has to know", async (t) => {
+	// The fixture above compares the classifier with messages that were
+	// observed once. This one observes them again with the Playwright that
+	// is installed, so the comparison is with the truth and not with a
+	// record of the truth. The launch of a browser that is not there and
+	// the connection to a port that nobody listens on fail at once and
+	// start nothing.
+	let chromium;
+	try {
+		({ chromium } = await import("playwright"));
+	} catch {
+		t.skip("the installed Playwright is not there, so its real failures cannot be observed");
+		return;
+	}
+	const observed = [];
+	const failureOf = async (run) => {
+		try {
+			await run();
+			return undefined;
+		} catch (error) {
+			return error instanceof Error ? error.message : String(error);
+		}
+	};
+	observed.push([
+		"the launch of a browser that is not there",
+		await failureOf(() =>
+			chromium.launch({
+				executablePath: join(tmpdir(), "browser-that-is-not-there"),
+			}),
+		),
+	]);
+	observed.push([
+		"the connection to a browser that is not listening",
+		await failureOf(() => chromium.connect("ws://127.0.0.1:1/devtools/browser/x")),
+	]);
+	observed.push([
+		"the connection to a browser of the devtools protocol that is not there",
+		await failureOf(() => chromium.connectOverCDP("ws://127.0.0.1:1/devtools/browser/x")),
+	]);
+	for (const [label, message] of observed) {
+		assert.ok(message, `the installed Playwright reports ${label}`);
+		assert.equal(
+			classifyPlaywrightFailure({ message }),
+			"availability",
+			`${label} opens the fallback: ${message.split("\n")[0]}`,
+		);
+		assert.equal(mayFallBack({ message }), true);
+	}
 });
 
 test("A missing subpath of the package of Playwright is a finding", () => {
@@ -1213,6 +1361,63 @@ test("A browser that waits for the operator to choose a tab is not ready", async
 	}
 });
 
+test("A session that shares a browser with no tab is not ready", async () => {
+	// The person can share a browser and close every tab of it. A session
+	// with no tab has nothing to answer with: the page, the screenshot and
+	// the state of a tab are the work of the task itself. The session is
+	// shared, so the flag of the share is positive, and it still cannot
+	// serve the work.
+	const session = await startFakeSession({
+		state: { browser: "chrome", session: "demo", shared: true, tabs: [], read_only: true },
+	});
+	try {
+		const { run } = fakeRunner({ code: "0", stdout: session.line, stderr: "" });
+		const result = await probeShoulder({ run, session: "demo" });
+		assert.equal(result.available, false, "a session with no tab is not ready");
+		assert.match(result.reason ?? "", /no tab/);
+	} finally {
+		await session.close();
+	}
+});
+
+test("A request of a session that holds no tab is refused", async () => {
+	// The request resolves a share of its own, so it has to check the
+	// same facts as the probe of the route: a session that holds no tab
+	// cannot answer the request either.
+	const session = await startFakeSession({
+		state: { browser: "chrome", session: "demo", shared: true, tabs: [], read_only: true },
+	});
+	try {
+		const { run } = fakeRunner({ code: "0", stdout: session.line, stderr: "" });
+		const answer = await requestShoulder("state", {
+			run,
+			session: "demo",
+			authorization: shoulderAuthorization("demo"),
+		});
+		assert.equal(answer.ok, false, "a session with no tab answers no request");
+		assert.match(answer.ok ? "" : answer.reason, /no tab/);
+	} finally {
+		await session.close();
+	}
+});
+
+test("A session that reports no tabs at all is refused", async () => {
+	// The check is fail-closed: a state that does not report the tabs it
+	// shares cannot prove that the session serves the browser work, so it
+	// is refused as well.
+	const session = await startFakeSession({
+		state: { browser: "chrome", session: "demo", shared: true, read_only: true },
+	});
+	try {
+		const { run } = fakeRunner({ code: "0", stdout: session.line, stderr: "" });
+		const result = await probeShoulder({ run, session: "demo" });
+		assert.equal(result.available, false, "a session without tabs is not ready");
+		assert.match(result.reason ?? "", /does not report the tabs/);
+	} finally {
+		await session.close();
+	}
+});
+
 test("The share of Shoulder is read-only", async () => {
 	// The upstream gives every session two credentials and picks the one
 	// that is asked for, so a share without the flag is a share that may
@@ -1309,15 +1514,36 @@ test("The transports of a session are read from the listing of the upstream", ()
 });
 
 test("The probe of Shoulder ends its wait with an absolute deadline", async () => {
+	// The peer of the share keeps sending bytes and never ends its answer.
+	// The wait of the probe is therefore bounded by its deadline and by
+	// nothing else: a wait that ended on the silence of the peer would
+	// never end here.
 	const session = await startTricklingSession({ everyMs: 20 });
 	try {
 		const { run } = fakeRunner({ code: "0", stdout: session.line, stderr: "" });
+		const deadline = 400;
 		const started = Date.now();
-		const result = await probeShoulder({ run, session: "demo", timeoutMs: 400 });
+		const probe = probeShoulder({ run, session: "demo", timeoutMs: deadline });
+		// The bound of the test is its own: a probe that never ends fails
+		// the test with a clear reason instead of hanging the suite.
+		const bound = new Promise((resolve) => {
+			const timer = setTimeout(() => resolve(null), deadline + 5_000);
+			timer.unref?.();
+		});
+		const outcome = await Promise.race([probe.then((value) => value), bound]);
 		const elapsed = Date.now() - started;
-		assert.equal(result.available, false);
-		assert.ok(elapsed < 5_000, `the probe ended in ${elapsed}ms instead of waiting for the silence`);
-		assert.match(result.reason ?? "", /did not answer in time/);
+		assert.ok(outcome, "the probe did not end: its wait is not bounded by an absolute deadline");
+		assert.equal(outcome.available, false);
+		// The probe waited for its deadline: it did not give up before it.
+		assert.ok(
+			elapsed >= deadline - 100,
+			`the probe ended after ${elapsed}ms instead of waiting for its deadline of ${deadline}ms`,
+		);
+		assert.ok(
+			elapsed < deadline + 2_000,
+			`the probe ended in ${elapsed}ms instead of waiting for the silence`,
+		);
+		assert.match(outcome.reason ?? "", /did not answer in time/);
 	} finally {
 		await session.close();
 	}
@@ -1357,20 +1583,21 @@ test("A command that starts a child does not leave that child behind", async () 
 		await new Promise((resolve) => setTimeout(resolve, 300));
 		assert.ok(existsSync(marker), "the descendant of the command did not start");
 		const pid = Number(readFileSync(marker, "utf8").trim());
-		let alive = true;
-		try {
-			process.kill(pid, 0);
-		} catch {
-			alive = false;
-		}
-		if (alive) {
+		// The state of the process is the proof: a descendant that waits
+		// to be reaped is a process that is gone, and a signal of zero
+		// would answer for it as if it were alive.
+		if (!processIsGone(pid)) {
 			try {
 				process.kill(pid, "SIGKILL");
 			} catch {
 				// The descendant is gone already.
 			}
 		}
-		assert.equal(alive, false, "the descendant of the command survived the deadline");
+		assert.equal(
+			processIsGone(pid),
+			true,
+			"the descendant of the command survived the deadline",
+		);
 	} finally {
 		rmSync(directory, { recursive: true, force: true });
 	}
@@ -2260,26 +2487,33 @@ test("The routing script reads the failure that the agent observed", async () =>
 
 test("An unreadable failure file is an error of the route and not a finding", async () => {
 	const script = join(repoRoot, "harness", "browser", "route.ts");
-	const missing = join(tmpdir(), "shoulder-missing-failure-file.txt");
-	rmSync(missing, { force: true });
-	const result = await new Promise((resolve) => {
-		const child = spawn("bun", [script, "--failure-file", missing], {
-			stdio: ["ignore", "pipe", "pipe"],
+	// The path of the file is in a directory of this run: a path in the
+	// shared temporary directory could belong to another process, and the
+	// test has no business removing it.
+	const directory = mkdtempSync(join(tmpdir(), "browser-missing-failure-"));
+	const missing = join(directory, "shoulder-missing-failure-file.txt");
+	try {
+		const result = await new Promise((resolve) => {
+			const child = spawn("bun", [script, "--failure-file", missing], {
+				stdio: ["ignore", "pipe", "pipe"],
+			});
+			let out = "";
+			let err = "";
+			child.stdout.on("data", (chunk) => (out += chunk));
+			child.stderr.on("data", (chunk) => (err += chunk));
+			child.on("close", (code) => resolve({ code, out, err }));
 		});
-		let out = "";
-		let err = "";
-		child.stdout.on("data", (chunk) => (out += chunk));
-		child.stderr.on("data", (chunk) => (err += chunk));
-		child.on("close", (code) => resolve({ code, out, err }));
-	});
-	// The route never read the failure, so it never saw a finding and it
-	// never saw an availability failure. It says so and it stops.
-	assert.equal(result.code, 2);
-	assert.equal(result.out, "", "the route prints no decision when its input is broken");
-	const error = JSON.parse(result.err);
-	assert.match(error.error, /could not be read/);
-	assert.match(error.error, /shoulder-missing-failure-file/);
-	assert.equal(error.route, undefined, "the error is not a route");
+		// The route never read the failure, so it never saw a finding and
+		// it never saw an availability failure. It says so and it stops.
+		assert.equal(result.code, 2);
+		assert.equal(result.out, "", "the route prints no decision when its input is broken");
+		const error = JSON.parse(result.err);
+		assert.match(error.error, /could not be read/);
+		assert.match(error.error, /shoulder-missing-failure-file/);
+		assert.equal(error.route, undefined, "the error is not a route");
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
 });
 
 test("The route refuses a failure file that is not an ordinary file", async (t) => {
@@ -2335,11 +2569,35 @@ test("The route refuses a failure file that holds more bytes than the bound", as
 	// zero and holds more bytes than that, so the route has to read the
 	// bytes and refuse the file when they are too many.
 	const script = join(repoRoot, "harness", "browser", "route.ts");
-	const probe = join(tmpdir(), "shoulder-proc-environ.txt");
+	const environment = { ...process.env, PI_FAILPROVE_BULK: "x".repeat(100 * 1024) };
+	// The witness has to be there: a child of the test says how many
+	// bytes the environment of the process holds in the same conditions in
+	// which the route is run. A machine that does not report it cannot
+	// prove the claim and says so. A machine that reports it has to see
+	// the refusal: the exit code is asserted and never skipped, so a
+	// regression that accepts the oversized input is a failure of the
+	// test and not a skip.
+	const witness = await new Promise((resolve) => {
+		const child = spawn(
+			"bun",
+			[
+				"-e",
+				'import { readFileSync } from "node:fs"; process.stdout.write(String(readFileSync("/proc/self/environ").length));',
+			],
+			{ stdio: ["ignore", "pipe", "ignore"], env: environment },
+		);
+		let out = "";
+		child.stdout.on("data", (chunk) => (out += chunk));
+		child.on("close", () => resolve(Number(out.trim())));
+	});
+	if (!Number.isFinite(witness) || witness <= 65536) {
+		t.skip("the system does not report the environment of the process this way");
+		return;
+	}
 	const result = await new Promise((resolve) => {
 		const child = spawn("bun", [script, "--failure-file", "/proc/self/environ"], {
 			stdio: ["ignore", "pipe", "pipe"],
-			env: { ...process.env, PI_FAILPROVE_BULK: "x".repeat(100 * 1024) },
+			env: environment,
 		});
 		let out = "";
 		let err = "";
@@ -2347,15 +2605,11 @@ test("The route refuses a failure file that holds more bytes than the bound", as
 		child.stderr.on("data", (chunk) => (err += chunk));
 		child.on("close", (code) => resolve({ code, out, err }));
 	});
-	if (result.code !== 2) {
-		t.skip("the system does not report the environment of the process this way");
-		return;
-	}
+	assert.equal(result.code, 2, "the route refuses the input that is too large");
 	assert.equal(result.out, "", "the route prints no decision when its input is broken");
 	const error = JSON.parse(result.err);
 	assert.match(error.error, /larger than 65536 bytes/);
 	assert.equal(error.route, undefined, "the error is not a route");
-	rmSync(probe, { force: true });
 });
 
 test("A binary answer that was cut off is not written as a complete file", async () => {
@@ -2426,10 +2680,16 @@ test("The scripts of the browser work do nothing when they are imported", async 
 			stdio: ["ignore", "pipe", "pipe"],
 		});
 		let out = "";
+		let err = "";
 		child.stdout.on("data", (chunk) => (out += chunk));
+		child.stderr.on("data", (chunk) => (err += chunk));
 		const code = await new Promise((resolve) => child.on("close", resolve));
 		assert.equal(code, 0, `${name} exits with ${code} when it is imported`);
-		assert.match(out, /IMPORTED/);
+		// The import does nothing: the script prints no decision and no
+		// diagnostic of its own. A script that works when it is imported
+		// writes the answer of a request that was never made.
+		assert.equal(out, "IMPORTED\n", `${name} prints nothing when it is imported`);
+		assert.equal(err, "", `${name} writes no diagnostic when it is imported`);
 	}
 });
 
@@ -3044,4 +3304,367 @@ test("The request script refuses a failure file that cannot be read", async () =
 		rmSync(cli.directory, { recursive: true, force: true });
 		rmSync(directory, { recursive: true, force: true });
 	}
+});
+
+test("The session of an issued capability cannot be changed", () => {
+	// The capability is the proof that the work left Playwright, and the
+	// proof is bound to the session it was issued for. A caller that
+	// changes the session of the object does not change the fact of the
+	// issuance, so the check still refuses the other session.
+	const capability = authorizeShoulderRequest({ session: "demo", playwright: { available: false } });
+	assert.ok(capability, "the harness issues the capability of the session");
+	let changed = false;
+	try {
+		capability.session = "other";
+		changed = capability.session === "other";
+	} catch {
+		// A frozen capability refuses the change outright.
+	}
+	assert.equal(changed, false, "the session of an issued capability cannot be changed");
+	assert.deepEqual(checkAuthorization(capability, "demo"), { ok: true });
+	assert.equal(
+		checkAuthorization(capability, "other").ok,
+		false,
+		"the capability of one session never authorises another session",
+	);
+});
+
+test("The request binds to the name of the session without its spaces", async () => {
+	// The name of the session is trimmed once. The capability, the share
+	// and the state of the share are bound to the same name, so a name
+	// that arrives with spaces around it is the name of the session and
+	// not another one.
+	const session = await startFakeSession();
+	try {
+		const { run } = fakeRunner({ code: "0", stdout: session.line, stderr: "" });
+		const answer = await requestShoulder("state", {
+			run,
+			session: " demo ",
+			authorization: shoulderAuthorization("demo"),
+		});
+		assert.equal(answer.ok, true, answer.ok ? "" : answer.reason);
+	} finally {
+		await session.close();
+	}
+});
+
+test("The route refuses an option that carries no value", async () => {
+	// An option without a value is a mistake of the caller and not an
+	// omission. The route refuses it before it asks Playwright anything
+	// and before it looks for a share, so it never answers about a
+	// session that the caller never named.
+	const script = join(repoRoot, "harness", "browser", "route.ts");
+	const run = (args) =>
+		new Promise((resolve) => {
+			const child = spawn("bun", [script, ...args], { stdio: ["ignore", "pipe", "pipe"] });
+			let out = "";
+			let err = "";
+			child.stdout.on("data", (chunk) => (out += chunk));
+			child.stderr.on("data", (chunk) => (err += chunk));
+			child.on("close", (code) => resolve({ code, out, err }));
+		});
+	for (const option of ["--session", "--failure-file", "--failure"]) {
+		const result = await run([option]);
+		assert.equal(result.code, 2, `${option} is an error of the input`);
+		assert.equal(result.out, "", "the route prints no decision when its input is broken");
+		const error = JSON.parse(result.err);
+		assert.match(error.error, /has no value/);
+		assert.ok(error.error.includes(option), `the error names the option: ${error.error}`);
+		assert.equal(error.route, undefined, "the error is not a route");
+	}
+});
+
+test("The request script refuses an option that carries no value", async () => {
+	// The request reads its input the way the route reads it: a broken
+	// option is an error of the input, and the CLI of Shoulder is never
+	// run for it.
+	const cli = startFakeCli("demo");
+	try {
+		for (const option of ["--session", "--failure-file"]) {
+			const result = await runRequestScript(["state", option], cli);
+			assert.equal(result.code, 2, `${option} is an error of the input`);
+			const error = JSON.parse(result.stderr);
+			assert.match(error.error, /has no value/);
+		}
+		assert.deepEqual(cli.calls(), [], "the CLI of Shoulder is never run");
+	} finally {
+		rmSync(cli.directory, { recursive: true, force: true });
+	}
+});
+
+test("The command of Playwright has to be a file that can be run", () => {
+	// A path that exists is not a command: a directory and a file without
+	// the permission to run cannot start a browser, so they are not the
+	// command of Playwright.
+	const directory = mkdtempSync(join(tmpdir(), "playwright-binary-"));
+	const workspace = mkdtempSync(join(tmpdir(), "playwright-workspace-"));
+	try {
+		mkdirSync(join(directory, "playwright"));
+		writeFileSync(join(directory, "playwright-core"), "#!/bin/sh\nexit 0\n", { mode: 0o644 });
+		chmodSync(join(directory, "playwright-core"), 0o644);
+		assert.equal(
+			playwrightBinary(workspace, { PATH: directory }),
+			null,
+			"a directory and a file without the permission to run are not the command of Playwright",
+		);
+		chmodSync(join(directory, "playwright-core"), 0o755);
+		assert.equal(
+			playwrightBinary(workspace, { PATH: directory }),
+			join(directory, "playwright-core"),
+			"the command of Playwright is the file that can be run",
+		);
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+		rmSync(workspace, { recursive: true, force: true });
+	}
+});
+
+test("The guide of a session has to be the whole guide and a text", async () => {
+	// A guide that was cut off is the prefix of a guide, and a guide that
+	// is not a text is not a guide at all. Neither of them is the guide of
+	// the session, so neither of them is read as one.
+	const directory = mkdtempSync(join(tmpdir(), "shoulder-guide-"));
+	const socketPath = join(directory, "sock");
+	let mode = "cut";
+	const server = createServer((_request, response) => {
+		if (mode === "cut") {
+			// The guide is longer than the bound of a text, so the answer
+			// of the session is cut off.
+			response.writeHead(200, { "content-type": "text/plain" });
+			response.end("g".repeat(128 * 1024));
+			return;
+		}
+		response.writeHead(200, { "content-type": "application/octet-stream" });
+		response.end(Buffer.from([0, 1, 2, 3]));
+	});
+	await new Promise((resolve) => server.listen(socketPath, resolve));
+	const share = { transport: "unix", socketPath, path: "/token/" };
+	try {
+		const cut = await readShoulderGuide(share, { timeoutMs: 5_000 });
+		assert.equal(cut.ok, false, "a guide that was cut off is not the guide");
+		assert.match(cut.reason ?? "", /cut off/);
+		mode = "binary";
+		const binary = await readShoulderGuide(share, { timeoutMs: 5_000 });
+		assert.equal(binary.ok, false, "a guide that is not a text is not the guide");
+		assert.match(binary.reason ?? "", /not a text/);
+	} finally {
+		await new Promise((resolve) => server.close(resolve));
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("A write is refused before the share is contacted", async () => {
+	// The share of a session is read-only, and the harness never sends a
+	// write to it. The refusal happens before the share is opened and
+	// before a transport is resolved, so the listener of the share never
+	// sees the request: the browser of the operator is never acted on.
+	let processed = 0;
+	const server = createServer((request, response) => {
+		if (request.method === "GET" && request.url === "/token/state") {
+			response.writeHead(200, { "content-type": "application/json" });
+			response.end(
+				JSON.stringify({
+					browser: "chrome",
+					session: "demo",
+					shared: true,
+					tabs: [{ id: "t1" }],
+					read_only: true,
+				}),
+			);
+			return;
+		}
+		// The write is processed and the answer is lost.
+		processed += 1;
+		request.socket.destroy();
+	});
+	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const { port } = server.address();
+	// The name of the host resolves to more than one verified address, so
+	// the request has a second address to try.
+	const lookup = async () => [
+		{ address: "127.0.0.1", family: 4 },
+		{ address: "127.0.0.1", family: 4 },
+	];
+	try {
+		const { run } = fakeRunner({
+			code: "0",
+			stdout: `curl -s http://localhost:${port}/token/`,
+			stderr: "",
+		});
+		const answer = await requestShoulder("open", {
+			run,
+			session: "demo",
+			method: "POST",
+			body: "https://example.com",
+			authorization: shoulderAuthorization("demo"),
+			lookup,
+		});
+		assert.equal(answer.ok, false, "the write is not an answer");
+		assert.match(answer.ok ? "" : answer.reason, /read-only/);
+		assert.equal(processed, 0, "the write never reaches the listener of the share");
+	} finally {
+		await new Promise((resolve) => server.close(resolve));
+	}
+});
+
+test("The request script refuses a method that the session does not serve", async () => {
+	// The method of the request is the one the agent asked for. A method
+	// that the session does not serve is refused instead of being read as
+	// a read, and the CLI of Shoulder is never run for it. A write is the
+	// case of the contract: the share of the session is read-only, so the
+	// harness refuses it before it contacts the share.
+	const cli = startFakeCli("demo");
+	try {
+		const result = await runRequestScript(
+			["--session", "demo", "--failure", "browserType.launch: Executable doesn't exist", "state", "PUT"],
+			cli,
+		);
+		assert.equal(result.code, 2);
+		const error = JSON.parse(result.stderr);
+		assert.match(error.error, /is refused/);
+		assert.match(error.error, /read-only/);
+		assert.match(error.error, /PUT/);
+		assert.deepEqual(cli.calls(), [], "the CLI of Shoulder is never run");
+	} finally {
+		rmSync(cli.directory, { recursive: true, force: true });
+	}
+});
+
+test("The request script refuses a write before it contacts the share", async () => {
+	// The share of a session is read-only, and the harness never sends a
+	// write to it. The refusal happens before the share is contacted, so
+	// the listener of the share never sees the request and the browser of
+	// the operator is never acted on. A read of the same session keeps
+	// working.
+	const session = await startFakeSession();
+	const cli = startFakeCli("demo", { shareLine: session.line });
+	try {
+		const result = await runRequestScript(
+			[
+				"--session",
+				"demo",
+				"--failure",
+				"browserType.launch: Executable doesn't exist at /tmp/chrome-linux/chrome",
+				"state",
+				"POST",
+				"https://example.com",
+			],
+			cli,
+		);
+		assert.equal(result.code, 2, result.stderr);
+		const error = JSON.parse(result.stderr);
+		assert.match(error.error, /read-only/);
+		assert.match(error.error, /POST/);
+		assert.deepEqual(cli.calls(), [], "the CLI of Shoulder is never run");
+		assert.deepEqual(session.methods(), [], "the share was never contacted");
+		// A read of the same session keeps working.
+		const read = await runRequestScript(
+			[
+				"--session",
+				"demo",
+				"--failure",
+				"browserType.launch: Executable doesn't exist at /tmp/chrome-linux/chrome",
+				"state",
+			],
+			cli,
+		);
+		assert.equal(read.code, 0, read.stderr);
+		assert.ok(session.methods().length > 0, "the read reached the share");
+	} finally {
+		await session.close();
+		rmSync(cli.directory, { recursive: true, force: true });
+	}
+});
+
+test("Every example of the request script names the session", () => {
+	// The script refuses a request that names no session, so an example
+	// without a session cannot reach the endpoint it documents.
+	const source = readFileSync(join(repoRoot, "harness", "browser", "shoulder-request.ts"), "utf8");
+	const examples = source
+		.split("\n")
+		.map((line) => line.replace(/^\s*\*+\s*/, "").trim())
+		.filter((line) => line.startsWith("bun harness/browser/shoulder-request.ts"));
+	assert.ok(examples.length >= 5, "the script documents its examples");
+	for (const example of examples) {
+		assert.match(example, /--session/, `the example names the session: ${example}`);
+		// The share of a session is read-only, and the harness refuses a
+		// write before it contacts the share. An example of a write would
+		// send an agent into a refusal.
+		assert.doesNotMatch(example, /\bPOST\b/, `the example names no write: ${example}`);
+	}
+});
+
+test("the document of the browser fallback agrees with the code", () => {
+	// The document of the skill is the instruction an agent follows, so it
+	// has to say what the code does. These four places said something else.
+	const skill = readFileSync(join(repoRoot, "skills", "browser-fallback", "SKILL.md"), "utf8");
+	const playwright = readFileSync(join(repoRoot, "harness", "browser", "playwright.ts"), "utf8");
+	const authorization = readFileSync(join(repoRoot, "harness", "browser", "authorization.ts"), "utf8");
+	const request = readFileSync(join(repoRoot, "harness", "browser", "shoulder-request.ts"), "utf8");
+	const shoulder = readFileSync(join(repoRoot, "harness", "browser", "shoulder.ts"), "utf8");
+
+	// 1. The lookup of Playwright is rooted in the directory the script
+	// runs in: the package is resolved from the working directory of the
+	// process.
+	assert.match(
+		playwright,
+		/createRequire\(join\(cwd, "package\.json"\)\)/,
+		"the package of Playwright is resolved from the working directory",
+	);
+	assert.match(
+		skill,
+		/The script looks for Playwright in the directory it runs in\./,
+		"the document names the base of the lookup",
+	);
+	assert.doesNotMatch(
+		skill,
+		/in the directory of the script/,
+		"the document does not name another base of the lookup",
+	);
+
+	// 2. A request without evidence of its own is refused only when
+	// Playwright can still do the work: without an observed failure only a
+	// Playwright that is not there at all leaves it.
+	assert.match(
+		authorization,
+		/return !\(input\.playwright\?\.available \?\? true\);/,
+		"a request without a failure leaves Playwright while Playwright is there",
+	);
+	const rule = skill
+		.split("\n")
+		.find((line) => line.includes("the request has no evidence of its own"));
+	assert.ok(rule, "the rule of the document names the request without evidence");
+	assert.match(
+		rule,
+		/refused when Playwright can still do the work/,
+		"the rule of the document refuses the request only while Playwright can do the work",
+	);
+	assert.match(
+		rule,
+		/not installed at all/,
+		"the rule of the document allows the request when Playwright is not there at all",
+	);
+
+	// 3. The guide of the session comes before the other endpoints: it
+	// says what the person allowed.
+	assert.match(request, /const GUIDE_ENDPOINT = "guide";/);
+	const examples = [...skill.matchAll(/bun "\$BROWSER_REQUEST"[^\n]*/g)].map((match) => match[0]);
+	assert.ok(examples.length >= 2, "the document shows the requests of the session");
+	assert.match(
+		examples[0],
+		/ guide$/,
+		"the first request of the document reads the guide of the session",
+	);
+
+	// 4. The share of the harness is read-only, so the fallback opens no
+	// tab and there is no tab of the agent to close.
+	assert.match(shoulder, /"share", "-read-only"/);
+	const boundary = skill.slice(skill.indexOf("## The boundary"));
+	assert.ok(boundary.length > 0, "the document has a boundary");
+	assert.doesNotMatch(
+		boundary,
+		/Close the tabs that you opened/,
+		"the boundary does not ask for a tab that the read-only share cannot close",
+	);
+	assert.match(boundary, /read-only/, "the boundary names the read-only share");
 });

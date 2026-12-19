@@ -11632,6 +11632,7 @@ export default async function (pi: ExtensionAPI) {
 				| {
 					getState: () => {
 						taskId: string;
+						workflowId?: string;
 						startRevision?: string | null;
 						baselineFiles?: Record<string, string>;
 						baselineIndex?: Record<
@@ -11647,6 +11648,11 @@ export default async function (pi: ExtensionAPI) {
 			if (!state) return undefined;
 			return {
 				taskId: state.taskId,
+				// The workflow of the task: the authorship of a task
+				// belongs to the workflow and not to the session, so the
+				// second task of a session does not inherit the authors
+				// of the first one.
+				...(state.workflowId ? { workflowId: state.workflowId } : {}),
 				startRevision: state.startRevision ?? null,
 				baselineFiles: state.baselineFiles ?? {},
 				// The index of the task start: the work that was staged
@@ -11865,6 +11871,10 @@ export default async function (pi: ExtensionAPI) {
 	registerTaskMemoryReminders(pi, {
 		requestGeneration: () => String(requestScopeTracker.generation),
 		recoveryText: () => explorationGuard?.continuationAfterCompaction(),
+		// The work of the request decides whether the saved checkpoint is
+		// replayed: the continuation of a finished request would send the
+		// agent back into work that is done.
+		workState: currentRequestWorkState,
 		// The reminder asks the agent to record its work only when the
 		// task list does not hold that work. The list is the same one the
 		// phase of the work reads, and a session whose list cannot be
@@ -14290,32 +14300,59 @@ issue is not authorized work of the current request).
 		// asked for still leaves the record of the family that wrote it,
 		// and a session that comes back under another model still knows
 		// which family wrote the change.
-		sessionFamilies.note(p, currentTaskId());
-		if (p !== lastActiveProvider) {
-			lastActiveProvider = p;
-			if (footerSetStatus) {
-				refreshFooterStatus(
-					footerSetStatus,
-					tracker,
-					mirrorStore,
-					cookieSourceState,
-					() => lastActiveProvider,
-				);
-			}
+		//
+		// The task is the workflow of the session and not the session
+		// itself: the second task of a session does not inherit the
+		// authors of the first one.
+		sessionFamilies.note(p, currentWorkflowId());
+		refreshProviderFooter(p);
+	}
+
+	/**
+	 * Show the provider of the session without naming it an author.
+	 *
+	 * A session that never ran a turn wrote nothing: the family of its
+	 * provider is not an author of the change, and a review of that
+	 * change may go to a reviewer of that family.
+	 */
+	function observeActiveProvider(modelId: string | null | undefined): void {
+		refreshProviderFooter(providerFromModelId(modelId));
+	}
+
+	/** Show the provider of the session in the footer. */
+	function refreshProviderFooter(provider: string | null): void {
+		if (provider === lastActiveProvider) return;
+		lastActiveProvider = provider;
+		if (footerSetStatus) {
+			refreshFooterStatus(
+				footerSetStatus,
+				tracker,
+				mirrorStore,
+				cookieSourceState,
+				() => lastActiveProvider,
+			);
 		}
 	}
 
 	/**
-	 * The task of the session, when the session has one.
+	 * The workflow of the session, when the session has one.
+	 *
+	 * The authorship of a task belongs to the workflow of the task and
+	 * not to the session: a session that runs a second task does not
+	 * inherit the authors of the first one, so a review of the second
+	 * task may go to a reviewer of the family that wrote the first.
+	 *
+	 * A state that names no workflow falls back to the task of the
+	 * session, so the authorship is still recorded.
 	 */
-	function currentTaskId(): string | undefined {
+	function currentWorkflowId(): string | undefined {
 		const state = (
 			sharedState.twoPhaseRuntime as
-				| { getState?: () => { taskId?: string } }
+				| { getState?: () => { taskId?: string; workflowId?: string } }
 				| null
 				| undefined
 		)?.getState?.();
-		return state?.taskId;
+		return state?.workflowId ?? state?.taskId;
 	}
 
 	function getMiniMaxUsageSince(sinceMs: number): {
@@ -15228,7 +15265,7 @@ issue is not authorized work of the current request).
 				// them does not go to the same family. The authorship
 				// belongs to the task that asked for the write.
 				authors: agentCommunication.authors,
-				taskId: currentTaskId(),
+				taskId: currentWorkflowId(),
 			});
 			const lines = [`[WRITE] ${outcome.status}`];
 			for (const file of outcome.applied) {
@@ -15643,10 +15680,11 @@ issue is not authorized work of the current request).
 	});
 
 	pi.on("session_start", (_event, ctx) => {
-		// The provider of the session is known before the first turn
-		// ends: a review that is asked in the first turn knows the family
-		// of the session that wrote the change.
-		noteActiveProvider(ctx.model?.id ?? null);
+		// The provider of the session is shown in the footer. It is not
+		// an author of the change yet: a session that never ran a turn
+		// wrote nothing, and a review of that change may go to a
+		// reviewer of that family.
+		observeActiveProvider(ctx.model?.id ?? null);
 	});
 
 	pi.on("before_agent_start", (_event, ctx) => {

@@ -6,6 +6,7 @@ import {
 	decideTodoReminder,
 	type TodoReminderTodo,
 } from "./todo-reminder.ts";
+import type { ResumeWorkState } from "./resume-scope.ts";
 
 /**
  * The reminder that keeps the work of a request durable.
@@ -347,12 +348,20 @@ async function todoNudgeText(
 	requestText?: string,
 	todoInstruction?: string,
 	todoToolName?: string,
+	current?: () => boolean,
 ): Promise<string> {
 	if (!todoList) return "";
 	try {
+		const todos = await todoList(ctx);
+		// The list was read asynchronously: the request may have ended,
+		// and another request may have begun, while it was read. The
+		// bookkeeping of the shared state of the reminder belongs to the
+		// request that is running, so a request that ended does not
+		// silence the nudge of the request that replaced it.
+		if (current && !current()) return "";
 		const nudge =
 			reminder.todoNudge(
-				await todoList(ctx),
+				todos,
 				occasion,
 				requiredSteps,
 				requestText,
@@ -366,10 +375,35 @@ async function todoNudgeText(
 	}
 }
 
+/**
+ * The state of the work of the request, when it can be read.
+ *
+ * A state that cannot be read is not a completion: the uncertainty
+ * is preserved, so the caller keeps what it keeps for an unknown
+ * state.
+ */
+async function workStateOf(
+	workState?: () => Promise<ResumeWorkState> | undefined,
+): Promise<ResumeWorkState> {
+	if (!workState) return "unknown";
+	try { return (await workState()) ?? "unknown"; }
+	catch { return "unknown"; }
+}
+
 /** Append only to an already scheduled model call; never send a synthetic user prompt. */
 export function registerTaskMemoryReminders(pi: ExtensionAPI, options: {
 	requestGeneration(): string;
 	recoveryText(): string | undefined;
+	/**
+	 * The state of the work of the request.
+	 *
+	 * The recovery of a compaction replays the saved continuation of
+	 * the request. When the work of the request is complete, that
+	 * continuation describes work that is done, and replaying it sends
+	 * the agent back into finished work. An unknown state is not a
+	 * completion: the uncertainty is preserved and the replay goes on.
+	 */
+	workState?(): Promise<ResumeWorkState>;
 	/**
 	 * The todos of the session.
 	 *
@@ -463,12 +497,30 @@ export function registerTaskMemoryReminders(pi: ExtensionAPI, options: {
 		if (!reason && !nudgeDue) return undefined;
 		let recovery = "";
 		if (reason === "recovery") {
-			try { recovery = options.recoveryText()?.slice(0, 3000) ?? ""; }
-			catch { recovery = "The saved exploration checkpoint is unavailable; do not assume it was restored."; }
+			let saved = "";
+			try { saved = options.recoveryText()?.slice(0, 3000) ?? ""; }
+			catch { saved = "The saved exploration checkpoint is unavailable; do not assume it was restored."; }
+			// The saved continuation of a finished request describes work
+			// that is done. Replaying it would send the agent back into
+			// that work, so the continuation goes away when the work of
+			// the request is complete. An unknown state is not a
+			// completion: the uncertainty is preserved and the replay
+			// goes on.
+			//
+			// The accessor is called as a method of the options: it may
+			// read the state of the object that owns it, and a call
+			// without the receiver turns the state of the work into an
+			// error, and an error is not a completion.
+			if (saved && await workStateOf(() => options.workState?.()) !== "complete") recovery = saved;
 		}
-		// The nudge goes out only when the task list does not hold the
-		// work of the request: a session that already tracks its work is
-		// never nudged about it.
+		// The state of the work was read asynchronously. The request may
+		// have ended, and another request may have begun, while it was
+		// read: the inputs of the nudge belong to the request that is
+		// running, not to the one that ended.
+		const current = () =>
+			reminder.isCurrentRequest(generation) &&
+			options.requestGeneration() === generation;
+		if (!current()) return undefined;
 		const nudge = nudgeDue
 			? await todoNudgeText(
 					reminder,
@@ -479,6 +531,7 @@ export function registerTaskMemoryReminders(pi: ExtensionAPI, options: {
 					options.requestText?.(),
 					options.todoInstruction?.(),
 					options.todoToolName?.(),
+					current,
 				)
 			: "";
 		// The read was asynchronous. The session may have ended, and

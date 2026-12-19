@@ -1,4 +1,4 @@
-## [1.1.563](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.563) (2026-12-17)
+## [1.1.564](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.564) (2026-12-19)
 
 
 ### Features
@@ -7,6 +7,7 @@
 * **agent:** a worker of another vendor may be asked about the workspace ([efe3c27](https://github.com/ManotLuijiu/pi-harness-runtime/commit/efe3c27b8027866ae9246437a82ab5074815be75))
 * **approval:** the refusal of the judge is asked of the human ([8cc14cd](https://github.com/ManotLuijiu/pi-harness-runtime/commit/8cc14cd46fec1fa5ea2b2e5f8b6675a38673bee9))
 * **bridge:** the reverse bridge, with the store that holds it ([898c8cb](https://github.com/ManotLuijiu/pi-harness-runtime/commit/898c8cb601392e38e6cfd6f2219047874092ee25))
+* **browser:** the browser work falls back to a read-only Shoulder share ([77651b7](https://github.com/ManotLuijiu/pi-harness-runtime/commit/77651b7e71a14cdabdac26ce870006f7bc4299f7))
 * **codex:** add the manual setup command for the Codex bridge ([bbae14a](https://github.com/ManotLuijiu/pi-harness-runtime/commit/bbae14a350a8bd496e2cd9884d569c3550b10692))
 * **codex:** chain the automatic setup into the postinstall ([46ed16a](https://github.com/ManotLuijiu/pi-harness-runtime/commit/46ed16a0b9a1799b7427a89232b153887d819c15))
 * **codex:** register the Codex bridge automatically and check it on every start ([ccf3c6f](https://github.com/ManotLuijiu/pi-harness-runtime/commit/ccf3c6f8f1be54be8ba66e0863b2d1a1cb89f5f5))
@@ -76,7 +77,6 @@
 
 * **approval:** the corrections of the review of the seven findings ([4f13f49](https://github.com/ManotLuijiu/pi-harness-runtime/commit/4f13f49beadf2957acf3a9dd3fc4201bd38d3104))
 * **approval:** the seven findings of the task diff ([7825b1d](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7825b1dc04c54294b6ef474a01bc528bfa399154))
-* **browser:** the browser work stopped when the browser of Playwright could not start; the release hands the work to a read-only Shoulder share only when Playwright cannot do it, and never hides a failure of the application behind a fallback
 * **budget:** bound every tool call with the declared facts of the request ([d355202](https://github.com/ManotLuijiu/pi-harness-runtime/commit/d3552028ed337f31d54740c1539640858cc0634e))
 * **budget:** let the later handlers of a call see the budget of the request ([412a01e](https://github.com/ManotLuijiu/pi-harness-runtime/commit/412a01ec523de6b132e26af8eaeeb7be08c4f89a))
 * **capture:** keep the requested work in the steps and the scope of the request ([4a07e35](https://github.com/ManotLuijiu/pi-harness-runtime/commit/4a07e35398ee7081ddac2fb6ba9a9c7fc6a9fd2f))
@@ -196,6 +196,7 @@
 * **logging:** the sanitizer of a message writes its control characters as escapes ([f4bbdb9](https://github.com/ManotLuijiu/pi-harness-runtime/commit/f4bbdb94bc1801d4228142bc1a1b31505c42a575))
 * **mcp:** the connector and the watcher stop with the session ([4d1b87d](https://github.com/ManotLuijiu/pi-harness-runtime/commit/4d1b87d14d015749025b62bf54d6d0b6137295f7))
 * **mcp:** the connector survives a runtime that cannot list the servers ([d0f555f](https://github.com/ManotLuijiu/pi-harness-runtime/commit/d0f555fa14f51de33591e572a41ded5b59a3e4dd))
+* **memory:** the recovery of a compaction stops when the request is done ([a7798c1](https://github.com/ManotLuijiu/pi-harness-runtime/commit/a7798c1fc087e85ec0196358cfffc7ed73ca8011))
 * **merge:** the boolean input is read as a boolean ([971b716](https://github.com/ManotLuijiu/pi-harness-runtime/commit/971b7169a43db382dbdeb6bb9bab02ab56e0351c))
 * **merge:** the manual job needs the right of the merge ([7ba685e](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7ba685ec43d815f90aa35b742579e87e76c69209))
 * **merge:** the merge of the pull request is the GraphQL mutation ([972bab4](https://github.com/ManotLuijiu/pi-harness-runtime/commit/972bab4b0f7faf1b0047f3bb767ef6db3de4b2fa))
@@ -234,8 +235,11 @@
 * **release:** the release scans the tree of the commit it publishes ([7d47a0b](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7d47a0b5406480a1e1d3a52623a76aabd1e2d0ba))
 * **resume:** keep a review-pending request alive when a late resume is suppressed ([3e8cd0c](https://github.com/ManotLuijiu/pi-harness-runtime/commit/3e8cd0c26b07983e6368078fcf5183932ab9a7e1))
 * **resume:** keep the actionable steer of the workflow alive and classify the review todo by its kind ([67a2db5](https://github.com/ManotLuijiu/pi-harness-runtime/commit/67a2db5de53dff3b7cbd399135c8d13ec52e9d56))
-* **review:** the findings of the outside review named no corrected behavior; the release carries the confirmed repairs, the durable record of every disposition, and the check that proves a finding against the workspace
-* **review:** the patch of the capture described another read of the file than the content that was hashed; the capture reads the file once, and the hash, the mode, the counts and the patch come from the same bytes
+* **review:** a worker that cannot be started is a failure, not a block ([198d8ec](https://github.com/ManotLuijiu/pi-harness-runtime/commit/198d8ece842d3acb8914bf30ccfb19b19cb66916))
+* **review:** repair the findings of the outside review ([641dc05](https://github.com/ManotLuijiu/pi-harness-runtime/commit/641dc0529df6049cb38bdc768cb5a90612e411b1))
+* **review:** the budget of the test of the potential author is an option ([eabf8a2](https://github.com/ManotLuijiu/pi-harness-runtime/commit/eabf8a21f47510d0ae87b0c739d621cb5a82efd2))
+* **review:** the capture binds the patch to the bytes that were hashed ([5175853](https://github.com/ManotLuijiu/pi-harness-runtime/commit/5175853c42add7105c761f04e5fe4d73bb9ac368))
+* **review:** the test of the potential author declares its own budget ([b92b986](https://github.com/ManotLuijiu/pi-harness-runtime/commit/b92b986bb04e06b84fd1d707cc656947c3cefe94))
 * **runtime:** show only the latest installed release in the startup notes ([787ba6c](https://github.com/ManotLuijiu/pi-harness-runtime/commit/787ba6c5bb077161d0b218f38a4f9c3caa811732))
 * **scope:** a session that ends leaves no proposal behind ([9aad01e](https://github.com/ManotLuijiu/pi-harness-runtime/commit/9aad01e1f13446da1d01032e9967cadf66772792))
 * **scope:** the findings of the review of the scope expansion ([92372e5](https://github.com/ManotLuijiu/pi-harness-runtime/commit/92372e51ca31198593025ce8671b226d2ca7182e))
@@ -250,6 +254,7 @@
 * **test:** skip the host parser test the way the runtime supports it ([ef9f73a](https://github.com/ManotLuijiu/pi-harness-runtime/commit/ef9f73a8543a98233c1d53ca5af5856cfefe390d))
 * **test:** the host of the API is compared, not a fragment of the URL ([539fb8a](https://github.com/ManotLuijiu/pi-harness-runtime/commit/539fb8a772fe203d6eb8703cc84eba8be475f2a7))
 * **test:** the quota capture integration needs the runtime of bun ([86fae7d](https://github.com/ManotLuijiu/pi-harness-runtime/commit/86fae7de31e76414aa31bb75eb136155f62d7a40))
+* **test:** the skill contract covers the run commands of the documents ([076f2de](https://github.com/ManotLuijiu/pi-harness-runtime/commit/076f2de88961b4ead0b06f60ef682ca54dcd8265))
 * **test:** wait for the claim of the timer instead of guessing a duration ([80c59ed](https://github.com/ManotLuijiu/pi-harness-runtime/commit/80c59edcb62796ffa8895a5d9ebf134c80dc6624))
 * **workspace:** a strong bench signal decides, and the question is not a fact of an option ([303a828](https://github.com/ManotLuijiu/pi-harness-runtime/commit/303a828f55aa7c4e0a611231f482489b530ff5a3))
 * **workspace:** keep a client name out of the comment about the search depth ([b572e0a](https://github.com/ManotLuijiu/pi-harness-runtime/commit/b572e0af16ff562203bda2b5c47b41807cff5a95))
