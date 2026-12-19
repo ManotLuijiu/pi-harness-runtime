@@ -1418,6 +1418,53 @@ test("A session that reports no tabs at all is refused", async () => {
 	}
 });
 
+test("A session whose tab count is not a number is refused", async () => {
+	// The check of the tabs is fail-closed: a count that cannot be read
+	// proves nothing, so a session whose count is not a number is refused
+	// like a session that reports no tabs at all.
+	const session = await startFakeSession({
+		state: {
+			browser: "chrome",
+			session: "demo",
+			shared: true,
+			read_only: true,
+			shared_tabs: "many",
+		},
+	});
+	try {
+		const { run } = fakeRunner({ code: "0", stdout: session.line, stderr: "" });
+		const result = await probeShoulder({ run, session: "demo" });
+		assert.equal(
+			result.available,
+			false,
+			"a session without a readable count of tabs is not ready",
+		);
+		assert.match(result.reason ?? "", /does not report the tabs/);
+	} finally {
+		await session.close();
+	}
+});
+
+test("The documentation of the request of a session sits on the request", () => {
+	// The exported function carries the documentation of what it does. A
+	// helper that is put between the block of the documentation and the
+	// function takes the documentation with it, so the block of the request
+	// has to sit on the request itself.
+	const source = readFileSync(
+		join(repoRoot, "harness", "browser", "shoulder.ts"),
+		"utf8",
+	);
+	const start = source.indexOf("Reads one endpoint of a live session");
+	assert.notEqual(start, -1, "the request of a session is documented");
+	const end = source.indexOf("*/", start);
+	assert.notEqual(end, -1, "the block of the documentation is closed");
+	assert.match(
+		source.slice(end + 2),
+		/^\s*export async function requestShoulder\(/,
+		"the documentation of the request sits on the request",
+	);
+});
+
 test("The share of Shoulder is read-only", async () => {
 	// The upstream gives every session two credentials and picks the one
 	// that is asked for, so a share without the flag is a share that may
