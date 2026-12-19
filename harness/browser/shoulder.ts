@@ -1168,6 +1168,8 @@ export async function probeShoulder(
  * The check of the tabs is fail-closed: a session that does not report the
  * tabs it shares is refused as well, because a session that cannot say that
  * it holds a tab cannot prove that it serves the browser work of the task.
+ * A count that is not a number is a count that cannot be read, so it is
+ * refused like a count that is missing.
  */
 function browserRefusal(state: ShoulderState): string | undefined {
 	if (state.shared === false) {
@@ -1176,7 +1178,7 @@ function browserRefusal(state: ShoulderState): string | undefined {
 	if (state.shared !== true) {
 		return "the state of the Shoulder session does not say that a browser is shared, so the session cannot serve the browser work of the task.";
 	}
-	if (state.shared_tabs === undefined) {
+	if (state.shared_tabs === undefined || !Number.isFinite(state.shared_tabs)) {
 		return "the state of the Shoulder session does not report the tabs it shares, so the session cannot serve the browser work of the task.";
 	}
 	if (state.shared_tabs < 1) {
@@ -1185,19 +1187,6 @@ function browserRefusal(state: ShoulderState): string | undefined {
 	return undefined;
 }
 
-/**
- * Reads one endpoint of a live session.
- *
- * The agent uses this instead of running the line of the share: the token
- * of the session stays inside the harness, and only the answer of the
- * session is returned.
- *
- * The request is bound to the session that the route chose. The name of the
- * session is a part of the request, and the share that the CLI answers with
- * has to belong to that session: a request that cannot be bound to the
- * session of the decision is refused, because a request that lands on
- * another shared browser acts on the browser of somebody else.
- */
 /**
  * The refusal of a write.
  *
@@ -1213,6 +1202,19 @@ function writeRefusal(method: string | undefined): string | undefined {
 	return "the request asks for a write, and the share of the session is read-only, so the harness does not send it.";
 }
 
+/**
+ * Reads one endpoint of a live session.
+ *
+ * The agent uses this instead of running the line of the share: the token
+ * of the session stays inside the harness, and only the answer of the
+ * session is returned.
+ *
+ * The request is bound to the session that the route chose. The name of the
+ * session is a part of the request, and the share that the CLI answers with
+ * has to belong to that session: a request that cannot be bound to the
+ * session of the decision is refused, because a request that lands on
+ * another shared browser acts on the browser of somebody else.
+ */
 export async function requestShoulder(
 	endpoint: string,
 	options: {
