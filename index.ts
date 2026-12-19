@@ -11865,6 +11865,10 @@ export default async function (pi: ExtensionAPI) {
 	registerTaskMemoryReminders(pi, {
 		requestGeneration: () => String(requestScopeTracker.generation),
 		recoveryText: () => explorationGuard?.continuationAfterCompaction(),
+		// The work of the request decides whether the saved checkpoint is
+		// replayed: the continuation of a finished request would send the
+		// agent back into work that is done.
+		workState: currentRequestWorkState,
 		// The reminder asks the agent to record its work only when the
 		// task list does not hold that work. The list is the same one the
 		// phase of the work reads, and a session whose list cannot be

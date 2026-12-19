@@ -77,6 +77,7 @@ function runtime(options = {}) {
 		requestGeneration: () => generation,
 		recoveryText: () => checkpoint,
 		todoList: options.todoList === null ? undefined : async () => todos,
+		workState: options.workState,
 		now: () => now,
 	});
 	const ctx = { signal: undefined, sessionManager: { getSessionId: () => "session" }, getContextUsage: () => ({ tokens: null, contextWindow: 10000 }) };
@@ -122,6 +123,58 @@ test("compaction recovery reaches the next call even without a synthetic resume"
 	rt.handlers.get("session_compact")({});
 	assert.match((await rt.context()).messages[1].content, /Saved finding: handler at src\/example.ts/);
 	assert.equal(await rt.context(), undefined);
+});
+
+test("a completed request does not replay the saved checkpoint after a compaction", async () => {
+	const rt = runtime({ workState: async () => "complete" });
+	await rt.context();
+	rt.handlers.get("session_compact")({});
+	const text = (await rt.context()).messages[1].content;
+	// The work of the request is done, so the saved continuation of it
+	// goes away instead of sending the agent back into finished work.
+	assert.doesNotMatch(text, /Saved finding: handler at src\/example.ts/);
+});
+
+test("an unfinished request keeps the saved checkpoint after a compaction", async () => {
+	const rt = runtime({ workState: async () => "unfinished" });
+	await rt.context();
+	rt.handlers.get("session_compact")({});
+	const text = (await rt.context()).messages[1].content;
+	assert.match(text, /Saved finding: handler at src\/example.ts/);
+	assert.match(text, /recovery/);
+});
+
+test("an unknown state of the work keeps the saved checkpoint after a compaction", async () => {
+	const rt = runtime({ workState: async () => "unknown" });
+	await rt.context();
+	rt.handlers.get("session_compact")({});
+	const text = (await rt.context()).messages[1].content;
+	assert.match(text, /Saved finding: handler at src\/example.ts/);
+});
+
+test("a state of the work that cannot be read keeps the saved checkpoint", async () => {
+	const rt = runtime({ workState: async () => { throw new Error("unreadable"); } });
+	await rt.context();
+	rt.handlers.get("session_compact")({});
+	const text = (await rt.context()).messages[1].content;
+	assert.match(text, /Saved finding: handler at src\/example.ts/);
+});
+
+test("a request without a state of the work keeps the saved checkpoint", async () => {
+	const rt = runtime();
+	await rt.context();
+	rt.handlers.get("session_compact")({});
+	const text = (await rt.context()).messages[1].content;
+	assert.match(text, /Saved finding: handler at src\/example.ts/);
+});
+
+test("a completed request still receives the periodic reminder", async () => {
+	const rt = runtime({ workState: async () => "complete" });
+	await rt.context();
+	for (let i = 0; i < 8; i++) rt.handlers.get("turn_end")();
+	// The guard belongs to the recovery of a compaction: the other
+	// occasions of the reminder are not about the saved checkpoint.
+	assert.match((await rt.context()).messages[1].content, /periodic/);
 });
 
 test("session shutdown disables reminders and session resume restores bounded findings", async () => {
