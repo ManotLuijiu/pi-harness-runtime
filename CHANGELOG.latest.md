@@ -1,4 +1,4 @@
-## [1.1.564](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.564) (2026-12-19)
+## [1.1.565](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.565) (2026-12-19)
 
 
 ### Features
@@ -77,6 +77,7 @@
 
 * **approval:** the corrections of the review of the seven findings ([4f13f49](https://github.com/ManotLuijiu/pi-harness-runtime/commit/4f13f49beadf2957acf3a9dd3fc4201bd38d3104))
 * **approval:** the seven findings of the task diff ([7825b1d](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7825b1dc04c54294b6ef474a01bc528bfa399154))
+* **browser:** the tab count of a session has to be a number ([f1b513f](https://github.com/ManotLuijiu/pi-harness-runtime/commit/f1b513fb2597ea6bb80e73333b76219ecda95de7))
 * **budget:** bound every tool call with the declared facts of the request ([d355202](https://github.com/ManotLuijiu/pi-harness-runtime/commit/d3552028ed337f31d54740c1539640858cc0634e))
 * **budget:** let the later handlers of a call see the budget of the request ([412a01e](https://github.com/ManotLuijiu/pi-harness-runtime/commit/412a01ec523de6b132e26af8eaeeb7be08c4f89a))
 * **capture:** keep the requested work in the steps and the scope of the request ([4a07e35](https://github.com/ManotLuijiu/pi-harness-runtime/commit/4a07e35398ee7081ddac2fb6ba9a9c7fc6a9fd2f))
