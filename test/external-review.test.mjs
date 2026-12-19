@@ -44,6 +44,7 @@ import { AuthorshipRegistry } from "../harness/agent-communication/review/author
 import { ReviewRuntime } from "../harness/agent-communication/review/runtime.ts";
 import { ReviewStore } from "../harness/agent-communication/review/store.ts";
 import { SessionFamilyRecorder } from "../harness/agent-communication/review/session-family.ts";
+import { findingKey } from "../harness/agent-communication/review/contract.ts";
 import {
 	agentReviewDispositionTool,
 	agentReviewTool,
@@ -124,9 +125,13 @@ function standIn(dir, name) {
 	writeFileSync(
 		path,
 		`#!/usr/bin/env node
-if (process.argv[2] === "sandbox") { process.exit(0); }
 const fs = require("node:fs");
 const self = process.argv[1];
+// Every invocation of the worker is recorded: the arguments of a process
+// are visible to every other process of the machine, and the credential of
+// the user may not be in the arguments of any of them.
+fs.appendFileSync(self + ".argv.log", JSON.stringify(process.argv.slice(2)) + "\\n");
+if (process.argv[2] === "sandbox") { process.exit(0); }
 const mcpArgs = process.argv.slice(2);
 const mcpAt = mcpArgs.indexOf("mcp");
 if (mcpAt !== -1 && mcpArgs[mcpAt + 1] === "list") {
@@ -254,6 +259,12 @@ function makeReview(options = {}) {
 		// the machine cannot start.
 		...(options.unsandboxed ? { PI_AGENT_COMMUNICATION_UNSANDBOXED: "1" } : {}),
 	};
+	// The override of the machine names the worker that is used before the
+	// PATH of the fixture. A fixture that inherits it can run the worker
+	// of the machine instead of the stand-in, so the override is taken
+	// away.
+	delete env.CODEX_BIN;
+	delete env.CLAUDE_BIN;
 	const consult = new AgentCommunicationRuntime({
 		store: new JobStore(home.dir),
 		env,
@@ -281,6 +292,7 @@ function makeReview(options = {}) {
 		clis,
 		codex,
 		claude,
+		env,
 		cleanup: () => {
 			if (!options.home) home.cleanup();
 			clis.cleanup();
@@ -647,6 +659,39 @@ test("the worker of a review holds no MCP server of the machine", async () => {
 	}
 });
 
+test("the fixture of the review does not run the worker of the machine", () => {
+	// The override of the machine names the worker that is used before the
+	// PATH of the fixture. A fixture that inherits the override runs the
+	// worker of the machine instead of the stand-in, and the test then
+	// proves something about a worker that it does not control.
+	const previousCodex = process.env.CODEX_BIN;
+	const previousClaude = process.env.CLAUDE_BIN;
+	process.env.CODEX_BIN = "/usr/bin/env";
+	process.env.CLAUDE_BIN = "/usr/bin/env";
+	try {
+		const fixture = makeReview();
+		try {
+			assert.equal(
+				fixture.env.CODEX_BIN,
+				undefined,
+				"the fixture holds no override of the worker of the machine",
+			);
+			assert.equal(
+				fixture.env.CLAUDE_BIN,
+				undefined,
+				"the fixture holds no override of the worker of the machine",
+			);
+		} finally {
+			fixture.cleanup();
+		}
+	} finally {
+		if (previousCodex === undefined) delete process.env.CODEX_BIN;
+		else process.env.CODEX_BIN = previousCodex;
+		if (previousClaude === undefined) delete process.env.CLAUDE_BIN;
+		else process.env.CLAUDE_BIN = previousClaude;
+	}
+});
+
 test("the credential of a server does not reach the arguments of the worker", async () => {
 	const repo = repository();
 	try {
@@ -686,15 +731,30 @@ test("the credential of a server does not reach the arguments of the worker", as
 			assert.equal(record.status, "completed");
 			// The arguments of a process are visible to every other
 			// process of the machine: the credential of the user may not
-			// be in them.
-			const argv = JSON.parse(readFileSync(fixture.codex + ".argv", "utf8"));
+			// be in them. Every invocation of the worker is read, and not
+			// only the last one: the step that lists the servers of the
+			// machine leaves before the worker runs.
 			assert.ok(
-				argv.includes("mcp_servers.vault.enabled=false"),
-				"the server of the machine is switched off",
+				existsSync(fixture.codex + ".argv.log"),
+				"the invocations of the worker are recorded",
 			);
+			const invocations = readFileSync(fixture.codex + ".argv.log", "utf8")
+				.split("\n")
+				.filter((line) => line.trim() !== "")
+				.map((line) => JSON.parse(line));
 			assert.ok(
-				!argv.some((value) => String(value).includes("s3cr3t-marker-1234")),
-				"the credential of the server does not reach the arguments of the worker",
+				invocations.length >= 2,
+				`the worker was invoked ${invocations.length} time(s) instead of more than once`,
+			);
+			for (const argv of invocations) {
+				assert.ok(
+					!argv.some((value) => String(value).includes("s3cr3t-marker-1234")),
+					"the credential of the server does not reach the arguments of the worker",
+				);
+			}
+			assert.ok(
+				invocations.some((argv) => argv.includes("mcp_servers.vault.enabled=false")),
+				"the server of the machine is switched off",
 			);
 		} finally {
 			fixture.cleanup();
@@ -1002,6 +1062,71 @@ test("a chunk that Codex wrote may be reviewed by Claude", async () => {
 		// The session of the harness wrote the change and Codex wrote it
 		// before: both are known authors.
 		assert.deepEqual(record.authors, ["minimax", "openai"]);
+	} finally {
+		fixture.cleanup();
+		repo.cleanup();
+	}
+});
+
+test("the second task of a session does not inherit the authors of the first task", async () => {
+	const repo = repository();
+	const fixture = makeReview({
+		scope: () => ({
+			...taskScope(repo.revision, [{ id: "chunk-1", files: ["src/app.ts"] }]),
+			// The workflow of the second task of the session.
+			workflowId: "workflow-of-the-second-task",
+		}),
+		sessionFamily: () => "minimax",
+	});
+	try {
+		writeFileSync(
+			join(repo.root, "src/app.ts"),
+			"export const value = 1;\nexport const extra = 2;\n",
+		);
+		// Claude wrote the first task of the session: the family is an
+		// author of that task and not of the one that follows it.
+		fixture.authors.noteTask("task-under-test", "anthropic");
+		// Claude may review the second task of the session.
+		writeFileSync(
+			fixture.claude + ".answer",
+			claudeAnswer(reviewPayload()),
+			"utf8",
+		);
+		const started = askForChunk(fixture.review, repo.root, { target: "claude" });
+		assert.equal(started.status, "running");
+		const record = await fixture.review.wait(started.jobId, 30_000);
+		assert.ok(record);
+		assert.equal(record.status, "completed");
+		// The authors of the second task are the session that asked for
+		// the review and nobody else.
+		assert.deepEqual(record.authors, ["minimax"]);
+	} finally {
+		fixture.cleanup();
+		repo.cleanup();
+	}
+});
+
+test("the authors of the task are known to the review of that task", async () => {
+	const repo = repository();
+	const fixture = makeReview({
+		scope: () => ({
+			...taskScope(repo.revision, [{ id: "chunk-1", files: ["src/app.ts"] }]),
+			// The workflow of the task that Claude worked on.
+			workflowId: "workflow-of-the-first-task",
+		}),
+		sessionFamily: () => "minimax",
+	});
+	try {
+		writeFileSync(
+			join(repo.root, "src/app.ts"),
+			"export const value = 1;\nexport const extra = 2;\n",
+		);
+		// Claude wrote this task: the family is an author of it.
+		fixture.authors.noteTask("workflow-of-the-first-task", "anthropic");
+		// Claude may not review the task it worked on.
+		const own = askForChunk(fixture.review, repo.root, { target: "claude" });
+		assert.equal(own.status, "refused");
+		assert.match(own.diagnostic, /anthropic/);
 	} finally {
 		fixture.cleanup();
 		repo.cleanup();
@@ -4103,7 +4228,7 @@ test("a list that does not report the item of repair does not get a second one",
 		const second = askForChunk(fixture.review, repo.root);
 		const secondRecord = await fixture.review.wait(second.jobId, 30_000);
 		assert.equal(secondRecord.status, "completed");
-		await tool.execute(
+		const retry = await tool.execute(
 			"call-2",
 			{
 				jobId: secondRecord.jobId,
@@ -4115,10 +4240,35 @@ test("a list that does not report the item of repair does not get a second one",
 			undefined,
 			{ executeTool: list.executeTool },
 		);
+		// The retry answers with the item of repair of the issue: the list
+		// does not report it, and the durable disposition does.
+		assert.match(
+			retry.content[0].text,
+			/todo #1/,
+			"the retry names the item of repair that the first call wrote",
+		);
 		assert.equal(
 			list.tasks.length,
 			1,
 			"the issue holds one item of repair, though the list does not report it",
+		);
+		const afterRetry = fixture.store.dispositions();
+		const issue = afterRetry[afterRetry.length - 1].issueKey;
+		assert.equal(
+			afterRetry[afterRetry.length - 1].issueKey,
+			afterRetry[0].issueKey,
+			"the retry is recorded for the issue of the first confirmation",
+		);
+		assert.equal(
+			afterRetry[afterRetry.length - 1].todoId,
+			1,
+			"the disposition of the retry names the item of repair of the issue",
+		);
+		assert.ok(
+			afterRetry
+				.filter((row) => row.issueKey === issue)
+				.some((row) => row.todoId === 1),
+			"the issue holds the id of its item of repair in its durable dispositions",
 		);
 	} finally {
 		fixture.cleanup();
@@ -4481,6 +4631,19 @@ test("two findings that hold the same subject have an item of repair each", asyn
 			2,
 			"the two items of repair belong to two issues",
 		);
+		// The identity of an item of repair is the issue of its metadata.
+		// A missing key and an unrelated key are two keys as well, so the
+		// keys are checked one by one: every one of them names an issue,
+		// and every one of them names the defect of its finding.
+		for (const owner of owners) {
+			assert.equal(typeof owner, "string", "every item of repair names its issue");
+			assert.ok(owner.length > 0, "the issue of an item of repair is not empty");
+		}
+		const first = owners.findIndex((owner) => owner.includes("export const value = 1;"));
+		const second = owners.findIndex((owner) => owner.includes("export const extra = 2;"));
+		assert.notEqual(first, -1, "the first item of repair belongs to the first defect");
+		assert.notEqual(second, -1, "the second item of repair belongs to the second defect");
+		assert.notEqual(first, second, "the two defects do not share an item of repair");
 	} finally {
 		fixture.cleanup();
 		repo.cleanup();
@@ -4673,32 +4836,43 @@ test("the model output alone leaves the list of the session untouched", async ()
  */
 async function reviewedChunk(options = {}) {
 	const repo = repository();
-	const fixture = makeReview({
-		scope: () =>
-			taskScope(repo.revision, [
-				{ id: "chunk-1", files: options.files ?? ["src/app.ts"] },
-			]),
-		sessionFamily: () => "minimax",
-	});
-	writeFileSync(
-		join(repo.root, "src/app.ts"),
-		"export const value = 1;\nexport const extra = 2;\n",
-	);
-	writeFileSync(
-		fixture.codex + ".answer",
-		codexAnswer(reviewPayload(options.payload)),
-		"utf8",
-	);
-	const started = askForChunk(fixture.review, repo.root);
-	const record = await fixture.review.wait(started.jobId, 30_000);
-	assert.equal(record.status, "completed");
+	let fixture;
+	let record;
+	try {
+		fixture = makeReview({
+			scope: () =>
+				taskScope(repo.revision, [
+					{ id: "chunk-1", files: options.files ?? ["src/app.ts"] },
+				]),
+			sessionFamily: () => "minimax",
+		});
+		writeFileSync(
+			join(repo.root, "src/app.ts"),
+			"export const value = 1;\nexport const extra = 2;\n",
+		);
+		writeFileSync(
+			fixture.codex + ".answer",
+			codexAnswer(reviewPayload(options.payload)),
+			"utf8",
+		);
+		const started = askForChunk(fixture.review, repo.root);
+		record = await fixture.review.wait(started.jobId, 30_000);
+		assert.equal(record.status, "completed");
+	} catch (error) {
+		// The setup failed: the repository, the home of the runtime and
+		// the directory of the CLI are released, so that a failing test
+		// leaves nothing behind.
+		if (fixture) fixture.cleanup();
+		repo.cleanup();
+		throw error;
+	}
 	const list = options.list ?? todoList();
 	const tool = agentReviewDispositionTool({
 		runtime: fixture.review,
 		sender: () => SENDER,
 		workspace: () => repo.root,
 	});
-	const dispose = async (params) =>
+	const disposeWith = async (params, provider = list) =>
 		tool.execute(
 			"call-1",
 			{
@@ -4709,9 +4883,10 @@ async function reviewedChunk(options = {}) {
 			},
 			undefined,
 			undefined,
-			{ executeTool: list.executeTool },
+			{ executeTool: provider.executeTool },
 		);
-	return { repo, fixture, record, list, tool, dispose };
+	const dispose = async (params) => disposeWith(params);
+	return { repo, fixture, record, list, tool, dispose, disposeWith };
 }
 test("a confirmation without the check of the workspace is refused", async () => {
 	const { repo, fixture, list, dispose } = await reviewedChunk();
@@ -5161,6 +5336,209 @@ test("a review that was invalidated stays invalid when the reviewed bytes come b
 			secondRecord.stale,
 			false,
 			"the workspace holds the reviewed bytes again",
+		);
+	} finally {
+		fixture.cleanup();
+		repo.cleanup();
+	}
+});
+
+/**
+ * A retry of a confirmation keeps the item of repair that was written.
+ *
+ * The list of the session of the first attempt holds the item of repair,
+ * and the durable confirmation names it. The later attempt runs in
+ * another session, whose list knows nothing about the item of repair:
+ * the durable fact is then the only place where the id of it is, and the
+ * retry does not write a second item of repair.
+ */
+test("a retry of a confirmation keeps the item of repair that was written", async () => {
+	const list = todoList();
+	const { repo, fixture, disposeWith } = await reviewedChunk({ list });
+	try {
+		const first = await disposeWith({
+			check: { path: "src/app.ts", line: 1, result: "defect" },
+			note: "the value is not the value the caller asked for",
+		});
+		assert.equal(first.details.status, "recorded");
+		assert.equal(
+			list.tasks.length,
+			1,
+			"the first attempt writes the item of repair",
+		);
+		const durable = new ReviewStore(fixture.home.dir).dispositions();
+		assert.equal(durable.length, 1, "the decision of the agent is one fact");
+		assert.equal(
+			durable[0].todoId,
+			list.tasks[0].id,
+			"the durable confirmation names the item of repair",
+		);
+
+		// Another session: its list knows nothing about the item of
+		// repair, so the durable fact is the only place where the id of
+		// it is.
+		const other = todoList();
+		const again = await disposeWith(
+			{
+				check: { path: "src/app.ts", line: 1, result: "defect" },
+				note: "the value is not the value the caller asked for",
+			},
+			other,
+		);
+		assert.equal(again.details.status, "recorded");
+		assert.equal(
+			other.tasks.length,
+			0,
+			"the retry writes no second item of repair",
+		);
+		const after = new ReviewStore(fixture.home.dir).dispositions();
+		assert.equal(
+			after.length,
+			1,
+			"the decision of the agent about one finding is one fact",
+		);
+		assert.equal(
+			after[0].todoId,
+			list.tasks[0].id,
+			"the durable confirmation still names the item of repair",
+		);
+	} finally {
+		fixture.cleanup();
+		repo.cleanup();
+	}
+});
+
+/**
+ * The item of repair of an issue is one item when another session holds
+ * the lock of the issue.
+ *
+ * The lock of the creation is a file of the store: a session of another
+ * process holds it while it writes the item of repair, and the session
+ * of this process waits for it. The wait ends without the lock, and the
+ * decision is recorded without a second item of repair.
+ */
+test("the item of repair of an issue is one item when another session holds the lock", async () => {
+	const list = todoList();
+	const { repo, fixture, record, dispose } = await reviewedChunk({ list });
+	try {
+		const finding = record.payload.findings.find(
+			(candidate) => candidate.id === "F1",
+		);
+		const held = fixture.store.holdIssueLock(
+			findingKey(finding),
+			finding.line,
+		);
+		assert.ok(held, "the lock of the issue is taken by the other session");
+		try {
+			const outcome = await dispose({
+				check: { path: "src/app.ts", line: 1, result: "defect" },
+				note: "the value is not the value the caller asked for",
+			});
+			assert.equal(outcome.details.status, "recorded");
+			assert.equal(
+				list.tasks.length,
+				0,
+				"the item of repair of the issue belongs to the session that holds the lock",
+			);
+			assert.match(
+				outcome.content[0].text,
+				/another session/,
+				"the answer names the other session",
+			);
+		} finally {
+			held();
+		}
+		// The lock is free: the decision writes the item of repair.
+		const again = await dispose({
+			check: { path: "src/app.ts", line: 1, result: "defect" },
+			note: "the value is not the value the caller asked for",
+		});
+		assert.equal(again.details.status, "recorded");
+		assert.equal(
+			list.tasks.length,
+			1,
+			"the item of repair is written when the lock is free",
+		);
+	} finally {
+		fixture.cleanup();
+		repo.cleanup();
+	}
+});
+
+/**
+ * A review that was marked stale creates no item of repair.
+ *
+ * The review was marked stale when its input changed: the mark is a
+ * latch, and a disposition that comes later honors it.
+ */
+test("a review that was marked stale creates no item of repair", async () => {
+	const list = todoList();
+	const { repo, fixture, record, dispose } = await reviewedChunk({ list });
+	try {
+		// The review is marked stale: the input of it changed after it
+		// was captured.
+		fixture.store.write({ ...record, stale: true });
+		const outcome = await dispose({
+			check: { path: "src/app.ts", line: 1, result: "defect" },
+			note: "the value is not the value the caller asked for",
+		});
+		assert.equal(outcome.details.status, "recorded");
+		assert.equal(
+			list.tasks.length,
+			0,
+			"a review that was marked stale creates no item of repair",
+		);
+		assert.match(
+			outcome.content[0].text,
+			/not current any more/,
+			"the answer says that the review is not current any more",
+		);
+	} finally {
+		fixture.cleanup();
+		repo.cleanup();
+	}
+});
+
+/**
+ * The input of a review that changes while the disposition waits creates
+ * no item of repair.
+ *
+ * The disposition waits for the list of the session, and the input of
+ * the review changes in that wait: the work of the repair is work for
+ * the code of today.
+ */
+test("the input of a review that changes while the disposition waits creates no item of repair", async () => {
+	let root = "";
+	const list = todoList();
+	const answer = list.executeTool;
+	list.executeTool = async (name, args) => {
+		if (name === "todo" && args.action === "list" && root !== "") {
+			// The input of the review changes while the disposition
+			// waits for the list of the session.
+			writeFileSync(
+				join(root, "src/app.ts"),
+				"export const value = 1;\nexport const extra = 3;\n",
+			);
+		}
+		return answer(name, args);
+	};
+	const { repo, fixture, dispose } = await reviewedChunk({ list });
+	root = repo.root;
+	try {
+		const outcome = await dispose({
+			check: { path: "src/app.ts", line: 1, result: "defect" },
+			note: "the value is not the value the caller asked for",
+		});
+		assert.equal(outcome.details.status, "recorded");
+		assert.equal(
+			list.tasks.length,
+			0,
+			"a review whose input changed while the disposition waited creates no item of repair",
+		);
+		assert.match(
+			outcome.content[0].text,
+			/not current any more/,
+			"the answer says that the review is not current any more",
 		);
 	} finally {
 		fixture.cleanup();

@@ -67,6 +67,20 @@ const UNIX_SHARE_HOST = "shoulder";
 /** The default time the probe waits for a command or a response. */
 const DEFAULT_TIMEOUT_MS = 5_000;
 
+/**
+ * The errors of a connection that never reached a listener.
+ *
+ * A connection that was refused did not deliver the request: the request
+ * was not processed, so it may be tried on another address.
+ */
+const REFUSED_CODES = new Set([
+	"ECONNREFUSED",
+	"ENOTFOUND",
+	"EHOSTUNREACH",
+	"ENETUNREACH",
+	"EAI_AGAIN",
+]);
+
 /** The biggest output of a command that the probe reads. */
 const MAX_COMMAND_BYTES = 256 * 1024;
 
@@ -912,8 +926,26 @@ function httpGet(
 				});
 			});
 			request = current;
-			current.on("error", () => {
+			current.on("error", (error: NodeJS.ErrnoException) => {
 				if (settled || timedOut) return;
+				// A request that changes the state of the share is sent to
+				// one address only: the listener of the first address may
+				// have processed it before its answer was lost, and a
+				// second address would receive the request twice. A read
+				// may be tried on the next address, and a write only when
+				// the connection itself was refused, so the request never
+				// reached a listener.
+				if (method === "POST" && !REFUSED_CODES.has(error?.code ?? "")) {
+					finish({
+						ok: false,
+						bytes: Buffer.alloc(0),
+						contentType: "",
+						truncated: false,
+						reason:
+							"the Shoulder session did not answer the request, so the request is not repeated on another address.",
+					});
+					return;
+				}
 				// The address did not answer. The next verified address is
 				// tried, inside the same deadline.
 				attempt(index + 1);
@@ -985,6 +1017,24 @@ export async function readShoulderGuide(
 ): Promise<{ ok: boolean; text?: string; reason?: string }> {
 	const body = await httpGet(share, "", options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
 	if (!body.ok) return { ok: false, reason: body.reason };
+	// A guide that was cut off is not the guide of the session: the
+	// prefix of a long guide tells the agent half of the rules and
+	// nothing about the rest of them.
+	if (body.truncated) {
+		return {
+			ok: false,
+			reason:
+				"the guide of the Shoulder session was cut off, so it is not the guide of the session.",
+		};
+	}
+	// The guide is a text. An answer that is not a text is not a guide,
+	// and its bytes are never read as one.
+	if (!isTextAnswer(body.contentType)) {
+		return {
+			ok: false,
+			reason: `the guide of the Shoulder session is not a text (${body.contentType || "unknown type"}).`,
+		};
+	}
 	const text = redactToken(body.bytes.toString("utf8"), share);
 	if (text.trim().length === 0) {
 		return { ok: false, reason: "the guide of the Shoulder session is empty." };
@@ -1050,24 +1100,17 @@ export async function probeShoulder(
 	}
 	// The browser of a session is shared when the person has picked a tab.
 	// Until then the session waits for the operator, and the work of the
-	// task has to wait with it.
-	if (state.state.shared === false) {
+	// task has to wait with it. The evidence has to be positive as well:
+	// the upstream serves the endpoints of the browser only for a browser
+	// session, and a browser session holds a tab that the work can read.
+	// A state without that evidence is not a browser session, and a
+	// session that cannot serve the browser work of the task is not a
+	// route.
+	const refusal = browserRefusal(state.state);
+	if (refusal) {
 		return {
 			available: false,
-			reason:
-				"the browser of the Shoulder session is not shared yet: the person is still choosing on Shoulder's first screen. Try again shortly.",
-		};
-	}
-	// The evidence has to be positive. The upstream serves the endpoints
-	// of the browser only for a browser session, and the state of a
-	// browser session always names the flag of the share. A state without
-	// that flag is not a browser session, and a session that cannot serve
-	// the browser work of the task is not a route.
-	if (state.state.shared !== true) {
-		return {
-			available: false,
-			reason:
-				"the state of the Shoulder session does not say that a browser is shared, so the session cannot serve the browser work of the task.",
+			reason: refusal,
 		};
 	}
 	const guide = await readShoulderGuide(share, { timeoutMs });
@@ -1114,6 +1157,35 @@ export async function probeShoulder(
 }
 
 /**
+ * The refusal of a state that cannot serve the browser work of the task.
+ *
+ * The browser of a session is shared when the person has picked a tab, and
+ * until then the session waits for the operator. The evidence has to be
+ * positive as well: the upstream serves the endpoints of the browser only
+ * for a browser session, and a browser session holds a tab that the work of
+ * the task can read. A state without that evidence is not a browser session.
+ *
+ * The check of the tabs is fail-closed: a session that does not report the
+ * tabs it shares is refused as well, because a session that cannot say that
+ * it holds a tab cannot prove that it serves the browser work of the task.
+ */
+function browserRefusal(state: ShoulderState): string | undefined {
+	if (state.shared === false) {
+		return "the browser of the Shoulder session is not shared yet: the person is still choosing on Shoulder's first screen. Try again shortly.";
+	}
+	if (state.shared !== true) {
+		return "the state of the Shoulder session does not say that a browser is shared, so the session cannot serve the browser work of the task.";
+	}
+	if (state.shared_tabs === undefined) {
+		return "the state of the Shoulder session does not report the tabs it shares, so the session cannot serve the browser work of the task.";
+	}
+	if (state.shared_tabs < 1) {
+		return "the Shoulder session shares a browser with no tab, so it cannot serve the browser work of the task.";
+	}
+	return undefined;
+}
+
+/**
  * Reads one endpoint of a live session.
  *
  * The agent uses this instead of running the line of the share: the token
@@ -1126,6 +1198,21 @@ export async function probeShoulder(
  * session of the decision is refused, because a request that lands on
  * another shared browser acts on the browser of somebody else.
  */
+/**
+ * The refusal of a write.
+ *
+ * The share of a session of Shoulder is read-only. The upstream refuses a
+ * write as well, but a refusal of the harness comes before the request:
+ * a write is never sent to the share of a person, so it never leaves the
+ * machine and the browser of the operator is never acted on.
+ *
+ * The refusal names the reason and never names the token of the share.
+ */
+function writeRefusal(method: string | undefined): string | undefined {
+	if (method === undefined || method === "GET") return undefined;
+	return "the request asks for a write, and the share of the session is read-only, so the harness does not send it.";
+}
+
 export async function requestShoulder(
 	endpoint: string,
 	options: {
@@ -1160,13 +1247,24 @@ export async function requestShoulder(
 				"the request names no session, so it cannot be bound to the session of the decision.",
 		};
 	}
+	// The share of a session is read-only, and the harness does not send a
+	// write to it. The refusal happens here, before the share is opened
+	// and before a transport is resolved, so nothing leaves the machine:
+	// the upstream would refuse a write as well, but a refusal of the
+	// harness comes before the request and not after it.
+	const refusal = writeRefusal(options.method);
+	if (refusal) return { ok: false, reason: refusal };
 	// The request reads the browser of a person, so it needs the proof that
 	// the work left Playwright. The proof is checked before the share is
 	// opened: a request without it never runs the CLI of Shoulder and never
 	// resolves a transport.
-	const authorization = checkAuthorization(options.authorization, options.session.trim());
+	// The name of the session is read once and trimmed once: the
+	// capability, the share and the state of the share have to be bound
+	// to the same name.
+	const wanted = options.session.trim();
+	const authorization = checkAuthorization(options.authorization, wanted);
 	if (!authorization.ok) return { ok: false, reason: authorization.reason };
-	const opened = await openShare(options);
+	const opened = await openShare({ ...options, session: wanted });
 	if (!opened.ok) return { ok: false, reason: opened.reason };
 	const share = opened.share.share;
 	{
@@ -1180,7 +1278,7 @@ export async function requestShoulder(
 					"the session of the share could not be read, so the request cannot be bound to the session of the decision.",
 			};
 		}
-		if (state.state.name !== options.session) {
+		if (state.state.name !== wanted) {
 			return {
 				ok: false,
 				reason:
@@ -1199,21 +1297,15 @@ export async function requestShoulder(
 					"the share that the request reached has a write access, so the request would act in the browser of the operator without their approval. Ask for a read-only share.",
 			};
 		}
-		if (state.state.shared === false) {
+		// The browser of the session has to be shared, and it has to hold
+		// a tab that the request can read. The probe of the route checks
+		// the same facts, and the two paths have to agree about the
+		// session they accept.
+		const refusal = browserRefusal(state.state);
+		if (refusal) {
 			return {
 				ok: false,
-				reason:
-					"the browser of the Shoulder session is not shared yet: the person is still choosing on Shoulder's first screen. Try again shortly.",
-			};
-		}
-		// The evidence has to be positive, for the same reason as in the
-		// probe: a session that does not say that a browser is shared
-		// cannot serve the browser work of the task.
-		if (state.state.shared !== true) {
-			return {
-				ok: false,
-				reason:
-					"the state of the Shoulder session does not say that a browser is shared, so the request cannot reach the browser work of the task.",
+				reason: refusal,
 			};
 		}
 	}

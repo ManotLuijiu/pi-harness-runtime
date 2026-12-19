@@ -75,6 +75,15 @@ export interface ReviewScopeChunk {
 export interface ReviewScopeSource {
 	/** The id of the task. */
 	taskId: string;
+	/**
+	 * The workflow of the task.
+	 *
+	 * The authorship of a task belongs to the task and not to the
+	 * session: a session that runs a second task does not inherit the
+	 * authors of the first one. A source that names no workflow falls
+	 * back to the task of the session.
+	 */
+	workflowId?: string;
 	/** The revision the task started at. */
 	startRevision: string | null;
 	/** The files that were already changed when the task started. */
@@ -398,13 +407,13 @@ export class ReviewRuntime {
 		// The input of the review may have changed after it was captured:
 		// a repair is work for the code of today, and a review that does
 		// not describe the code of today may not create that work.
+		//
+		// A review that was marked stale stays stale: the input of it
+		// changed after it was captured, and that does not change again.
 		const record = this.store.read(request.jobId);
+		const context = this.contexts.get(request.jobId);
 		const stale = record
-			? this.isStale(
-					request.jobId,
-					this.contexts.get(request.jobId),
-					record,
-				)
+			? this.isStale(request.jobId, context, record)
 			: false;
 		return disposeFindingOf({
 			store: this.store,
@@ -412,6 +421,18 @@ export class ReviewRuntime {
 			createTodo,
 			findTodo,
 			stale,
+			// The disposition waits for the list of the session, and the
+			// input of the review may change while it waits: the
+			// freshness is read again before the item of repair is
+			// written.
+			freshness: () => {
+				const current = this.store.read(request.jobId);
+				if (!current) return true;
+				return (
+					current.stale === true ||
+					this.isStale(request.jobId, context, current)
+				);
+			},
 			now: this.now,
 		});
 	}
@@ -490,8 +511,13 @@ export class ReviewRuntime {
 		const knownFamily = this.sessionFamily?.();
 		if (knownFamily) sessionFamilies.add(knownFamily);
 		const files = capture.files.map((file) => file.path);
+		// The key of the authorship: the workflow of the task, not the
+		// session. A session that runs a second task does not inherit
+		// the authors of the first one, and a reviewer of the family
+		// that wrote the first task may review the second.
+		const authorshipKey = source.workflowId ?? source.taskId;
 		const authors = this.authorsOf(
-			source.taskId,
+			authorshipKey,
 			files,
 			workspace,
 			[...sessionFamilies],
@@ -506,7 +532,7 @@ export class ReviewRuntime {
 		// scope is a second opinion with an unverified independence.
 		const byFile = this.authors.authorsByFile(files, {
 			workspace,
-			taskId: source.taskId,
+			taskId: authorshipKey,
 		});
 		const uncovered = sessionFamilies.size > 0
 			? []
@@ -536,7 +562,7 @@ export class ReviewRuntime {
 		// they were when the request was made, so a switch of the model
 		// while the reviewer runs does not record another family.
 		for (const family of sessionFamilies) {
-			this.authors.noteTask(source.taskId, family);
+			this.authors.noteTask(authorshipKey, family);
 		}
 		// The write of the family of the session may have failed: the
 		// registry is then incomplete, and the independence of the

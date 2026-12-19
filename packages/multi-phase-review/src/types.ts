@@ -66,6 +66,16 @@ export interface TwoPhaseState {
 	phase: TwoPhasePhase;
 	/** The task the state belongs to (the session id). */
 	taskId: string;
+	/**
+	 * The workflow of the task.
+	 *
+	 * A session runs several tasks, and the authorship of a task belongs
+	 * to the task and not to the session: the second task of a session
+	 * does not inherit the authors of the first one. The id is created
+	 * with the workflow and kept by the state file, so a restart does
+	 * not change it and the next work of the session gets a new one.
+	 */
+	workflowId: string;
 	/** The revision the task started at: the review scope is the diff since then. */
 	startRevision: string | null;
 	/**

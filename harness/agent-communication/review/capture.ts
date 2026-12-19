@@ -26,6 +26,7 @@ import {
 	readlinkSync,
 	readSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -254,10 +255,23 @@ function revisionBlob(
  * The hash of the content a link points at is the hash of another file,
  * and git reads the target of a link when it is asked for the hash of
  * the path.
+ *
+ * The path of the file is part of the hash: the repository may name a
+ * clean filter for that path, and the index holds the content after
+ * that filter. A hash of the raw bytes of the working directory would
+ * be the hash of another content, and a file that the task did not
+ * change would be read as a change of the task. A link has no filter:
+ * git stores the target of a link as it is.
  */
-function blobOfBytes(root: string, bytes: Buffer): string | null {
+function blobOfBytes(
+	root: string,
+	bytes: Buffer,
+	path?: string | null,
+): string | null {
+	const args = ["hash-object", "--stdin"];
+	if (path) args.push(`--path=${path}`);
 	try {
-		const out = execFileSync("git", ["hash-object", "--stdin"], {
+		const out = execFileSync("git", args, {
 			cwd: root,
 			input: bytes,
 			encoding: "utf8",
@@ -312,11 +326,21 @@ function blobBytes(root: string, blob: string): Buffer | null {
  * The snapshot carries the mode of the file it stands for: Git reads the
  * mode of a file from the disk, so a snapshot of a file that was
  * executable without the executable bit would make the difference name
- * the mode of the snapshot instead of the mode of the file.
+ * the mode of the snapshot instead of the mode of the file. A link is a
+ * link in the snapshot too: a snapshot of a link that is a file would
+ * make the difference name the mode of a file (100644) instead of the
+ * mode of a link (120000).
  */
 function snapshotOfBytes(content: Buffer, mode?: string | null): string | null {
 	const path = join(tmpdir(), `review-snapshot-${randomUUID()}`);
 	try {
+		if (mode === "120000") {
+			// The snapshot of a link is a link that points at the same
+			// target: the target of a link is its content, and the
+			// difference of a link and nothing is a link.
+			symlinkSync(content.toString("utf8"), path);
+			return path;
+		}
 		// The snapshot holds the content of a file of the workspace: it
 		// belongs to its owner only, and it is created for this capture.
 		writeFileSync(path, content, { mode: 0o600, flag: "wx" });
@@ -425,6 +449,53 @@ interface WorktreeState {
 	bytes: Buffer | null;
 	/** The target of the link, when the path is a link. */
 	link: string | null;
+}
+
+/**
+ * Whether the path is there in the working directory.
+ *
+ * A file that is gone and a file that is there but cannot be read are
+ * two different facts, and only the first of them is a deletion.
+ */
+function pathExists(root: string, path: string): boolean {
+	try {
+		lstatSync(join(root, path));
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * The problem of a file that is there but cannot be read.
+ *
+ * A file that is not there is a deletion. A file that is there but
+ * whose content cannot be read is a file the capture cannot show: the
+ * difference of such a file would be the difference of another content,
+ * and a partial patch may not be bound by a digest.
+ */
+function unreadableProblem(
+	root: string,
+	path: string,
+	state: WorktreeState,
+): string | null {
+	if (state.hash !== null || !pathExists(root, path)) return null;
+	return `${path}: the change of the file could not be read: the path is there but its content could not be read`;
+}
+
+/**
+ * The problem of a file whose snapshot could not be written.
+ *
+ * The bytes of the file were read, but the difference of the file
+ * cannot be shown without them. A file that is there is not a deletion.
+ */
+function snapshotProblemOf(
+	path: string,
+	state: WorktreeState,
+	snapshot: string | null,
+): string | null {
+	if (state.bytes === null || snapshot !== null) return null;
+	return `${path}: the change of the file could not be read: the snapshot of the file could not be written`;
 }
 
 /**
@@ -623,7 +694,25 @@ function captureFile(
 	// another content than the scope names.
 	const worktreeFile = worktreeState(root, path);
 	const worktree = worktreeFile.hash;
-	const blob = worktreeFile.bytes ? blobOfBytes(root, worktreeFile.bytes) : null;
+	// The blob of the bytes that were read: the hash of the content of
+	// the file as the index stores it. The path matters, because the
+	// repository may name a clean filter for it. A link has no filter:
+	// git stores the target of a link as it is.
+	const blob = worktreeFile.bytes
+		? blobOfBytes(
+				root,
+				worktreeFile.bytes,
+				worktreeFile.link === null ? path : null,
+			)
+		: null;
+	// A file that is not there and a file that is there but cannot be
+	// read are two different facts. The first is a deletion, the second
+	// is a file the capture cannot show: the difference of the file
+	// would be the difference of another content, and a partial patch
+	// may not be bound by a digest. The problem names the file, and the
+	// scope is refused instead of showing a change that did not happen.
+	const unreadable = unreadableProblem(root, path, worktreeFile);
+	if (unreadable) return { problem: unreadable };
 	// The state the task started from: the snapshot of the task when it
 	// knows the file, and the revision of the task otherwise.
 	const baseline =
@@ -694,9 +783,16 @@ function captureFile(
 	const snapshot = worktreeFile.bytes
 		? snapshotOfBytes(worktreeFile.bytes, modeNow)
 		: null;
+	// The bytes were read but the snapshot could not be written: the
+	// difference of the file cannot be shown. A file that is there is
+	// not a deletion, and the change of a file that cannot be shown is
+	// not a change that did not happen.
+	const snapshotProblem = snapshotProblemOf(path, worktreeFile, snapshot);
+	if (snapshotProblem) return { problem: snapshotProblem };
 	try {
 		const counts = lineCounts(root, path, {
 			baseline: hasBaseline ? baseline : undefined,
+			baselineMode: headMode,
 			revision: options.revision,
 			tracked: index.blob !== null,
 			// A file that was absent when the task started is added by the
@@ -967,6 +1063,7 @@ function lineCounts(
 	path: string,
 	options: {
 		baseline?: string;
+		baselineMode?: string | null;
 		revision: string;
 		tracked: boolean;
 		absentAtStart?: boolean;
@@ -990,8 +1087,10 @@ function lineCounts(
 		);
 	} else if (options.baseline) {
 		// The snapshot of the task is a blob: the difference against the
-		// working directory is shown with a temporary file.
-		const snapshot = snapshotFile(root, options.baseline);
+		// working directory is shown with a temporary file. The snapshot
+		// carries the mode of the file: a link that was a link stays a
+		// link, and the counts describe the same file.
+		const snapshot = snapshotFile(root, options.baseline, options.baselineMode);
 		if (snapshot) {
 			try {
 				output = gitOut(
@@ -1518,6 +1617,9 @@ function linkTarget(root: string, path: string): string | null {
  */
 function isTextFile(path: string): boolean {
 	try {
+		// A link holds the text of its target: the target of a link is a
+		// path, and a path is text.
+		if (lstatSync(path).isSymbolicLink()) return true;
 		const bytes = readFileSync(path);
 		if (bytes.includes(0)) return false;
 		new TextDecoder("utf-8", { fatal: true }).decode(bytes);

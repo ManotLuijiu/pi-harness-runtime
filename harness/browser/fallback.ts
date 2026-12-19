@@ -223,6 +223,28 @@ export function playwrightFailureReason(failure: PlaywrightFailure): string {
 }
 
 /**
+ * The option that the caller supplied without a usable value.
+ *
+ * An option that carries no value is a mistake of the caller, and a
+ * mistake is not the same as an omission: an omitted option means the
+ * caller wants nothing, a broken option means the caller wants something
+ * that the harness cannot read. The scripts refuse the broken option
+ * before they ask Playwright anything and before a share is opened.
+ */
+export function malformedOption(argv: string[]): string | undefined {
+	for (const flag of ["--session", "--failure", "--failure-file"]) {
+		const index = argv.indexOf(flag);
+		if (index < 0) continue;
+		const value = argv[index + 1];
+		if (value === undefined || value.length === 0) return flag;
+		// The message of a failure is free text, so it may start with a
+		// dash. The name of a session and the path of a file may not.
+		if (flag !== "--failure" && value.startsWith("--")) return flag;
+	}
+	return undefined;
+}
+
+/**
  * The name of the session, when the caller names one.
  *
  * The session of the route and the session of the request have to be the
@@ -368,6 +390,53 @@ interface AvailabilitySignature {
 const NODE_ERROR_WRAPPER = /^(?:error|timeouterror):\s*/;
 
 /**
+ * The launch of the browser, as Node writes it.
+ *
+ * The client of Playwright writes the operation at the front of the
+ * message: `browserType.launch` is the operation that starts the browser,
+ * and nothing else.
+ */
+const NODE_LAUNCH_PREFIX = /^browsertype\.launch[a-z]*\b/;
+
+/**
+ * The client of Playwright, as Bun writes it.
+ *
+ * Bun names the wrapper of the call of the client instead of the
+ * operation: `_wrapApiCall: Failed to launch chromium because executable
+ * doesn't exist at ...`. The wrapper says that the message comes from the
+ * client of Playwright, but it does not say which operation failed, so
+ * the same wrapper carries the failure of a page operation as well
+ * (`_wrapApiCall: Target page, context or browser has been closed`).
+ *
+ * A diagnostic that opens the fallback under this prefix therefore has to
+ * name the browser and not an operation: a browser that is not there, a
+ * channel that the machine does not have, a process that cannot be
+ * started, a connection that is refused.
+ */
+const BUN_CLIENT_SOURCE = "^_wrapapicall:";
+
+/**
+ * The launch of the browser, as Node and as Bun write it.
+ *
+ * Under Bun the operation is not named, so the diagnostic of the browser
+ * decides: the message has to name the browser itself.
+ */
+const LAUNCH_PREFIX = new RegExp(`^(?:browsertype\\.launch[a-z]*\\b|${BUN_CLIENT_SOURCE})`);
+
+/**
+ * The connection to a browser, as Node and as Bun write it.
+ *
+ * Node names the operation: `browserType.connect` for the browser that
+ * runs already and `browserType.connectOverCDP` for the browser of the
+ * DevTools protocol. Bun names the wrapper of the client, and it keeps the
+ * name of the static method for the connection of the DevTools protocol:
+ * `connectOverCDP: WebSocket error: ECONNREFUSED`.
+ */
+const CONNECT_PREFIX = new RegExp(
+	`^(?:browsertype\\.connect[a-z]*\\b|${BUN_CLIENT_SOURCE}|connectovercdp:)`,
+);
+
+/**
  * The messages that mean Playwright is not usable at all.
  *
  * Every signature names the browser or Playwright itself. A message that
@@ -397,9 +466,10 @@ const AVAILABILITY_SIGNATURES: AvailabilitySignature[] = [
 	// code of the application, and it never opens the fallback.
 	{ prefix: /^cannot find (?:module|package) ['"]playwright(?:-core)?['"]/ },
 	// The browser of Playwright is not installed. The client of Playwright
-	// names the operation that failed at the front of the message.
-	{ prefix: /^browsertype\.launch[a-z]*\b/, fragment: "executable doesn't exist" },
-	{ prefix: /^browsertype\.launch[a-z]*\b/, fragment: "executable does not exist" },
+	// names the operation that failed at the front of the message, and Bun
+	// names the wrapper of the client instead.
+	{ prefix: LAUNCH_PREFIX, fragment: "executable doesn't exist" },
+	{ prefix: LAUNCH_PREFIX, fragment: "executable does not exist" },
 	// A branded channel of the browser that the machine does not have:
 	// `browserType.launch: Chromium distribution 'chrome' is not found at
 	// /opt/google/chrome/chrome`. The client of Playwright writes the
@@ -408,10 +478,10 @@ const AVAILABILITY_SIGNATURES: AvailabilitySignature[] = [
 	// first line. The name of the channel stands between quotes, because
 	// the word "distribution" alone is a word of the output of an
 	// application as well.
-	{ prefix: /^browsertype\.launch[a-z]*\b.*\bdistribution '[^']+' is not (?:found|supported)\b/ },
+	{ prefix: /^(?:browsertype\.launch[a-z]*\b|_wrapapicall:).*\bdistribution '[^']+' is not (?:found|supported)\b/ },
 	// The process of the browser cannot be started. The client of
 	// Playwright writes the operation at the front of the message.
-	{ prefix: /^browsertype\.launch[a-z]*\b/, fragment: "failed to launch" },
+	{ prefix: LAUNCH_PREFIX, fragment: "failed to launch" },
 	// The browser of Playwright starts but does not become ready in the
 	// time that the task allows. The client of Playwright writes the
 	// operation at the front of the message, so a timeout of the launch
@@ -424,13 +494,19 @@ const AVAILABILITY_SIGNATURES: AvailabilitySignature[] = [
 	// exceeded.`, and an error of the options of the launch (`browserType
 	// .launch: timeout: expected number, got string`) is an error of the
 	// application and never opens the fallback.
-	{ prefix: /^browsertype\.launch[a-z]*\b/, fragment: "ms exceeded" },
+	//
+	// The prefix is the one of Node, where the operation is named. Under
+	// Bun the operation is lost and the timeout of the launch cannot be
+	// told apart from the timeout of a page operation, so a timeout under
+	// the wrapper of the client stays a finding and the work stays on
+	// Playwright.
+	{ prefix: NODE_LAUNCH_PREFIX, fragment: "ms exceeded" },
 	// The binary of the browser cannot be spawned. The client of
 	// Playwright writes the operation at the front of the message and the
 	// loader of Node writes the error of the spawn behind it:
 	// `browserType.launch: spawn /path/to/chrome EACCES`. A binary that
 	// cannot be spawned cannot do the work of the task.
-	{ prefix: /^browsertype\.launch[a-z]*\b/, fragment: "spawn " },
+	{ prefix: LAUNCH_PREFIX, fragment: "spawn " },
 	// The server of Playwright writes these errors without an operation, so
 	// they stand at the front of the message themselves. The error about a
 	// missing executable names the cache of the browsers of Playwright, so
@@ -446,8 +522,20 @@ const AVAILABILITY_SIGNATURES: AvailabilitySignature[] = [
 	// diagnostic of the machine stands in that first line. The same
 	// diagnostic stands in the box that Playwright draws around it, and
 	// that box is read together with the log of the browser.
-	{ prefix: /^browsertype\.launch[a-z]*\b/, fragment: "host system is missing dependencies" },
-	{ prefix: /^browsertype\.launch[a-z]*\b/, fragment: "missing dependencies to run browsers" },
+	{ prefix: LAUNCH_PREFIX, fragment: "host system is missing dependencies" },
+	{ prefix: LAUNCH_PREFIX, fragment: "missing dependencies to run browsers" },
+	// The browser of Playwright could not be reached. The client of
+	// Playwright connects to a browser that is already running with
+	// `browserType.connect` and to a browser of the DevTools protocol with
+	// `browserType.connectOverCDP`, and it writes the operation at the
+	// front of the message: `browserType.connect: WebSocket error: connect
+	// ECONNREFUSED 127.0.0.1:1`. A connection that is refused is a
+	// browser that is not there, so the work cannot stay on Playwright.
+	//
+	// The diagnostic of the connection is the fragment, because the word
+	// alone is a word of the output of an application as well, and the
+	// prefix binds the message to the client of Playwright.
+	{ prefix: CONNECT_PREFIX, fragment: "websocket error" },
 ];
 
 /**
@@ -456,8 +544,13 @@ const AVAILABILITY_SIGNATURES: AvailabilitySignature[] = [
  * The client of Playwright writes the operation at the front of the message
  * of a failure: `browserType.launch` is the operation that starts the
  * browser, and nothing else.
+ *
+ * The prefix is the one of Node, where the operation is named. Under Bun
+ * the wrapper of the client carries the failures of the page operations as
+ * well, so the log of the browser is not read under the wrapper: a page
+ * that failed would otherwise become a failure of the browser.
  */
-const LAUNCH_OPERATION = /^browsertype\.launch[a-z]*\b/;
+const LAUNCH_OPERATION = NODE_LAUNCH_PREFIX;
 
 /**
  * The markers that open the log of the browser inside a message.

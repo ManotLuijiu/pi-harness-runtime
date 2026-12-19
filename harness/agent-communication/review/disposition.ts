@@ -172,6 +172,16 @@ export interface DispositionOptions {
 	 * a repair for the code of today.
 	 */
 	stale?: boolean;
+	/**
+	 * Is the review that named the finding current any more, now?
+	 *
+	 * The disposition waits: it waits for the lock of the issue and for
+	 * the list of the session, and the input of the review may change
+	 * while it waits. The freshness of the review is read again before
+	 * the item of repair is written, so that the work is not created for
+	 * a code that the review does not describe.
+	 */
+	freshness?: () => boolean;
 	/** The clock of the record. */
 	now?: () => number;
 }
@@ -524,9 +534,76 @@ async function confirmFindingLocked(
 	issueKey: string,
 ): Promise<DispositionOutcome> {
 	const store = options.store;
+	// The lock of the issue is held while the item of repair is written.
+	// The lock is a file of the store: it is held across the processes
+	// of the machine, and a second process waits for the first and finds
+	// the item of repair that the first wrote.
+	const released = store.holdIssueLock(issueKey, finding.line);
+	if (!released) {
+		return outcomeOf(base, {
+			reason:
+				"The decision is recorded, and the item of repair of this issue is being written by another session. Look for the item of the repair in the list of the session before writing a second one.",
+		});
+	}
+	try {
+		return await confirmFindingHeld(
+			options,
+			base,
+			finding,
+			subject,
+			issueKey,
+		);
+	} finally {
+		released();
+	}
+}
+
+/**
+ * Is the review that named the finding current any more, now?
+ *
+ * The disposition waits: it waits for the lock of the issue and for the
+ * list of the session. The input of the review may change while it
+ * waits, and a review that does not describe the code of today may not
+ * create the work of a repair for the code of today.
+ *
+ * A freshness that cannot be read is not a freshness that holds: the
+ * work is not created from a review that may not describe the code of
+ * today.
+ */
+function freshnessOf(options: DispositionOptions): boolean {
+	if (options.stale) return true;
+	if (!options.freshness) return false;
+	try {
+		return options.freshness() === true;
+	} catch {
+		return true;
+	}
+}
+
+/**
+ * The confirmation of a finding, with the lock of the issue held.
+ */
+async function confirmFindingHeld(
+	options: DispositionOptions,
+	base: FindingDisposition,
+	finding: ReviewFinding,
+	subject: string,
+	issueKey: string,
+): Promise<DispositionOutcome> {
+	const store = options.store;
 	const now = options.now ?? Date.now;
+	// The state of the issue is read again: another session may have
+	// written the item of repair while this one waited for the lock.
 	const known = store.confirmedOfIssue(issueKey, finding.line);
 	if (known && known.todoId !== undefined) {
+		// The durable fact of the reuse is written: the row of this
+		// confirmation names the item of repair of the issue, so that a
+		// reader of the record finds it without reading the answer.
+		store.writeDisposition({
+			...base,
+			todoId: known.todoId,
+			todoSubject: known.todoSubject ?? subject,
+		});
 		return outcomeOf(base, {
 			todoId: known.todoId,
 			todoSubject: known.todoSubject ?? subject,
@@ -565,7 +642,11 @@ async function confirmFindingLocked(
 	// today. The decision of the agent is a fact and it stays, but no
 	// new work is created from a review that does not describe the code
 	// of today.
-	if (options.stale) {
+	//
+	// The freshness is read again here: the disposition waited for the
+	// list of the session, and the input of the review may have changed
+	// while it waited.
+	if (freshnessOf(options)) {
 		return outcomeOf(base, {
 			reason:
 				"The decision is recorded, but the review is not current any more: the input of it changed after it was captured, so it does not describe the code of today. No new item of repair is created from it. Ask the review again and dispose of the finding then.",
@@ -658,6 +739,12 @@ export async function disposeFinding(
 			problem,
 		};
 	}
+	// The disposition of the finding is read before the base is written:
+	// the last line of a disposition is its state, and a base that does
+	// not carry the item of repair of the first attempt would erase it.
+	const known = store.dispositionOf(request.jobId, finding.id);
+	const claimIsLive =
+		known?.claimed === true && now() - known.at < CLAIM_TTL_MS;
 	const base: FindingDisposition = {
 		jobId: request.jobId,
 		findingId: finding.id,
@@ -669,6 +756,17 @@ export async function disposeFinding(
 		note: request.note,
 		...(request.check === undefined ? {} : { check: request.check }),
 		...(request.disposition === "confirmed" ? { todoSubject: subject } : {}),
+		// The item of repair that the first attempt wrote is kept: the
+		// base of a retry does not lose the fact of the attempt.
+		...(known?.todoId === undefined
+			? {}
+			: {
+					todoId: known.todoId,
+					todoSubject: known.todoSubject ?? subject,
+				}),
+		// A claim that is still fresh is kept: the item of repair of an
+		// issue is one item, however many processes confirm it.
+		...(claimIsLive ? { claimed: true } : {}),
 		at: now(),
 	};
 	store.writeDisposition(base);

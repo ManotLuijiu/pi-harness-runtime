@@ -12,7 +12,8 @@
  * review: the verdict, the coverage, the limitations and the findings.
  */
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, appendFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, appendFileSync, openSync, closeSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { atomicWriteFileSync } from "../../../packages/cookie-sanitizer/dist/index.js";
 import type { IndexEntry } from "../../../packages/multi-phase-review/dist/scope.js";
@@ -445,6 +446,87 @@ export class ReviewStore {
 	}
 
 	/**
+	 * The disposition of one finding.
+	 *
+	 * The disposition of a finding is one fact, and the last line of it
+	 * is the state of it: a retry of the agent reads the fact of the
+	 * first attempt before it writes its own, so that the retry does not
+	 * lose the item of repair that the first attempt wrote.
+	 */
+	dispositionOf(
+		jobId: string,
+		findingId: string,
+	): FindingDisposition | undefined {
+		for (const disposition of this.dispositions()) {
+			if (
+				disposition.jobId === jobId &&
+				disposition.findingId === findingId
+			) {
+				return disposition;
+			}
+		}
+		return undefined;
+	}
+
+	/**
+	 * Hold the lock of the creation of the item of repair of an issue.
+	 *
+	 * The item of repair of an issue is one item, however many sessions
+	 * confirm the issue. The lock is a file that only one session can
+	 * create: a session that cannot take the lock waits for the other
+	 * one, and it finds the item of repair that the other one wrote.
+	 *
+	 * A lock whose owner is gone is an abandoned lock: it is removed,
+	 * because the session that held it will never release it.
+	 *
+	 * The lock is not taken by force: a session that waits too long does
+	 * not write, because a write without the lock writes a second item
+	 * of repair for one issue.
+	 */
+	holdIssueLock(issueKey: string, line?: number): (() => void) | null {
+		const dir = this.claimsDir();
+		mkdirSync(dir, { recursive: true });
+		const path = join(dir, `${claimName(issueKey, line)}.lock`);
+		const waited = 100;
+		for (let attempt = 0; attempt < waited; attempt++) {
+			try {
+				const handle = openSync(path, "wx");
+				// The lock holds the pid of its owner: a session that died
+				// while it held the lock leaves it behind, and a later
+				// session has to be able to tell that the owner is gone.
+				writeFileSync(handle, `${process.pid}\n`, "utf8");
+				closeSync(handle);
+				return () => {
+					try {
+						unlinkSync(path);
+					} catch {
+						// The lock of another session is not ours to remove.
+					}
+				};
+			} catch {
+				// The lock is held by another session.
+			}
+			if (lockIsAbandoned(path)) {
+				try {
+					unlinkSync(path);
+				} catch {
+					// Another session removed it first.
+				}
+				continue;
+			}
+			sleep(LOCK_WAIT_MS / waited);
+		}
+		return null;
+	}
+
+	/**
+	 * The directory of the claims of the creation of the items of repair.
+	 */
+	private claimsDir(): string {
+		return join(this.reviewsDir(), "claims");
+	}
+
+	/**
 	 * The disposition that holds the todo of an issue.
 	 *
 	 * The issue is the path and the words of the finding, and the place
@@ -481,4 +563,74 @@ export class ReviewStore {
 				sameLine(disposition.line, line),
 		);
 	}
+}
+
+/**
+ * The time a session waits for the lock of the creation of an item of
+ * repair.
+ *
+ * The wait is long enough for the write of another session to end, and
+ * short enough that a session does not wait for a lock that will never
+ * be released.
+ */
+const LOCK_WAIT_MS = 2000;
+
+/**
+ * The name of the claim of an issue.
+ *
+ * The identity of an issue is the file and the words of the finding, and
+ * it holds characters that a name of a file may not hold: the name of
+ * the claim is the digest of it.
+ */
+function claimName(issueKey: string, line: number | undefined): string {
+	return createHash("sha256")
+		.update(`${issueKey}|${line ?? ""}`)
+		.digest("hex");
+}
+
+/**
+ * Is the lock of the creation held by a session that is gone?
+ *
+ * The lock holds the pid of its owner. A pid that no process holds any
+ * more cannot release the lock, so the lock is abandoned. A lock that
+ * holds no pid belongs to a session that is not known: it is abandoned
+ * when it is older than the whole wait, because a session holds the
+ * lock only for the time of one write.
+ */
+function lockIsAbandoned(path: string): boolean {
+	let owner: string;
+	try {
+		owner = readFileSync(path, "utf8").trim();
+	} catch {
+		// The lock is gone already: it is not abandoned, it is free.
+		return false;
+	}
+	const pid = Number.parseInt(owner, 10);
+	if (!Number.isInteger(pid) || pid <= 0) {
+		try {
+			const age = Date.now() - statSync(path).mtimeMs;
+			return age > LOCK_WAIT_MS;
+		} catch {
+			return false;
+		}
+	}
+	try {
+		// A signal of 0 asks the process whether it exists, and it
+		// changes nothing.
+		process.kill(pid, 0);
+		return false;
+	} catch (error) {
+		// The process does not exist: the lock is abandoned. A signal
+		// that the process may not receive is a permission problem and
+		// not an abandoned lock.
+		return (error as { code?: string }).code === "ESRCH";
+	}
+}
+
+/**
+ * Wait for a moment, without a promise.
+ */
+function sleep(ms: number): void {
+	const shared = new SharedArrayBuffer(4);
+	Atomics.wait(new Int32Array(shared), 0, 0, ms);
 }

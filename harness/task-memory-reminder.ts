@@ -348,12 +348,20 @@ async function todoNudgeText(
 	requestText?: string,
 	todoInstruction?: string,
 	todoToolName?: string,
+	current?: () => boolean,
 ): Promise<string> {
 	if (!todoList) return "";
 	try {
+		const todos = await todoList(ctx);
+		// The list was read asynchronously: the request may have ended,
+		// and another request may have begun, while it was read. The
+		// bookkeeping of the shared state of the reminder belongs to the
+		// request that is running, so a request that ended does not
+		// silence the nudge of the request that replaced it.
+		if (current && !current()) return "";
 		const nudge =
 			reminder.todoNudge(
-				await todoList(ctx),
+				todos,
 				occasion,
 				requiredSteps,
 				requestText,
@@ -374,9 +382,11 @@ async function todoNudgeText(
  * is preserved, so the caller keeps what it keeps for an unknown
  * state.
  */
-async function workStateOf(workState?: () => Promise<ResumeWorkState>): Promise<ResumeWorkState> {
+async function workStateOf(
+	workState?: () => Promise<ResumeWorkState> | undefined,
+): Promise<ResumeWorkState> {
 	if (!workState) return "unknown";
-	try { return await workState(); }
+	try { return (await workState()) ?? "unknown"; }
 	catch { return "unknown"; }
 }
 
@@ -496,11 +506,21 @@ export function registerTaskMemoryReminders(pi: ExtensionAPI, options: {
 			// the request is complete. An unknown state is not a
 			// completion: the uncertainty is preserved and the replay
 			// goes on.
-			if (saved && await workStateOf(options.workState) !== "complete") recovery = saved;
+			//
+			// The accessor is called as a method of the options: it may
+			// read the state of the object that owns it, and a call
+			// without the receiver turns the state of the work into an
+			// error, and an error is not a completion.
+			if (saved && await workStateOf(() => options.workState?.()) !== "complete") recovery = saved;
 		}
-		// The nudge goes out only when the task list does not hold the
-		// work of the request: a session that already tracks its work is
-		// never nudged about it.
+		// The state of the work was read asynchronously. The request may
+		// have ended, and another request may have begun, while it was
+		// read: the inputs of the nudge belong to the request that is
+		// running, not to the one that ended.
+		const current = () =>
+			reminder.isCurrentRequest(generation) &&
+			options.requestGeneration() === generation;
+		if (!current()) return undefined;
 		const nudge = nudgeDue
 			? await todoNudgeText(
 					reminder,
@@ -511,6 +531,7 @@ export function registerTaskMemoryReminders(pi: ExtensionAPI, options: {
 					options.requestText?.(),
 					options.todoInstruction?.(),
 					options.todoToolName?.(),
+					current,
 				)
 			: "";
 		// The read was asynchronous. The session may have ended, and

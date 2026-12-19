@@ -12,7 +12,7 @@
  * file at that path is the fact that decides.
  */
 
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { createRequire } from "node:module";
 import type { PlaywrightAvailability } from "./fallback.ts";
@@ -24,6 +24,25 @@ import type { PlaywrightAvailability } from "./fallback.ts";
  * workspace that only has the core still has a command of Playwright.
  */
 const PLAYWRIGHT_COMMANDS = ["playwright", "playwright-core"] as const;
+
+/**
+ * The candidate of the CLI of Playwright, when it can be run.
+ *
+ * A path that exists is not a command: a directory and a file without the
+ * permission to run are not the CLI of Playwright, and a command that
+ * cannot be run cannot start a browser.
+ */
+function runnableCommand(candidate: string): boolean {
+	try {
+		const stats = statSync(candidate);
+		if (!stats.isFile()) return false;
+		// The permission of the run is the permission of somebody. The
+		// owner, the group and the others each have their own bit.
+		return (stats.mode & 0o111) !== 0;
+	} catch {
+		return false;
+	}
+}
 
 /**
  * The Playwright binary of the workspace, when there is one.
@@ -41,12 +60,12 @@ export function playwrightBinary(
 		if (!directory) continue;
 		for (const name of PLAYWRIGHT_COMMANDS) {
 			const candidate = join(directory, name);
-			if (existsSync(candidate)) return candidate;
+			if (runnableCommand(candidate)) return candidate;
 		}
 	}
 	for (const name of PLAYWRIGHT_COMMANDS) {
 		const local = join(cwd, "node_modules", ".bin", name);
-		if (existsSync(local)) return local;
+		if (runnableCommand(local)) return local;
 	}
 	return null;
 }

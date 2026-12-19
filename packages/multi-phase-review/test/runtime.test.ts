@@ -928,6 +928,61 @@ describe("the two-phase runtime", () => {
 		});
 	});
 
+	it("gives the next task of the session a new workflow", async () => {
+		await withTempDirAsync("runtime", async (dir) => {
+			makeRepo(dir);
+			const stateDir = makePlainTempDir("runtime-state");
+			try {
+				const todos: TodoReadResult["todos"] = [
+					{ id: 1, subject: "[IMPLEMENT] The first task", status: "completed" },
+				];
+				const pi = new FakePi();
+				const runtime = await initTwoPhaseReview({
+					pi,
+					readTodos: reader(todos),
+					readValidation: async () => ({
+						available: true,
+						pendingFinalTier: 0,
+						failedFinalTier: 0,
+						incompletePlan: 0,
+					}),
+					workspaceRoot: () => dir,
+					store: new TwoPhaseStateStore(stateDir),
+				});
+				await pi.emit("session_start", {}, context());
+				writeFileSync(join(dir, "packages", "app", "index.ts"), "export const a = 2;\n");
+				await pi.emit("turn_end", {}, context());
+				expect(runtime.getState().phase).toBe("review");
+				const first = runtime.getState().workflowId;
+
+				// The review of the first task is finished.
+				todos.push({
+					id: 2,
+					subject: "[REVIEW] chunk-1: packages/app",
+					status: "completed",
+				});
+				await pi.emit("turn_end", {}, context());
+				expect(runtime.getState().phase).toBe("complete");
+
+				// The second task of the same session starts.
+				writeFileSync(join(dir, "packages", "app", "index.ts"), "export const a = 3;\n");
+				todos.push({
+					id: 3,
+					subject: "[IMPLEMENT] The second task",
+					status: "completed",
+				});
+				await pi.emit("turn_end", {}, context());
+
+				// The authorship of a task belongs to the workflow of the
+				// task: the second task of a session does not inherit the
+				// authors of the first one.
+				expect(runtime.getState().workflowId).not.toBe(first);
+			} finally {
+				rmSync(stateDir, { recursive: true, force: true });
+			}
+		});
+	});
+
 	it("reviews a file that the task restored after it was deleted before the task", async () => {
 		await withTempDirAsync("runtime", async (dir) => {
 			makeRepo(dir);

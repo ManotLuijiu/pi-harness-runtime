@@ -165,6 +165,62 @@ describe("TwoPhaseStateStore", () => {
 		});
 	});
 
+	it("keeps the index of the task start across a restart", () => {
+		withTempDir("state", (dir) => {
+			const store = new TwoPhaseStateStore(dir);
+			const state = createState("task-1", "rev1");
+			state.baselineIndex = {
+				"src/app.ts": { blob: "0a1b2c", mode: "100644" },
+				"src/new.ts": { blob: null, mode: null },
+			};
+			store.write(state);
+
+			// The index of the task start is the snapshot that tells a
+			// review which work was staged before the task began. A
+			// restart that loses it makes the review of the task cover
+			// the work that came before it.
+			const read = store.read("task-1");
+			expect(read?.baselineIndex).toEqual(state.baselineIndex);
+		});
+	});
+
+	it("keeps the workflow of the task across a restart", () => {
+		withTempDir("state", (dir) => {
+			const store = new TwoPhaseStateStore(dir);
+			const state = createState("task-1", "rev1");
+			store.write(state);
+
+			// The workflow of the task is the identity the authorship of
+			// the task belongs to: a restart that changes it would lose
+			// the authors of the task.
+			const read = store.read("task-1");
+			expect(read?.workflowId).toBe(state.workflowId);
+		});
+	});
+
+	it("gives a new workflow to the next work of the same session", () => {
+		expect(createState("task-1").workflowId).not.toBe(
+			createState("task-1").workflowId,
+		);
+	});
+
+	it("drops an index of the task start that is not whole", () => {
+		// A snapshot that is half known is no snapshot: the review would
+		// decide the scope of the task on a fact that is not there.
+		expect(
+			normalizeState(
+				{ baselineIndex: { "src/app.ts": { blob: "0a1b2c" } } },
+				"task-1",
+			).baselineIndex,
+		).toBeUndefined();
+		expect(
+			normalizeState(
+				{ baselineIndex: { "src/app.ts": { blob: 7, mode: null } } },
+				"task-1",
+			).baselineIndex,
+		).toBeUndefined();
+	});
+
 	it("returns nothing for an unknown task", () => {
 		withTempDir("state", (dir) => {
 			const store = new TwoPhaseStateStore(dir);

@@ -33,8 +33,16 @@ export interface ShoulderAuthorization {
 	readonly [brand]: true;
 }
 
-/** Every capability that the harness issued. */
-const issued = new WeakSet<object>();
+/**
+ * Every capability that the harness issued, with the session it was issued
+ * for.
+ *
+ * The map holds the fact of the issuance, not the object that carries it:
+ * the session of a capability is the fact of the issuance, so it is kept
+ * beside the identity of the capability and never read from a property that
+ * a caller could change.
+ */
+const issued = new WeakMap<object, string>();
 
 /**
  * The rule of the route, in one place.
@@ -76,9 +84,12 @@ export function authorizeShoulderRequest(input: {
 	const session = input.session.trim();
 	if (!session) return undefined;
 	if (!mayUseShoulder(input)) return undefined;
+	// The capability is frozen: the session of the issuance is a fact of
+	// this module, and a caller that changes the property of the object
+	// does not change the fact.
 	const capability: ShoulderAuthorization = { session, [brand]: true };
-	issued.add(capability);
-	return capability;
+	issued.set(capability, session);
+	return Object.freeze(capability);
 }
 
 /**
@@ -100,14 +111,17 @@ export function checkAuthorization(
 				"the request carries no authorisation, so it cannot be bound to a decision that Playwright cannot do the work. Stay on Playwright, or pass the failure of Playwright.",
 		};
 	}
-	if (!issued.has(capability)) {
+	const issuedSession = issued.get(capability);
+	if (issuedSession === undefined) {
 		return {
 			ok: false,
 			reason:
 				"the authorisation of the request was not issued by the harness, so the request is refused before a share is opened.",
 		};
 	}
-	if (capability.session !== session) {
+	// The session of the capability is the session it was issued for, read
+	// from the fact of the issuance and not from a property of the object.
+	if (issuedSession !== session) {
 		return {
 			ok: false,
 			reason:

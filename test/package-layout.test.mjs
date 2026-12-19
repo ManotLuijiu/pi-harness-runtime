@@ -156,6 +156,55 @@ function trackedFiles() {
 }
 
 /**
+ * The fenced blocks of a document.
+ *
+ * Markdown accepts two fence characters: a backtick and a tilde. A block
+ * opens with three or more of them, and it closes with a fence of the
+ * same character that is at least as long as the one that opened it, so
+ * a shorter fence inside a block is content and not the end of it. A
+ * block that is never closed runs to the end of the document.
+ *
+ * A document that writes its examples with a tilde fence shows its
+ * commands just as well as one that writes them with a backtick, and an
+ * agent reads both. A reader that knows only the backtick fence reads
+ * nothing of such a document, so the contract of the package is never
+ * checked against it.
+ */
+function fencedBlocks(document) {
+	const blocks = [];
+	let block = null;
+	let fence = null;
+	for (const line of document.split("\n")) {
+		const match = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+		if (fence === null) {
+			if (!match) continue;
+			const marker = match[1];
+			// The info string of a fence of backticks may not hold a
+			// backtick: such a line is content and not a fence.
+			if (marker[0] === "`" && match[2].includes("`")) continue;
+			fence = { char: marker[0], length: marker.length };
+			block = [];
+			continue;
+		}
+		if (
+			match &&
+			match[1][0] === fence.char &&
+			match[1].length >= fence.length &&
+			match[2].trim() === ""
+		) {
+			blocks.push(block.join("\n"));
+			block = null;
+			fence = null;
+			continue;
+		}
+		block.push(line);
+	}
+	// A block that is never closed runs to the end of the document.
+	if (block !== null) blocks.push(block.join("\n"));
+	return blocks;
+}
+
+/**
  * The repository paths a skill document shows inside a fenced code block.
  *
  * A fenced block is where a document shows a command an agent runs or an
@@ -167,28 +216,20 @@ function trackedFiles() {
  * not even files of the repository.
  */
 function shownPaths(document) {
-	const blocks = [];
-	let block = null;
-	for (const line of document.split("\n")) {
-		if (/^\s*```/.test(line)) {
-			if (block === null) {
-				block = [];
-			} else {
-				blocks.push(block.join("\n"));
-				block = null;
-			}
-			continue;
-		}
-		if (block !== null) block.push(line);
-	}
-
 	const shown = new Set();
 	const token =
 		/(?:\.{1,2}\/)*((?:harness|packages|scripts|skills)\/[\w./-]*\.(?:ts|mjs|js|cjs))/g;
-	for (const text of blocks) {
+	for (const text of fencedBlocks(document)) {
 		for (const match of text.matchAll(token)) shown.add(match[1]);
 	}
 	return shown;
+}
+
+/**
+ * The commands a document shows that a list does not name.
+ */
+function unnamedCommands(document, named) {
+	return [...shownPaths(document)].filter((path) => !named.includes(path));
 }
 
 /** Whether a path is a skill payload the package must not publish. */
@@ -471,6 +512,44 @@ test("the skills document exactly the entry points the package requires", () => 
 	}
 });
 
+/**
+ * The marker of the block of the request helper that needs no evidence.
+ *
+ * The request helper refuses a request that cannot prove that Playwright
+ * cannot do the work, so every command that reads the session of Shoulder
+ * carries the file of the failure. The one case without a failure is the
+ * case where Playwright is not installed at all, and the document marks
+ * that block with this comment.
+ */
+const NO_EVIDENCE_MARKER = "# no failure to hand over";
+
+test("every command that reads the session of Shoulder carries the evidence of the failure", () => {
+	// The document is the contract of the agent, and a command that is
+	// copied has to be the command that works. The request helper refuses
+	// a request that cannot prove that Playwright cannot do the work, so
+	// a command without the file of the failure lands on that refusal.
+	// The block of the case where Playwright is not installed at all is
+	// the only one without the evidence, and the document marks it.
+	const document = readFileSync(
+		join(ROOT, "skills/browser-fallback/SKILL.md"),
+		"utf8",
+	);
+	const withoutEvidence = [];
+	for (const block of fencedBlocks(document)) {
+		if (block.includes(NO_EVIDENCE_MARKER)) continue;
+		for (const command of block.split("\n")) {
+			if (!command.includes("$BROWSER_REQUEST")) continue;
+			if (command.includes("--failure-file")) continue;
+			withoutEvidence.push(command.trim());
+		}
+	}
+	assert.deepEqual(
+		withoutEvidence,
+		[],
+		"every command of the request helper carries the evidence of the failure of Playwright, except the block that carries the marker of the case without a failure",
+	);
+});
+
 test("the contract names every relative import a skill document shows", () => {
 	// The documents of the skills show runnable examples. A relative
 	// import in such an example is a file an installed agent needs, so
@@ -508,6 +587,64 @@ test("the contract names every runnable command a skill document shows", () => {
 			);
 		}
 	}
+});
+
+test("a command in a tilde fence is a command the document shows", () => {
+	// Markdown accepts two fence characters: a backtick and a tilde. A
+	// document that writes its example with a tilde shows its command
+	// just as well, and an agent reads it. A reader that knows only the
+	// backtick fence reads nothing of such a document, so the contract of
+	// the package is never checked against the command it shows.
+	const document = [
+		"# The skill",
+		"",
+		"~~~sh",
+		"bun scripts/new-helper.ts",
+		"~~~",
+		"",
+		"```sh",
+		"bun scripts/other-helper.ts",
+		"```",
+	].join("\n");
+	assert.deepEqual(
+		[...shownPaths(document)].sort(),
+		["scripts/new-helper.ts", "scripts/other-helper.ts"],
+		"the reader reads the blocks of both fence characters",
+	);
+});
+
+test("a fence of backticks longer than the one that opened the block is content", () => {
+	// A block opens with a fence of three backticks and closes with one
+	// of four or more. A shorter fence inside such a block is content:
+	// the block runs on, and the command in it is a command the document
+	// shows.
+	const document = [
+		"````sh",
+		"```sh",
+		"bun scripts/new-helper.ts",
+		"```",
+		"````",
+	].join("\n");
+	assert.deepEqual(
+		[...shownPaths(document)],
+		["scripts/new-helper.ts"],
+		"the shorter fence inside the block is content",
+	);
+});
+
+test("the contract names every command a document shows in a tilde fence", () => {
+	// A command that a document shows in a tilde fence is a command the
+	// document shows: the contract has to name it, or the published skill
+	// tells an agent to run a file the package does not ship.
+	const document = ["~~~sh", "bun scripts/new-helper.ts", "~~~"].join("\n");
+	assert.deepEqual(
+		unnamedCommands(
+			document,
+			REQUIRED_SKILL_ENTRY_POINTS["skills/browser-fallback/SKILL.md"],
+		),
+		["scripts/new-helper.ts"],
+		"the command of the tilde fence is not named by the contract",
+	);
 });
 
 test("every script of the manifest names a file the consumer receives", () => {

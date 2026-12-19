@@ -6,6 +6,7 @@
  * never lost.
  */
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
 /** The directory the state files live in. */
@@ -25,6 +26,10 @@ export function createState(taskId, startRevision = null) {
     return {
         phase: "implementation",
         taskId,
+        // The workflow of the task: a session that runs a second task
+        // gets a new workflow, and the authorship of the first task does
+        // not carry over to it.
+        workflowId: randomUUID(),
         startRevision,
         scopeFiles: [],
         chunks: [],
@@ -63,6 +68,10 @@ export function normalizeState(value, taskId) {
     return {
         phase: isPhase(raw.phase) ? raw.phase : "implementation",
         taskId: typeof raw.taskId === "string" && raw.taskId ? raw.taskId : taskId,
+        // The workflow of the task survives the restart: without it the
+        // authorship of the task would be keyed by the session, and the
+        // next task of the session would inherit it.
+        workflowId: workflowIdOf(raw),
         startRevision: typeof raw.startRevision === "string" ? raw.startRevision : null,
         // The identity of the work survives the restart: without it every
         // work would look new after the session came back.
@@ -70,6 +79,12 @@ export function normalizeState(value, taskId) {
         // The baseline of the task survives the restart: without it the
         // scope of the review would cover the work that came before it.
         baselineFiles: isStringRecord(raw.baselineFiles) ? raw.baselineFiles : undefined,
+        // The index of the task start survives the restart too: without
+        // it a review cannot tell the staged work of the task from the
+        // work that was staged before the task began. A snapshot that is
+        // not whole is no snapshot at all: a half known index would
+        // decide the scope of the review on a fact that is not there.
+        baselineIndex: isIndexRecord(raw.baselineIndex) ? raw.baselineIndex : undefined,
         scopeFiles: Array.isArray(raw.scopeFiles) ? raw.scopeFiles.filter((f) => typeof f === "string") : [],
         chunks: normalizedList(raw.chunks, isChunk).map(normalizeChunk),
         signals: normalizedList(raw.signals, isSignal),
@@ -85,11 +100,38 @@ function normalizedList(value, usable) {
         return [];
     return value.filter((entry) => usable(entry));
 }
+/**
+ * The workflow of a state that was read from the disk.
+ *
+ * A state of an older version names no workflow: it gets one, and the
+ * runtime writes it with the next state. The id of a state that names a
+ * workflow stays the same, so a restart does not change the authorship
+ * of the task.
+ */
+function workflowIdOf(raw) {
+    return typeof raw.workflowId === "string" && raw.workflowId
+        ? raw.workflowId
+        : randomUUID();
+}
 /** Is the value a record of strings (the baseline of the task)? */
 function isStringRecord(value) {
     if (!value || typeof value !== "object" || Array.isArray(value))
         return false;
     return Object.values(value).every((entry) => typeof entry === "string");
+}
+/** Is the value an entry of the index of the task start? */
+function isIndexEntry(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value))
+        return false;
+    const entry = value;
+    return ((entry.blob === null || typeof entry.blob === "string") &&
+        (entry.mode === null || typeof entry.mode === "string"));
+}
+/** Is the value the index of the task start? */
+function isIndexRecord(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value))
+        return false;
+    return Object.values(value).every((entry) => isIndexEntry(entry));
 }
 /** Is the chunk of a persisted state usable? */
 function isChunk(value) {

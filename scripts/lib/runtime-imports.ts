@@ -133,35 +133,19 @@ export function stripComments(source: string): string {
 	return scanSource(source).code;
 }
 
-/** The STATIC import forms that carry a specifier. */
-const STATIC_IMPORT_PATTERNS: RegExp[] = [
-	// import ... from "..." / export ... from "..."
-	//
-	// The clause of an import may span several lines: the named bindings
-	// stand in braces, and the braces may hold newlines. The clause is
-	// read as a sequence of two kinds of pieces:
-	//
-	//   - a block of braces, which may hold newlines,
-	//   - one ordinary character, which may not be a newline.
-	//
-	// A newline outside the braces ends the clause, so it never reaches
-	// into the statement that follows: an `export const x = 1` is not an
-	// export that a later `from` belongs to.
-	/(?:^|[\n;])[ \t]*(import|export)\s+(type\s+)?(?:\{[^}]*\}|[^;{}"'\n])*?from\s*["']([^"']+)["']/g,
-	// import "..." (side effect)
-	/(?:^|[\n;])[ \t]*import\s*["']([^"']+)["']/g,
-];
+/**
+ * The keyword of a static import or of a re-export.
+ *
+ * The keyword starts a statement: it stands at the beginning of the
+ * code, or after a newline or a semicolon. The clause of the statement
+ * is read by the scanner, so the keyword is only the place to start.
+ */
+const STATIC_KEYWORD = /(?:^|[\n;])[ \t]*(import|export)\b/g;
 
 /** The DYNAMIC import form that carries a specifier. */
 const DYNAMIC_IMPORT_PATTERNS: RegExp[] = [
 	// import("...") (dynamic)
 	/import\s*\(\s*["']([^"']+)["']\s*\)/g,
-];
-
-/** The import forms that carry a specifier. */
-const IMPORT_PATTERNS: RegExp[] = [
-	...STATIC_IMPORT_PATTERNS,
-	...DYNAMIC_IMPORT_PATTERNS,
 ];
 
 /**
@@ -173,7 +157,10 @@ const IMPORT_PATTERNS: RegExp[] = [
  * is documentation, not an import.
  */
 export function extractValueImports(source: string): string[] {
-	return collectSpecifiers(source, IMPORT_PATTERNS);
+	return [
+		...collectStaticSpecifiers(source),
+		...collectSpecifiers(source, DYNAMIC_IMPORT_PATTERNS),
+	];
 }
 
 /**
@@ -185,7 +172,237 @@ export function extractValueImports(source: string): string[] {
  * the package must carry it.
  */
 export function extractStaticValueImports(source: string): string[] {
-	return collectSpecifiers(source, STATIC_IMPORT_PATTERNS);
+	return collectStaticSpecifiers(source);
+}
+
+/** The clause of a static import. */
+interface ImportClause {
+	/** The specifier that the clause names. */
+	specifier: string;
+	/** The clause is a type-only clause, which the compiler erases. */
+	typeOnly: boolean;
+}
+
+/**
+ * Every static value import of a source file.
+ *
+ * The clause of an import is read as the grammar of the language reads
+ * it:
+ *
+ *   - a block of named bindings may hold newlines and quoted names, and
+ *     a quoted name may hold a brace,
+ *   - a literal in the clause is a literal: the clause never reaches
+ *     into it, so a template literal that shows an import is not one,
+ *   - a newline outside the braces ends the clause, unless the bindings
+ *     of the import or its `from` continue on the next line, so the
+ *     clause never reaches into the statement that follows it.
+ */
+function collectStaticSpecifiers(source: string): string[] {
+	const { code, isCodeAt } = scanSource(source);
+	const specifiers: string[] = [];
+	for (const match of code.matchAll(STATIC_KEYWORD)) {
+		const keyword = match[1];
+		const at = match.index + match[0].length - keyword.length;
+		// The keyword has to stand in the code: an import that only
+		// appears inside a literal is documentation.
+		if (!isCodeAt(at)) continue;
+		const clause = readImportClause(code, at + keyword.length);
+		if (clause === undefined) continue;
+		// `type` marks an import that the compiler erases.
+		if (clause.typeOnly) continue;
+		if (clause.specifier.length === 0) continue;
+		specifiers.push(clause.specifier);
+	}
+	return [...new Set(specifiers)];
+}
+
+/**
+ * The place where a clause of an import continues after a newline.
+ *
+ * The bindings of an import and the `from` of its statement may stand on
+ * two lines. Only a comma, a block of named bindings or the `from` itself
+ * continues the clause, so a newline before anything else ends the clause
+ * and the reader never reaches into the statement that follows the import.
+ *
+ * @param code The source of the file.
+ * @param at The place of the newline.
+ * @returns The place of the token that continues the clause, or undefined
+ *   when the clause ends at that newline.
+ */
+function continuesClause(code: string, at: number): number | undefined {
+	let i = at;
+	while (i < code.length && isSpace(code[i])) i += 1;
+	if (i >= code.length) return undefined;
+	const char = code[i];
+	if (char === "," || char === "{") return i;
+	if (isWordChar(char)) {
+		const word = readWord(code, i);
+		if (word.text === "from") return i;
+	}
+	return undefined;
+}
+
+/**
+ * Read the clause of a static import and the specifier that it names.
+ *
+ * The clause is the part between the keyword and the `from` of the
+ * statement, and the specifier is the quoted name that follows it.
+ */
+function readImportClause(
+	code: string,
+	start: number,
+): ImportClause | undefined {
+	let i = start;
+	while (i < code.length && isSpace(code[i])) i += 1;
+	if (i >= code.length) return undefined;
+	// The type marker: `import type X from "..."` is erased by the
+	// compiler. The marker is the first word of the clause, and a word
+	// named type later in the clause is a name and not a marker.
+	let typeOnly = false;
+	if (code.startsWith("type", i)) {
+		const after = code[i + 4];
+		if (after === undefined || isSpace(after)) {
+			typeOnly = true;
+			i += 4;
+			while (i < code.length && isSpace(code[i])) i += 1;
+		}
+	}
+	// A side effect import: import "..."
+	if (code[i] === '"' || code[i] === "'") {
+		const literal = readLiteral(code, i);
+		if (literal === undefined) return undefined;
+		return { specifier: literal.text, typeOnly };
+	}
+	while (i < code.length) {
+		const char = code[i];
+		if (char === "{") {
+			// A block of named bindings: it may hold newlines and quoted
+			// names, and a quoted name may hold a brace.
+			const end = skipBraceBlock(code, i);
+			if (end === undefined) return undefined;
+			i = end;
+			continue;
+		}
+		if (char === '"' || char === "'" || char === "`") {
+			// A literal in the clause is a literal: the clause never
+			// reaches into it.
+			const literal = readLiteral(code, i);
+			if (literal === undefined) return undefined;
+			i = literal.end;
+			continue;
+		}
+		if (char === "\n") {
+			// A newline outside the braces ends the clause, unless the
+			// bindings of the import or its `from` continue on the next
+			// line. The clause of an import may stand on two lines, and a
+			// reader that ends it at every newline never sees such an
+			// import.
+			const next = continuesClause(code, i);
+			if (next === undefined) return undefined;
+			i = next;
+			continue;
+		}
+		if (char === ";" || char === "}") {
+			return undefined;
+		}
+		if (isWordChar(char)) {
+			const word = readWord(code, i);
+			if (word.text === "from") {
+				return readSpecifier(code, word.end, typeOnly);
+			}
+			i = word.end;
+			continue;
+		}
+		i += 1;
+	}
+	return undefined;
+}
+
+/**
+ * Read the specifier that follows the `from` of an import.
+ */
+function readSpecifier(
+	code: string,
+	start: number,
+	typeOnly: boolean,
+): ImportClause | undefined {
+	let i = start;
+	while (i < code.length && isSpace(code[i])) i += 1;
+	if (i >= code.length) return undefined;
+	if (code[i] !== '"' && code[i] !== "'") return undefined;
+	const literal = readLiteral(code, i);
+	if (literal === undefined) return undefined;
+	return { specifier: literal.text, typeOnly };
+}
+
+/**
+ * The index after the block of named bindings that starts at the given
+ * position.
+ *
+ * The literals inside the block are read as literals, so a quoted name
+ * that holds a brace does not end the block.
+ */
+function skipBraceBlock(code: string, start: number): number | undefined {
+	let i = start + 1;
+	while (i < code.length) {
+		const char = code[i];
+		if (char === '"' || char === "'" || char === "`") {
+			const literal = readLiteral(code, i);
+			if (literal === undefined) return undefined;
+			i = literal.end;
+			continue;
+		}
+		if (char === "}") return i + 1;
+		i += 1;
+	}
+	return undefined;
+}
+
+/** A literal of a source file. */
+interface Literal {
+	/** The content of the literal. */
+	text: string;
+	/** The index after the literal. */
+	end: number;
+}
+
+/**
+ * Read the literal that starts at the given position.
+ *
+ * An escaped character cannot end the literal, so a literal that holds
+ * a quote is read as one literal.
+ */
+function readLiteral(code: string, start: number): Literal | undefined {
+	const quote = code[start];
+	let i = start + 1;
+	let text = "";
+	while (i < code.length) {
+		const char = code[i];
+		if (char === "\\") {
+			text += code[i + 1] ?? "";
+			i += 2;
+			continue;
+		}
+		if (char === quote) return { text, end: i + 1 };
+		text += char;
+		i += 1;
+	}
+	return undefined;
+}
+
+/** The word that starts at the given position. */
+function readWord(
+	code: string,
+	start: number,
+): { text: string; end: number } {
+	let i = start;
+	while (i < code.length && isWordChar(code[i])) i += 1;
+	return { text: code.slice(start, i), end: i };
+}
+
+/** Is the character whitespace? */
+function isSpace(char: string): boolean {
+	return char === " " || char === "\t" || char === "\n" || char === "\r";
 }
 
 /** The specifiers of the given import forms. */
