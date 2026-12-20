@@ -1,0 +1,6 @@
+incident_id,summary,severity,component_id,runbook_id
+INC-17,Checkout API latency spike,sev2,CMP-1,RB-01
+INC-18,Ledger reconciliation backlog,sev3,CMP-3,RB-03
+INC-19,Notification Relay delivery lag,sev2,CMP-4,RB-04
+INC-20,Checkout API platform errors,sev3,CMP-2,RB-02
+INC-21,Telemetry gap with unknown component,sev4,CMP-9,

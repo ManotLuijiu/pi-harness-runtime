@@ -1,0 +1,28 @@
+# Pilot schema for the Ontology Anything importer.
+#
+# Three entity types and two relation types. The relation types are the
+# only edges the pilot is allowed to follow (at most two hops):
+#   AFFECTS  Incident -> Component
+#   COVERS   Component -> Runbook
+entity_types:
+  - name: Incident
+    properties:
+      incident_id: {type: string, required: true}
+      summary: {type: string}
+      severity: {type: string}
+    keys: [incident_id]
+  - name: Component
+    properties:
+      component_id: {type: string, required: true}
+      name: {type: string}
+      team: {type: string}
+      alias: {type: string}
+    keys: [component_id]
+  - name: Runbook
+    properties:
+      runbook_id: {type: string, required: true}
+      title: {type: string}
+    keys: [runbook_id]
+relation_types:
+  - {name: AFFECTS, source: Incident, target: Component}
+  - {name: COVERS, source: Component, target: Runbook}
