@@ -1,4 +1,4 @@
-## [1.1.565](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.565) (2026-12-19)
+## [1.1.566](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.566) (2026-12-20)
 
 
 ### Features
@@ -11,6 +11,7 @@
 * **codex:** add the manual setup command for the Codex bridge ([bbae14a](https://github.com/ManotLuijiu/pi-harness-runtime/commit/bbae14a350a8bd496e2cd9884d569c3550b10692))
 * **codex:** chain the automatic setup into the postinstall ([46ed16a](https://github.com/ManotLuijiu/pi-harness-runtime/commit/46ed16a0b9a1799b7427a89232b153887d819c15))
 * **codex:** register the Codex bridge automatically and check it on every start ([ccf3c6f](https://github.com/ManotLuijiu/pi-harness-runtime/commit/ccf3c6f8f1be54be8ba66e0863b2d1a1cb89f5f5))
+* **context-compiler:** the Ontology Anything pilot ([618395e](https://github.com/ManotLuijiu/pi-harness-runtime/commit/618395eecba9306b7af8e6b092f33d729e1415a7))
 * **cookies:** the space-separated export is imported, the quota refresh is shared ([85e01dc](https://github.com/ManotLuijiu/pi-harness-runtime/commit/85e01dcc3836fc08ba33ea4aee9cc946c559bcb3))
 * **delegation:** a child is only a child when it really ran ([ac4e678](https://github.com/ManotLuijiu/pi-harness-runtime/commit/ac4e6782d7d4bc4941e458425c8a9f38a51fc9d4))
 * **delegation:** the scope of a request is measured before it is judged ([684b6a5](https://github.com/ManotLuijiu/pi-harness-runtime/commit/684b6a55184f63d3be24c48dcecfb0b13410dc15))
