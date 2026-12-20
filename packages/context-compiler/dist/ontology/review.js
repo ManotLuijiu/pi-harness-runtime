@@ -185,12 +185,39 @@ export function assertKeyMatchesArtifact(key, artifact) {
         Object.entries(key.arms).every(([groupId, arm]) => rebuilt.arms[groupId] === arm);
     const fingerprints = key.fingerprints ?? {};
     const sameAnswers = Object.entries(fingerprints).every(([groupId, fingerprint]) => rebuilt.fingerprints?.[groupId] === fingerprint);
-    const sameRun = key.fingerprint === undefined ||
-        key.fingerprint === rebuilt.fingerprint;
-    const samePacket = key.packetId === undefined || key.packetId === rebuilt.packetId;
-    if (!sameArms || !sameAnswers || !sameRun || !samePacket) {
+    // The number of answers every group has to judge and the ids of the
+    // claims of every group belong to the artifact as well. A key that does
+    // not name them would let a short set of judgments, or a judgment with
+    // no claim, count as a complete review.
+    const sameRepetitions = sameRecord(key.repetitions, rebuilt.repetitions);
+    const sameClaims = sameRecord(key.claims, rebuilt.claims);
+    const sameRun = key.fingerprint === rebuilt.fingerprint;
+    const samePacket = key.packetId === rebuilt.packetId;
+    if (!sameArms ||
+        !sameAnswers ||
+        !sameRepetitions ||
+        !sameClaims ||
+        !sameRun ||
+        !samePacket) {
         throw new Error("the key of the arms does not belong to the artifact: rebuild it with build");
     }
+}
+/**
+ * Whether two records of a group agree.
+ *
+ * Both records must name the same groups and the same values, so a key
+ * that leaves a group out, or that lowers the count of a group, is
+ * refused.
+ */
+function sameRecord(left, right) {
+    if (left === undefined || right === undefined)
+        return false;
+    const leftKeys = Object.keys(left).sort((a, b) => a.localeCompare(b));
+    const rightKeys = Object.keys(right).sort((a, b) => a.localeCompare(b));
+    if (leftKeys.length !== rightKeys.length)
+        return false;
+    return leftKeys.every((key, index) => key === rightKeys[index] &&
+        JSON.stringify(left[key]) === JSON.stringify(right[key]));
 }
 /**
  * Apply the judgments of the review and compute its verdict.
@@ -235,16 +262,24 @@ export function applyJudgments(key, judgments, requiredGain = 3) {
         // review: the artifact counts a question when the majority of its
         // repetitions agrees. Every answer needs exactly one judgment, so
         // an index outside the group does not cover an answer of it.
-        const expected = key.repetitions?.[groupId] ?? group.length;
+        // The key names how many answers every group has, so that a short
+        // set of judgments cannot lower the bar of the review. A key that
+        // names no count leaves the group unjudged.
+        const expected = key.repetitions?.[groupId];
+        if (expected === undefined) {
+            invalid.push(groupId);
+            continue;
+        }
         if (!coversEveryAnswer(group, expected)) {
             incomplete.push(groupId);
             continue;
         }
         // Every judgment has to judge the claims of the question of the
         // group: a judgment with an empty claim map, or with a claim that
-        // the question does not have, cannot support the answer.
+        // the question does not have, cannot support the answer. A key that
+        // names no claim leaves the group unjudged.
         const expectedClaims = key.claims?.[groupId];
-        if (expectedClaims !== undefined &&
+        if (expectedClaims === undefined ||
             !group.every((judgment) => sameClaims(judgment.claims, expectedClaims))) {
             invalid.push(groupId);
             continue;

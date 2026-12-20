@@ -257,6 +257,94 @@ describe("ontology pilot blinded review", () => {
 			assertKeyMatchesArtifact(key, other);
 		});
 	});
+	it("refuses a key whose repetition count was lowered", () => {
+		const { key } = buildPacket(artifact(), "seed-1");
+		const groupId = Object.keys(key.repetitions ?? {})[0];
+		const lowered: typeof key = {
+			...key,
+			repetitions: { ...(key.repetitions ?? {}), [groupId]: 1 },
+		};
+		assert.throws(() => {
+			assertKeyMatchesArtifact(lowered, artifact());
+		});
+	});
+	it("refuses a key without the repetition count of its groups", () => {
+		const { key } = buildPacket(artifact(), "seed-1");
+		const without: typeof key = { ...key };
+		delete without.repetitions;
+		assert.throws(() => {
+			assertKeyMatchesArtifact(without, artifact());
+		});
+	});
+	it("refuses a key whose claim map was emptied", () => {
+		const { key } = buildPacket(artifact(), "seed-1");
+		const emptied: typeof key = { ...key, claims: {} };
+		assert.throws(() => {
+			assertKeyMatchesArtifact(emptied, artifact());
+		});
+	});
+	it("refuses a key without the claim map of its groups", () => {
+		const { key } = buildPacket(artifact(), "seed-1");
+		const without: typeof key = { ...key };
+		delete without.claims;
+		assert.throws(() => {
+			assertKeyMatchesArtifact(without, artifact());
+		});
+	});
+	it("refuses a key without the identity of the packet", () => {
+		const { key } = buildPacket(artifact(), "seed-1");
+		const without: typeof key = { ...key };
+		delete without.packetId;
+		assert.throws(() => {
+			assertKeyMatchesArtifact(without, artifact());
+		});
+		const withoutRun: typeof key = { ...key };
+		delete withoutRun.fingerprint;
+		assert.throws(() => {
+			assertKeyMatchesArtifact(withoutRun, artifact());
+		});
+	});
+	it("never counts a group as judged without its repetition count", () => {
+		const { packet, key } = buildPacket(artifact(), "seed-1");
+		const without: typeof key = { ...key };
+		delete without.repetitions;
+		const judgments = packet.groups.flatMap((group) =>
+			[0, 1, 2].map((index) => judgment(group.id, index)),
+		);
+		const result = applyJudgments(without, judgments, 3);
+		assert.equal(result.missing.length, 0);
+		assert.equal(result.incomplete.length, 0);
+		assert.equal(result.invalid.length, packet.groups.length);
+		assert.equal(result.recommendation, "inconclusive");
+		assert.equal(result.passed, false);
+	});
+	it("never counts a group as judged without its claim map", () => {
+		const { packet, key } = buildPacket(artifact(), "seed-1");
+		const without: typeof key = { ...key };
+		delete without.claims;
+		const judgments = packet.groups.flatMap((group) =>
+			[0, 1, 2].map((index) => judgment(group.id, index)),
+		);
+		const result = applyJudgments(without, judgments, 3);
+		assert.equal(result.invalid.length, packet.groups.length);
+		assert.equal(result.recommendation, "inconclusive");
+		assert.equal(result.passed, false);
+	});
+	it("never counts a judgment with an empty claim map as correct", () => {
+		const { packet, key } = buildPacket(artifact(), "seed-1");
+		const group = packet.groups.find(
+			(entry) => (key.claims?.[entry.id] ?? []).length > 0,
+		);
+		if (group === undefined) throw new Error("the fixture has no claim");
+		const judgments = [0, 1, 2].map((index) => ({
+			...judgment(group.id, index),
+			claims: {},
+		}));
+		const result = applyJudgments(key, judgments, 3);
+		assert.ok(result.invalid.includes(group.id));
+		assert.equal(result.facts.correctlyCited + result.raw.correctlyCited, 0);
+		assert.equal(result.recommendation, "inconclusive");
+	});
 
 	it("refuses a judgment with an index outside the repetitions of the group", () => {
 		const { packet, key } = buildPacket(artifact(), "seed-1");

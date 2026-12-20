@@ -94,6 +94,51 @@ export interface ReviewSummary {
     };
 }
 /**
+ * The numbers of a blinded review, as the verdict is computed from them.
+ *
+ * The derived numbers of a review (its gain, its booleans and its
+ * recommendation) are not part of this shape: the verdict is computed from
+ * the counts of the two arms and from the groups that the review did not
+ * cover, so that a file whose derived numbers were edited cannot change
+ * the verdict of the pilot.
+ */
+export interface ReviewVerdict {
+    raw: {
+        correctlyCited: number;
+        extraClaims: number;
+        falseAnswers: number;
+    };
+    facts: {
+        correctlyCited: number;
+        extraClaims: number;
+        falseAnswers: number;
+    };
+    /** The gain the plan asks for. */
+    requiredGain: number;
+    /** The groups without a judgment. */
+    missing?: string[];
+    /** The groups whose judgments do not cover every answer of the group. */
+    incomplete?: string[];
+    /** The groups whose judgments carry claim ids that do not match the
+     * question of the group. */
+    invalid?: string[];
+}
+/**
+ * The verdict of the pilot, computed from the numbers.
+ *
+ * The pilot adopts only when the automatic score and the blinded review
+ * agree, and every number of the verdict is computed here: the counts of
+ * the two arms of the review, the groups that the review did not cover and
+ * the threshold of the run. A review file therefore never decides the
+ * verdict by its own recommendation; it only supplies the numbers.
+ */
+export declare function pilotVerdict(artifact: ScoreArtifact, review: ReviewVerdict): {
+    recommendation: string;
+    reasons: string[];
+    metricVerdict: string;
+    reviewVerdict: string;
+};
+/**
  * The fingerprint of the review packet of an artifact.
  *
  * The fingerprint binds a review to the run that produced it: the question

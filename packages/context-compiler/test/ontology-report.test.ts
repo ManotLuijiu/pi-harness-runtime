@@ -178,10 +178,152 @@ describe("ontology pilot report", () => {
 		assert.ok(section.includes("keep experimental"));
 	});
 
+	it("says that the counts agree when the review and the metric count the same", () => {
+		const section = renderResultSection(artifact(), {
+			recommendation: "keep_experimental",
+			reasons: [],
+			metric: {
+				gain: 2,
+				passed: false,
+				unsupportedOk: false,
+				falseAnswersOk: true,
+			},
+			review: {
+				raw: { correctlyCited: 17, extraClaims: 0, falseAnswers: 0 },
+				facts: { correctlyCited: 19, extraClaims: 0, falseAnswers: 0 },
+				gain: 2,
+				requiredGain: 3,
+				unsupportedOk: true,
+				falseAnswersOk: true,
+				passed: false,
+				recommendation: "keep_experimental",
+				judged: 120,
+				missing: [],
+			},
+		});
+		assert.ok(section.includes("so the two counts agree"));
+	});
+	it("says that the verdicts differ when the metric and the review disagree", () => {
+		const section = renderResultSection(artifact(), {
+			recommendation: "keep_experimental",
+			reasons: [],
+			metric: {
+				gain: 2,
+				passed: false,
+				unsupportedOk: false,
+				falseAnswersOk: true,
+			},
+			review: {
+				raw: { correctlyCited: 10, extraClaims: 0, falseAnswers: 0 },
+				facts: { correctlyCited: 20, extraClaims: 0, falseAnswers: 0 },
+				gain: 10,
+				requiredGain: 3,
+				unsupportedOk: true,
+				falseAnswersOk: true,
+				passed: true,
+				recommendation: "adopt",
+				judged: 120,
+				missing: [],
+			},
+		});
+		assert.ok(section.includes("the verdict is different"));
+		assert.ok(!section.includes("the verdict is the same"));
+	});
 	it("keeps the section free of the review when there is none", () => {
 		const section = renderResultSection(artifact());
 		assert.ok(!section.includes("120 answers"));
 		assert.ok(!section.includes("the recommendation of the pilot is"));
+	});
+	it("refuses a review whose recommendation contradicts its numbers", () => {
+		const run = artifact();
+		const review: ReviewSummary = {
+			recommendation: "adopt",
+			reasons: [],
+			review: {
+				raw: { correctlyCited: 20, extraClaims: 0, falseAnswers: 0 },
+				facts: { correctlyCited: 20, extraClaims: 0, falseAnswers: 0 },
+				gain: 0,
+				requiredGain: 3,
+				unsupportedOk: true,
+				falseAnswersOk: true,
+				passed: false,
+				recommendation: "keep_experimental",
+				judged: 120,
+				missing: [],
+				fingerprint: artifactFingerprint(run),
+			},
+		};
+		assert.throws(() => {
+			assertReviewMatchesArtifact(review, run);
+		});
+	});
+	it("publishes the verdict of the numbers and not the string of the file", () => {
+		const run = artifact();
+		const review: ReviewSummary = {
+			recommendation: "adopt",
+			reasons: [],
+			review: {
+				raw: { correctlyCited: 20, extraClaims: 0, falseAnswers: 0 },
+				facts: { correctlyCited: 20, extraClaims: 0, falseAnswers: 0 },
+				gain: 0,
+				requiredGain: 3,
+				unsupportedOk: true,
+				falseAnswersOk: true,
+				passed: false,
+				recommendation: "keep_experimental",
+				judged: 120,
+				missing: [],
+				fingerprint: artifactFingerprint(run),
+			},
+		};
+		const section = renderResultSection(run, review);
+		assert.ok(section.includes("keep experimental"));
+		assert.ok(!section.includes("**adopt**"));
+		assert.ok(section.includes("the review did not reach the threshold"));
+	});
+	it("refuses a review whose gain contradicts its counts", () => {
+		const run = artifact();
+		const review: ReviewSummary = {
+			recommendation: "keep_experimental",
+			review: {
+				raw: { correctlyCited: 20, extraClaims: 0, falseAnswers: 0 },
+				facts: { correctlyCited: 20, extraClaims: 0, falseAnswers: 0 },
+				gain: 9,
+				requiredGain: 3,
+				unsupportedOk: true,
+				falseAnswersOk: true,
+				passed: false,
+				recommendation: "keep_experimental",
+				judged: 120,
+				missing: [],
+				fingerprint: artifactFingerprint(run),
+			},
+		};
+		assert.throws(() => {
+			assertReviewMatchesArtifact(review, run);
+		});
+	});
+	it("refuses a review that claims a verdict its own numbers deny", () => {
+		const run = artifact();
+		const review: ReviewSummary = {
+			recommendation: "adopt",
+			review: {
+				raw: { correctlyCited: 20, extraClaims: 0, falseAnswers: 0 },
+				facts: { correctlyCited: 20, extraClaims: 0, falseAnswers: 0 },
+				gain: 0,
+				requiredGain: 3,
+				unsupportedOk: true,
+				falseAnswersOk: true,
+				passed: true,
+				recommendation: "adopt",
+				judged: 120,
+				missing: [],
+				fingerprint: artifactFingerprint(run),
+			},
+		};
+		assert.throws(() => {
+			assertReviewMatchesArtifact(review, run);
+		});
 	});
 
 	it("names the automatic result provisional without a review", () => {

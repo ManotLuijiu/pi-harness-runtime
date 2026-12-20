@@ -23,6 +23,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { applyJudgments, assertJudgmentsMatchPacket, assertKeyMatchesArtifact, buildPacket, } from "./ontology/review.js";
+import { pilotVerdict } from "./ontology/report.js";
 /** Read the options of the command. */
 function parseOptions(argv) {
     const mode = argv[0] === "apply" ? "apply" : "build";
@@ -54,33 +55,14 @@ function parseOptions(argv) {
  *
  * The pilot adopts only when the automatic score and the blinded review
  * agree. A run that cannot compare its arms stays inconclusive.
+ *
+ * The verdict is computed from the numbers of the run and of the review, so
+ * that the file of the review and the report of the pilot can never
+ * disagree about it.
  */
 function recommendationOf(artifact, review) {
-    const metricAdopts = artifact.recommendation === "adopt";
-    const reviewAdopts = review.recommendation === "adopt";
-    // A run that cannot compare its arms stays inconclusive, and so does a
-    // review that does not cover every answer of every group: an
-    // incomplete review can never approve the pilot.
-    const recommendation = artifact.recommendation === "inconclusive" ||
-        review.recommendation === "inconclusive"
-        ? "inconclusive"
-        : metricAdopts && reviewAdopts
-            ? "adopt"
-            : "keep_experimental";
-    const reasons = [];
-    if (review.recommendation === "inconclusive") {
-        reasons.push(`the review does not cover every answer of every group (missing ${review.missing.length}, incomplete ${review.incomplete.length}, invalid ${review.invalid.length})`);
-    }
-    if (!metricAdopts) {
-        reasons.push(`the metric did not reach the threshold (gain ${artifact.threshold.gain}, needed ${artifact.threshold.requiredGain})`);
-    }
-    if (!reviewAdopts) {
-        reasons.push(`the review did not reach the threshold (gain ${review.gain}, needed ${review.requiredGain})`);
-    }
-    if (metricAdopts && !reviewAdopts) {
-        reasons.push("the metric and the review disagree");
-    }
-    return { recommendation, reasons };
+    const verdict = pilotVerdict(artifact, review);
+    return { recommendation: verdict.recommendation, reasons: verdict.reasons };
 }
 /** Run the command. */
 function main() {

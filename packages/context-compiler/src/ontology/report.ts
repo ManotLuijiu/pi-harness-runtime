@@ -90,6 +90,101 @@ export interface ReviewSummary {
 }
 
 /**
+ * The numbers of a blinded review, as the verdict is computed from them.
+ *
+ * The derived numbers of a review (its gain, its booleans and its
+ * recommendation) are not part of this shape: the verdict is computed from
+ * the counts of the two arms and from the groups that the review did not
+ * cover, so that a file whose derived numbers were edited cannot change
+ * the verdict of the pilot.
+ */
+export interface ReviewVerdict {
+	raw: { correctlyCited: number; extraClaims: number; falseAnswers: number };
+	facts: { correctlyCited: number; extraClaims: number; falseAnswers: number };
+	/** The gain the plan asks for. */
+	requiredGain: number;
+	/** The groups without a judgment. */
+	missing?: string[];
+	/** The groups whose judgments do not cover every answer of the group. */
+	incomplete?: string[];
+	/** The groups whose judgments carry claim ids that do not match the
+	 * question of the group. */
+	invalid?: string[];
+}
+/**
+ * The verdict of the pilot, computed from the numbers.
+ *
+ * The pilot adopts only when the automatic score and the blinded review
+ * agree, and every number of the verdict is computed here: the counts of
+ * the two arms of the review, the groups that the review did not cover and
+ * the threshold of the run. A review file therefore never decides the
+ * verdict by its own recommendation; it only supplies the numbers.
+ */
+export function pilotVerdict(
+	artifact: ScoreArtifact,
+	review: ReviewVerdict,
+): {
+	recommendation: string;
+	reasons: string[];
+	metricVerdict: string;
+	reviewVerdict: string;
+} {
+	const missing = review.missing ?? [];
+	const incomplete = review.incomplete ?? [];
+	const invalid = review.invalid ?? [];
+	const gain = review.facts.correctlyCited - review.raw.correctlyCited;
+	const unsupportedOk = review.facts.extraClaims <= review.raw.extraClaims;
+	const falseAnswersOk = review.facts.falseAnswers <= review.raw.falseAnswers;
+	// A review that does not cover every answer of every group cannot
+	// decide anything.
+	const complete =
+		missing.length === 0 && incomplete.length === 0 && invalid.length === 0;
+	const reviewPassed =
+		complete && gain >= review.requiredGain && unsupportedOk && falseAnswersOk;
+	const metricInconclusive = (artifact.threshold.inconclusive ?? []).length > 0;
+	const metricPassed =
+		!metricInconclusive &&
+		artifact.threshold.gain >= artifact.threshold.requiredGain &&
+		artifact.threshold.unsupportedOk &&
+		artifact.threshold.falseAnswersOk;
+	const metricVerdict = metricInconclusive
+		? "inconclusive"
+		: metricPassed
+			? "adopt"
+			: "keep_experimental";
+	const reviewVerdict = !complete
+		? "inconclusive"
+		: reviewPassed
+			? "adopt"
+			: "keep_experimental";
+	const recommendation =
+		metricVerdict === "inconclusive" || reviewVerdict === "inconclusive"
+			? "inconclusive"
+			: metricVerdict === "adopt" && reviewVerdict === "adopt"
+				? "adopt"
+				: "keep_experimental";
+	const reasons: string[] = [];
+	if (reviewVerdict === "inconclusive") {
+		reasons.push(
+			`the review does not cover every answer of every group (missing ${missing.length}, incomplete ${incomplete.length}, invalid ${invalid.length})`,
+		);
+	}
+	if (metricVerdict !== "adopt") {
+		reasons.push(
+			`the metric did not reach the threshold (gain ${artifact.threshold.gain}, needed ${artifact.threshold.requiredGain})`,
+		);
+	}
+	if (reviewVerdict !== "adopt") {
+		reasons.push(
+			`the review did not reach the threshold (gain ${gain}, needed ${review.requiredGain})`,
+		);
+	}
+	if (metricVerdict === "adopt" && reviewVerdict !== "adopt") {
+		reasons.push("the metric and the review disagree");
+	}
+	return { recommendation, reasons, metricVerdict, reviewVerdict };
+}
+/**
  * The fingerprint of the review packet of an artifact.
  *
  * The fingerprint binds a review to the run that produced it: the question
@@ -166,6 +261,51 @@ export function assertReviewMatchesArtifact(
 	if (fingerprint !== artifactFingerprint(artifact)) {
 		throw new Error(
 			"the review judged another run than the artifact: rebuild it with the review command",
+		);
+	}
+	// The recommendation of a review file is not the verdict of the pilot:
+	// the verdict is computed from the numbers of the run and of the
+	// review. A file whose recommendation contradicts its own numbers is
+	// refused, so that a review cannot publish a verdict by its name.
+	const result = review.review;
+	if (result === undefined) {
+		throw new Error(
+			"the review does not name the run it judged: rebuild it with the review command",
+		);
+	}
+	const verdict = pilotVerdict(artifact, result);
+	if (review.recommendation !== verdict.recommendation) {
+		throw new Error(
+			`the review states the recommendation ${review.recommendation} while its numbers say ${verdict.recommendation}: rebuild it with the review command`,
+		);
+	}
+	// The derived numbers of the review have to agree with the counts they
+	// come from, so that a file cannot publish a verdict that its own
+	// numbers contradict.
+	const gain = result.facts.correctlyCited - result.raw.correctlyCited;
+	const unsupportedOk = result.facts.extraClaims <= result.raw.extraClaims;
+	const falseAnswersOk = result.facts.falseAnswers <= result.raw.falseAnswers;
+	const inconsistent: string[] = [];
+	if (result.gain !== gain) inconsistent.push(`the gain ${result.gain} against ${gain}`);
+	if (result.unsupportedOk !== unsupportedOk) {
+		inconsistent.push(`the unsupported claims ${result.unsupportedOk} against ${unsupportedOk}`);
+	}
+	if (result.falseAnswersOk !== falseAnswersOk) {
+		inconsistent.push(`the false answers ${result.falseAnswersOk} against ${falseAnswersOk}`);
+	}
+	if (result.recommendation !== verdict.reviewVerdict) {
+		inconsistent.push(
+			`the recommendation ${result.recommendation} against ${verdict.reviewVerdict}`,
+		);
+	}
+	if (result.passed !== (verdict.reviewVerdict === "adopt")) {
+		inconsistent.push(
+			`the verdict ${result.passed} against ${verdict.reviewVerdict === "adopt"}`,
+		);
+	}
+	if (inconsistent.length > 0) {
+		throw new Error(
+			`the review contradicts its own numbers: ${inconsistent.join(", ")}: rebuild it with the review command`,
 		);
 	}
 }
@@ -280,9 +420,20 @@ function renderReviewSection(
 	const result = review?.review;
 	if (review === undefined || result === undefined) return "";
 	const questions = artifact.raw.outcomes.length;
+	// The verdict of the pilot is computed from the numbers of the run and
+	// of the review, never taken from the file of the review.
+	const verdict = pilotVerdict(artifact, result);
+	// The gain and the counts that the section names are the ones the
+	// verdict was computed from, so that the text can never contradict the
+	// verdict it publishes.
+	const gain = result.facts.correctlyCited - result.raw.correctlyCited;
+	const countsDiffer =
+		result.raw.correctlyCited !== artifact.raw.correctlyCited ||
+		result.facts.correctlyCited !== artifact.facts.correctlyCited;
+	const sameVerdict = verdict.metricVerdict === verdict.reviewVerdict;
 	const lines: string[] = [];
 	lines.push(
-		`A reviewer then judged the same answers claim by claim against their cited passages, without the label of the group: the packet names no arm and the groups are shuffled. The content of a passage can still show which arm it came from, because the arm with the facts receives the extracted facts. ${result.judged} answers of ${questions} questions were judged, and the review found ${result.raw.correctlyCited} of ${questions} correctly cited questions in the raw arm and ${result.facts.correctlyCited} of ${questions} in the arm with the facts, a gain of ${result.gain} against the ${result.requiredGain} the plan asks for. The automatic score counts more strictly than the review, because it also requires that every cited block is a source the question allows and that every material clause of the answer is carried, so the two counts differ; the verdict is the same.`,
+		`A reviewer then judged the same answers claim by claim against their cited passages, without the label of the group: the packet names no arm and the groups are shuffled. The content of a passage can still show which arm it came from, because the arm with the facts receives the extracted facts. ${result.judged} answers of ${questions} questions were judged, and the review found ${result.raw.correctlyCited} of ${questions} correctly cited questions in the raw arm and ${result.facts.correctlyCited} of ${questions} in the arm with the facts, a gain of ${gain} against the ${result.requiredGain} the plan asks for. The automatic score counts more strictly than the review, because it also requires that every cited block is a source the question allows and that every material clause of the answer is carried, so the two counts ${countsDiffer ? "differ" : "agree"}; the verdict is ${sameVerdict ? "the same" : "different"}.`,
 	);
 	if ((result.missing ?? []).length > 0) {
 		lines.push("");
@@ -302,16 +453,16 @@ function renderReviewSection(
 			`The judgments of ${(result.invalid ?? []).join(", ")} name claims that the question of their group does not have, so these groups are not counted.`,
 		);
 	}
-	const reasons = review.reasons ?? [];
+	const reasons = verdict.reasons;
 	if (reasons.length > 0) {
 		lines.push("");
 		lines.push(
-			`The pilot adopts only when the automatic score and the blinded review agree, and neither of them does: ${reasons.join("; ")}. The recommendation of the pilot is **${recommendation(review.recommendation)}**.`,
+			`The pilot adopts only when the automatic score and the blinded review agree, and neither of them does: ${reasons.join("; ")}. The recommendation of the pilot is **${recommendation(verdict.recommendation)}**.`,
 		);
 	} else {
 		lines.push("");
 		lines.push(
-			`The pilot adopts only when the automatic score and the blinded review agree, and they do: the recommendation of the pilot is **${recommendation(review.recommendation)}**.`,
+			`The pilot adopts only when the automatic score and the blinded review agree, and they do: the recommendation of the pilot is **${recommendation(verdict.recommendation)}**.`,
 		);
 	}
 	return lines.join("\n");
