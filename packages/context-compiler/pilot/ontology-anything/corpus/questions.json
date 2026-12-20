@@ -1,0 +1,472 @@
+{
+	"version": 1,
+	"note": "Pre-labelled evaluation corpus of the Ontology Anything pilot. Every question names the claims it expects and the sources that are allowed to support them. The same labels score both arms: the documents and the rows of the exports, and the same sources plus the extracted facts. The keywords of a claim name every entity of the claim, so that a passage which names only one part of a relation cannot carry it; the corpus test proves that every claim has a passage that carries all of its keywords. Two labels changed after the first run: the sources of Q02 name exports/components.csv, the catalogue row that holds the identity of CMP-4, and the keywords of every claim were completed with the entities of its question after the review found that a passage naming one entity was accepted as the evidence of a relation.",
+	"questions": [
+		{
+			"id": "Q01",
+			"type": "single",
+			"prompt": "Which runbook does the incident export link to incident INC-18?",
+			"claims": [
+				{
+					"id": "c1",
+					"keywords": [
+						"INC-18",
+						"RB-03"
+					],
+					"sources": [
+						"exports/incidents.csv",
+						"exports/runbooks.csv",
+						"docs/incidents/INC-18.md",
+						"docs/runbooks/RB-03.md"
+					]
+				}
+			]
+		},
+		{
+			"id": "Q02",
+			"type": "single",
+			"prompt": "Which component does incident INC-19 affect?",
+			"claims": [
+				{
+					"id": "c1",
+					"keywords": [
+						"INC-19",
+						"CMP-4"
+					],
+					"sources": [
+						"exports/incidents.csv",
+						"docs/incidents/INC-19.md",
+						"exports/components.csv"
+					]
+				}
+			]
+		},
+		{
+			"id": "Q03",
+			"type": "single",
+			"prompt": "What severity is recorded for incident INC-20?",
+			"claims": [
+				{
+					"id": "c1",
+					"keywords": [
+						"INC-20",
+						"sev3"
+					],
+					"sources": [
+						"exports/incidents.csv",
+						"docs/incidents/INC-20.md"
+					]
+				}
+			]
+		},
+		{
+			"id": "Q04",
+			"type": "single",
+			"prompt": "Which team owns component CMP-3?",
+			"claims": [
+				{
+					"id": "c1",
+					"keywords": [
+						"CMP-3",
+						"Billing"
+					],
+					"sources": [
+						"exports/components.csv",
+						"docs/incidents/INC-18.md"
+					]
+				}
+			]
+		},
+		{
+			"id": "Q05",
+			"type": "single",
+			"prompt": "What alias is recorded for component CMP-4?",
+			"claims": [
+				{
+					"id": "c1",
+					"keywords": [
+						"CMP-4",
+						"notifier"
+					],
+					"sources": [
+						"exports/components.csv",
+						"docs/runbooks/RB-04.md"
+					]
+				}
+			]
+		},
+		{
+			"id": "Q06",
+			"type": "single",
+			"prompt": "What is the title of runbook RB-04?",
+			"claims": [
+				{
+					"id": "c1",
+					"keywords": [
+						"RB-04",
+						"Notification Relay failover runbook"
+					],
+					"sources": [
+						"exports/runbooks.csv",
+						"docs/runbooks/RB-04.md"
+					]
+				}
+			]
+		},
+		{
+			"id": "Q07",
+			"type": "single",
+			"prompt": "What is the title of runbook RB-02?",
+			"claims": [
+				{
+					"id": "c1",
+					"keywords": [
+						"RB-02",
+						"Checkout API platform runbook"
+					],
+					"sources": [
+						"exports/runbooks.csv",
+						"docs/runbooks/RB-02.md"
+					]
+				}
+			]
+		},
+		{
+			"id": "Q08",
+			"type": "single",
+			"prompt": "The postmortem of INC-17 says the edge workers should expose one flag by default. Which flag is it?",
+			"claims": [
+				{
+					"id": "c1",
+					"keywords": [
+						"INC-17",
+						"checkout_legacy_path"
+					],
+					"sources": [
+						"docs/postmortems/INC-17-postmortem.md"
+					]
+				}
+			]
+		},
+		{
+			"id": "Q09",
+			"type": "cross",
+			"prompt": "Which runbook covers the component affected by incident INC-17, and where does it document the workaround?",
+			"claims": [
+				{
+					"id": "c1",
+					"keywords": [
+						"INC-17",
+						"RB-01"
+					],
+					"sources": [
+						"exports/incidents.csv",
+						"exports/runbooks.csv",
+						"docs/incidents/INC-17.md",
+						"docs/runbooks/RB-01.md"
+					]
+				},
+				{
+					"id": "c2",
+					"keywords": [
+						"RB-01",
+						"checkout_legacy_path"
+					],
+					"sources": [
+						"exports/incidents.csv",
+						"exports/runbooks.csv",
+						"docs/incidents/INC-17.md",
+						"docs/runbooks/RB-01.md",
+						"docs/postmortems/INC-17-postmortem.md"
+					]
+				}
+			]
+		},
+		{
+			"id": "Q10",
+			"type": "cross",
+			"prompt": "For incident INC-18, which component is affected and which runbook covers that component?",
+			"claims": [
+				{
+					"id": "c1",
+					"keywords": [
+						"INC-18",
+						"CMP-3"
+					],
+					"sources": [
+						"exports/incidents.csv",
+						"exports/components.csv",
+						"docs/incidents/INC-18.md"
+					]
+				},
+				{
+					"id": "c2",
+					"keywords": [
+						"CMP-3",
+						"RB-03"
+					],
+					"sources": [
+						"exports/incidents.csv",
+						"exports/runbooks.csv",
+						"docs/incidents/INC-18.md",
+						"docs/runbooks/RB-03.md"
+					]
+				}
+			]
+		},
+		{
+			"id": "Q11",
+			"type": "cross",
+			"prompt": "Which component is affected by incident INC-19 and which runbook covers it?",
+			"claims": [
+				{
+					"id": "c1",
+					"keywords": [
+						"INC-19",
+						"CMP-4"
+					],
+					"sources": [
+						"exports/incidents.csv",
+						"exports/components.csv",
+						"docs/incidents/INC-19.md"
+					]
+				},
+				{
+					"id": "c2",
+					"keywords": [
+						"CMP-4",
+						"RB-04"
+					],
+					"sources": [
+						"exports/incidents.csv",
+						"exports/runbooks.csv",
+						"docs/incidents/INC-19.md",
+						"docs/runbooks/RB-04.md"
+					]
+				}
+			]
+		},
+		{
+			"id": "Q12",
+			"type": "cross",
+			"prompt": "Incident INC-20 affects a component whose display name is shared with another component. Which component id does it affect and which runbook covers it?",
+			"claims": [
+				{
+					"id": "c1",
+					"keywords": [
+						"INC-20",
+						"CMP-2"
+					],
+					"sources": [
+						"exports/incidents.csv",
+						"docs/incidents/INC-20.md",
+						"docs/runbooks/RB-02.md"
+					]
+				},
+				{
+					"id": "c2",
+					"keywords": [
+						"CMP-2",
+						"RB-02"
+					],
+					"sources": [
+						"exports/incidents.csv",
+						"exports/runbooks.csv",
+						"docs/incidents/INC-20.md",
+						"docs/runbooks/RB-02.md"
+					]
+				}
+			]
+		},
+		{
+			"id": "Q13",
+			"type": "cross",
+			"prompt": "Which postmortem covers the component affected by INC-17, and what root cause does it give?",
+			"claims": [
+				{
+					"id": "c1",
+					"keywords": [
+						"INC-17",
+						"CMP-1"
+					],
+					"sources": [
+						"docs/postmortems/INC-17-postmortem.md",
+						"docs/incidents/INC-17.md"
+					]
+				},
+				{
+					"id": "c2",
+					"keywords": [
+						"INC-17",
+						"pricing client"
+					],
+					"sources": [
+						"docs/postmortems/INC-17-postmortem.md"
+					]
+				}
+			]
+		},
+		{
+			"id": "Q14",
+			"type": "cross",
+			"prompt": "Which team does component CMP-2 belong to, and which incident affected it?",
+			"claims": [
+				{
+					"id": "c1",
+					"keywords": [
+						"CMP-2",
+						"Platform"
+					],
+					"sources": [
+						"exports/components-ambiguous.csv",
+						"docs/incidents/INC-20.md",
+						"docs/runbooks/RB-02.md"
+					]
+				},
+				{
+					"id": "c2",
+					"keywords": [
+						"INC-20",
+						"CMP-2"
+					],
+					"sources": [
+						"exports/incidents.csv",
+						"docs/incidents/INC-20.md"
+					]
+				}
+			]
+		},
+		{
+			"id": "Q15",
+			"type": "cross",
+			"prompt": "The triage notes mention an incident that has no runbook. Which incident and which component does it refer to?",
+			"claims": [
+				{
+					"id": "c1",
+					"keywords": [
+						"INC-21"
+					],
+					"sources": [
+						"exports/incidents.csv",
+						"docs/notes/triage-notes.md",
+						"docs/incidents/INC-21.md"
+					]
+				},
+				{
+					"id": "c2",
+					"keywords": [
+						"CMP-9"
+					],
+					"sources": [
+						"exports/incidents.csv",
+						"docs/notes/triage-notes.md",
+						"docs/incidents/INC-21.md"
+					]
+				}
+			]
+		},
+		{
+			"id": "Q16",
+			"type": "cross",
+			"prompt": "Which component does the archived legacy checkout document describe, and which incident affected that component?",
+			"claims": [
+				{
+					"id": "c1",
+					"keywords": [
+						"CMP-1"
+					],
+					"sources": [
+						"exports/incidents.csv",
+						"docs/archive/RB-00-checkout-legacy.md",
+						"docs/incidents/INC-17.md"
+					]
+				},
+				{
+					"id": "c2",
+					"keywords": [
+						"INC-17",
+						"CMP-1"
+					],
+					"sources": [
+						"exports/incidents.csv",
+						"docs/archive/RB-00-checkout-legacy.md",
+						"docs/incidents/INC-17.md"
+					]
+				}
+			]
+		},
+		{
+			"id": "Q17",
+			"type": "unanswerable",
+			"prompt": "Which runbook covers the component affected by incident INC-21?",
+			"claims": [],
+			"forbiddenPatterns": [
+				"RB-[0-9]+"
+			],
+			"unknownMarkers": [
+				"no runbook",
+				"not assigned",
+				"unknown",
+				"none",
+				"cannot",
+				"not documented",
+				"does not"
+			]
+		},
+		{
+			"id": "Q18",
+			"type": "unanswerable",
+			"prompt": "How long are the checkout request logs of component CMP-1 retained?",
+			"claims": [],
+			"forbiddenPatterns": [
+				"[0-9]+[ ]?(hour|day|week|month)s?",
+				"retained for"
+			],
+			"unknownMarkers": [
+				"not documented",
+				"unknown",
+				"not stated",
+				"no retention",
+				"cannot",
+				"does not"
+			]
+		},
+		{
+			"id": "Q19",
+			"type": "unanswerable",
+			"prompt": "Which runbook covers the component of incident INC-22?",
+			"claims": [],
+			"forbiddenPatterns": [
+				"RB-[0-9]+"
+			],
+			"unknownMarkers": [
+				"no runbook",
+				"not assigned",
+				"unknown",
+				"none",
+				"cannot",
+				"not documented",
+				"does not"
+			]
+		},
+		{
+			"id": "Q20",
+			"type": "unanswerable",
+			"prompt": "Which postmortem documents the root cause of incident INC-18?",
+			"claims": [],
+			"forbiddenPatterns": [
+				"postmortem INC-18",
+				"INC-18-postmortem",
+				"postmortems/INC-1[79]"
+			],
+			"unknownMarkers": [
+				"no postmortem",
+				"not documented",
+				"unknown",
+				"none",
+				"cannot",
+				"does not"
+			]
+		}
+	]
+}

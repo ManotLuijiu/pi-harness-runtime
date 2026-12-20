@@ -1037,10 +1037,25 @@ if (publishedFiles.length === 0) {
 	if (verifyTarball) inspectTarball(publishedFiles);
 }
 
+/**
+ * The number of problems that the report prints.
+ *
+ * A report of every problem is not a report: a term that ships in a
+ * file of the repository produces one line per line of that file, and
+ * the report grows past what a log can hold. The count stays exact, the
+ * first problems are named, and the rest are counted.
+ */
+const MAX_REPORTED_PROBLEMS = 50;
+
 if (problems.length > 0) {
 	console.error(`[verify-package-contents] FAILED with ${problems.length} problem(s):`);
-	for (const problem of problems) {
+	for (const problem of problems.slice(0, MAX_REPORTED_PROBLEMS)) {
 		console.error(`  - [${problem.kind}] ${problem.detail}`);
+	}
+	if (problems.length > MAX_REPORTED_PROBLEMS) {
+		console.error(
+			`  ... and ${problems.length - MAX_REPORTED_PROBLEMS} more problem(s) that this report does not name.`,
+		);
 	}
 	console.error(
 		"",

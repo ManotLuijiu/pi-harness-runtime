@@ -1,0 +1,3 @@
+component_id,name,team,alias
+CMP-1,Checkout API,Payments,checkout-svc
+CMP-2,Checkout API,Platform,checkout-platform

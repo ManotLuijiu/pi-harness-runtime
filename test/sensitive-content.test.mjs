@@ -72,9 +72,18 @@ function verify(terms) {
 				cwd: ROOT,
 				encoding: "utf8",
 				timeout: TEST_TIMEOUT_MS - 10_000,
+				// The report of the verifier is bounded, but the buffer
+				// is named here so that a report that grows again fails
+				// with a clear message instead of a killed child.
+				maxBuffer: 8 * 1024 * 1024,
 				env,
 			},
 		);
+		if (result.error) {
+			// A killed child has no exit status, and the assertion
+			// below would report the missing status without saying why.
+			throw new Error(`the verifier could not run:\n${result.error.message}`);
+		}
 		return {
 			status: result.status,
 			output: `${result.stdout ?? ""}${result.stderr ?? ""}`,

@@ -1,0 +1,3 @@
+component_id,name,team,alias
+CMP-3,Payments Ledger,Billing,ledger
+CMP-4,Notification Relay,Messaging,notifier
