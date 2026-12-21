@@ -3,8 +3,9 @@
 ## Wiki File Paths
 
 Whenever you create, update, or deliver a file in `wiki/`, include the exact
-absolute filesystem path of each file in your final response. Show the full path
-as visible text so the user can copy it directly.
+absolute filesystem path of each file in your final response. Put each path on
+its own line as plain text or inline code so the user can copy it directly.
+Do not format wiki paths as Markdown links.
 
 ## Single Published App (CRITICAL)
 
