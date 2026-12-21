@@ -21,6 +21,12 @@ export const EXAMPLE_END = "<!-- ontology-example:end -->";
  * the two arms of the review, the groups that the review did not cover and
  * the threshold of the run. A review file therefore never decides the
  * verdict by its own recommendation; it only supplies the numbers.
+ *
+ * The threshold of the artifact decides both verdicts: the automatic score
+ * and the blinded review are measured against
+ * `artifact.threshold.requiredGain`. The threshold that a review file
+ * records is data that the caller compares with the threshold of the
+ * artifact, it is never a decision input here.
  */
 export function pilotVerdict(artifact, review) {
     const missing = review.missing ?? [];
@@ -32,7 +38,10 @@ export function pilotVerdict(artifact, review) {
     // A review that does not cover every answer of every group cannot
     // decide anything.
     const complete = missing.length === 0 && incomplete.length === 0 && invalid.length === 0;
-    const reviewPassed = complete && gain >= review.requiredGain && unsupportedOk && falseAnswersOk;
+    const reviewPassed = complete &&
+        gain >= artifact.threshold.requiredGain &&
+        unsupportedOk &&
+        falseAnswersOk;
     const metricInconclusive = (artifact.threshold.inconclusive ?? []).length > 0;
     const metricPassed = !metricInconclusive &&
         artifact.threshold.gain >= artifact.threshold.requiredGain &&
@@ -61,7 +70,7 @@ export function pilotVerdict(artifact, review) {
         reasons.push(`the metric did not reach the threshold (gain ${artifact.threshold.gain}, needed ${artifact.threshold.requiredGain})`);
     }
     if (reviewVerdict !== "adopt") {
-        reasons.push(`the review did not reach the threshold (gain ${gain}, needed ${review.requiredGain})`);
+        reasons.push(`the review did not reach the threshold (gain ${gain}, needed ${artifact.threshold.requiredGain})`);
     }
     if (metricVerdict === "adopt" && reviewVerdict !== "adopt") {
         reasons.push("the metric and the review disagree");
@@ -134,6 +143,12 @@ export function assertReviewMatchesArtifact(review, artifact) {
     const result = review.review;
     if (result === undefined) {
         throw new Error("the review does not name the run it judged: rebuild it with the review command");
+    }
+    // The threshold of the artifact decides the verdict, so a review file
+    // that records another threshold belongs to another plan and is refused
+    // before any of its numbers are compared.
+    if (result.requiredGain !== artifact.threshold.requiredGain) {
+        throw new Error(`the review records the threshold ${result.requiredGain} while the artifact requires ${artifact.threshold.requiredGain}: rebuild it with the review command`);
     }
     const verdict = pilotVerdict(artifact, result);
     if (review.recommendation !== verdict.recommendation) {
@@ -270,7 +285,7 @@ function renderReviewSection(artifact, review) {
         result.facts.correctlyCited !== artifact.facts.correctlyCited;
     const sameVerdict = verdict.metricVerdict === verdict.reviewVerdict;
     const lines = [];
-    lines.push(`A reviewer then judged the same answers claim by claim against their cited passages, without the label of the group: the packet names no arm and the groups are shuffled. The content of a passage can still show which arm it came from, because the arm with the facts receives the extracted facts. ${result.judged} answers of ${questions} questions were judged, and the review found ${result.raw.correctlyCited} of ${questions} correctly cited questions in the raw arm and ${result.facts.correctlyCited} of ${questions} in the arm with the facts, a gain of ${gain} against the ${result.requiredGain} the plan asks for. The automatic score counts more strictly than the review, because it also requires that every cited block is a source the question allows and that every material clause of the answer is carried, so the two counts ${countsDiffer ? "differ" : "agree"}; the verdict is ${sameVerdict ? "the same" : "different"}.`);
+    lines.push(`A reviewer then judged the same answers claim by claim against their cited passages, without the label of the group: the packet names no arm and the groups are shuffled. The content of a passage can still show which arm it came from, because the arm with the facts receives the extracted facts. ${result.judged} answers of ${questions} questions were judged, and the review found ${result.raw.correctlyCited} of ${questions} correctly cited questions in the raw arm and ${result.facts.correctlyCited} of ${questions} in the arm with the facts, a gain of ${gain} against the ${artifact.threshold.requiredGain} the plan asks for. The automatic score counts more strictly than the review, because it also requires that every cited block is a source the question allows and that every material clause of the answer is carried, so the two counts ${countsDiffer ? "differ" : "agree"}; the verdict is ${sameVerdict ? "the same" : "different"}.`);
     if ((result.missing ?? []).length > 0) {
         lines.push("");
         lines.push(`The review is missing the judgments of ${(result.missing ?? []).join(", ")}.`);

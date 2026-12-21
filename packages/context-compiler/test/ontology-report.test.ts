@@ -414,6 +414,91 @@ describe("ontology pilot report", () => {
 		});
 	});
 
+	it("refuses a review that records a lower threshold than the artifact", () => {
+		const run = artifact();
+		// The review file records a threshold of 1 and claims that a gain of
+		// 1 is enough, so the file itself recommends the adoption.
+		const review: ReviewSummary = {
+			recommendation: "adopt",
+			reasons: [],
+			review: {
+				raw: { correctlyCited: 19, extraClaims: 0, falseAnswers: 0 },
+				facts: { correctlyCited: 20, extraClaims: 0, falseAnswers: 0 },
+				gain: 1,
+				requiredGain: 1,
+				unsupportedOk: true,
+				falseAnswersOk: true,
+				passed: true,
+				recommendation: "adopt",
+				judged: 120,
+				missing: [],
+				fingerprint: artifactFingerprint(run),
+			},
+		};
+		assert.throws(
+			() => {
+				assertReviewMatchesArtifact(review, run);
+			},
+			/the review records the threshold 1 while the artifact requires 3/,
+		);
+	});
+
+	it("never publishes the adoption of a review that lowered the threshold", () => {
+		const run = artifact();
+		const review: ReviewSummary = {
+			recommendation: "adopt",
+			reasons: [],
+			review: {
+				raw: { correctlyCited: 19, extraClaims: 0, falseAnswers: 0 },
+				facts: { correctlyCited: 20, extraClaims: 0, falseAnswers: 0 },
+				gain: 1,
+				requiredGain: 1,
+				unsupportedOk: true,
+				falseAnswersOk: true,
+				passed: true,
+				recommendation: "adopt",
+				judged: 120,
+				missing: [],
+				fingerprint: artifactFingerprint(run),
+			},
+		};
+		const section = renderResultSection(run, review);
+		assert.ok(!section.includes("**adopt**"));
+		assert.ok(section.includes("recommendation of the pilot is **keep experimental**"));
+		assert.ok(section.includes("a gain of 1 against the 3 the plan asks for"));
+	});
+
+	it("accepts a review that records the threshold of the artifact", () => {
+		const run = artifact();
+		const review: ReviewSummary = {
+			recommendation: "keep_experimental",
+			reasons: [
+				"the metric did not reach the threshold (gain 2, needed 3)",
+				"the review did not reach the threshold (gain 0, needed 3)",
+			],
+			review: {
+				raw: { correctlyCited: 20, extraClaims: 0, falseAnswers: 0 },
+				facts: { correctlyCited: 20, extraClaims: 0, falseAnswers: 0 },
+				gain: 0,
+				requiredGain: 3,
+				unsupportedOk: true,
+				falseAnswersOk: true,
+				passed: false,
+				recommendation: "keep_experimental",
+				judged: 120,
+				missing: [],
+				fingerprint: artifactFingerprint(run),
+			},
+		};
+		assert.doesNotThrow(() => {
+			assertReviewMatchesArtifact(review, run);
+		});
+		const section = renderResultSection(run, review);
+		assert.ok(section.includes("recommendation of the pilot is **keep experimental**"));
+		assert.ok(!section.includes("**adopt**"));
+		assert.ok(section.includes("a gain of 0 against the 3 the plan asks for"));
+	});
+
 	it("refuses a review of another artifact", () => {
 		const run = artifact();
 		const inner = {
