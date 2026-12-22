@@ -382,7 +382,10 @@ test("the provider boundary is captured where the attempt fails", () => {
 	const seam = around(indexSource, "const failedAttempt = m.stopReason ===");
 	assert.ok(seam.includes("recordProviderFailureDiagnostic("));
 	// The capture uses the text of the error of the turn and nothing else.
-	assert.ok(seam.includes("m.errorMessage"));
+	// The text of the turn is the one the provider wrote: the compact
+	// replacement of the harness is a decision about the retry of Pi and not
+	// the evidence of the failure.
+	assert.ok(seam.includes("providerErrorText"));
 	// The body of the message is never read on the path of the failure.
 	assert.equal(seam.includes("readMessageText"), false);
 });

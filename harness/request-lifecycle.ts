@@ -29,6 +29,10 @@ import {
 	type ReconciliationReport,
 	type ReconciliationValidation,
 } from "../packages/jev-judge/dist/todo-reconciliation.js";
+import {
+	orderByPriority,
+	todoPriority,
+} from "../packages/jev-judge/dist/priority-scheduling.js";
 
 /** The state of the work of the request. */
 export type RequestWorkState = "unfinished" | "complete" | "unknown" | "pending";
@@ -373,6 +377,21 @@ export interface ContinuationDecision {
 	 * that may run and not every pending item of the list.
 	 */
 	candidates?: readonly LifecycleTodo[];
+	/**
+	 * The item the decision selected, with its priority.
+	 *
+	 * The Priority habit names the work that comes next: the selected
+	 * item and the priority that selected it, so the report of the request
+	 * says which work runs and why that work runs first.
+	 */
+	selected?: {
+		/** The identity of the item. */
+		id?: number | string;
+		/** The subject of the item. */
+		subject?: string;
+		/** The priority of the item: a lower number is a higher priority. */
+		priority: number;
+	};
 }
 
 /** The options of the decision. */
@@ -477,6 +496,30 @@ export function continuationMessageFor(
 }
 
 /**
+ * The item the decision selected, with its priority.
+ *
+ * The Priority habit names the work that comes next: the selected item
+ * and the priority that selected it, so the report of the request says
+ * which work runs and why that work runs first. A list without a
+ * candidate selects nothing.
+ */
+function selectedItem(candidates: readonly LifecycleTodo[]):
+	| {
+			id?: number | string;
+			subject?: string;
+			priority: number;
+		}
+	| undefined {
+	const item = candidates[0];
+	if (!item) return undefined;
+	return {
+		...(item.id === undefined ? {} : { id: item.id }),
+		...(item.subject === undefined ? {} : { subject: item.subject }),
+		priority: todoPriority(item),
+	};
+}
+
+/**
  * The decision of the lifecycle, from the state of the work.
  *
  * - Work remains: the request continues, exactly once for that work.
@@ -495,11 +538,20 @@ export function decideContinuation(
 		// The candidates are the todos themselves: the classified items
 		// keep the todo they came from, so the continuation continues the
 		// work of the item and not a copy of it.
+		//
+		// The Priority habit orders the candidates: the work that comes
+		// first is the work with the highest priority, and the items that
+		// are ready for closure follow the work that still has to be done.
 		const actionable = report
-			? [...report.actionable, ...report.uncertain, ...report.ready].map(
-					(entry) => entry.source,
-				)
-			: view.open;
+			? [
+					...orderByPriority(
+						[...report.actionable, ...report.uncertain].map(
+							(entry) => entry.source,
+						),
+					),
+					...orderByPriority(report.ready.map((entry) => entry.source)),
+				]
+			: orderByPriority(view.open);
 		if (report && actionable.length === 0) {
 			// Every open item of the request waits for something outside
 			// the agent: the request parks with the reason of the blocker
@@ -528,6 +580,7 @@ export function decideContinuation(
 					}),
 			work: view.work,
 			candidates: actionable,
+			selected: selectedItem(actionable),
 		};
 	}
 	if (view.work === "complete") {

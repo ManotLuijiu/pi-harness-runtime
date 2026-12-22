@@ -1,4 +1,4 @@
-## [1.1.567](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.567) (2026-12-22)
+## [1.1.568](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.568) (2026-12-22)
 
 
 ### Features
@@ -28,6 +28,7 @@
 * **diagnostics:** write the lifecycle of the session and prove it live ([d6b597b](https://github.com/ManotLuijiu/pi-harness-runtime/commit/d6b597be64a1804622148ca023aad335463ea9f0))
 * **guard:** the exploration is bounded, the repeated reads are seen ([f14d51a](https://github.com/ManotLuijiu/pi-harness-runtime/commit/f14d51aa8aa2b664994d78313c13c6fdd7c0ee08))
 * **handoff:** carry a plan from Codex into a Pi session and back ([1d564a8](https://github.com/ManotLuijiu/pi-harness-runtime/commit/1d564a82285862640fe9a4d550bb73635c617ff2))
+* **handoff:** prove the last hop in Pi and name the gate that holds a message ([14d20ab](https://github.com/ManotLuijiu/pi-harness-runtime/commit/14d20abb4f9deafc358a8644b8695bfd61b869e4))
 * **harness:** a delegated build may continue, and one item no longer hides the rest ([1860cfd](https://github.com/ManotLuijiu/pi-harness-runtime/commit/1860cfde750b68ac170fe7b26b349cf84fdd11e7))
 * **harness:** a run that repeats itself is stopped and recovered once ([26f18ef](https://github.com/ManotLuijiu/pi-harness-runtime/commit/26f18ef20bf6850cbf92fa7aefc8dffd6fa50137))
 * **harness:** remind the agent to record its work, and show what stopped it ([84664c3](https://github.com/ManotLuijiu/pi-harness-runtime/commit/84664c34c6d7ae56b0f8d979c23a364dee904441))
@@ -257,6 +258,7 @@
 * **skills:** the repairs of the review of the OmniGraph source ([7283309](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7283309c91d3a623abcf7fc873d6bbcadcbfdfac))
 * **test:** a slow module is not a module that blocks ([296d5c8](https://github.com/ManotLuijiu/pi-harness-runtime/commit/296d5c8aae4f324fbae372c872a7450bf2f60926))
 * **test:** compare the host of the cluster exactly in the stub of the fetch ([42ee823](https://github.com/ManotLuijiu/pi-harness-runtime/commit/42ee823b2094838eecbe12c489149bb992db867b))
+* **test:** give the artifact packaging test the time it needs ([399954a](https://github.com/ManotLuijiu/pi-harness-runtime/commit/399954a830817c8f78c55b90504e8f665d423890))
 * **test:** let the release notes test follow the version of the package ([b8b2684](https://github.com/ManotLuijiu/pi-harness-runtime/commit/b8b2684c2824f851fdd44f769f2f8e3e62983d28))
 * **test:** skip the host parser test the way the runtime supports it ([ef9f73a](https://github.com/ManotLuijiu/pi-harness-runtime/commit/ef9f73a8543a98233c1d53ca5af5856cfefe390d))
 * **test:** the host of the API is compared, not a fragment of the URL ([539fb8a](https://github.com/ManotLuijiu/pi-harness-runtime/commit/539fb8a772fe203d6eb8703cc84eba8be475f2a7))

@@ -19,6 +19,11 @@ import {
 import type { AgentCommunicationRuntime } from "./runtime.ts";
 import type { ReviewRecord } from "./review/store.ts";
 import { reviewText } from "./review/tools.ts";
+import {
+	BRIDGE_SERVER_NAME,
+	registerClaudeProjectMcpEntry,
+	writeClaudeMcpConfigFile,
+} from "./claude-setup.ts";
 import type { ConsultResult, ConsultSender } from "./types.ts";
 import { CONSULT_TARGETS, isConsultTarget } from "./types.ts";
 
@@ -36,6 +41,25 @@ export const AGENT_JOB_STATUS_TOOL = "agent_job_status";
  * The name of the tool that stops a job.
  */
 export const AGENT_JOB_CANCEL_TOOL = "agent_job_cancel";
+
+/**
+ * The name of the tool that sets the bridge of Claude Code up.
+ */
+export const AGENT_BRIDGE_SETUP_TOOL = "agent_bridge_setup";
+
+/**
+ * The details of a setup of the bridge.
+ */
+export interface BridgeSetupToolDetails {
+	/** The way of the setup. */
+	mode: string;
+	/** The path of the file that was written. */
+	path: string;
+	/** The name of the server that was registered. */
+	server: string;
+	/** The names of the servers that were already there and survived. */
+	kept: string[];
+}
 
 /**
  * The details of a tool result.
@@ -108,6 +132,19 @@ const jobParameters = Type.Object({
 	jobId: Type.String({
 		description: "The id of the job, as the consultation reported it.",
 	}),
+});
+
+/**
+ * The parameters of the tool that sets the bridge up.
+ */
+const bridgeSetupParameters = Type.Object({
+	mode: Type.Optional(
+		Type.String({
+			description:
+				"The way of the setup: project registers the bridge as an MCP server of the project, launcher writes the configuration of a launch and changes nothing in the project.",
+			enum: ["project", "launcher"],
+		}),
+	),
 });
 
 /**
@@ -328,6 +365,61 @@ export function agentJobCancelTool(
 }
 
 /**
+ * The tool that sets the bridge of Claude Code up.
+ *
+ * The setup is explicit: the human asked for it, and the tool says
+ * exactly what it wrote. A setup that cannot be done says why and
+ * writes nothing.
+ */
+export function agentBridgeSetupTool(
+	options: AgentCommunicationToolOptions,
+): ToolDefinition<typeof bridgeSetupParameters, BridgeSetupToolDetails> {
+	return defineTool<typeof bridgeSetupParameters, BridgeSetupToolDetails>({
+		name: AGENT_BRIDGE_SETUP_TOOL,
+		label: "Set the Claude bridge up",
+		description:
+			"Set the bridge of Claude Code up for an interactive session: register it as an MCP server of the project, or write the configuration of a launch that changes nothing in the project.",
+		parameters: bridgeSetupParameters,
+		async execute(_toolCallId, params) {
+			const mode = params.mode ?? "project";
+			const workspace = options.workspace();
+			try {
+				const result =
+					mode === "launcher"
+						? writeClaudeMcpConfigFile(workspace)
+						: registerClaudeProjectMcpEntry(workspace);
+				return {
+					content: [{ type: "text", text: result.text }],
+					details: {
+						mode,
+						path: result.path,
+						server: result.server,
+						kept: result.kept,
+					},
+				};
+			} catch (error) {
+				const reason =
+					error instanceof Error ? error.message : String(error);
+				return {
+					content: [
+						{
+							type: "text",
+							text: `[AGENT] the bridge of Claude Code was not set up: ${reason}`,
+						},
+					],
+					details: {
+						mode,
+						path: "",
+						server: BRIDGE_SERVER_NAME,
+						kept: [],
+					},
+				};
+			}
+		},
+	});
+}
+
+/**
  * Register the tools of the consultation.
  */
 export function registerAgentCommunicationTools(
@@ -337,4 +429,5 @@ export function registerAgentCommunicationTools(
 	pi.registerTool(agentConsultTool(options));
 	pi.registerTool(agentJobStatusTool(options));
 	pi.registerTool(agentJobCancelTool(options));
+	pi.registerTool(agentBridgeSetupTool(options));
 }

@@ -1,6 +1,6 @@
 {
   "name": "@pi-harness/wiki",
-  "version": "1.1.567",
+  "version": "1.1.568",
   "description": "LLM Wiki integration for pi-harness-runtime",
   "type": "module",
   "main": "./dist/index.js",
@@ -17,6 +17,6 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.6",
-    "typescript": "^5.5.0"
+    "typescript": "^7.1.2"
   }
 }

@@ -1,6 +1,6 @@
 {
   "name": "@pi-harness/architecture-generator",
-  "version": "1.1.567",
+  "version": "1.1.568",
   "description": "Generate ADR and Mermaid diagrams from project analysis",
   "type": "module",
   "main": "./dist/index.js",
@@ -16,6 +16,6 @@
     "test": "echo \"Tests not configured\""
   },
   "devDependencies": {
-    "typescript": "^5.4.0"
+    "typescript": "^7.1.2"
   }
 }

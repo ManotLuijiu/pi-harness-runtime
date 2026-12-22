@@ -30,7 +30,7 @@ import { join } from "node:path";
 import { filteredEnv, runCli, WorkerSpawnError } from "./cli-runner.ts";
 import { claudeAdapter } from "./claude.ts";
 import { bridgeConfig, bridgeRequested } from "./bridge-config.ts";
-import type { BridgeConfig } from "./bridge-config.ts";
+import type { BridgeConfig, BridgeIdentity } from "./bridge-config.ts";
 import { codexAdapter } from "./codex.ts";
 import { resolveBinary, sandboxAvailableAsync, unsandboxedAuthorized } from "./detect.ts";
 import { stageWorkspace } from "./staging.ts";
@@ -250,6 +250,25 @@ export const CONSULT_HOP_LIMIT = 1;
 export const RECENT_RESULTS = 64;
 
 /**
+ * The identity of one run of a worker.
+ *
+ * The name of the worker is the same for every run of it, so the
+ * operator reads one sender and the rules of the harness that name a
+ * worker keep naming it. The identity of the run is unique, so two runs
+ * of the worker never write into the same mailbox identity.
+ *
+ * @param target The target of the worker.
+ * @returns The identity of this run of the worker.
+ */
+export function bridgeIdentityOf(target: string): BridgeIdentity {
+	return {
+		agentId: target,
+		sessionId: `${target}-${randomUUID().slice(0, 8)}`,
+		label: target === "claude" ? "Claude Code" : target,
+	};
+}
+
+/**
  * The runtime of the consultations.
  */
 export class AgentCommunicationRuntime {
@@ -366,7 +385,10 @@ export class AgentCommunicationRuntime {
 		// not the workspace of the user.
 		const bridge =
 			!request.disableBridge && bridgeRequested(this.envSource)
-				? bridgeConfig(request.workspace, { env: this.envSource })
+				? bridgeConfig(request.workspace, {
+					env: this.envSource,
+					identity: bridgeIdentityOf(adapter.target),
+				})
 				: undefined;
 		// The services of the machine are switched off before the worker
 		// runs: a worker that may call a server of the user may read the

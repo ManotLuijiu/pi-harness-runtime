@@ -1829,3 +1829,72 @@ describe("TodoContinuationController - the ownership of a pause", () => {
 		expect(controller.getDiagnostics().consecutiveFailures).toBe(0);
 	});
 });
+
+describe("TodoContinuationController - the priority of the eligible work", () => {
+	it("continues the work with the highest priority", async () => {
+		const provider = new MockTodoProvider();
+		provider.addItem({
+			subject: "routine follow-up",
+			status: "in_progress",
+			metadata: { priority: 2 },
+		} as never);
+		provider.addItem({
+			subject: "release blocker",
+			status: "pending",
+			metadata: { priority: 0 },
+		} as never);
+
+		const controller = makeController({
+			provider,
+			dispatch: async () => {
+				// the dispatch is not part of this test
+			},
+		});
+
+		const result = await controller.decide();
+		expect(result.action).toBe("continue");
+		expect(result.nextItemId).toBe(2);
+	});
+
+	it("continues the work in progress at an equal priority", async () => {
+		const provider = new MockTodoProvider();
+		provider.addItem({
+			subject: "routine follow-up",
+			status: "in_progress",
+			metadata: { priority: 1 },
+		} as never);
+		provider.addItem({
+			subject: "the same priority",
+			status: "pending",
+			metadata: { priority: 1 },
+		} as never);
+
+		const controller = makeController({
+			provider,
+			dispatch: async () => {
+				// the dispatch is not part of this test
+			},
+		});
+
+		const result = await controller.decide();
+		expect(result.action).toBe("continue");
+		expect(result.nextItemId).toBe(1);
+	});
+
+	it("keeps the behaviour of a list without a priority", async () => {
+		const provider = new MockTodoProvider();
+		provider.addItem({ subject: "first", status: "in_progress" } as never);
+		provider.addItem({ subject: "second", status: "pending" } as never);
+
+		const controller = makeController({
+			provider,
+			dispatch: async () => {
+				// the dispatch is not part of this test
+			},
+		});
+
+		const result = await controller.decide();
+		expect(result.action).toBe("continue");
+		expect(result.nextItemId).toBe(1);
+	});
+});

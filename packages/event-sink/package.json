@@ -1,6 +1,6 @@
 {
   "name": "@pi-harness/event-sink",
-  "version": "1.1.567",
+  "version": "1.1.568",
   "type": "module",
   "description": "Atomic event sourcing with SQLite transactions for pi-harness",
   "main": "./dist/index.js",
@@ -21,7 +21,7 @@
     "uuid": "^14.0.3"
   },
   "devDependencies": {
-    "typescript": "^5.7.2",
+    "typescript": "^7.1.2",
     "@types/better-sqlite3": "^9.6.0",
     "@types/uuid": "^11.0.0"
   }

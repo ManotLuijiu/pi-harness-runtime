@@ -27,7 +27,7 @@ import {
 	validatePlanArtifact,
 	type PlanArtifactValidation,
 } from "./plan-handoff-artifact.ts";
-import { HANDOFF_TODO_METADATA_KEY } from "./plan-handoff-todo-link.ts";
+import { PLAN_HANDOFF_INTAKE_TOOL } from "./plan-handoff-intake.ts";
 import type {
 	AgentRegistration,
 	HandoffReply,
@@ -143,8 +143,11 @@ export interface PlanReceiverOptions {
 	 * claimed, never delivered and never acknowledged. The session of a
 	 * busy agent is not the place for the plan of another request, and a
 	 * paused session does not act on it at all.
+	 *
+	 * The answer may name the reason: a plan that waits says what waits
+	 * it, so the sender learns why the handover has not happened.
 	 */
-	defer?: (message: PlanHandoffMessage) => boolean;
+	defer?: (message: PlanHandoffMessage) => boolean | string;
 	/**
 	 * Is the work of this plan already recorded in the local Todo list?
 	 *
@@ -412,10 +415,24 @@ export function planDeliveryText(message: PlanHandoffMessage): string {
 			);
 			break;
 	}
-	lines.push(
-		"",
-		`Record the work in the local todo list with the metadata key ${HANDOFF_TODO_METADATA_KEY} set to ${message.id}, so a retry of this delivery does not start the work again.`,
-	);
+	// The intake instruction belongs to the work, not to the information: a
+	// plan that is handed over to be read is not a task of this session, so
+	// it creates no item of the task list and no receipt.
+	if (message.action === "review" || message.action === "implement") {
+		lines.push(
+			"",
+			`Record the work of this plan in the task list with the tool ${PLAN_HANDOFF_INTAKE_TOOL} (handoff id ${message.id}).`,
+			`The tool writes one item through the todo extension and carries the handoff ${message.id} in its metadata,`,
+			"so a retry of this delivery does not start the work again.",
+			"If the tool reports that the work waits for the handover, call the tool again once the handover settled:",
+			"the same item becomes runnable, and no second item is written.",
+		);
+	} else {
+		lines.push(
+			"",
+			"That plan is for information, so it is not work of this session: no task is recorded for it.",
+		);
+	}
 	return lines.join("\n");
 }
 
@@ -476,6 +493,37 @@ function reconcileRecordedWork(context: {
 		return answered.then(settle, () => false);
 	}
 	return settle(answered);
+}
+
+/**
+ * The reason why a plan waits in this session, or null when it may go.
+ *
+ * The hold of the message wins over the environment of the receiver: a
+ * plan that was published under the manual mode waits even here, and a
+ * plan whose hold was released is handed over even here.
+ *
+ * @param message The plan of the exchange.
+ * @param options The options of the receiver.
+ * @returns The reason why the plan waits, or null when it may be handed
+ * over.
+ */
+function waitingReasonOf(
+	message: PlanHandoffMessage,
+	options: PlanReceiverOptions,
+): string | null {
+	if (isMessageHeld(message, options.hold)) {
+		return "the plan waits for the human";
+	}
+	let answer: boolean | string = false;
+	try {
+		answer = options.defer?.(message) ?? false;
+	} catch {
+		// The callback could not answer: the plan waits.
+		return "the session could not answer, so the plan waits";
+	}
+	if (typeof answer === "string") return answer;
+	if (answer === true) return "the session cannot take the plan now";
+	return null;
 }
 
 /**
@@ -582,6 +630,30 @@ export function startPlanReceiver(
 	 * with the same line every round.
 	 */
 	const stuckReported = new Set<string>();
+	/**
+	 * The reasons the plans of this instance wait.
+	 *
+	 * A plan that waits reports its reason once: the exchange keeps the
+	 * reason, and a round that finds the same reason does not write the
+	 * reply again. The memory belongs to this instance, so a receiver
+	 * that is started again reports the reason once more.
+	 */
+	const queuedReasons = new Map<string, string>();
+	/**
+	 * Report that a plan waits here, and why.
+	 *
+	 * The reply is the proof for the sender: a plan that waits says what
+	 * waits it, so a handover that did not happen is never read as a
+	 * handover that is on its way.
+	 *
+	 * @param message The plan that waits.
+	 * @param reason The reason why the plan waits.
+	 */
+	const reportQueued = (message: PlanHandoffMessage, reason: string): void => {
+		if (queuedReasons.get(message.id) === reason) return;
+		queuedReasons.set(message.id, reason);
+		writeReply(bridge, message, "queued", reason);
+	};
 	/**
 	 * The number of the handovers of this instance.
 	 *
@@ -728,22 +800,11 @@ export function startPlanReceiver(
 			// receiver: a plan that was published under the manual mode
 			// waits even here, and a plan whose hold was released is
 			// handed over even here.
-			const held = isMessageHeld(message, options.hold);
-			if (held) {
-				// The plan waits for the human: it stays pending and is
-				// never claimed.
-				continue;
-			}
-			let deferred = false;
-			try {
-				deferred = options.defer?.(message) === true;
-			} catch {
-				// The callback could not answer: the plan waits.
-				deferred = true;
-			}
-			if (deferred) {
-				// The session cannot take the plan now: it is paused or
-				// busy on other work. The plan waits in the mailbox.
+			const waiting = waitingReasonOf(message, options);
+			if (waiting !== null) {
+				// The plan waits: the human holds it, or the session cannot
+				// take it now. The sender learns what waits it.
+				reportQueued(message, waiting);
 				continue;
 			}
 			if (inFlight.has(message.id)) {
@@ -769,6 +830,10 @@ export function startPlanReceiver(
 						`The delivery of the plan ${message.id} never settled - the plan waits for it.`,
 					);
 				}
+				reportQueued(
+					message,
+					"the delivery of the plan is still running",
+				);
 				continue;
 			}
 			// The lease of the handoff is taken before the plan is claimed:
@@ -844,13 +909,23 @@ export function startPlanReceiver(
 			let settled = false;
 			const attempt = (async () =>
 				options.deliver(withArtifactSource(message, artifact)))();
-			const finish = (handedOver: boolean) => {
+			const finish = (handedOver: boolean, error?: unknown) => {
 				if (settled) return;
 				settled = true;
 				inFlight.delete(message.id);
 				if (!handedOver) {
 					// The plan was not handed over: nobody runs the work, so
 					// the lease is given back and the other path may run it.
+					// The sender learns that the handover failed, so a
+					// failure is never read as a plan that waits.
+					writeReply(
+						bridge,
+						message,
+						"failed",
+						error instanceof Error
+							? error.message
+							: `the handover failed: ${String(error)}`,
+					);
 					if (leased) dropLease(message);
 					return;
 				}
@@ -876,7 +951,7 @@ export function startPlanReceiver(
 			// a rejection must not become an unhandled rejection.
 			attempt.then(
 				() => finish(true),
-				() => finish(false),
+				(error) => finish(false, error),
 			);
 			try {
 				await withTimeout(

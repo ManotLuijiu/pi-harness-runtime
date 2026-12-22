@@ -1,6 +1,6 @@
 {
   "name": "@pi-harness/milestone-manager",
-  "version": "1.1.567",
+  "version": "1.1.568",
   "description": "Track milestones and alerts when items are at risk",
   "type": "module",
   "main": "./dist/index.js",
@@ -16,6 +16,6 @@
     "test": "echo \"Tests not configured\""
   },
   "devDependencies": {
-    "typescript": "^5.4.0"
+    "typescript": "^7.1.2"
   }
 }

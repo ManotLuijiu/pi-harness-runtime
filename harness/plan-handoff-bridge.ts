@@ -38,6 +38,7 @@ import {
 	storedHandoff,
 	type RetryOptions,
 } from "./plan-handoff-retry.ts";
+import { PlanIntakeReceiptStore } from "./plan-handoff-receipt.ts";
 import { resolveMigrations } from "./plan-handoff-migration.ts";
 
 /**
@@ -75,6 +76,18 @@ export const PLAN_HANDOFF_REPLY_DIR = join(PLAN_HANDOFF_HOME, "replies");
 export const PLAN_HANDOFF_BLACKBOARD_DIR = join(
 	PLAN_HANDOFF_HOME,
 	"blackboard",
+);
+
+/**
+ * The directory of the receipts of the intake.
+ *
+ * A receipt is the durable proof that the work of a handoff was written
+ * into the task list of a session. It survives a crash between the write
+ * and the acknowledgement, so the work is not written a second time.
+ */
+export const PLAN_HANDOFF_RECEIPT_DIR = join(
+	PLAN_HANDOFF_HOME,
+	"receipts",
 );
 
 /**
@@ -121,6 +134,16 @@ export function planHandoffReplies(): ReplyStore {
  */
 export function planHandoffBlackboard(): BlackboardStore {
 	return new BlackboardStore(PLAN_HANDOFF_BLACKBOARD_DIR);
+}
+
+/**
+ * The receipts of the intake of the plans.
+ *
+ * The receipts are the durable proof that the work of a handoff was
+ * written into the task list of a session.
+ */
+export function planHandoffReceipts(): PlanIntakeReceiptStore {
+	return new PlanIntakeReceiptStore(PLAN_HANDOFF_RECEIPT_DIR);
 }
 
 /**

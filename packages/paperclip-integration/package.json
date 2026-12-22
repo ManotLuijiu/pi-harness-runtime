@@ -1,6 +1,6 @@
 {
   "name": "@pi-harness/paperclip-integration",
-  "version": "1.1.567",
+  "version": "1.1.568",
   "description": "Paperclip API integration: poll agent inbox, route tasks to pi.dev, Telegram alerts",
   "type": "module",
   "main": "./dist/index.js",
@@ -15,6 +15,6 @@
     "build": "tsc --skipLibCheck"
   },
   "devDependencies": {
-    "typescript": "^5.7.3"
+    "typescript": "^7.1.2"
   }
 }

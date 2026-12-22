@@ -137,6 +137,50 @@ export interface BridgeReply {
 }
 
 /**
+ * The receiver of a message, as the durable artifacts prove it.
+ *
+ * The receiver is not a guess: the identity comes from the durable
+ * mailbox entry the message was published into, and the live gate comes
+ * from the durable reply that the receiver wrote about that exact
+ * message. A receiver that cannot be proved is not reported at all.
+ */
+export interface BridgeReceiver {
+	/** The agent the message was addressed to. */
+	agentId: string;
+	/** The session the message was addressed to. */
+	sessionId: string;
+	/** The generation the message was addressed to. */
+	generation: number;
+	/** The workspace the message was addressed to. */
+	workspace: string;
+	/**
+	 * True when that exact session and generation is live right now.
+	 *
+	 * A registration of another session or another generation is not the
+	 * receiver of the message: the message waits for the one it names.
+	 */
+	live: boolean;
+	/**
+	 * True when the receiver polled the message.
+	 *
+	 * The proof is the durable reply of the receiver about that exact
+	 * message: the receiver writes it in the round that polled, so a
+	 * reply bound to the message id proves that this receiver, and not
+	 * another one, took the message out of the mailbox.
+	 */
+	polled: boolean;
+	/**
+	 * The live gate that holds the message, when the receiver holds it.
+	 *
+	 * The gate is the reason the receiver gave while it waited: the
+	 * session is paused, the session is busy, or the session has messages
+	 * that wait. It is absent when the receiver does not hold the
+	 * message.
+	 */
+	gate?: string;
+}
+
+/**
  * The result of an exchange.
  */
 export interface BridgeResult {
@@ -148,6 +192,14 @@ export interface BridgeResult {
 	replies: BridgeReply[];
 	/** Why the bridge decided that, in words. */
 	reason: string;
+	/**
+	 * The receiver of the message, when the durable artifacts prove one.
+	 *
+	 * The field is absent when the receiver cannot be proved: a message
+	 * whose mailbox is absent or unreadable is not a message without a
+	 * receiver, it is a message whose receiver is unknown.
+	 */
+	receiver?: BridgeReceiver;
 }
 
 /**

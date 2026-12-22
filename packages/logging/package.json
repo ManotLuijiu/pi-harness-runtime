@@ -1,6 +1,6 @@
 {
   "name": "@pi-harness/logging",
-  "version": "1.1.567",
+  "version": "1.1.568",
   "type": "module",
   "description": "Centralized structured application logging with buffered Cloudflare R2 and webhook transports",
   "main": "./dist/index.js",
@@ -24,7 +24,7 @@
   "license": "MIT",
   "devDependencies": {
     "@types/node": "^26.6.4",
-    "typescript": "^5.7.2"
+    "typescript": "^7.1.2"
   },
   "peerDependencies": {
     "@aws-sdk/client-s3": ">=3.0.0"

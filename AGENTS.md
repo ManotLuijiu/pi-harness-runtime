@@ -430,6 +430,75 @@ only reads them. Two consequences:
 
 ---
 
+## Priority Habit (CRITICAL)
+
+The habit has two halves: the steps of the agent (MiniMax) and the
+scheduling of Jev. The source of the habit is the wiki file
+`wiki/minimax-cross-agent-todo-intake-2026-12-22.md`.
+
+### The agent (MiniMax)
+
+1. **Reconcile the active request first.** Read the existing pending and
+   in-progress todos. Reuse their IDs, update stale completion criteria
+   against the current candidate, and attach evidence to the item it
+   proves. Complete an item only after its required review and validation
+   pass. Use the existing duplicate handling when two todos cover the same
+   work.
+2. **Finish the highest-priority work that can proceed.** Move current
+   release blockers ahead of routine follow-up. Keep an item's fix, focused
+   checks, and closure together where the phase model permits. Create
+   separate todos for new deliverables and required review or validation
+   phases. Record routine bookkeeping in the original item.
+3. **Identify the owner of each blocker.** Keep engineering work, operator
+   decisions, and external blockers visible with their own next action.
+   Raise an owner decision when it blocks progress, then continue
+   authorized independent work.
+4. **Bound review work.** Give each reviewer a diff slice, a specific
+   question, and a concise output requirement. Use the tools available to
+   that reviewer. Ask for a short checkpoint and set a deadline appropriate
+   to the slice. On timeout, keep the verified findings and review only the
+   outstanding scope. A timeout leaves the review open. Preserve
+   checkpoints and referenced evidence when moving to a fresh session.
+
+### Jev (scheduling)
+
+- The priority of a todo is `metadata.priority`, a number. **Lower numbers
+  represent higher priority.** A missing or invalid value uses the default
+  of `2` (the default that `packages/todo-bd-sync/src/sync.ts` already
+  reads). The priority stays in the session-local todo metadata: `bd` keeps
+  its own role.
+- Priority applies **after** the ownership, phase, dependency,
+  queued-handoff, validation-budget and approval gates. An urgent item
+  that needs an owner answer stays visible as blocked, while a
+  lower-priority eligible item advances. Priority applies at a safe
+  scheduling boundary and never interrupts an active tool or grants new
+  authority.
+- In the eligible set, the **highest-priority** item is selected. At equal
+  priority, the eligible in-progress work continues first, and the
+  existing order is the final tie-break. Every path that chooses the next
+  todo uses the same rule, so the continuation of Jev and the lifecycle of
+  the request produce the same result.
+- The reconciliation report surfaces the work that is ready for verified
+  closure and the blockers that need action. It names the selected todo,
+  its priority, and the gate that holds a higher-priority item, and it
+  publishes the counts of runnable work and of owner or external blockers,
+  so a large pending total stays actionable.
+
+### The acceptance of the habit
+
+- A ready release blocker wins over routine work at the next safe boundary.
+  Equal-priority and legacy todos keep deterministic behavior.
+- A high-priority item blocked on approval, review, validation, or
+  dependency remains visible. An eligible item advances without bypassing
+  that blocker or the current request's scope.
+- The reconciliation reuses existing IDs, updates stale completion
+  evidence, and closes only verified work. A todo with a required final
+  validation tier stays open until the ledger confirms that tier passed.
+- A reviewer timeout preserves the completed slices and schedules only the
+  outstanding review work.
+
+---
+
 ## Phase Model: Implementation, Review, Validation (CRITICAL)
 
 A task with several steps runs in three phases, and the harness enforces

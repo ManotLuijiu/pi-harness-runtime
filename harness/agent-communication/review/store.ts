@@ -250,6 +250,40 @@ export interface ReviewRecord {
 	 */
 	undeliveredFiles?: string[];
 	/**
+	 * The files of the scope that no review of the slice covered.
+	 *
+	 * A reviewer that ran out of time leaves the review open: the scope
+	 * it did not read is named here, so the next request reviews exactly
+	 * that and not the whole slice again. The findings that were verified
+	 * are kept.
+	 */
+	outstandingFiles?: string[];
+	/**
+	 * The files of the scope that the reviewer read.
+	 *
+	 * A file that the reviewer read and found sound is covered, although
+	 * it has no finding at all: the findings name the files that are
+	 * defective, and the coverage is the scope the reviewer read. The
+	 * record keeps the coverage, so a review that ran out of time later
+	 * knows which scope another review of the slice already covered.
+	 */
+	coveredFiles?: string[];
+	/**
+	 * The question of the slice of the review.
+	 *
+	 * The question is what the reviewer was asked, and it is kept so a
+	 * fresh session knows what the open scope still has to answer.
+	 */
+	question?: string;
+	/**
+	 * The checkpoint the reviewer was asked for.
+	 *
+	 * The checkpoint is the note of what the reviewer read. It survives
+	 * the session that asked for it, so a fresh session continues the
+	 * review instead of starting it again.
+	 */
+	checkpoint?: string;
+	/**
 	 * The files whose staged change is not anchored to the task start.
 	 *
 	 * The staged part of the patch of such a file is compared with the

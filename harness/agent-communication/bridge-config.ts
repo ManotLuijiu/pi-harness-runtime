@@ -48,6 +48,40 @@ export function bridgeServerPath(): string {
 }
 
 /**
+ * The names of the environment that the bridge of a worker may carry.
+ *
+ * The bridge is started by a worker of another vendor, and its
+ * configuration is written into the command line of that worker: every
+ * value of it is visible to the machine and to every process that reads
+ * the list of the processes. The list names the values the bridge needs
+ * to route a message to the right session - the workspace of the user,
+ * the identity of the sender and the places of the harness - and nothing
+ * else. A credential of the machine never travels this way.
+ */
+export const BRIDGE_ENV_NAMES = [
+	"PI_AGENT_BRIDGE_WORKSPACE",
+	"PI_AGENT_BRIDGE_HOST",
+	"PI_AGENT_BRIDGE_AGENT_ID",
+	"PI_AGENT_BRIDGE_SESSION_ID",
+	"PI_AGENT_BRIDGE_LABEL",
+	"PI_AGENT_BRIDGE_REGISTRY_DIR",
+	"PI_AGENT_BRIDGE_MAILBOX_DIR",
+	"PI_AGENT_BRIDGE_REPLY_DIR",
+] as const;
+
+/**
+ * The identity of the sender of the bridge.
+ */
+export interface BridgeIdentity {
+	/** The name of the worker, the same for every run of it. */
+	agentId: string;
+	/** The identity of this run of the worker. */
+	sessionId: string;
+	/** The name of the worker, as the operator reads it. */
+	label: string;
+}
+
+/**
  * The configuration of the bridge for a worker of a workspace.
  */
 export function bridgeConfig(
@@ -56,13 +90,32 @@ export function bridgeConfig(
 		command?: string;
 		serverPath?: string;
 		env?: Record<string, string | undefined>;
+		/** The identity of this run of the worker. */
+		identity?: Partial<BridgeIdentity>;
 	} = {},
 ): BridgeConfig {
-	const env: Record<string, string> = {
-		PI_AGENT_BRIDGE_WORKSPACE: workspace,
-	};
-	for (const [name, value] of Object.entries(options.env ?? {})) {
-		if (typeof value === "string") env[name] = value;
+	const env: Record<string, string> = {};
+	// Only the values the bridge needs travel: the configuration of the
+	// bridge is written into the command line of the worker, and the
+	// environment of the machine does not belong there.
+	for (const name of BRIDGE_ENV_NAMES) {
+		const value = options.env?.[name];
+		if (typeof value === "string" && value.length > 0) env[name] = value;
+	}
+	// The workspace of the user is the canonical one: the worker runs in a
+	// copy of the workspace, and the copy is not the workspace of the
+	// user.
+	env.PI_AGENT_BRIDGE_WORKSPACE = workspace;
+	// The identity of this run of the worker: two runs are two senders,
+	// so the mailbox of one run never holds the messages of the other.
+	if (options.identity?.agentId) {
+		env.PI_AGENT_BRIDGE_AGENT_ID = options.identity.agentId;
+	}
+	if (options.identity?.sessionId) {
+		env.PI_AGENT_BRIDGE_SESSION_ID = options.identity.sessionId;
+	}
+	if (options.identity?.label) {
+		env.PI_AGENT_BRIDGE_LABEL = options.identity.label;
 	}
 	return {
 		command: options.command ?? process.execPath,

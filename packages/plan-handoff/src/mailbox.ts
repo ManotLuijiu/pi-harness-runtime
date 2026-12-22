@@ -156,8 +156,29 @@ export interface HandoffReply {
 	id: string;
 	/** The correlation id of the exchange. */
 	correlationId: string;
-	/** The event of the reply. */
-	event: "received" | "started" | "result" | "question" | "blocked" | "completed";
+	/**
+	 * The event of the reply.
+	 *
+	 * The events of a delivery and the events of the work that runs after
+	 * it live in one vocabulary, and the board of the reply tells them
+	 * apart: a reply without a board is about the delivery, a reply with
+	 * a board is about the work.
+	 *
+	 * - received, started, result and completed: the work was taken.
+	 * - queued: the plan waits in this session.
+	 * - blocked: the work was refused, or it waits for its owner.
+	 * - question: the work waits for an answer.
+	 * - failed: the handover failed.
+	 */
+	event:
+		| "received"
+		| "started"
+		| "result"
+		| "question"
+		| "blocked"
+		| "completed"
+		| "queued"
+		| "failed";
 	/** When the reply was written. */
 	createdAt: number;
 	/** The payload of the reply. */

@@ -34,12 +34,15 @@ export const CLAUDE_TARGET = "claude" as const;
 export const CLAUDE_BINARY = "claude";
 
 /**
- * The arguments of one consultation.
+ * The arguments that every launch of Claude Code shares.
  *
- * The prompt is read from stdin, so it is never in the process list of the
- * machine.
+ * The two launches differ in the MCP servers they know: the consultation
+ * knows none, the bridge knows one. Every other argument is the same, so
+ * the shared list keeps the launches from drifting apart: a flag that one
+ * launch has and the other does not is a flag that one of them gets
+ * wrong.
  */
-export const CLAUDE_ARGV = [
+const CLAUDE_SHARED_ARGV = [
 	"-p",
 	"--output-format",
 	"json",
@@ -53,6 +56,16 @@ export const CLAUDE_ARGV = [
 	// may not change.
 	"--tools",
 	"Read,Glob,Grep",
+] as const;
+
+/**
+ * The arguments of one consultation.
+ *
+ * The prompt is read from stdin, so it is never in the process list of the
+ * machine.
+ */
+export const CLAUDE_ARGV = [
+	...CLAUDE_SHARED_ARGV,
 	// The MCP servers of the machine are off: the worker may not call the
 	// harness again.
 	"--strict-mcp-config",
@@ -170,15 +183,7 @@ export function readClaudeAnswer(run: WorkerRun): {
  */
 export function claudeBridgeArgv(config: BridgeConfig): string[] {
 	return [
-		"-p",
-		"--output-format",
-		"json",
-		"--permission-mode",
-		"dontAsk",
-		"--permission-prommts",
-		"none",
-		"--tools",
-		"Read,Glob,Grep",
+		...CLAUDE_SHARED_ARGV,
 		...claudeBridgeArgs(config),
 		"--strict-mcp-config",
 	];

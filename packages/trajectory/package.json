@@ -1,6 +1,6 @@
 {
   "name": "@pi-harness/trajectory",
-  "version": "1.1.567",
+  "version": "1.1.568",
   "description": "Trajectory capture for the write-review loop — persists cycle records for learning",
   "type": "module",
   "main": "./dist/src/index.js",
@@ -18,7 +18,7 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.6",
-    "typescript": "^5.7.0"
+    "typescript": "^7.1.2"
   },
   "peerDependencies": {
     "@moocoding/write-review": "workspace:*"

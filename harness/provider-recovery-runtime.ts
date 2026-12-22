@@ -40,6 +40,23 @@ import type { WeeklyQuotaExhaustion } from "./weekly-quota-exhaustion.ts";
 import type { PauseOwner } from "../packages/jev-judge/dist/continuation-controller.js";
 
 /**
+ * The question that waits for the answer of the user.
+ *
+ * The identity of the question tells the operator which question blocks
+ * the work, and the path tells where the answer may be given. A question
+ * without an identity is still a question: it blocks the work all the
+ * same.
+ */
+export interface ProviderRecoveryPendingQuestion {
+	/** The identity of the question. */
+	id: string;
+	/** The session or the request the question belongs to. */
+	owner?: string;
+	/** The path on which the question can be answered. */
+	answerPath?: string;
+}
+
+/**
  * The state of the session, read when a resume would run.
  */
 export interface ProviderRecoverySessionState {
@@ -58,6 +75,15 @@ export interface ProviderRecoverySessionState {
 	pauseOwner?: PauseOwner | null;
 	/** A question waits for the answer of the user. */
 	questionPending: boolean;
+	/**
+	 * The question that waits for the answer of the user.
+	 *
+	 * The identity of the question and the path on which it can be answered
+	 * are what the operator needs: a row that says only "a question waits"
+	 * does not say which question blocks the work and does not say where
+	 * to answer it.
+	 */
+	pendingQuestion?: ProviderRecoveryPendingQuestion | null;
 	/**
 	 * The session is busy: a request of the user is running.
 	 *
@@ -86,6 +112,66 @@ export type ProviderRecoveryDecision =
 export type ProviderRecoveryDispatchResult =
 	| { dispatched: true }
 	| { dispatched: false; reason: string };
+
+/**
+ * The identity of the question that waits for the answer of the user.
+ *
+ * The question of the session is read from the controller of the pending
+ * questions, and the identity is what the operator needs: the question
+ * that blocks the work and the path on which it can be answered.
+ *
+ * A direct reply in Pi always answers the question. The buttons of a
+ * channel exist only when the delivery of the question is proven, so the
+ * path never names a channel that did not receive the question.
+ */
+export function pendingQuestionIdentity(
+	question: unknown,
+): ProviderRecoveryPendingQuestion | null {
+	if (!question || typeof question !== "object") return null;
+	const pending = question as {
+		requestId?: unknown;
+		sessionId?: unknown;
+		state?: unknown;
+		deliveryState?: {
+			telegram?: { delivered?: unknown };
+			line?: { delivered?: unknown };
+		};
+	};
+	if (pending.state !== "pending") return null;
+	const id = typeof pending.requestId === "string" ? pending.requestId : "";
+	if (!id) return null;
+	const paths = ["answer it in Pi"];
+	if (pending.deliveryState?.telegram?.delivered === true) {
+		paths.push("the buttons in Telegram");
+	}
+	if (pending.deliveryState?.line?.delivered === true) {
+		paths.push("the buttons in Line");
+	}
+	return {
+		id,
+		...(typeof pending.sessionId === "string" && pending.sessionId
+			? { owner: pending.sessionId }
+			: {}),
+		answerPath: paths.join(", "),
+	};
+}
+
+/**
+ * The reason of a blocker that is a question.
+ *
+ * The reason names the question and the path on which it can be answered,
+ * so the row of the pending action and the log of the recovery tell the
+ * operator what to do. A question without an identity keeps the plain
+ * reason: the blocker is real either way.
+ */
+export function questionBlockerReason(
+	question: ProviderRecoveryPendingQuestion | null | undefined,
+): string {
+	if (!question || !question.id) return "a question waits for the user";
+	const owner = question.owner ? ` of ${question.owner}` : "";
+	const path = question.answerPath ? `: ${question.answerPath}` : "";
+	return `a question waits for the user (${question.id}${owner})${path}`;
+}
 
 /**
  * Whether a scheduled resume may still be dispatched.
@@ -119,11 +205,17 @@ export function mayDispatchResume(state: {
 		// whose question is closed is a wait that is over, and it must not keep
 		// the work frozen forever.
 		if (state.current.questionPending) {
-			return { allowed: false, reason: "a question waits for the user" };
+			return {
+				allowed: false,
+				reason: questionBlockerReason(state.current.pendingQuestion),
+			};
 		}
 	}
 	if (state.current.questionPending) {
-		return { allowed: false, reason: "a question waits for the user" };
+		return {
+			allowed: false,
+			reason: questionBlockerReason(state.current.pendingQuestion),
+		};
 	}
 	if (state.current.sessionBusy) {
 		return { allowed: false, reason: "the session is busy" };
@@ -180,7 +272,10 @@ export function decideQuotaExpiry(state: {
 		}
 	}
 	if (state.current.questionPending) {
-		return { action: "defer", reason: "a question waits for the user" };
+		return {
+			action: "defer",
+			reason: questionBlockerReason(state.current.pendingQuestion),
+		};
 	}
 	if (state.current.sessionBusy) {
 		return { action: "defer", reason: "the session is busy" };
