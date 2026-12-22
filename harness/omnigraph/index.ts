@@ -24,11 +24,13 @@ export {
 	OMNIGRAPH_HTTP_API_VERSION,
 	OMNIGRAPH_LOOKUP_QUERY,
 	readOmnigraphConfig,
+	readOmnigraphGap,
 	readOmnigraphSourceMode,
 	readerIdentity,
 	redactOmnigraphSecret,
 	type OmnigraphConfig,
 	type OmnigraphEnv,
+	type OmnigraphGap,
 	type OmnigraphSourceMode,
 } from "./config.ts";
 

@@ -92,29 +92,56 @@ test("the recovery is decided at the boundary of the run and it happens once", (
 	);
 	assert.ok(body, "the harness does not decide the recovery of a repetition");
 	assert.match(body, /decideRepetitionRecovery\(/);
-	// The facts of the session are the ones of the gate: the request that
-	// repeated itself, the work, the pause, the question and the budget.
+	// The facts of the session are the ones of the gate: the stop of the
+	// guard, the request that repeated itself, the work, the open todo of
+	// the request, the pause, the question and the budget.
+	assert.match(body, /stoppedByGuard/);
 	assert.match(body, /requestMatches:/);
 	assert.match(body, /work: await currentRequestWorkState\(\)/);
+	assert.match(body, /todosReadable: owned\.readable/);
+	assert.match(body, /ownedOpenTodo: owned\.open\.length > 0/);
 	assert.match(body, /paused: /);
 	assert.match(body, /questionOpen: /);
 	assert.match(body, /budgetSpent: await repetitionBudgetSpent\(\)/);
 	// The claim of the recovery is taken before the work starts again.
 	assert.match(body, /claimRecovery\(\)/);
 	// The recovery waits for the boundary of the run: it is a resume of the
-	// turn that was cut off.
-	assert.match(body, /queueAutoResume\(\s*"repetition-guard"/);
-	// The recovery continues the request that repeated itself. The guard of
-	// a stale resume reads that scope and neutralizes the recovery when the
-	// human replaced the request in the meantime.
-	assert.match(body, /scope: "request"/);
+	// turn that was cut off, and it goes through the guarded path of the
+	// todos instead of a raw steer.
+	assert.match(body, /dispatchRequestContinuation\(/);
+	assert.doesNotMatch(
+		body,
+		/queueAutoResume\(\s*"repetition-guard"/,
+		"the recovery of the repetition must not bypass the guarded path",
+	);
+	// The candidates of the continuation are the open todos of the request:
+	// the message names the item that may run.
+	assert.match(body, /candidates: owned\.open/);
 	// The row of the guard leaves on both paths: the promise of one
 	// recovery is kept or the work is blocked, and the row never stays
 	// with a promise that the session does not keep.
 	const removes = body.match(/pendingActions\.remove\(/g) ?? [];
 	assert.ok(
-		removes.length >= 2,
-		"the row of the guard must leave on the path of the recovery as well",
+		removes.length >= 1,
+		"the row of the guard must leave with the decision",
+	);
+	// The outcome of the recovery is recorded: the row and the log say
+	// whether the resume was queued or skipped, and why.
+	assert.match(body, /the recovery was queued/);
+	assert.match(body, /the recovery was skipped/);
+});
+
+test("the recovery of the repetition and the general continuation do not dispatch twice", () => {
+	// The continuation of the request work is sent for a run that ended
+	// normally: a run that the guard stopped is aborted, so the general
+	// continuation is not sent for it.
+	const at = indexSource.indexOf("await continueRequestWork();");
+	assert.ok(at !== -1, "the request work does not continue the request");
+	const before = indexSource.slice(Math.max(0, at - 4000), at);
+	assert.match(
+		before,
+		/else if \(m\.stopReason === "stop"\)/,
+		"the general continuation must stay on the path of a run that ended normally",
 	);
 });
 

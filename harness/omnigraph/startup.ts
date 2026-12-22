@@ -32,6 +32,7 @@ import {
 	type OmnigraphEnv,
 	cacheNamespace,
 	readOmnigraphConfig,
+	readOmnigraphGap,
 	readOmnigraphSourceMode,
 } from "./config.ts";
 import {
@@ -162,46 +163,23 @@ export function initOmnigraphSkills(
 	const env = options.env ?? process.env;
 	const withToken = loadOmnigraphEnvironment(env);
 
-	const mode = readOmnigraphSourceMode(withToken, {
-		saasConfigured: options.saasConfigured,
-	});
+	const mode = readOmnigraphSourceMode(withToken);
 	if (mode === "off") {
-		// The graph is not the source of this machine. The row is there
-		// anyway: the user has to be able to see that the graph exists
-		// and how it is configured, next to the other services (Qdrant,
-		// Honcho).
+		// The graph was turned off on purpose. The row is there anyway:
+		// the user has to be able to see that the graph exists and how it
+		// is configured, next to the other services (Qdrant, Honcho).
 		return staticRow(options, offRow(withToken, options.saasConfigured));
 	}
 
 	const config = readOmnigraphConfig(withToken);
 	if (!config) {
-		// The mode decides what a missing configuration means. When the
-		// graph is the source on purpose, the row is a warning: the
-		// operator asked for the graph and it cannot be read. When the
-		// skill service of the harness is the source, the graph is
-		// optional and the row is an information.
+		// The gap is read from the resolved configuration: the row names
+		// the setting that is really missing. The skill service of the
+		// harness is the source only when the mode says so.
 		if (mode === "saas") {
-			return staticRow(options, {
-				text: "not configured; the skill service of the harness is the source",
-				status: "info",
-				details: [
-					"The skill service of the harness holds the skills",
-					"The shared skill graph is not configured on this machine",
-					"How to configure it: set OMNIGRAPH_URL to the address of the graph and OMNIGRAPH_SKILLS_TOKEN to the credential of the reader",
-					"Or write the credential into ~/.pi-harness-runtime/keys/omnigraph-skills-token.txt",
-					"The graph does not take the place of the service: set OMNIGRAPH_SOURCE_MODE=omnigraph, with the endpoint and the credential of the reader, to read the graph instead",
-				],
-			});
+			return staticRow(options, saasRow(withToken, options.saasConfigured));
 		}
-		return staticRow(options, {
-			text: "on, but the endpoint or the credential is missing",
-			status: "warn",
-			details: [
-				"How to fix: set OMNIGRAPH_URL to the address of the graph and OMNIGRAPH_SKILLS_TOKEN to the credential of the reader",
-				"Or write the credential into ~/.pi-harness-runtime/keys/omnigraph-skills-token.txt",
-				"For persistent source selection, write omnigraph into ~/.pi-harness-runtime/keys/omnigraph-source-mode.txt; then reload Pi",
-			],
-		});
+		return staticRow(options, missingRow(withToken, options.saasConfigured));
 	}
 
 	if (mode === "saas") {
@@ -363,6 +341,99 @@ function createEmbedder(
 }
 
 /**
+ * The row of a machine whose graph is not configured.
+ *
+ * The graph is the source of a normal startup, so a machine that cannot
+ * read it has a setting that is missing. The row names that setting: a
+ * machine that has the credential of the reader is not told to set it
+ * again, and a machine that has the endpoint is not told to set it
+ * again.
+ *
+ * The credential itself is never named, and its value never leaves the
+ * process.
+ */
+function missingRow(
+	env: OmnigraphEnv,
+	saasConfigured: boolean,
+): { text: string; status: HarnessStatus; details: string[] } {
+	const gap = readOmnigraphGap(env);
+	const details: string[] = [];
+	if (gap.endpoint) {
+		details.push(
+			"Omnigraph endpoint missing",
+			"How to fix: set OMNIGRAPH_URL to the address of the graph, or write it into ~/.pi-harness-runtime/keys/omnigraph-url.txt",
+		);
+	} else {
+		details.push(`The endpoint of the graph is set at ${env.OMNIGRAPH_URL?.trim()}`);
+	}
+	if (gap.credential) {
+		details.push(
+			"Omnigraph reader credential missing",
+			"How to fix: set OMNIGRAPH_SKILLS_TOKEN to the credential of the reader, or write it into ~/.pi-harness-runtime/keys/omnigraph-skills-token.txt",
+		);
+	} else {
+		details.push("The credential of the reader is set");
+	}
+	details.push(
+		"Omnigraph is the source of the skills of this machine by default: no source mode file is needed",
+		"How to turn it off: set OMNIGRAPH_SOURCE_MODE=off",
+	);
+	if (saasConfigured) {
+		details.push("The skill service of the harness holds the skills meanwhile");
+	}
+	let text = "Omnigraph reader credential missing";
+	if (gap.endpoint) {
+		text = gap.credential
+			? "Omnigraph endpoint and reader credential missing"
+			: "Omnigraph endpoint missing";
+	}
+	return { text, status: "warn", details };
+}
+
+/**
+ * The row of a machine that keeps the skill service of the harness.
+ *
+ * The mode says so on purpose, so the graph is not read here. The row is
+ * an information: the machine works exactly as before, and the row says
+ * how the graph is turned on.
+ */
+function saasRow(
+	env: OmnigraphEnv,
+	saasConfigured: boolean,
+): { text: string; status: HarnessStatus; details: string[] } {
+	const gap = readOmnigraphGap(env);
+	const details = [
+		"The skill service of the harness holds the skills",
+		"The shared skill graph is not configured on this machine",
+	];
+	if (gap.endpoint) {
+		details.push(
+			"How to configure it: set OMNIGRAPH_URL to the address of the graph, or write it into ~/.pi-harness-runtime/keys/omnigraph-url.txt",
+		);
+	} else {
+		details.push(`The endpoint of the graph is set at ${env.OMNIGRAPH_URL?.trim()}`);
+	}
+	if (gap.credential) {
+		details.push(
+			"How to configure it: set OMNIGRAPH_SKILLS_TOKEN to the credential of the reader, or write it into ~/.pi-harness-runtime/keys/omnigraph-skills-token.txt",
+		);
+	} else {
+		details.push("The credential of the reader is set");
+	}
+	details.push(
+		"The graph does not take the place of the service: set OMNIGRAPH_SOURCE_MODE=omnigraph, with the endpoint and the credential of the reader, to read the graph instead",
+	);
+	if (saasConfigured) {
+		details.push("The skill service of the harness holds the skills meanwhile");
+	}
+	return {
+		text: "not configured; the skill service of the harness is the source",
+		status: "info",
+		details,
+	};
+}
+
+/**
  * A row that does not change.
  *
  * The row is placed next to the anchor of the services (Qdrant), and it
@@ -385,76 +456,33 @@ function staticRow(
 }
 
 /**
- * The row of a machine that does not read the graph.
+ * A row of a machine that does not read the graph.
  *
- * The row is an information, not a warning: the graph is optional, and a
- * machine without it works exactly as before. The row says what the
- * graph is and how it is configured, because the user who wants it must
- * not have to read the source of the harness to find out.
+ * The user turned the source off on purpose, so the row is an
+ * information, not a warning: the machine works exactly as before. The
+ * row names what is already set and what is missing, and it names the
+ * way back - without asking for a value that is already there.
  */
 function offRow(
 	env: OmnigraphEnv,
 	saasConfigured: boolean,
 ): { text: string; status: HarnessStatus; details: string[] } {
-	const explicit = env.OMNIGRAPH_SOURCE_MODE?.trim().toLowerCase();
-	const url = env.OMNIGRAPH_URL?.trim();
-	const token = env.OMNIGRAPH_SKILLS_TOKEN?.trim();
-	if (explicit === "off") {
-		// The user turned the source off on purpose. The row says so, and
-		// it names the way back - without asking for a value that is
-		// already set.
-		return {
-			text: "disabled; the shared skill graph is not read",
-			status: "info",
-			details: [
-				"The OmniGraph source is turned off in the configuration",
-				url
-					? `The endpoint of the graph is set at ${url}`
-					: "How to configure it: set OMNIGRAPH_URL or write the address into ~/.pi-harness-runtime/keys/omnigraph-url.txt",
-				token
-					? "The credential of the reader is set"
-					: "How to configure it: set OMNIGRAPH_SKILLS_TOKEN to the credential of the reader",
-				"How to turn it on again: remove OMNIGRAPH_SOURCE_MODE=off",
-				"For persistent source selection, write omnigraph into ~/.pi-harness-runtime/keys/omnigraph-source-mode.txt; then reload Pi",
-			],
-		};
-	}
+	const gap = readOmnigraphGap(env);
 	const details = [
-		"The OmniGraph is a shared graph of skills that every machine of the team can read.",
-		"The graph is not configured on this machine, so it is not read and its tools are not registered.",
+		"The OmniGraph source is turned off in the configuration",
+		gap.endpoint
+			? "How to configure it: set OMNIGRAPH_URL or write the address into ~/.pi-harness-runtime/keys/omnigraph-url.txt"
+			: `The endpoint of the graph is set at ${env.OMNIGRAPH_URL?.trim()}`,
+		gap.credential
+			? "How to configure it: set OMNIGRAPH_SKILLS_TOKEN to the credential of the reader, or write the credential into ~/.pi-harness-runtime/keys/omnigraph-skills-token.txt"
+			: "The credential of the reader is set",
+		"How to turn it on again: set OMNIGRAPH_SOURCE_MODE=omnigraph, or remove the mode from ~/.pi-harness-runtime/keys/omnigraph-source-mode.txt",
 	];
-	// The row names the part that is missing: a machine that has the
-	// endpoint must not be told to set it again.
-	if (url) {
-		details.push(`The endpoint of the graph is set at ${url}`);
-	} else {
-		details.push(
-			"How to configure it: set OMNIGRAPH_URL or write the address into ~/.pi-harness-runtime/keys/omnigraph-url.txt",
-		);
-	}
-	if (!token) {
-		details.push(
-			"How to configure it: set OMNIGRAPH_SKILLS_TOKEN to the credential of the reader",
-			"Or write the credential into ~/.pi-harness-runtime/keys/omnigraph-skills-token.txt",
-		);
-	}
 	if (saasConfigured) {
 		details.push("The skill service of the harness holds the skills meanwhile");
 	}
-	details.push(
-		url && token
-			? "How to make the graph the source: set OMNIGRAPH_SOURCE_MODE=omnigraph"
-			: "How to make the graph the source: set OMNIGRAPH_SOURCE_MODE=omnigraph, with the endpoint and the credential of the reader",
-	);
-	details.push("Then reload Pi so the graph is read");
-	// The usage of the graph belongs to the row of a machine that reads
-	// it: on this machine the tools of the graph are not registered, so
-	// the row must not promise them.
-	details.push(
-		"When the graph is read: a skill of it is found with the command /skill:<name>, read with the tool remote_skill_load, and listed with the command /remote-skills",
-	);
 	return {
-		text: "not configured; the shared skill graph is optional",
+		text: "disabled; the shared skill graph is not read",
 		status: "info",
 		details,
 	};

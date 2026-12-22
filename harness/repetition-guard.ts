@@ -538,57 +538,149 @@ export function withoutRepetitiveTail(
 	const content = decodeContent(message.content);
 	const note = `[the output of the model repeated ${finding.motif} ${finding.repeats} times and was stopped by the guard]`;
 	if (content.kind === "text") {
-		const at = content.text.lastIndexOf(finding.tail);
-		if (at < 0) return message;
-		return {
-			...message,
-			content: `${content.text.slice(0, at)}${note}${content.text.slice(at + finding.tail.length)}`,
-		};
+		const cleaned = textWithoutNoise(content.text, finding, note);
+		if (cleaned === undefined) return message;
+		return { ...message, content: cleaned };
 	}
 	if (content.kind === "none") return message;
-	const replaced = blocksWithoutTail(content.blocks, finding.tail, note);
+	const replaced = blocksWithoutNoise(content.blocks, finding, note);
 	return replaced.changed ? { ...message, content: replaced.blocks } : message;
 }
 
 /**
- * The blocks without the tail of the repetition.
- *
- * The tail is normally the text of one block. The transcript of a session
- * can split the run of the noise over two blocks, and the noise belongs
- * out of the context in that case as well: the blocks are searched
- * together when no single block carries the whole tail.
+ * A span of the text that carries the noise.
  */
-function blocksWithoutTail(
+interface NoiseSpan {
+	/** The offset of the first character of the span. */
+	start: number;
+	/** The offset behind the last character of the span. */
+	end: number;
+}
+
+/**
+ * Is the region a run of the motif?
+ *
+ * A run is contiguous: the same unit, over and over, without anything
+ * between. A model that interleaves the marker of a provider with prose
+ * does not write a run, and the prose between the markers is part of the
+ * answer.
+ */
+function isContiguousRun(region: string, motif: string): boolean {
+	if (!motif) return false;
+	if (region.length % motif.length !== 0) return false;
+	return region === motif.repeat(region.length / motif.length);
+}
+
+/**
+ * The occurrences of the motif inside the region.
+ *
+ * An occurrence of the marker of a provider carries the frame that closes
+ * it, and the frame belongs to the noise: it goes with the unit.
+ */
+function occurrencesOf(region: string, motif: RepetitionFinding["motif"]): NoiseSpan[] {
+	if (!motif) return [];
+	const spans: NoiseSpan[] = [];
+	// The frame that closes the unit is only consumed for a framed motif:
+	// a plain symbol has no frame, and the punctuation that follows it
+	// belongs to the answer.
+	const framed = [...motif].some((character) => isLetter(character));
+	let index = region.indexOf(motif);
+	while (index >= 0) {
+		let end = index + motif.length;
+		if (framed) {
+			while (end < region.length && isFraming(region[end])) end += 1;
+		}
+		spans.push({ start: index, end });
+		index = region.indexOf(motif, index + motif.length);
+	}
+	return spans;
+}
+
+/**
+ * The spans of the noise inside the region of the tail.
+ *
+ * A run of the motif is one span - the whole run. A dense interleaving is
+ * many spans, one per occurrence of the motif, and the prose between them
+ * stays in the context.
+ */
+function noiseSpansOf(region: string, finding: RepetitionFinding): NoiseSpan[] {
+	if (isContiguousRun(region, finding.motif)) {
+		return [{ start: 0, end: region.length }];
+	}
+	return occurrencesOf(region, finding.motif);
+}
+
+/**
+ * The text without the spans of the noise.
+ *
+ * The note of the guard takes the place of the first span, so the context
+ * says that the output repeated itself and the prose between the units
+ * stays.
+ */
+function textWithoutNoise(
+	text: string,
+	finding: RepetitionFinding,
+	note: string,
+): string | undefined {
+	const at = text.lastIndexOf(finding.tail);
+	if (at < 0) return undefined;
+	const region = text.slice(at, at + finding.tail.length);
+	const spans = noiseSpansOf(region, finding);
+	if (spans.length === 0) return undefined;
+	const placed = { placed: false };
+	const cleaned = applySpans(
+		region,
+		spans.map((span) => ({ from: span.start, to: span.end })),
+		note,
+		placed,
+	);
+	return `${text.slice(0, at)}${cleaned}${text.slice(at + finding.tail.length)}`;
+}
+
+/**
+ * The text without the spans that fall into it.
+ *
+ * The offsets of the spans are the offsets of the joined text, so the
+ * span that starts in another block is cut at the border of the block.
+ */
+function applySpans(
+	text: string,
+	cuts: { from: number; to: number }[],
+	note: string,
+	placed: { placed: boolean },
+): string {
+	const usable = cuts
+		.map((cut) => ({
+			from: Math.max(0, cut.from),
+			to: Math.min(text.length, cut.to),
+		}))
+		.filter((cut) => cut.from < cut.to);
+	if (usable.length === 0) return text;
+	let out = "";
+	let cursor = 0;
+	for (const cut of usable) {
+		out += text.slice(cursor, cut.from);
+		if (!placed.placed) {
+			out += note;
+			placed.placed = true;
+		}
+		cursor = cut.to;
+	}
+	out += text.slice(cursor);
+	return out;
+}
+
+/**
+ * The blocks without the noise of the repetition.
+ *
+ * The blocks are searched together when no single block carries the whole
+ * tail: the run of the noise can be split by the transcript.
+ */
+function blocksWithoutNoise(
 	blocks: ContentBlock[],
-	tail: string,
+	finding: RepetitionFinding,
 	note: string,
 ): { blocks: ContentBlock[]; changed: boolean } {
-	// The trailing noise is the noise of the finding: a message that
-	// carries the same run twice keeps the first one, and the last one is
-	// replaced. Only the last block that carries the tail is replaced, so
-	// the rule is the rule of the text.
-	let lastMatch = -1;
-	blocks.forEach((block, index) => {
-		const text = blockText(block);
-		if (text === undefined) return;
-		if (text.lastIndexOf(tail) >= 0) lastMatch = index;
-	});
-	if (lastMatch >= 0) {
-		const simple = blocks.map((block, index) => {
-			if (index !== lastMatch) return block;
-			const text = blockText(block) ?? "";
-			const at = text.lastIndexOf(tail);
-			return {
-				...block,
-				text: `${text.slice(0, at)}${note}${text.slice(at + tail.length)}`,
-			};
-		});
-		return { blocks: simple, changed: true };
-	}
-
-	// The tail straddles two blocks: the run of the noise was split by the
-	// transcript. The bounds of every block are known, so the part of the
-	// tail that each block carries is known as well.
 	const bounds: number[] = [];
 	let offset = 0;
 	for (const block of blocks) {
@@ -596,26 +688,35 @@ function blocksWithoutTail(
 		bounds.push(offset);
 	}
 	const joined = blocks.map((block) => blockText(block) ?? "").join("");
-	const at = joined.lastIndexOf(tail);
+	const at = joined.lastIndexOf(finding.tail);
 	if (at < 0) return { blocks, changed: false };
-	const start = at;
-	const end = at + tail.length;
-	let first = bounds.findIndex((bound) => start < bound);
-	if (first < 0) first = blocks.length - 1;
-	let last = bounds.findIndex((bound) => end <= bound);
-	if (last < 0) last = blocks.length - 1;
-	const across = blocks.map((block, index) => {
+	const region = joined.slice(at, at + finding.tail.length);
+	const local = noiseSpansOf(region, finding);
+	if (local.length === 0) return { blocks, changed: false };
+	// The spans are the offsets of the joined text.
+	const spans = local.map((span) => ({
+		start: at + span.start,
+		end: at + span.end,
+	}));
+	const placed = { placed: false };
+	let changed = false;
+	const result = blocks.map((block, index) => {
 		const text = blockText(block);
 		if (text === undefined) return block;
-		if (index < first || index > last) return block;
 		const blockStart = index === 0 ? 0 : bounds[index - 1];
-		const from = Math.max(0, start - blockStart);
-		const to = Math.min(text.length, end - blockStart);
-		if (from >= to) return block;
-		const note_ = index === first ? note : "";
-		return { ...block, text: `${text.slice(0, from)}${note_}${text.slice(to)}` };
+		const inBlock = spans
+			.map((span) => ({
+				from: span.start - blockStart,
+				to: span.end - blockStart,
+			}))
+			.filter((cut) => cut.to > 0 && cut.from < text.length);
+		if (inBlock.length === 0) return block;
+		const cleaned = applySpans(text, inBlock, note, placed);
+		if (cleaned === text) return block;
+		changed = true;
+		return { ...block, text: cleaned };
 	});
-	return { blocks: across, changed: true };
+	return { blocks: changed ? result : blocks, changed };
 }
 
 /**

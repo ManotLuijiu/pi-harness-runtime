@@ -143,11 +143,21 @@ function rowDetails(facts: SessionDiagnosticsRowFacts): string[] {
 	const details: string[] = [];
 
 	if (facts.storage === "local" || facts.storage === "both") {
-		details.push(
-			facts.archiveWritable
-				? `The chain of the decisions is written to the local archive (${facts.archived} event(s) so far).`
-				: "The local archive of the chain of the decisions is not writable.",
-		);
+		if (!facts.archiveWritable) {
+			details.push(
+				"The local archive of the chain of the decisions is not writable.",
+			);
+		} else if (emptySession(facts)) {
+			// The local leg of an empty session is ready: the archive waits
+			// for the first event like every archive does.
+			details.push(
+				"The local archive is ready: no diagnostic event was recorded yet.",
+			);
+		} else {
+			details.push(
+				`The chain of the decisions is written to the local archive (${facts.archived} event(s) so far).`,
+			);
+		}
 	}
 
 	if (facts.storage === "server" || facts.storage === "both") {
@@ -201,6 +211,19 @@ function remoteLegDetails(facts: SessionDiagnosticsRowFacts): string[] {
 				`The chain of the decisions is delivered to the server (${facts.shipped} event(s) so far).`,
 			];
 		}
+		if (batchPending(facts)) {
+			return [
+				`${facts.spoolDepth} event(s) wait for the acknowledgement of the server.`,
+				"The server has not acknowledged yet.",
+			];
+		}
+		if (emptySession(facts) && hasLocalLeg(facts)) {
+			// An empty session is not a failed session: the delivery is
+			// checked when the first event reaches the queue.
+			return [
+				"Server delivery will be checked after the first diagnostic event.",
+			];
+		}
 		return ["The chain of the decisions is waiting for the first acknowledgement of the server."];
 	}
 
@@ -228,6 +251,42 @@ function remoteLegDetails(facts: SessionDiagnosticsRowFacts): string[] {
 /** True when the remote leg fails now. */
 function deliveryFailing(facts: SessionDiagnosticsRowFacts): boolean {
 	return facts.deliveryHealthy === false && (facts.deliveryFailed ?? 0) > 0;
+}
+
+/**
+ * True when a batch waits for the acknowledgement of the server.
+ *
+ * The queue is temporary storage: a batch that waits for the
+ * acknowledgement is a delivery in flight, not a delivery that failed.
+ */
+function batchPending(facts: SessionDiagnosticsRowFacts): boolean {
+	return (facts.spoolDepth ?? 0) > 0;
+}
+
+/**
+ * True when the session has no diagnostic event yet.
+ *
+ * A session without an event has nothing to deliver: the row of such a
+ * session is not a warning about a server that did not answer, because
+ * the server was never asked.
+ */
+function emptySession(facts: SessionDiagnosticsRowFacts): boolean {
+	return (
+		facts.recorded === 0 &&
+		facts.archived === 0 &&
+		facts.shipped === 0 &&
+		!batchPending(facts)
+	);
+}
+
+/**
+ * True when the local archive is part of the row.
+ *
+ * The wording of an empty session names the local archive, so it belongs
+ * to the modes that have one.
+ */
+function hasLocalLeg(facts: SessionDiagnosticsRowFacts): boolean {
+	return facts.storage === "local" || facts.storage === "both";
 }
 
 /** True when the server has not acknowledged yet. */
@@ -268,16 +327,29 @@ function bothRow(
 ): SessionDiagnosticsRow {
 	const failing = deliveryFailing(facts);
 	let text: string;
-	if (failing) {
+	if (facts.remoteUnavailableReason) {
+		// The remote leg is unavailable: the row says so instead of
+		// waiting for an acknowledgement that cannot arrive. The local
+		// archive keeps its own state in the details.
+		text = "local + server (the server is not available)";
+	} else if (failing) {
 		text = "local + server (the last delivery failed)";
 	} else if (facts.deliveryVerified) {
 		text = `local + server (${facts.recorded} event(s))`;
+	} else if (batchPending(facts)) {
+		text = `local + server (${facts.spoolDepth} event(s) wait for the acknowledgement of the server)`;
+	} else if (emptySession(facts)) {
+		// An empty, configured session is not a session in trouble: the
+		// local archive is ready and the server is asked after the first
+		// diagnostic event.
+		text = "Local archive ready. Server delivery will be checked after the first diagnostic event.";
 	} else {
 		text = "local + server (the server has not acknowledged yet)";
 	}
 	let status: HarnessStatus = "ok";
-	if (archiveBroken(facts) || failing) status = "warn";
-	else if (serverPending(facts)) status = "wait";
+	if (archiveBroken(facts) || failing || facts.remoteUnavailableReason) {
+		status = "warn";
+	} else if (serverPending(facts)) status = "wait";
 	return { text, status, details };
 }
 

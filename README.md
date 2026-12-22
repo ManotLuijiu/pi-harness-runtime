@@ -293,29 +293,32 @@ Use the account that runs Pi; installation already creates the key directory.
 
 printf '%s\n' 'https://omnigraph.bunchee.online' |
   install -m 600 /dev/stdin ~/.pi-harness-runtime/keys/omnigraph-url.txt
-printf '%s\n' 'omnigraph' |
-  install -m 600 /dev/stdin ~/.pi-harness-runtime/keys/omnigraph-source-mode.txt
 ```
 
 The URL above is this deployment's example; use your own endpoint for
 another deployment. These files survive terminal changes; reload Pi after editing
-them. `OMNIGRAPH_URL` and `OMNIGRAPH_SOURCE_MODE` environment settings override
-the corresponding files. No server reboot is needed. If the
+them. The `OMNIGRAPH_URL` environment setting overrides the corresponding file. No
+server reboot is needed. If the
 graph server and Pi run on different machines, securely provision the
 reader key file on the machine running Pi. The export uses an existing
 authorized credential; it does not create one or grant access. You may
 instead provide the reader token through `OMNIGRAPH_SKILLS_TOKEN`, which
 takes precedence over the key file.
 
+Only the endpoint of the deployment and the credential of the reader are
+needed to connect. There is no source mode file: OmniGraph is the source
+of the skills by default, and the startup row names the setting that is
+missing instead of asking for a mode.
+
 | Variable | Meaning | Default |
 | --- | --- | --- |
-| `OMNIGRAPH_URL` | The base address of the graph | unset (the source is off) |
+| `OMNIGRAPH_URL` | The base address of the graph | unset (the row names it as missing) |
 | `OMNIGRAPH_SKILLS_TOKEN` | The bearer credential of the reader | unset |
 | `OMNIGRAPH_DRAFT_TOKEN` | The bearer credential of the draft writer | unset |
 | `OMNIGRAPH_PUBLISHER_TOKEN` | The bearer credential of the publisher | unset |
 | `OMNIGRAPH_WRITE_PATH` | The route of a mutation of the graph | unset (a write is refused) |
 | `OMNIGRAPH_GRAPH` | The graph that holds the skills | `skills` |
-| `OMNIGRAPH_SOURCE_MODE` | `omnigraph`, `saas` or `off` | decided, not guessed |
+| `OMNIGRAPH_SOURCE_MODE` | `omnigraph`, `saas` or `off` | `omnigraph` (the graph is the source) |
 | `OMNIGRAPH_TIMEOUT_MS` | How long one read may take | `15000` |
 | `OMNIGRAPH_CATALOG_TIMEOUT_MS` | How long the startup waits for the first catalog | `5000` |
 | `OMNIGRAPH_CACHE_DIR` | Where the local cache lives | `~/.pi-harness-runtime/omnigraph` |
@@ -324,10 +327,11 @@ takes precedence over the key file.
 | `OMNIGRAPH_SKILL_REPO_PATH` | A checkout of the skills, to read the files of a skill | unset |
 | `OMNIGRAPH_APPROVED_REVISION` | The one revision that is accepted: nothing of another revision is advertised, loaded or reused | unset |
 
-Without an explicit `OMNIGRAPH_SOURCE_MODE`, the skill service of the
-harness keeps the place when it is configured: a graph that is configured
-next to it does not silently take the place of the service. Set
-`OMNIGRAPH_SOURCE_MODE=omnigraph` to make the graph the source.
+Without an explicit `OMNIGRAPH_SOURCE_MODE`, the graph is the source of the
+skills. A machine whose endpoint or credential is missing says so in the
+startup row, naming the setting that is missing. Set
+`OMNIGRAPH_SOURCE_MODE=saas` to keep the skill service of the harness in
+place, or `OMNIGRAPH_SOURCE_MODE=off` to turn the graph off.
 
 ### Use it
 

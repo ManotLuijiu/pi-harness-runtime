@@ -66,13 +66,14 @@ function main(): void {
 					readFileSync(options.review, "utf8"),
 				) as ReviewSummary);
 	// A review of another run would judge the wrong answers, so it is
-	// refused before it can be published with the artifact.
+	// refused before it can be published with the artifact. The reason of
+	// the refusal is kept, because it names what does not match.
 	if (review !== undefined) {
 		try {
 			assertReviewMatchesArtifact(review, artifact);
-		} catch {
+		} catch (error) {
 			throw new Error(
-				`the review of ${options.review} does not belong to the artifact of ${options.artifact}: rebuild it with the review command`,
+				`the review of ${options.review} does not belong to the artifact of ${options.artifact}: ${error instanceof Error ? error.message : String(error)}`,
 			);
 		}
 	}

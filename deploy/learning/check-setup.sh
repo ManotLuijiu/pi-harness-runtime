@@ -11,7 +11,7 @@
 # present and 1 when something is missing, so the script can be used in a
 # pipeline of the owner.
 
-set -u
+set -euo pipefail
 
 KEYS="${PI_HARNESS_KEYS_DIR:-$HOME/.pi-harness-runtime/keys}"
 present=0
@@ -29,16 +29,26 @@ report_missing() {
 }
 
 # A key file: it exists, it is not empty and it is not readable by others.
+# An optional file is reported when it is not there: it never fails the
+# check. An optional file never fails the check: the exit code of the check
+# is about the settings that are missing, and an optional setting that is
+# not there is not missing. A file that is there is reported, also when it
+# has to be tightened.
 key_file() {
 	local file="$1"
 	local fix="$2"
+	local optional="${3:-}"
 	local path="$KEYS/$file"
-	if [ ! -f "$path" ]; then
-		report_missing "$file (in $KEYS)" "$fix"
-		return
-	fi
-	if [ ! -s "$path" ]; then
-		report_missing "$file is empty" "$fix"
+	if [ ! -f "$path" ] || [ ! -s "$path" ]; then
+		if [ -n "$optional" ]; then
+			printf '[optional] %s\n' "$file (in $KEYS) is not there"
+			return
+		fi
+		if [ ! -f "$path" ]; then
+			report_missing "$file (in $KEYS)" "$fix"
+		else
+			report_missing "$file is empty" "$fix"
+		fi
 		return
 	fi
 	local mode
@@ -48,9 +58,28 @@ key_file() {
 		report_ok "$file exists (mode $mode)"
 		;;
 	*)
-		report_missing "$file has the mode $mode" "chmod 600 $path"
+		if [ -n "$optional" ]; then
+			printf '[optional] %s has the mode %s\n' "$file" "$mode"
+			printf '           %s\n' "chmod 600 $path"
+		else
+			report_missing "$file has the mode $mode" "chmod 600 $path"
+		fi
 		;;
 	esac
+}
+
+# A setting of the graph: the environment variable and the key file are
+# two ways to give the same value, and the runtime accepts either one.
+# The check accepts either one too: one requirement, one report.
+graph_setting() {
+	local name="$1"
+	local file="$2"
+	local fix="$3"
+	if [ -n "${!name:-}" ]; then
+		report_ok "$name is set"
+		return
+	fi
+	key_file "$file" "$fix"
 }
 
 # An environment variable: it is set and it is not empty.
@@ -79,18 +108,14 @@ if [ -n "${PI_SESSION_DIAGNOSTICS:-}" ] &&
 fi
 
 printf '\nThe shared skill graph\n'
-env_var OMNIGRAPH_URL \
-	"export OMNIGRAPH_URL=https://graph.example.invalid (your own endpoint) or write omnigraph-url.txt"
-key_file omnigraph-url.txt \
-	"install -m 600 the address of your graph at $KEYS/omnigraph-url.txt"
-key_file omnigraph-source-mode.txt \
-	"install -m 600 the mode of your graph at $KEYS/omnigraph-source-mode.txt"
-key_file omnigraph-skills-token.txt \
-	"export the reader credential of your graph at $KEYS/omnigraph-skills-token.txt"
+graph_setting OMNIGRAPH_URL omnigraph-url.txt \
+	"export OMNIGRAPH_URL=https://graph.example.invalid (your own endpoint) or write omnigraph-url.txt into $KEYS"
+graph_setting OMNIGRAPH_SKILLS_TOKEN omnigraph-skills-token.txt \
+	"export OMNIGRAPH_SKILLS_TOKEN (the credential of the reader) or write omnigraph-skills-token.txt into $KEYS"
 key_file omnigraph-draft-token.txt \
-	"export the draft credential of your graph at $KEYS/omnigraph-draft-token.txt (optional)"
+	"export the draft credential of your graph at $KEYS/omnigraph-draft-token.txt (optional)" optional
 key_file omnigraph-publisher-token.txt \
-	"export the publisher credential of your graph at $KEYS/omnigraph-publisher-token.txt (optional)"
+	"export the publisher credential of your graph at $KEYS/omnigraph-publisher-token.txt (optional)" optional
 
 printf '\nThe workflow of the learning\n'
 env_var PI_LEARNING \

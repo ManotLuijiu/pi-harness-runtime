@@ -37,7 +37,9 @@
       "sourceMode": {
         "env": "OMNIGRAPH_SOURCE_MODE",
         "file": "omnigraph-source-mode.txt",
-        "example": "omnigraph"
+        "example": "omnigraph",
+        "optional": true,
+        "note": "The graph is the source of the skills by default, so the mode is not needed. Set it to saas to keep the skill service of the harness in place, or to off to turn the graph off."
       },
       "writePath": {
         "env": "OMNIGRAPH_WRITE_PATH",
