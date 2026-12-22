@@ -291,6 +291,7 @@ import {
 import {
 	attributeRunStop,
 	clearRunStopAttribution,
+	readRunStopAttribution,
 	settleRunStop,
 	type RunStopCause,
 } from "./harness/run-stop-attribution.ts";
@@ -2944,6 +2945,41 @@ function repetitionGuardActionId(generation: number): string {
  */
 const REPETITION_RESUME_PROMPT =
 	"resume\n\nThe output of the request repeated itself and the run was stopped. Continue the request from where it stopped, and do not repeat the answer that repeated itself.";
+
+/**
+ * The open work that the request owns.
+ *
+ * The live list of the todos is the source: a list that cannot be read says
+ * nothing, and an empty list says that the request owns no work. The items
+ * are the todos of the request, so a todo of an earlier request is not the
+ * work of this one.
+ *
+ * A recovery continues an item of the request, so the items are the
+ * candidates of that continuation: the guarded path names the one that may
+ * run.
+ */
+async function repetitionOwnedWork(): Promise<{
+	readable: boolean;
+	open: LifecycleTodo[];
+}> {
+	try {
+		const snapshot = await readRequestWorkSnapshot();
+		if (!snapshot.available || snapshot.items === null) {
+			return { readable: false, open: [] };
+		}
+		const own = snapshot.ownItems ?? snapshot.items;
+		return {
+			readable: true,
+			open: own.filter((item) => {
+				const status = String(item.status ?? "");
+				return status === "pending" || status === "in_progress";
+			}),
+		};
+	} catch {
+		// A list that cannot be read is not an empty list.
+		return { readable: false, open: [] };
+	}
+}
 
 /**
  * Is the budget of the work of the request spent?
@@ -13352,22 +13388,34 @@ issue is not authorized work of the current request).
 		// message, and the live repetition must survive that start.
 		const state = repetitionGuard.takeState();
 		if (!state) return;
+		// The stop of the guard is the only stop that may be recovered: the
+		// Escape of the human is a decision of the human, and it is never
+		// overridden. The attribution of the run names the stop that the
+		// seams of the run have seen.
+		const stoppedByGuard =
+			repetitionGuard.stoppedByGuard() || readRunStopAttribution() === "guard";
+		// The live todos of the request: the recovery continues a todo that
+		// the request owns, and a todo of another request is not its work.
+		const owned = await repetitionOwnedWork();
 		const decision = decideRepetitionRecovery({
 			detected: true,
+			stoppedByGuard,
 			recoveryTried: repetitionGuard.recoveryTried(),
 			requestMatches:
 				state.requestGeneration === requestScopeTracker.generation,
 			work: await currentRequestWorkState(),
+			todosReadable: owned.readable,
+			ownedOpenTodo: owned.open.length > 0,
 			paused: todoContinuationHandle?.isExplicitlyPaused() === true,
 			questionOpen: isQuestionOpen(
 				sharedState.pqController?.getCurrentQuestion?.(),
 			),
 			budgetSpent: await repetitionBudgetSpent(),
 		});
+		// The row leaves with the decision: the run repeated itself and the
+		// harness does not recover it again.
+		pendingActions.remove(repetitionGuardActionId(state.requestGeneration));
 		if (decision.action !== "recover") {
-			// The row leaves with the decision: the run repeated itself and
-			// the harness does not recover it again.
-			pendingActions.remove(repetitionGuardActionId(state.requestGeneration));
 			if (decision.action === "block") {
 				logToFile(
 					"[repetition-guard]",
@@ -13377,21 +13425,54 @@ issue is not authorized work of the current request).
 					jobId: "repetition-guard",
 					requirement: `the output of the request repeated itself again and the recovery was refused: ${decision.reason}`,
 				});
+			} else {
+				// The recovery was skipped, and the reason says why: a resume
+				// that nobody hears of is a repetition that nobody hears of.
+				logToFile(
+					"[repetition-guard]",
+					`the recovery was skipped: ${decision.reason}`,
+				);
 			}
 			return;
 		}
 		// One recovery per run: a repetition that survives its recovery is
 		// not recovered a second time.
-		if (!repetitionGuard.claimRecovery()) return;
-		// The row leaves with the recovery: the session keeps the promise
-		// of one recovery, and the recovery is on its way.
-		pendingActions.remove(repetitionGuardActionId(state.requestGeneration));
-		await queueAutoResume("repetition-guard", REPETITION_RESUME_PROMPT, "steer", {
-			// The recovery continues the request that repeated itself. The
-			// guard of a stale resume reads that scope and neutralizes the
-			// recovery when the human replaced the request in the meantime.
-			scope: "request",
-		});
+		if (!repetitionGuard.claimRecovery()) {
+			logToFile(
+				"[repetition-guard]",
+				"the recovery was skipped: the recovery of this run was already claimed",
+			);
+			return;
+		}
+		// The recovery goes through the guarded path of the todos: the
+		// guards of the session decide whether the continuation may go out,
+		// and the message names the open item of the request. The request
+		// and its unfinished todo are preserved: the continuation carries the
+		// generation of the request, so a stale recovery cannot continue a
+		// request that the human replaced in the meantime.
+		const dispatched = await dispatchRequestContinuation(
+			REPETITION_RESUME_PROMPT,
+			{
+				action: "continue",
+				reason: decision.reason,
+				work: "unfinished",
+				candidates: owned.open,
+			},
+			{
+				reason: `the output of the request repeated itself and the run was stopped: ${decision.reason}`,
+			},
+		);
+		if (dispatched) {
+			logToFile(
+				"[repetition-guard]",
+				`the recovery was queued: ${decision.reason}`,
+			);
+			return;
+		}
+		logToFile(
+			"[repetition-guard]",
+			"the recovery was skipped: the guarded path did not continue the request",
+		);
 	});
 
 	// The run settled: an answer that carried a malformed framing of the
@@ -15998,6 +16079,7 @@ issue is not authorized work of the current request).
 	async function dispatchRequestContinuation(
 		instruction: string,
 		decision: ContinuationDecision,
+		options?: { reason?: string },
 	): Promise<boolean> {
 		const controller = sharedState.todoContinuationController as {
 			decide?: (options?: {
@@ -16049,7 +16131,7 @@ issue is not authorized work of the current request).
 		const result = await controller.dispatchAdvisory(message, {
 			itemId: eligible.nextItemId,
 			meta: {
-				reason: "the request of the user continues",
+				reason: options?.reason ?? "the request of the user continues",
 				requestGeneration: String(requestScopeTracker.generation),
 			},
 		});

@@ -308,6 +308,43 @@ test("the tail that straddles two blocks of the context is removed", () => {
 	assert.match(text, /the answer starts/);
 });
 
+test("the cleanup of the noise keeps the prose between the markers", () => {
+	// The output of a provider arrives in pieces: the marker of the
+	// provider repeats and the prose between the markers carries the
+	// findings of the review. The cleanup removes the markers of the
+	// provider, not the prose between them.
+	const marker = "]<]\u200bminimax[>[";
+	const prose = "the review of the diff continues ";
+	const answer = `FINDING: the recovery must not dispatch a second resume\n${Array.from(
+		{ length: 40 },
+		(_unused, index) => `${marker} ${prose}${index} `,
+	).join("")}`;
+	// The motif of the detector is the framed word and not the whole token
+	// of the provider, so the finding is the one of the real detector.
+	const detector = new RepetitionDetector();
+	let finding;
+	for (let index = 0; index < answer.length; index += 37) {
+		finding = detector.push(answer.slice(index, index + 37)) ?? finding;
+	}
+	assert.ok(finding, "the guard did not find the repetition");
+	const message = {
+		role: "assistant",
+		content: [{ type: "text", text: answer }],
+	};
+	const without = withoutRepetitiveTail(message, finding);
+	const text = without.content.map((block) => block.text).join("");
+	assert.ok(
+		!text.includes(marker),
+		"the token of the provider is still in the context",
+	);
+	assert.match(text, /FINDING: the recovery must not dispatch a second resume/);
+	assert.match(
+		text,
+		new RegExp(`${prose}39`),
+		"the prose between the markers is gone",
+	);
+});
+
 test("the stop of the guard is taken by the boundary of the run", () => {
 	const runtime = new RepetitionGuardRuntime({
 		identity: {
@@ -387,9 +424,12 @@ test("the fact of the stop is recorded only when the run was stopped", () => {
 test("the block of the gate keeps the fact that would refuse the recovery", () => {
 	const decision = decideRepetitionRecovery({
 		detected: true,
+		stoppedByGuard: true,
 		recoveryTried: true,
 		requestMatches: true,
 		work: "unfinished",
+		todosReadable: true,
+		ownedOpenTodo: true,
 		paused: false,
 		questionOpen: false,
 		budgetSpent: true,
@@ -569,9 +609,12 @@ test("every repetition of the run is kept out of the context", () => {
 test("the recovery is decided by the facts of the session", () => {
 	const base = {
 		detected: true,
+		stoppedByGuard: true,
 		recoveryTried: false,
 		requestMatches: true,
 		work: "unfinished",
+		todosReadable: true,
+		ownedOpenTodo: true,
 		paused: false,
 		questionOpen: false,
 		budgetSpent: false,
@@ -629,9 +672,12 @@ test("the recovery is decided by the facts of the session", () => {
 test("a request that waits for its review is not recovered", () => {
 	const base = {
 		detected: true,
+		stoppedByGuard: true,
 		recoveryTried: false,
 		requestMatches: true,
 		work: "unfinished",
+		todosReadable: true,
+		ownedOpenTodo: true,
 		paused: false,
 		questionOpen: false,
 		budgetSpent: false,

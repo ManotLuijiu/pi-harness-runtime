@@ -197,25 +197,67 @@ export function readOmnigraphConfig(
  * The mode of the source.
  *
  * The mode is a decision, so it is written down instead of guessed. An
- * explicit mode wins. Without one, the skill service of the harness keeps
- * the priority: it is the source that the machine already uses, and a
- * graph that is configured next to it does not silently take the place
- * of the service.
+ * explicit mode always wins: `off` turns the source off and `saas` keeps
+ * the skill service of the harness in place.
+ *
+ * Without an explicit mode the graph is the source. The deployment reads
+ * the shared graph, so a machine whose configuration is incomplete is a
+ * machine whose graph is not configured yet - and the startup row says
+ * which setting is missing instead of hiding the graph behind a mode
+ * file. The standard setup therefore needs the endpoint and the credential
+ * of the reader, and no `OMNIGRAPH_SOURCE_MODE` and no
+ * `omnigraph-source-mode.txt`.
  */
 export function readOmnigraphSourceMode(
 	env: OmnigraphEnv = process.env,
-	options: { saasConfigured?: boolean } = {},
+	// The second argument is kept for one release: a caller that still
+	// passes `saasConfigured` keeps compiling. The mode of the source is
+	// decided by the configuration now, never by the skill service of the
+	// harness.
+	_options: { saasConfigured?: boolean } = {},
 ): OmnigraphSourceMode {
 	const explicit = env.OMNIGRAPH_SOURCE_MODE?.trim().toLowerCase();
 	if (explicit === "omnigraph" || explicit === "saas" || explicit === "off") {
 		return explicit;
 	}
-	const omnigraphConfigured = Boolean(
-		env.OMNIGRAPH_URL?.trim() && env.OMNIGRAPH_SKILLS_TOKEN?.trim(),
-	);
-	if (!omnigraphConfigured) return "off";
-	if (options.saasConfigured) return "saas";
 	return "omnigraph";
+}
+
+/**
+ * The settings that the resolved configuration is missing.
+ *
+ * The gap is read from the environment that the caller resolved - the
+ * environment and the per-user files together - so the row names the
+ * setting that is really missing and never asks a machine for a setting it
+ * already has.
+ *
+ * The gap never carries the credential: only the fact that it is missing
+ * is a fact of the configuration.
+ */
+export interface OmnigraphGap {
+	/** The endpoint of the deployment is missing. */
+	endpoint: boolean;
+	/** The credential of the reader is missing. */
+	credential: boolean;
+}
+
+/**
+ * Read the gap of the resolved configuration.
+ *
+ * The environment that the caller passes has to be the resolved one: the
+ * per-user files are read by `loadOmnigraphEnvironment`, which puts the
+ * endpoint, the mode and the credential of the reader into the
+ * environment. A caller that passes the raw `process.env` of a machine
+ * that keeps its configuration in the per-user files reads a gap that the
+ * machine does not have.
+ */
+export function readOmnigraphGap(
+	env: OmnigraphEnv = process.env,
+): OmnigraphGap {
+	return {
+		endpoint: !env.OMNIGRAPH_URL?.trim(),
+		credential: !env.OMNIGRAPH_SKILLS_TOKEN?.trim(),
+	};
 }
 
 /**

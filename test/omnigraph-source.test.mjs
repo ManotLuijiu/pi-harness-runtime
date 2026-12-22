@@ -12,6 +12,7 @@ import assert from "node:assert/strict";
 import {
 	normalizeOmnigraphUrl,
 	readOmnigraphConfig,
+	readOmnigraphGap,
 	readOmnigraphSourceMode,
 	redactOmnigraphSecret,
 } from "../harness/omnigraph/config.ts";
@@ -100,10 +101,11 @@ test("a value of the configuration that is not a number is ignored", () => {
 	assert.equal(config?.timeoutMs, 15_000);
 });
 
-test("the mode of the source is a decision, not a guess", () => {
-	// Nothing is configured: no remote source.
-	assert.equal(readOmnigraphSourceMode({}), "off");
-	// Only the graph is configured: the graph holds the skills.
+test("the graph is the source of a normal startup, and an explicit mode wins", () => {
+	// Nothing is configured: the graph is still the source, and the
+	// startup row names the setting that is missing.
+	assert.equal(readOmnigraphSourceMode({}), "omnigraph");
+	// The graph is configured: the graph holds the skills.
 	assert.equal(
 		readOmnigraphSourceMode({
 			OMNIGRAPH_URL: "https://graph.example",
@@ -111,35 +113,61 @@ test("the mode of the source is a decision, not a guess", () => {
 		}),
 		"omnigraph",
 	);
-	// Both are configured: the service of the harness keeps the place,
-	// so the behaviour of the machine does not change silently.
+	// The skill service of the harness does not take the place of the
+	// graph silently: the graph stays the source.
 	assert.equal(
-		readOmnigraphSourceMode(
-			{
-				OMNIGRAPH_URL: "https://graph.example",
-				OMNIGRAPH_SKILLS_TOKEN: "token",
-			},
-			{ saasConfigured: true },
-		),
+		readOmnigraphSourceMode({
+			OMNIGRAPH_URL: "https://graph.example",
+			OMNIGRAPH_SKILLS_TOKEN: "token",
+			OMNIGRAPH_SOURCE_MODE: "saas",
+		}),
 		"saas",
 	);
-	// An explicit mode wins over both.
+	// An explicit mode wins over the default.
 	assert.equal(
-		readOmnigraphSourceMode(
-			{
-				OMNIGRAPH_URL: "https://graph.example",
-				OMNIGRAPH_SKILLS_TOKEN: "token",
-				OMNIGRAPH_SOURCE_MODE: "omnigraph",
-			},
-			{ saasConfigured: true },
-		),
+		readOmnigraphSourceMode({
+			OMNIGRAPH_URL: "https://graph.example",
+			OMNIGRAPH_SKILLS_TOKEN: "token",
+			OMNIGRAPH_SOURCE_MODE: "omnigraph",
+		}),
 		"omnigraph",
 	);
+	assert.equal(readOmnigraphSourceMode({ OMNIGRAPH_SOURCE_MODE: "off" }), "off");
+	// The mode is read case-insensitively and trimmed.
 	assert.equal(
-		readOmnigraphSourceMode({ OMNIGRAPH_SOURCE_MODE: "off" }, {
-			saasConfigured: true,
-		}),
+		readOmnigraphSourceMode({ OMNIGRAPH_SOURCE_MODE: "  Off  " }),
 		"off",
+	);
+});
+
+test("the gap of the configuration names the setting that is missing", () => {
+	// Nothing is there: both settings are missing.
+	assert.deepEqual(readOmnigraphGap({}), {
+		endpoint: true,
+		credential: true,
+	});
+	// Only the credential is there: the endpoint is the missing one.
+	assert.deepEqual(readOmnigraphGap({ OMNIGRAPH_SKILLS_TOKEN: "token" }), {
+		endpoint: true,
+		credential: false,
+	});
+	// Only the endpoint is there: the credential is the missing one.
+	assert.deepEqual(
+		readOmnigraphGap({ OMNIGRAPH_URL: "https://graph.example" }),
+		{ endpoint: false, credential: true },
+	);
+	// Both are there: nothing is missing.
+	assert.deepEqual(
+		readOmnigraphGap({
+			OMNIGRAPH_URL: "https://graph.example",
+			OMNIGRAPH_SKILLS_TOKEN: "token",
+		}),
+		{ endpoint: false, credential: false },
+	);
+	// A blank value is a missing value: it is not a setting.
+	assert.deepEqual(
+		readOmnigraphGap({ OMNIGRAPH_URL: "   ", OMNIGRAPH_SKILLS_TOKEN: "  " }),
+		{ endpoint: true, credential: true },
 	);
 });
 

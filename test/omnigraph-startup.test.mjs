@@ -137,7 +137,7 @@ test("the skills of the graph are discovered natively, as stubs", async () => {
 	}
 });
 
-test("a machine without the graph gets the row that says how to configure it", () => {
+test("a machine without the graph names the settings that are missing", () => {
 	const pi = fakePi();
 	const sink = recorder();
 	initOmnigraphSkills(pi, {
@@ -149,20 +149,54 @@ test("a machine without the graph gets the row that says how to configure it", (
 	assert.equal(sink.rows.length, 1);
 	const row = sink.rows[0];
 	assert.equal(row.label, "Omnigraph");
-	assert.equal(row.status, "info");
+	// The graph is the source of a normal startup, and it is not
+	// configured here: the row is a warning about the settings.
+	assert.equal(row.status, "warn");
 	assert.equal(row.anchor, "Qdrant");
-	assert.match(row.text, /not configured/);
+	assert.match(row.text, /Omnigraph endpoint and reader credential missing/);
 	const details = row.details.join("\n");
 	assert.match(details, /OMNIGRAPH_URL/);
 	assert.match(details, /OMNIGRAPH_SKILLS_TOKEN/);
 	assert.match(details, /omnigraph-skills-token\.txt/);
-	assert.match(details, /set OMNIGRAPH_SOURCE_MODE=omnigraph/);
-	// The row does not promise the tools of the graph: they are not
-	// registered on a machine that does not read the graph.
-	assert.match(details, /its tools are not registered/);
+	// A mode file is not a prerequisite: the row does not ask for one.
+	assert.doesNotMatch(details, /omnigraph-source-mode\.txt/);
+	assert.match(details, /no source mode file is needed/);
 	assert.equal(pi.commands.length, 0);
-	// The graph is not the source of this machine: no tool, no command.
+	// The graph is not read: no tool, no command.
 	assert.equal(pi.tools.length, 0);
+});
+
+test("the credential of the machine is enough to name the endpoint as missing", () => {
+	const home = mkdtempSync(join(tmpdir(), "omnigraph-home-"));
+	try {
+		// The credential of the reader is in the key file of the machine:
+		// the row must name the endpoint and not ask for the credential
+		// again.
+		const keyDir = join(home, ".pi-harness-runtime", "keys");
+		mkdirSync(keyDir, { recursive: true });
+		writeFileSync(join(keyDir, "omnigraph-skills-token.txt"), "the-token\n");
+		const pi = fakePi();
+		const sink = recorder();
+		initOmnigraphSkills(pi, {
+			insert: sink.insert,
+			log: () => {},
+			saasConfigured: false,
+			env: { HOME: home },
+		});
+		const row = sink.rows[0];
+		assert.equal(row.status, "warn");
+		assert.match(row.text, /Omnigraph endpoint missing/);
+		const details = row.details.join("\n");
+		assert.match(details, /set OMNIGRAPH_URL/);
+		assert.match(details, /omnigraph-url\.txt/);
+		// The credential is resolved: the row does not ask for it, and it
+		// never prints its value.
+		assert.doesNotMatch(details, /set OMNIGRAPH_SKILLS_TOKEN/);
+		assert.match(details, /The credential of the reader is set/);
+		assert.doesNotMatch(details, /the-token/);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
 });
 
 test("a graph that is turned off on purpose says so, and names the way back", () => {
@@ -178,7 +212,10 @@ test("a graph that is turned off on purpose says so, and names the way back", ()
 	const row = sink.rows[0];
 	assert.equal(row.status, "info");
 	assert.match(row.text, /disabled/);
-	assert.match(row.details.join("\n"), /OMNIGRAPH_SOURCE_MODE=off/);
+	// The way back has to work for every source of the mode: the
+	// environment wins over the per-user file, so the environment is
+	// named.
+	assert.match(row.details.join("\n"), /set OMNIGRAPH_SOURCE_MODE=omnigraph/);
 	assert.equal(pi.tools.length, 0);
 });
 
@@ -194,9 +231,12 @@ test("a source that is on, but not configured, is reported and stays next to Qdr
 	const row = sink.rows[0];
 	assert.equal(row.label, "Omnigraph");
 	assert.equal(row.status, "warn");
-	assert.match(row.text, /endpoint or the credential is missing/);
+	assert.match(row.text, /Omnigraph endpoint and reader credential missing/);
 	assert.match(row.details.join("\n"), /OMNIGRAPH_URL/);
 	assert.match(row.details.join("\n"), /OMNIGRAPH_SKILLS_TOKEN/);
+	// The row does not ask for a mode file: the mode is already the
+	// default of a normal startup.
+	assert.doesNotMatch(row.details.join("\n"), /omnigraph-source-mode\.txt/);
 	// The row is placed again when the row of Qdrant appears.
 	startup.placeRow("Qdrant");
 	const last = sink.rows[sink.rows.length - 1];
@@ -251,21 +291,58 @@ test("the row of a machine without the graph stays next to the row of Qdrant", (
 	assert.equal(last.label, "Omnigraph");
 });
 
-test("the skill service of the harness keeps the place, and the row says so", () => {
-	const pi = fakePi();
-	const sink = recorder();
-	initOmnigraphSkills(pi, {
-		insert: sink.insert,
-		log: () => {},
-		saasConfigured: true,
-		env: configuredEnv("/tmp/omnigraph-startup-saas"),
-	});
-	const row = sink.rows.find((entry) => entry.label === "Omnigraph");
-	assert.ok(row);
-	assert.equal(row.status, "info");
-	assert.equal(row.anchor, "Qdrant");
-	assert.match(row.text, /the skill service of the harness/);
-	assert.equal(pi.tools.length, 0);
+test("the graph stays the source when the skill service of the harness is configured", async () => {
+	const cacheDir = mkdtempSync(join(tmpdir(), "omnigraph-startup-saas-"));
+	try {
+		const pi = fakePi();
+		const sink = recorder();
+		const startup = initOmnigraphSkills(pi, {
+			insert: sink.insert,
+			log: () => {},
+			saasConfigured: true,
+			env: configuredEnv(cacheDir),
+			fetchImpl: async () => new Response(catalogAnswer(), { status: 200 }),
+		});
+		await startup.ready;
+		startup.placeRow("Qdrant");
+		const row = sink.rows.find((entry) => entry.label === "Omnigraph");
+		assert.ok(row);
+		assert.equal(row.anchor, "Qdrant");
+		// The graph is the source by default: the skill service of the
+		// harness does not take its place silently.
+		assert.equal(row.status, "ok");
+		assert.match(row.text, /https:\/\/graph\.example/);
+		assert.ok(pi.tools.length > 0, "the tools of the graph were not registered");
+	} finally {
+		rmSync(cacheDir, { recursive: true, force: true });
+	}
+});
+
+test("the graph is ready after a successful catalog response, without a mode file", async () => {
+	const cacheDir = mkdtempSync(join(tmpdir(), "omnigraph-startup-nomode-"));
+	try {
+		const pi = fakePi();
+		const sink = recorder();
+		const env = configuredEnv(cacheDir);
+		// No OMNIGRAPH_SOURCE_MODE and no mode file: the standard setup.
+		delete env.OMNIGRAPH_SOURCE_MODE;
+		const startup = initOmnigraphSkills(pi, {
+			insert: sink.insert,
+			log: () => {},
+			saasConfigured: false,
+			env,
+			fetchImpl: async () => new Response(catalogAnswer(), { status: 200 }),
+		});
+		await startup.ready;
+		startup.placeRow("Qdrant");
+		const row = sink.rows.find((entry) => entry.label === "Omnigraph");
+		assert.ok(row);
+		assert.equal(row.status, "ok");
+		assert.match(row.text, /ready \(https:\/\/graph\.example\)/);
+		assert.ok(pi.tools.length > 0, "the tools of the graph were not registered");
+	} finally {
+		rmSync(cacheDir, { recursive: true, force: true });
+	}
 });
 
 test("a graph that refuses the credential is reported, and is not ready", async () => {
@@ -360,7 +437,10 @@ test("a turned-off row names what is missing and the way back", () => {
 	const details = sink.rows[0].details.join("\n");
 	assert.match(details, /set OMNIGRAPH_URL/);
 	assert.match(details, /set OMNIGRAPH_SKILLS_TOKEN/);
-	assert.match(details, /remove OMNIGRAPH_SOURCE_MODE=off/);
+	// The mode can come from the per-user file, so the advice names the
+	// environment (which wins) and the file itself.
+	assert.match(details, /set OMNIGRAPH_SOURCE_MODE=omnigraph/);
+	assert.match(details, /omnigraph-source-mode\.txt/);
 });
 
 test("a turned-off row does not ask for what is already set", () => {

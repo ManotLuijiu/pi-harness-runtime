@@ -1531,6 +1531,80 @@ test("healthy local and global logging is a single quiet startup row", () => {
 	}
 });
 
+test("an empty, configured session says that the server is checked later", () => {
+	const row = sessionDiagnosticsRow(
+		localFacts({ storage: "both", deliveryVerified: false }),
+	);
+	// Zero events is not a failure: the row says what is true instead of
+	// waiting for an acknowledgement that was never asked for.
+	assert.equal(row.status, "wait");
+	assert.equal(
+		row.text,
+		"Local archive ready. Server delivery will be checked after the first diagnostic event.",
+	);
+	assert.doesNotMatch(row.text, /has not acknowledged/);
+	const text = row.details.join(" ");
+	assert.match(text, /local archive is ready/i);
+	assert.match(text, /checked after the first diagnostic event/);
+});
+
+test("a queued first batch reports that it waits for the acknowledgement", () => {
+	const row = sessionDiagnosticsRow(
+		localFacts({
+			storage: "both",
+			deliveryVerified: false,
+			recorded: 1,
+			archived: 1,
+			spoolDepth: 1,
+		}),
+	);
+	assert.equal(row.status, "wait");
+	assert.match(row.text, /wait for the acknowledgement of the server/);
+	assert.doesNotMatch(row.text, /has not acknowledged yet/);
+	const text = row.details.join(" ");
+	assert.match(text, /wait for the acknowledgement of the server/);
+});
+
+test("an unavailable remote leg is not a session that waits", () => {
+	const row = sessionDiagnosticsRow(
+		localFacts({
+			storage: "both",
+			deliveryVerified: false,
+			archived: 4,
+			remoteUnavailableReason: "the ingest endpoint refused the connection",
+		}),
+	);
+	// The details already know that the remote leg is unavailable: the
+	// headline must not say that the server has not acknowledged yet.
+	assert.equal(row.status, "warn");
+	assert.doesNotMatch(row.text, /has not acknowledged/);
+	assert.match(row.text, /the server is not available/);
+	const text = row.details.join(" ");
+	assert.match(text, /NOT delivered to the server/);
+	assert.match(text, /the ingest endpoint refused the connection/);
+	// The local archive keeps its own state.
+	assert.match(text, /local archive/);
+});
+
+test("a failed delivery keeps the local archive healthy and says so", () => {
+	const row = sessionDiagnosticsRow(
+		localFacts({
+			storage: "both",
+			deliveryVerified: false,
+			recorded: 3,
+			archived: 3,
+			deliveryHealthy: false,
+			deliveryFailed: 2,
+			deliveryLastError: "HTTP 503",
+		}),
+	);
+	assert.equal(row.status, "warn");
+	assert.match(row.text, /the last delivery failed/);
+	const text = row.details.join(" ");
+	assert.match(text, /HTTP 503/);
+	assert.match(text, /local archive/);
+});
+
 test("configured logging awaiting delivery omits setup instructions", () => {
 	const row = sessionDiagnosticsRow(localFacts({ storage: "both", deliveryVerified: false }));
 	assert.equal(row.status, "wait");
