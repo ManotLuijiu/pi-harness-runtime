@@ -1,4 +1,4 @@
-## [1.1.566](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.566) (2026-12-20)
+## [1.1.567](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.567) (2026-12-22)
 
 
 ### Features
@@ -63,11 +63,13 @@
 * **recovery:** a MiniMax quota exhaustion waits for the captured reset plus ten minutes ([5af08a0](https://github.com/ManotLuijiu/pi-harness-runtime/commit/5af08a0e86c8c93fa5b7ff64a7b08e4514bc68f3))
 * **review:** implement the council-inspired outside code review pilot ([9d974f4](https://github.com/ManotLuijiu/pi-harness-runtime/commit/9d974f4db266a160b8d6389794fb09bc15d3ecd1))
 * **review:** the review starts on its own when the implementation is done ([04f51f5](https://github.com/ManotLuijiu/pi-harness-runtime/commit/04f51f599cd3222b6c74dd8fadb1373bd72d9bd7))
+* **runtime:** recover a repetition abort through Jev, default Omnigraph, name the missing setting ([d5bb598](https://github.com/ManotLuijiu/pi-harness-runtime/commit/d5bb598d13c75d22929cdfa38a3f1ee0b919f362))
 * **scope:** a marked resume and a backlog that only an approval starts ([19d3320](https://github.com/ManotLuijiu/pi-harness-runtime/commit/19d33204819cf05e678996fddf4c4621f0dd7d2f))
 * **skills:** the OmniGraph source, read-only, with its row in the startup ([cc42e5f](https://github.com/ManotLuijiu/pi-harness-runtime/commit/cc42e5f50edc9be4b8415c039a42a935ecc16072))
 * **status:** the status line names the phase, the progress and the children ([0167bf3](https://github.com/ManotLuijiu/pi-harness-runtime/commit/0167bf396a0b987c1d44f3b869351976a951dd65))
 * **test:** the task waits for the final tier of the validation plan ([fa147db](https://github.com/ManotLuijiu/pi-harness-runtime/commit/fa147dbf7d50d56e6ea48c6d8fbb4fcb190caf8a))
 * updated Omnigraph status ([d46d56e](https://github.com/ManotLuijiu/pi-harness-runtime/commit/d46d56ef2a2317cbefbe89c5a7b3e1a082af0e9a))
+* updated RULES.md ([460003d](https://github.com/ManotLuijiu/pi-harness-runtime/commit/460003d96a5c6d3fef1cbcd8d02c298f424d4748))
 * **validation:** a large job starts with a measured pilot ([425964b](https://github.com/ManotLuijiu/pi-harness-runtime/commit/425964b04a3d4fa02adfabed47ff62c5ec2b9c28))
 * **validation:** the size of a job is a fact, not a phrase ([8aa6c11](https://github.com/ManotLuijiu/pi-harness-runtime/commit/8aa6c119565d0f8412dc8aeafa6b295d47d3f093))
 * **workspace:** a Frappe bench names the mode of the workspace ([9d58517](https://github.com/ManotLuijiu/pi-harness-runtime/commit/9d585172063a330992fee933316e268ae9985e3c))
@@ -89,6 +91,8 @@
 * **ci:** the newest attempt of a run decides, not the attempt that failed ([9d7adcc](https://github.com/ManotLuijiu/pi-harness-runtime/commit/9d7adcc31cbacc517c3c1a9bcd3956be94c908ef))
 * **codex:** let the fake CLI create a default config home ([f454107](https://github.com/ManotLuijiu/pi-harness-runtime/commit/f454107c1407fc5873d467e6492012e5d40e7858))
 * **codex:** write the MCP entry additively and run the setup in a child process ([582c68a](https://github.com/ManotLuijiu/pi-harness-runtime/commit/582c68a1e9d7c2c9467b46023b489229c0c67a8d))
+* **context-compiler:** bind the blinded review of the pilot to its artifact ([8dd70af](https://github.com/ManotLuijiu/pi-harness-runtime/commit/8dd70af3c4712aaf87765cebfac087a809ba0126))
+* **context-compiler:** measure the pilot review against the threshold of the artifact ([9faaceb](https://github.com/ManotLuijiu/pi-harness-runtime/commit/9faaceb60527d9841c67fa264f4c74c9dc4af24c))
 * **context:** show the percentage of the context once in the notice ([b7053e7](https://github.com/ManotLuijiu/pi-harness-runtime/commit/b7053e769d1c9e7b38a659e6a246dd48ad3eb5ed))
 * **contracts:** name the key of the case and not the key of the machine ([3b36a2b](https://github.com/ManotLuijiu/pi-harness-runtime/commit/3b36a2bbaa7e92120d7cf4b3bbbbb107e34e5449))
 * **decision-runtime:** tolerate a message without question text ([37fa4c6](https://github.com/ManotLuijiu/pi-harness-runtime/commit/37fa4c670b19e9e13301abdae3101bd01ea52e39))
@@ -211,6 +215,7 @@
 * **omnigraph:** the row of the graph, with the mode and the missing parts ([71e3f8f](https://github.com/ManotLuijiu/pi-harness-runtime/commit/71e3f8f9f162ba87c5a83089ec58f5577b6f878a))
 * **providers:** the escape of the user stops the recovery, and a permanent failure clears it ([cfe5797](https://github.com/ManotLuijiu/pi-harness-runtime/commit/cfe57976bf463c327e45b874fd297c3e942246b8))
 * **providers:** the pause wins over a retry, and the retry starts when the run settles ([e016dd2](https://github.com/ManotLuijiu/pi-harness-runtime/commit/e016dd2a5add5b0f3c848a225a28a59e0f5fc7f3))
+* **publish:** bound the problem report of the package verifier ([3df1a9e](https://github.com/ManotLuijiu/pi-harness-runtime/commit/3df1a9ea45d52c0a634aed09d2152b5b21a09940))
 * **receiver:** adopt a running receiver instead of starting a second one ([0776965](https://github.com/ManotLuijiu/pi-harness-runtime/commit/077696515a00e07ac428e8cc505fb48c3d8d4945))
 * **receiver:** ask the port again inside the lock of the launch ([8bd1ac0](https://github.com/ManotLuijiu/pi-harness-runtime/commit/8bd1ac0c18f8a5996d7df3b4cf25a1b5586fd2ad))
 * **receiver:** judge the start of the receiver by the boot and not by its age ([247f1ae](https://github.com/ManotLuijiu/pi-harness-runtime/commit/247f1ae520524ac815be7c2294262ef48f822bfc))
