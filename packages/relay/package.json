@@ -19,6 +19,6 @@
     "@pi-harness/contracts": "workspace:*"
   },
   "devDependencies": {
-    "typescript": "^5.7.2"
+    "typescript": "^7.1.2"
   }
 }

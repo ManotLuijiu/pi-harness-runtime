@@ -16,6 +16,6 @@
     "test": "echo \"Tests not configured\""
   },
   "devDependencies": {
-    "typescript": "^5.4.0"
+    "typescript": "^7.1.2"
   }
 }

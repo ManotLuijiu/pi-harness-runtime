@@ -19,6 +19,6 @@
     "@pi/framework-detector": "workspace:*"
   },
   "devDependencies": {
-    "typescript": "^5.4.0"
+    "typescript": "^7.1.2"
   }
 }
