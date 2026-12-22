@@ -18,7 +18,7 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.6",
-    "typescript": "^5.7.0"
+    "typescript": "^7.1.2"
   },
   "peerDependencies": {
     "@moocoding/write-review": "workspace:*"
