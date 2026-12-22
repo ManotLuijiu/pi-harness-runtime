@@ -51,7 +51,10 @@ test("the manifest names the commands of the handoff", () => {
 	}
 });
 
-test("the packed artifact carries the commands of the handoff", () => {
+// The test packs the artifact for real, so it needs more than the default
+// timeout of bun (5 seconds): the pack of the whole package takes about
+// four seconds on a fast machine and more than that on a runner of CI.
+test("the packed artifact carries the commands of the handoff", { timeout: 30_000 }, () => {
 	const output = execFileSync("npm", ["pack", "--dry-run", "--json"], {
 		cwd: repoRoot,
 		encoding: "utf8",
