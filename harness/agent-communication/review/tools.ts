@@ -130,6 +130,18 @@ export function reviewText(
 		`independence=${record.independence} digest=${record.digest.slice(0, 12)}` +
 		`${record.model ? ` model=${record.model}` : ""} in ${Math.round(record.durationMs / 100) / 10}s`;
 	const lines = [header];
+	if (record.status === "timed-out") {
+		lines.push(
+			"The reviewer ran out of time: the review stays open. The findings that were verified are kept, and only the scope that no review of this slice covered has to be reviewed again.",
+		);
+		if (record.question) {
+			lines.push(`The question of the slice: ${record.question}`);
+		}
+		if (record.outstandingFiles && record.outstandingFiles.length > 0) {
+			lines.push("The scope that is still open:");
+			for (const path of record.outstandingFiles) lines.push(`  - ${path}`);
+		}
+	}
 	if (record.stale) {
 		lines.push(
 			"The input of the review changed after it was captured: the result is stale and a fresh request is needed.",

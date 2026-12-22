@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+	acknowledgementOf,
 	handoffStatus,
 	handoffStatusText,
 } from "../harness/plan-handoff-status.ts";
@@ -377,4 +378,121 @@ test("a handoff whose record cannot be decoded is reported as unknown", () => {
 
 test("a status without a handoff says so", () => {
 	assert.equal(handoffStatusText([]), "No handoff is waiting.");
+});
+
+// ---------------------------------------------------------------------------
+// The meaning of an acknowledgement of a delivery
+// ---------------------------------------------------------------------------
+
+/**
+ * A reply of an exchange.
+ *
+ * @param event The event of the reply.
+ * @param createdAt When the reply was written.
+ * @param detail The payload of the reply.
+ */
+function reply(event, createdAt = 1_000, detail = undefined) {
+	return {
+		id: `h1-${event}`,
+		correlationId: "e1",
+		event,
+		createdAt,
+		...(detail ? { detail } : {}),
+	};
+}
+
+test("every acknowledgement of a delivery has exactly one meaning", () => {
+	assert.equal(acknowledgementOf([]), "unknown");
+	assert.equal(acknowledgementOf([reply("received")]), "accepted");
+	assert.equal(acknowledgementOf([reply("started")]), "accepted");
+	assert.equal(acknowledgementOf([reply("result")]), "accepted");
+	assert.equal(acknowledgementOf([reply("completed")]), "accepted");
+	assert.equal(acknowledgementOf([reply("queued")]), "queued");
+	assert.equal(acknowledgementOf([reply("blocked")]), "refused");
+	assert.equal(acknowledgementOf([reply("failed")]), "failed");
+});
+
+test("the last acknowledgement of a delivery is the one that counts", () => {
+	assert.equal(
+		acknowledgementOf([reply("queued", 1), reply("received", 2)]),
+		"accepted",
+	);
+	assert.equal(
+		acknowledgementOf([reply("received", 1), reply("queued", 2)]),
+		"queued",
+	);
+});
+
+test("a reply about the work never changes the meaning of the delivery", () => {
+	const work = {
+		...reply("blocked", 2),
+		board: { blocker: "the owner decides" },
+	};
+	assert.equal(acknowledgementOf([reply("received", 1), work]), "accepted");
+});
+
+test("a plan that waits names what waits it", () => {
+	const fixture = stores();
+	fixture.mailbox.publish(message("h1", "e1"));
+	fixture.replies.write({
+		id: "h1-queued",
+		correlationId: "e1",
+		event: "queued",
+		createdAt: 1_100,
+		detail: "the session is paused, so the plan waits",
+	});
+
+	const rows = handoffStatus({
+		mailboxes: [fixture.mailbox],
+		replies: fixture.replies,
+	});
+
+	assert.equal(rows[0].state, "pending");
+	assert.equal(rows[0].blocker, "the session is paused, so the plan waits");
+});
+
+test("a handover that failed is blocked and names the failure", () => {
+	const fixture = stores();
+	fixture.mailbox.publish(message("h1", "e1"));
+	fixture.replies.write({
+		id: "h1-failed",
+		correlationId: "e1",
+		event: "failed",
+		createdAt: 1_100,
+		detail: "the session could not take the delivery",
+	});
+
+	const rows = handoffStatus({
+		mailboxes: [fixture.mailbox],
+		replies: fixture.replies,
+	});
+
+	assert.equal(rows[0].state, "blocked");
+	assert.equal(rows[0].blocker, "the session could not take the delivery");
+});
+
+test("a plan that waited and was taken afterwards names no blocker", () => {
+	const fixture = stores();
+	fixture.mailbox.publish(message("h1", "e1"));
+	fixture.replies.write({
+		id: "h1-queued",
+		correlationId: "e1",
+		event: "queued",
+		createdAt: 1_100,
+		detail: "the session is paused, so the plan waits",
+	});
+	fixture.replies.write({
+		id: "h1-received",
+		correlationId: "e1",
+		event: "received",
+		createdAt: 1_200,
+	});
+
+	const rows = handoffStatus({
+		mailboxes: [fixture.mailbox],
+		replies: fixture.replies,
+	});
+
+	assert.equal(rows[0].state, "accepted");
+	assert.equal(rows[0].blocker, undefined);
 });

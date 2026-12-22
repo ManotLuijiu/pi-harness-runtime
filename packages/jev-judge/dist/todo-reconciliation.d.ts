@@ -330,7 +330,57 @@ export interface ReconciliationItem<T extends ReconciliationTodo = Reconciliatio
     validation?: ValidationState;
     /** The facts of the validation that decided the item. */
     facts?: ReconciliationValidation;
+    /**
+     * The priority of the item: a lower number is a higher priority.
+     *
+     * The number comes from the metadata of the item, and an item without
+     * a usable number keeps the default.
+     */
+    priority?: number;
     /** The item itself, so the caller keeps the identity of the original. */
+    source: T;
+}
+/**
+ * The item the report selected, with its priority.
+ *
+ * The selection is the work that may run now, ordered by the priority
+ * rule: the highest priority wins, and at equal priority the work that
+ * is in progress continues first.
+ */
+export interface ReconciliationSelection<T extends ReconciliationTodo = ReconciliationTodo> {
+    /** The stable identity of the item. */
+    key: string;
+    /** The identity of the item, when the list gives one. */
+    id?: number | string;
+    /** The subject of the item. */
+    subject: string;
+    /** The priority of the item: a lower number is a higher priority. */
+    priority: number;
+    /** The item itself. */
+    source: T;
+}
+/**
+ * The item of a higher priority that the gates hold back.
+ *
+ * The item is named with the gate that holds it: an item that waits for
+ * an approval, a dependency, or evidence that could not be read. The
+ * report says what holds the work that matters most, so the blocker is
+ * never invisible.
+ */
+export interface ReconciliationHeld<T extends ReconciliationTodo = ReconciliationTodo> {
+    /** The stable identity of the item. */
+    key: string;
+    /** The identity of the item, when the list gives one. */
+    id?: number | string;
+    /** The subject of the item. */
+    subject: string;
+    /** The priority of the item: a lower number is a higher priority. */
+    priority: number;
+    /** The gate that holds the item. */
+    gate: string;
+    /** Why the gate holds the item. */
+    reason: string;
+    /** The item itself. */
     source: T;
 }
 /**
@@ -347,6 +397,22 @@ export interface ReconciliationClassCounts {
     blocked: number;
     /** The items whose evidence is missing or unreadable. */
     uncertain: number;
+    /**
+     * The work that can run now.
+     *
+     * The count is what makes a large pending total actionable: the agent
+     * sees how much work it may do now, and how much of the rest waits for
+     * an owner or for the outside.
+     */
+    runnable: number;
+    /**
+     * The items that wait for an owner or for something outside.
+     *
+     * The count names the blockers that a human or an outside system has
+     * to clear, so they stay visible instead of disappearing into the
+     * total.
+     */
+    externalBlockers: number;
 }
 /**
  * The reconciliation of the open items of a request.
@@ -364,6 +430,21 @@ export interface ReconciliationReport<T extends ReconciliationTodo = Reconciliat
     uncertain: ReconciliationItem<T>[];
     /** The blocker that leads the report. */
     leading?: ReconciliationItem<T>;
+    /**
+     * The item the report selected, with its priority.
+     *
+     * The Priority habit names the work that comes next: the selected item
+     * and the priority that selected it.
+     */
+    selected?: ReconciliationSelection<T>;
+    /**
+     * The item of a higher priority that the gates hold back.
+     *
+     * The item stays visible: a release blocker that waits for an approval
+     * is named with the gate that holds it, so the report never looks like
+     * a report of ordinary work.
+     */
+    held?: ReconciliationHeld<T>;
     /** The state of the items, seen as one thing. */
     fingerprint: string;
     /** The counts of the items, one bucket per class. */

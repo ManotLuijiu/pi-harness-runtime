@@ -45,6 +45,7 @@ import {
 	planHandoffBlackboard,
 	planHandoffDeploymentMailboxes,
 	planHandoffMailbox,
+	planHandoffReceipts,
 	planHandoffRegistry,
 	planHandoffReplies,
 	planHandoffRetained,
@@ -59,11 +60,17 @@ import {
 	findTodoForHandoff,
 	type HandoffTodoLike,
 } from "./harness/plan-handoff-todo-link.ts";
+import { PlanIntakeRegistry } from "./harness/plan-handoff-intake.ts";
+import type { PlanIntakeGate } from "./harness/plan-handoff-intake.ts";
+import { registerPlanHandoffIntakeTool } from "./harness/plan-handoff-intake-tool.ts";
 import type { HandoffLifecycleTodo } from "./harness/plan-handoff-completion.ts";
 import { rebindRetainedHandoffs } from "./harness/plan-handoff-rebind.ts";
 import {
+	acknowledgementOf,
+	blockerOfReplies,
 	handoffStatus,
 	handoffStatusLine,
+	type HandoffStatusState,
 } from "./harness/plan-handoff-status.ts";
 import { watchHandoffLifecycles } from "./harness/plan-handoff-lifecycle-watcher.ts";
 import {
@@ -243,13 +250,21 @@ import {
 	createPendingActionTicker,
 } from "./harness/pending-actions.ts";
 import { classifyProviderFailure, usesBoundedRecovery } from "./harness/provider-failure.ts";
+import {
+	buildQuotaExhaustionMessage,
+	compactionQuotaFailure,
+} from "./harness/quota-exhaustion-message.ts";
 import { watchHonchoMcpTools as watchHonchoMcpToolsModule } from "./harness/honcho-mcp-watcher.ts";
 import {
 	piRetryOutcome,
 	readPiRetrySettings,
 } from "./harness/pi-retry-policy.ts";
 import { ProviderRecoveryRuntime } from "./harness/provider-recovery-runtime.ts";
-import type { ProviderRecoveryDispatchResult } from "./harness/provider-recovery-runtime.ts";
+import { pendingQuestionIdentity } from "./harness/provider-recovery-runtime.ts";
+import type {
+	ProviderRecoveryDispatchResult,
+	ProviderRecoveryPendingQuestion,
+} from "./harness/provider-recovery-runtime.ts";
 import { confirmedQuotaReset } from "./harness/provider-quota-reset.ts";
 import {
 	capturedQuotaReset,
@@ -1251,6 +1266,115 @@ function runBdHandoffCheck(): void {
  * of one handoff never gets the link of another one.
  */
 const bdHandoffContext = new BdHandoffContext();
+
+/**
+ * The plans that were handed to this session.
+ *
+ * The registry is the evidence of the deliveries: the tool of the intake
+ * records a plan only when this session received it, so a plan of another
+ * session is never recorded here.
+ */
+const planIntakeRegistry = new PlanIntakeRegistry();
+
+/**
+ * The gate of an assignment, as the state of the handover names it.
+ *
+ * An accepted handover has no gate: the work of the plan was handed over
+ * and the session may carry it out. Every other state holds the work back
+ * and says who can clear it.
+ */
+function planIntakeGateOfState(state: HandoffStatusState): PlanIntakeGate | null {
+	switch (state) {
+		case "accepted":
+		case "completed":
+			return null;
+		case "blocked":
+			return {
+				reason: "the handover of the plan was refused",
+				whoCanClear: "the sender of the plan",
+				nextAction: "decide whether the plan is handed over again",
+			};
+		case "cancelled":
+			return {
+				reason: "the handover of the plan was cancelled",
+				whoCanClear: "the sender of the plan",
+				nextAction: "decide whether the plan is handed over again",
+			};
+		case "needs_review":
+			return {
+				reason: "the handover of the plan waits for an answer",
+				whoCanClear: "the human",
+				nextAction: "answer the question of the handover",
+			};
+		default:
+			return {
+				reason: "the handover of the plan is not settled yet",
+				whoCanClear: "the session that delivers the plan",
+				nextAction: "wait until the plan is claimed and delivered",
+			};
+	}
+}
+
+/**
+ * The gate of the assignment of a handoff, as this session sees it.
+ *
+ * The handover of a plan is settled when this session took it: the entry
+ * of the mailbox is claimed or delivered, or the exchange carries the
+ * reply of the intake, which is written after the delivery settled. A
+ * plan whose handover is not settled is work that may not start, so the
+ * item of the list waits for it.
+ *
+ * A state that cannot be read holds the work back: a handover that is
+ * unknown is not a handover that happened.
+ */
+function planIntakeGateOf(handoffId: string): PlanIntakeGate | null {
+	const message = planIntakeRegistry.get(handoffId);
+	if (!message) return null;
+	const correlationId =
+		typeof message.correlationId === "string" ? message.correlationId : "";
+	try {
+		const replies = correlationId ? planHandoffReplies().read(correlationId) : [];
+		// The acknowledgement of the delivery has exactly one meaning, so
+		// the gate of the assignment follows that meaning and nothing else.
+		const meaning = acknowledgementOf(replies);
+		if (meaning === "accepted") return null;
+		if (meaning === "queued") {
+			// The plan waits in this session, and the exchange names what
+			// waits it.
+			const blocker = blockerOfReplies(replies);
+			return {
+				reason: blocker ?? "the handover of the plan is not settled yet",
+				whoCanClear: "the session that delivers the plan",
+				nextAction: "wait until the plan is claimed and delivered",
+			};
+		}
+		if (meaning === "refused" || meaning === "failed") {
+			const blocker = blockerOfReplies(replies);
+			return {
+				reason: blocker ?? "the handover of the plan did not happen",
+				whoCanClear: "the sender of the plan",
+				nextAction: "decide whether the plan is handed over again",
+			};
+		}
+		// No acknowledgement yet: the entry of the mailbox decides.
+		const agentId = planHandoffAgent?.registration.agentId;
+		if (!agentId) return planIntakeGateOfState("unknown");
+		const entries = planHandoffMailbox(agentId).entries();
+		const entry = entries.find((row) => row.message?.id === handoffId);
+		if (!entry) return planIntakeGateOfState("unknown");
+		if (entry.state === "delivered") return null;
+		if (entry.state === "refused") return planIntakeGateOfState("blocked");
+		if (entry.state === "cancelled") return planIntakeGateOfState("cancelled");
+		// A claimed plan is on its way, but the work did not start yet.
+		return planIntakeGateOfState("pending");
+	} catch {
+		return {
+			reason: "the state of the handover could not be read",
+			whoCanClear: "the session that holds the handover",
+			nextAction: "read the state of the handover again",
+		};
+	}
+}
 
 /**
  * The root of the state of the harness.
@@ -5421,6 +5545,10 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					planReceiver = startPlanReceiver({
 						registration: planHandoffAgent.registration,
 						deliver: async (message) => {
+							// The plan is remembered before the session
+							// sees it: the tool of the intake records a
+							// plan only when this session received it.
+							planIntakeRegistry.add(message);
 							await sendHarnessMessage(pi, planDeliveryText(message), {
 								deliverAs: "steer",
 							});
@@ -5434,11 +5562,23 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 						// session does not act on it, and a session that is
 						// busy on other work receives it when it is idle
 						// again. The plan waits in the mailbox until then.
-						defer: () =>
-							(sharedState.todoContinuationController as any)
-								?.isExplicitlyPaused?.() === true ||
-							!ctx.isIdle() ||
-							ctx.hasPendingMessages(),
+						defer: () => {
+							// The reason names what waits the plan, so the
+							// sender learns why the handover did not happen.
+							if (
+								(sharedState.todoContinuationController as any)
+									?.isExplicitlyPaused?.() === true
+							) {
+								return "the session is paused, so the plan waits";
+							}
+							if (!ctx.isIdle()) {
+								return "the session is busy with other work, so the plan waits";
+							}
+							if (ctx.hasPendingMessages()) {
+								return "the session has messages that wait, so the plan waits";
+							}
+							return false;
+						},
 						// The handoffs that wait for this instance are claimed
 						// by it and published into its mailbox, so a plan
 						// that was published while no instance ran in the
@@ -5527,6 +5667,11 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 						// reconciles instead of duplicating the work. A list
 						// that could not be read is not an answer.
 						alreadyRecorded: async (message) => {
+							// The receipt of a write survives the session that
+							// wrote it: after a crash the list of the new
+							// session does not hold the todo any more, but the
+							// receipt proves that the work was written.
+							if (planHandoffReceipts().read(message.id)) return true;
 							const controller = sharedState.todoContinuationController as {
 								getSnapshot?: () => Promise<{ items?: unknown[] }>;
 								lastError?: string | null;
@@ -11274,6 +11419,19 @@ function readMessageText(message: unknown): string {
 }
 
 /**
+ * The question that waits for the answer of the user.
+ *
+ * The identity of the question and the path on which it can be answered
+ * belong to the operator: a row that says only "a question waits" does not
+ * say which question blocks the work and does not say where to answer it.
+ */
+function pendingQuestionOfSession(): ProviderRecoveryPendingQuestion | null {
+	return pendingQuestionIdentity(
+		sharedState.pqController?.getCurrentQuestion?.() ?? null,
+	);
+}
+
+/**
  * Skill directories for Hermes-style skill system
  */
 const SKILLS_DIR = join(homedir(), ".pi-harness-runtime", "skills");
@@ -12040,6 +12198,32 @@ export default async function (pi: ExtensionAPI) {
 		);
 	}
 
+	// --- plan-handoff-intake: the todo of a plan that was handed over ---
+	// A plan that is handed to this session is work, so the work is
+	// recorded in the list of the session as one item. The item is written
+	// through the todo extension and carries the name of the handoff, so a
+	// retry of the delivery does not start the work again.
+	try {
+		registerPlanHandoffIntakeTool(pi, {
+			context: () => planIntakeRegistry,
+			// The receipts survive a crash between the write and the
+			// acknowledgement: the next attempt reads them and does not
+			// write the work a second time.
+			receipts: planHandoffReceipts(),
+			// The gate of the assignment: a plan whose handover is not
+			// settled yet is work that may not start, so the item of the
+			// list carries the blocker of the gate until the handover
+			// settles.
+			gate: planIntakeGateOf,
+		});
+	} catch (error) {
+		logToFile(
+			"[plan-handoff]",
+			"the tool of the intake of a plan could not be registered:",
+			oneLineError(error),
+		);
+	}
+
 	// --- bd-handoff-todo: the todo that names the handoff it belongs to ---
 	// The list of the session is the list of the steps of the request. A
 	// step of a handoff names that handoff, so the step is still linked to
@@ -12690,6 +12874,20 @@ This applies to EVERY turn. Every time you finish something, check todos first.
 ${RESUME_SCOPE_RULE}
 `;
 
+	const PRIORITY_HABIT_HINT = `
+
+## PRIORITY HABIT (CRITICAL)
+
+The habit keeps the active request moving and keeps verified work out of the open queue.
+
+1. **Reconcile the active request first.** Read the existing pending and in_progress todos. Reuse their IDs, update stale completion criteria against the current candidate, and attach the evidence to the item it proves. Complete an item only after its required review and validation passed. Use the existing duplicate handling when two todos cover the same work.
+2. **Finish the highest-priority work that can proceed.** A release blocker comes before routine follow-up. Keep the fix, the focused check and the closure of one item together where the phase model permits. New deliverables and the review or validation phases get their own todos; routine bookkeeping stays in the original item.
+3. **Name the owner of every blocker.** Engineering work, operator decisions and external blockers stay visible with their own next action. Raise the decision that blocks progress, then continue the independent work that is authorized.
+4. **Bound the review work.** Every reviewer gets a diff slice, one question, a concise output requirement and a deadline. On a timeout, keep the verified findings and review only the outstanding scope; the review stays open.
+
+The priority of a todo is \`metadata.priority\`: a number, lower means higher priority, and a missing or invalid value is the default of 2. Priority applies after the ownership, phase, dependency, queued-handoff, validation-budget and approval gates, and it never interrupts an active tool or grants new authority. An item that waits for an owner answer stays visible as blocked while a lower-priority eligible item advances.
+`;
+
 	const COMMIT_BUILD_CHECKLIST = `
 
 BEFORE committing code or triggering builds, ALWAYS check:
@@ -12751,6 +12949,7 @@ Server process examples that must be detached: uvicorn, fastapi dev server, guni
 				TASK_TERMINOLOGY_CLARIFICATION,
 				AUTO_TODO_INVOKE_HINT,
 				CONTINUE_UNTIL_DONE_HINT,
+				PRIORITY_HABIT_HINT,
 				COMMIT_BUILD_CHECKLIST,
 				WRITE_REVIEW_HINT,
 				DOCKER_CLEANUP_HINT,
@@ -12959,20 +13158,27 @@ issue is not authorized work of the current request).
 		blockedActionId: PROVIDER_BLOCKED_ACTION_ID,
 		overloadActionId: PROVIDER_OVERLOAD_ACTION_ID,
 		maxAttempts: MAX_RECOVERY_ATTEMPTS,
-		context: () => ({
-			sessionId: activeSessionId,
-			explicitlyPaused: todoContinuationHandle?.isExplicitlyPaused() ?? false,
-			// The owner of the pause says what the pause is. A pause of the
-			// human stops the work, a wait for an answer delays it, and a
-			// refusal waits for the approval of the human. Without the
-			// owner, a wait for an answer would look like a stop.
-			pauseOwner: todoContinuationHandle?.pauseOwner?.() ?? null,
-			questionPending:
-				sharedState.pqController?.hasPendingQuestion?.() ?? false,
-			// A request of the user that is running right now. A resume that
-			// queues itself on top of it continues the work twice.
-			sessionBusy: activeExtensionContext?.isIdle?.() === false,
-		}),
+		context: () => {
+			// The question that blocks the work is named, so the row of the
+			// pending action and the log of the recovery tell the operator
+			// which question waits and where it can be answered.
+			const question = pendingQuestionOfSession();
+			return {
+				sessionId: activeSessionId,
+				explicitlyPaused: todoContinuationHandle?.isExplicitlyPaused() ?? false,
+				// The owner of the pause says what the pause is. A pause of the
+				// human stops the work, a wait for an answer delays it, and a
+				// refusal waits for the approval of the human. Without the
+				// owner, a wait for an answer would look like a stop.
+				pauseOwner: todoContinuationHandle?.pauseOwner?.() ?? null,
+				questionPending:
+					sharedState.pqController?.hasPendingQuestion?.() ?? false,
+				// A request of the user that is running right now. A resume that
+				// queues itself on top of it continues the work twice.
+				sessionBusy: activeExtensionContext?.isIdle?.() === false,
+				...(question ? { pendingQuestion: question } : {}),
+			};
+		},
 		resetEvidence: (failure) => applicableResetEvidence(failure),
 		quotaResetEvidence: (failure, provider) => {
 			// A failed refresh does not invalidate a still-fresh observation.
@@ -13712,11 +13918,39 @@ issue is not authorized work of the current request).
 		// The signal of the run that is going: the user aborts a run with
 		// Escape, and the signal is the way the harness learns about it.
 		activeRunAbortSignal = ctx.signal ?? activeRunAbortSignal;
-		if (isOutputLimitResumePromptMessage(event.message)) {
+
+		// The MiniMax Token Plan answers an exhausted plan with a payload
+		// that Pi reads as a rate limit, so Pi retries the failed turn and
+		// waits between the attempts. The plan is not a rate limit: it stays
+		// exhausted until the window resets, and every attempt spends a
+		// request of a plan that has nothing left to give.
+		//
+		// The finalized message of the turn is therefore replaced with a
+		// compact one that names the code of the failure: Pi skips its
+		// immediate retries, and the harness still sees the same failure.
+		const quotaExhaustion = buildQuotaExhaustionMessage(event.message);
+		// The message that is really there from now on: the replacement
+		// where there is one, the original everywhere else.
+		const effectiveMessage = quotaExhaustion ?? event.message;
+		// The replacement travels back to Pi on every way out of the
+		// handler, so the message that Pi keeps, the message that Pi decides
+		// the retry on and the history of the session are the compact one.
+		const replacement = quotaExhaustion ? { message: quotaExhaustion } : undefined;
+		// The error the provider wrote. It is the evidence of the failure:
+		// it is classified and recorded as it is, so the window and the
+		// delay that the provider named are kept.
+		const providerErrorText =
+			typeof (event.message as { role?: string; errorMessage?: unknown })
+				.errorMessage === "string"
+				? ((event.message as { role?: string; errorMessage: string })
+						.errorMessage as string)
+				: "";
+
+		if (isOutputLimitResumePromptMessage(effectiveMessage)) {
 			pendingOutputLimitResumeAfterSettled = false;
-			return;
+			return replacement;
 		}
-		if (event.message.role !== "assistant") return;
+		if (effectiveMessage.role !== "assistant") return replacement;
 
 		// The turn is over, so the layers of its answer are recorded when the
 		// operator armed the capture. The recording happens before the
@@ -13739,7 +13973,7 @@ issue is not authorized work of the current request).
 
 		// DEBUG: Log model ID
 
-		const m = event.message as {
+		const m = effectiveMessage as {
 			role?: string;
 			stopReason?: unknown;
 			errorMessage?: unknown;
@@ -13793,7 +14027,7 @@ issue is not authorized work of the current request).
 				"[repetition-guard]",
 				"the run was stopped by the guard of the repetition",
 			);
-			return;
+			return replacement;
 		}
 		if (stop === "internal") {
 			// The harness stopped the run itself: the turn carried the
@@ -13810,7 +14044,7 @@ issue is not authorized work of the current request).
 				"[resume-scope]",
 				"the run was stopped by the harness: it carried the obsolete continuation only (this is not a cancellation of the human)",
 			);
-			return;
+			return replacement;
 		}
 		if (stop === "human") {
 			// An aborted turn is a decision of the user, not a failure of the
@@ -13818,15 +14052,17 @@ issue is not authorized work of the current request).
 			// automatic resume would fight the decision of the user.
 			providerRecoveryRuntime?.cancel();
 			providerFailureAttemptsInRun = 0;
-			return;
+			return replacement;
 		}
 
 		// A provider failure is classified before anything else happens. The
 		// classification reads the error of the turn; the text of an answer
 		// is only read when it names a known provider failure, so a sentence
 		// about an error is not a failure.
-		const providerErrorText =
-			typeof m.errorMessage === "string" ? m.errorMessage : "";
+		// The error text of the message that is really there: the compact
+		// one where the message was replaced. The retry decision of Pi is
+		// made from it, because Pi does not know the payload that was there
+		// before.
 		const providerFailure = providerErrorText
 			? classifyProviderFailure(providerErrorText)
 			: (() => {
@@ -13852,7 +14088,9 @@ issue is not authorized work of the current request).
 			// the content of the user.
 			recordProviderFailureDiagnostic({
 				sessionId: activeSessionId || `pi-${process.pid}`,
-				text: typeof m.errorMessage === "string" ? m.errorMessage : undefined,
+				// The text the provider wrote is the evidence of the failure,
+				// so the record keeps it as it is.
+				text: providerErrorText || undefined,
 			});
 		} else {
 			// A turn that did not fail ends the streak of the failures of
@@ -13905,6 +14143,8 @@ issue is not authorized work of the current request).
 					piRetryOutcome: piRetryOutcome(
 						readPiRetrySettings({ cwd: ctx.cwd }),
 						providerFailureAttemptsInRun,
+						// The error text of the message that is really there:
+						// the compact one where the message was replaced.
 						typeof m.errorMessage === "string" ? m.errorMessage : undefined,
 					),
 				});
@@ -13989,7 +14229,7 @@ issue is not authorized work of the current request).
 			await continueRequestWork();
 		}
 
-		if (!m.usage) return;
+		if (!m.usage) return replacement;
 		tracker.append({
 			ts: Date.now(),
 			model: ctx.model?.id ?? "unknown",
@@ -14016,6 +14256,10 @@ issue is not authorized work of the current request).
 		} catch {
 			// ignore — the message was already logged by the TUI layer
 		}
+
+		// The replacement travels back to Pi here as well: the turn is over,
+		// and the message that Pi keeps is the compact one.
+		return replacement;
 	});
 
 	// --- Smart quota fetch for MiniMax status ------------------------
@@ -15908,6 +16152,47 @@ issue is not authorized work of the current request).
 				return;
 			}
 			if (!isProviderOverloadText(errorMessage)) {
+				// The MiniMax Token Plan answers an exhausted plan with the
+				// same payload as a failed turn, so the compaction fails with
+				// it. The plan is not a rate limit: it stays exhausted until
+				// the window resets. The failure of the compaction is
+				// therefore the failure of the quota, and it belongs to the
+				// same recovery as the failure of a turn.
+				//
+				// Pi's own retry of the compaction is over, so the failure is
+				// final and the harness takes it over. The identity of the
+				// failure is a key of its own, so it does not collide with
+				// the attempts of a turn, and the capture is the one of the
+				// funnel: one countdown, one dispatch.
+				const compactionFailure = compactionQuotaFailure({
+					errorMessage,
+					willRetry: event.willRetry,
+					sessionId: activeSessionId,
+				});
+				if (compactionFailure) {
+					providerRecoveryRuntime?.noteFailure(
+						compactionFailure.failure,
+						compactionFailure.failureKey,
+						{
+							provider: compactionFailure.provider,
+							boundedEligible: usesBoundedRecovery(compactionFailure.failure),
+							// The retry of Pi is over: the failure is final,
+							// and no delay of the user was cancelled.
+							piRetryOutcome: "not-retried",
+						},
+					);
+					// The capture is the one of the funnel: a fresh
+					// observation of the quota before the recovery picks a
+					// deadline. A capture that is running or that ended
+					// recently is not repeated, so the countdown stays the
+					// one that exists.
+					quotaCaptureController.begin(compactionFailure.provider);
+					logToFile(
+						"[pi-harness]",
+						`Compaction failed with an exhausted MiniMax Token Plan (${compactionFailure.failure.code ?? "2067"}): the recovery of the quota takes the failure over`,
+					);
+					return;
+				}
 				logToFile(
 					"[pi-harness]",
 					`Compaction failed: ${errorMessage || event.reason}`,

@@ -258,6 +258,182 @@ test("the result of an exchange tells accepted from completed", () => {
 	}
 });
 
+test("the result names the receiver that holds the message", () => {
+	const state = bridgeState();
+	try {
+		register(state);
+		const sent = sendToAgent(options(state), {
+			agentId: "agent-one",
+			action: "implement",
+			summary: "the plan",
+			correlationId: "exchange-1",
+		});
+		assert.equal(sent.status, "accepted");
+		// The receiver polled the message and holds it: the durable
+		// queued reply names the reason.
+		new ReplyStore(state.replyDir).write({
+			id: `${sent.messageId}-queued`,
+			correlationId: "exchange-1",
+			event: "queued",
+			createdAt: 1,
+			detail: "the session is paused, so the plan waits",
+		});
+		const result = readResult(options(state), "exchange-1");
+		assert.equal(result.status, "pending");
+		assert.equal(
+			result.reason,
+			"the session is paused, so the plan waits",
+		);
+		assert.ok(result.receiver, "the receiver of the exchange is named");
+		assert.equal(result.receiver.agentId, "agent-one");
+		assert.equal(result.receiver.sessionId, "session-one");
+		assert.equal(result.receiver.generation, 1);
+		assert.equal(result.receiver.workspace, state.workspace);
+		assert.equal(result.receiver.live, true);
+		assert.equal(result.receiver.polled, true);
+		assert.equal(result.receiver.gate, "the session is paused, so the plan waits");
+	} finally {
+		state.cleanup();
+	}
+});
+
+test("the result names every live gate of the receiver", () => {
+	const state = bridgeState();
+	try {
+		register(state);
+		const gates = [
+			"the session is paused, so the plan waits",
+			"the session is busy with other work, so the plan waits",
+			"the session has messages that wait, so the plan waits",
+		];
+		for (const [index, gate] of gates.entries()) {
+			const correlationId = `exchange-${index}`;
+			const sent = sendToAgent(options(state), {
+				agentId: "agent-one",
+				action: "implement",
+				summary: "the plan",
+				correlationId,
+			});
+			new ReplyStore(state.replyDir).write({
+				id: `${sent.messageId}-queued`,
+				correlationId,
+				event: "queued",
+				createdAt: 1,
+				detail: gate,
+			});
+			const result = readResult(options(state), correlationId);
+			assert.equal(result.receiver.gate, gate);
+			assert.equal(result.reason, gate);
+		}
+	} finally {
+		state.cleanup();
+	}
+});
+
+test("the result does not name a receiver of another generation", () => {
+	const state = bridgeState();
+	try {
+		register(state, { generation: 1 });
+		const sent = sendToAgent(options(state), {
+			agentId: "agent-one",
+			action: "implement",
+			summary: "the plan",
+			correlationId: "exchange-1",
+		});
+		new ReplyStore(state.replyDir).write({
+			id: `${sent.messageId}-queued`,
+			correlationId: "exchange-1",
+			event: "queued",
+			createdAt: 1,
+			detail: "the session is paused, so the plan waits",
+		});
+		// The session was restarted: the live instance has another
+		// generation, so it is not the receiver of this message.
+		register(state, { generation: 2 });
+		const result = readResult(options(state), "exchange-1");
+		assert.ok(result.receiver, "the receiver of the exchange is named");
+		assert.equal(result.receiver.generation, 1);
+		assert.equal(result.receiver.live, false);
+		assert.equal(result.receiver.polled, false);
+		assert.equal(result.receiver.gate, undefined);
+	} finally {
+		state.cleanup();
+	}
+});
+
+test("the result of a failed handover is blocked", () => {
+	const state = bridgeState();
+	try {
+		register(state);
+		const sent = sendToAgent(options(state), {
+			agentId: "agent-one",
+			action: "implement",
+			summary: "the plan",
+			correlationId: "exchange-1",
+		});
+		new ReplyStore(state.replyDir).write({
+			id: `${sent.messageId}-failed`,
+			correlationId: "exchange-1",
+			event: "failed",
+			createdAt: 1,
+			detail: "the handover failed",
+		});
+		const result = readResult(options(state), "exchange-1");
+		assert.equal(result.status, "blocked");
+		assert.equal(result.reason, "the handover failed");
+	} finally {
+		state.cleanup();
+	}
+});
+
+test("the result of an accepted handover forgets the wait", () => {
+	const state = bridgeState();
+	try {
+		register(state);
+		const sent = sendToAgent(options(state), {
+			agentId: "agent-one",
+			action: "implement",
+			summary: "the plan",
+			correlationId: "exchange-1",
+		});
+		const replies = new ReplyStore(state.replyDir);
+		replies.write({
+			id: `${sent.messageId}-queued`,
+			correlationId: "exchange-1",
+			event: "queued",
+			createdAt: 1,
+			detail: "the session is paused, so the plan waits",
+		});
+		replies.write({
+			id: `${sent.messageId}-received`,
+			correlationId: "exchange-1",
+			event: "received",
+			createdAt: 2,
+		});
+		const result = readResult(options(state), "exchange-1");
+		assert.equal(result.status, "accepted");
+		// The work was taken, so the wait of the session is history.
+		assert.equal(result.reason, "the exchange is accepted");
+		assert.equal(result.receiver.polled, true);
+	} finally {
+		state.cleanup();
+	}
+});
+
+test("an empty mailbox is no proof that nobody polled", () => {
+	const state = bridgeState();
+	try {
+		register(state);
+		// No message of the exchange is in a mailbox, so nothing is known
+		// about the receiver of it.
+		const result = readResult(options(state), "exchange-1");
+		assert.equal(result.status, "pending");
+		assert.equal(result.receiver, undefined);
+	} finally {
+		state.cleanup();
+	}
+});
+
 test("the result of an exchange never reads outside the store of the replies", () => {
 	const state = bridgeState();
 	try {

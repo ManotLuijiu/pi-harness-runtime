@@ -15,9 +15,68 @@
  * - Bind to localhost by default
  * - If remote access needed, require VPN/Tailscale and token
  * - Log only safe summaries
+ * - Only the providers the browser agent serves reach it, and it never
+ *   follows a redirect
  */
 import { EventEmitter } from "node:events";
 import { createServer } from "node:http";
+/**
+ * The providers the local browser agent serves.
+ *
+ * The contract is RFC-0023 (the local browser agent) together with the
+ * scrapers of the harness: a provider owns a Playwright profile and a
+ * login, so it has a quota route and an auth route. A provider that is
+ * not in this set has no route on the browser agent, so the runtime
+ * agent refuses it before it builds a request.
+ */
+export const SUPPORTED_BROWSER_AGENT_PROVIDERS = [
+    "minimax",
+    "glm",
+    "chatgpt",
+    "openai-codex",
+    "openai",
+];
+/** True when the value names a provider the browser agent serves. */
+export function isSupportedBrowserAgentProvider(value) {
+    return SUPPORTED_BROWSER_AGENT_PROVIDERS.includes(value);
+}
+/**
+ * The provider of a request is not one the browser agent serves.
+ *
+ * The runtime agent raises this before it builds a request and before it
+ * touches an auth session, so an unknown provider has no effect at all.
+ */
+export class UnsupportedProviderError extends Error {
+    provider;
+    constructor(provider) {
+        super(`Unsupported provider "${provider}". The browser agent serves: ${SUPPORTED_BROWSER_AGENT_PROVIDERS.join(", ")}.`);
+        this.name = "UnsupportedProviderError";
+        this.provider = provider;
+    }
+}
+/** The configured browser agent base is not a usable HTTP(S) address. */
+export class InvalidBrowserAgentUrlError extends Error {
+    constructor(reason) {
+        super(`The browser agent URL is not usable: ${reason}.`);
+        this.name = "InvalidBrowserAgentUrlError";
+    }
+}
+/**
+ * A provider as it may appear in an error message.
+ *
+ * The value comes from a request, so it is shortened and stripped of
+ * control characters before it reaches a log or a response.
+ */
+function describeProvider(provider) {
+    const text = String(provider ?? "");
+    let cleaned = "";
+    for (const char of text) {
+        const code = char.codePointAt(0) ?? 0;
+        cleaned += code < 0x20 || code === 0x7f ? " " : char;
+    }
+    cleaned = cleaned.trim();
+    return cleaned.length > 40 ? `${cleaned.slice(0, 40)}…` : cleaned || "(empty)";
+}
 const DEFAULT_CONFIG = {
     port: 3847,
     host: "localhost",
@@ -38,6 +97,9 @@ export class LocalRuntimeAgent extends EventEmitter {
             requestTimeoutMs: DEFAULT_CONFIG.requestTimeoutMs,
             ...config,
         };
+        // Fail closed: a base that is not an HTTP(S) address never serves a
+        // request, so the agent refuses to start with one.
+        this.browserAgentBase();
     }
     /**
      * Start the Local Runtime Agent server
@@ -94,7 +156,8 @@ export class LocalRuntimeAgent extends EventEmitter {
      * Get quota summary for a provider via local browser agent
      */
     async getQuota(provider) {
-        const url = `${this.config.browserAgentUrl}/quota/${provider}`;
+        const resolved = this.resolveProvider(provider);
+        const url = this.browserAgentEndpoint(["quota", resolved]);
         const response = await this.fetchWithTimeout(url);
         if (!response.ok) {
             throw new Error(`Failed to get quota: ${response.status} ${response.statusText}`);
@@ -103,22 +166,25 @@ export class LocalRuntimeAgent extends EventEmitter {
         // Ensure safe response (redact any sensitive data)
         const safeData = this.redactQuotaResponse(data);
         // Track session
-        this.trackQuotaCheck(provider, safeData);
+        this.trackQuotaCheck(resolved, safeData);
         return safeData;
     }
     /**
      * Start authentication flow for a provider
      */
     async startAuth(provider) {
+        // The provider is resolved before the session exists: a provider
+        // the browser agent does not serve leaves no auth session behind.
+        const resolved = this.resolveProvider(provider);
         const session = {
-            provider,
+            provider: resolved,
             startedAt: new Date().toISOString(),
             lastCheckedAt: new Date().toISOString(),
             authenticated: false,
         };
-        this.authSessions.set(provider, session);
-        this.emit("authStarted", provider);
-        const url = `${this.config.browserAgentUrl}/auth/${provider}/start`;
+        this.authSessions.set(resolved, session);
+        this.emit("authStarted", resolved);
+        const url = this.browserAgentEndpoint(["auth", resolved, "start"]);
         const response = await this.fetchWithTimeout(url);
         if (!response.ok) {
             return {
@@ -128,15 +194,16 @@ export class LocalRuntimeAgent extends EventEmitter {
         }
         return {
             started: true,
-            message: `Auth flow started for ${provider}. Please complete login on your local browser.`,
+            message: `Auth flow started for ${resolved}. Please complete login on your local browser.`,
         };
     }
     /**
      * Check authentication status for a provider
      */
     async checkAuth(provider) {
-        const session = this.authSessions.get(provider);
-        const url = `${this.config.browserAgentUrl}/auth/${provider}/status`;
+        const resolved = this.resolveProvider(provider);
+        const session = this.authSessions.get(resolved);
+        const url = this.browserAgentEndpoint(["auth", resolved, "status"]);
         try {
             const response = await this.fetchWithTimeout(url);
             if (response.ok) {
@@ -170,40 +237,52 @@ export class LocalRuntimeAgent extends EventEmitter {
         if (!this.authenticateRequest(req, res)) {
             return;
         }
-        // Route requests
-        switch (path) {
-            case "/health":
-                this.handleHealth(res);
-                break;
-            case `/quota/${url.pathname.split("/")[2]}`:
-                if (method === "GET") {
-                    await this.handleQuota(res, url.pathname.split("/")[2]);
-                }
-                else {
-                    this.sendJson(res, 405, { error: "Method not allowed" });
-                }
-                break;
-            case `/auth/${url.pathname.split("/")[2]}/start`:
-                if (method === "POST") {
-                    await this.handleAuthStart(res, url.pathname.split("/")[2]);
-                }
-                else {
-                    this.sendJson(res, 405, { error: "Method not allowed" });
-                }
-                break;
-            case `/auth/${url.pathname.split("/")[2]}/reset`:
-                if (method === "POST") {
-                    await this.handleAuthReset(res, url.pathname.split("/")[2]);
-                }
-                else {
-                    this.sendJson(res, 405, { error: "Method not allowed" });
-                }
-                break;
-            case "/sessions":
-                this.handleSessions(res);
-                break;
-            default:
-                this.sendJson(res, 404, { error: "Not found" });
+        // Route requests. The path is read as segments, so a provider is
+        // always one segment and never a path of its own.
+        const segments = path.split("/").filter((segment) => segment.length > 0);
+        const route = segments[0];
+        if (route === "health") {
+            this.handleHealth(res);
+            return;
+        }
+        if (route === "sessions") {
+            this.handleSessions(res);
+            return;
+        }
+        if (route === "quota" && segments.length === 2) {
+            if (method !== "GET") {
+                this.sendJson(res, 405, { error: "Method not allowed" });
+                return;
+            }
+            await this.handleQuota(res, segments[1]);
+            return;
+        }
+        if (route === "auth" && segments.length === 3) {
+            await this.handleAuthRoute(res, segments[1], segments[2], method);
+            return;
+        }
+        this.sendJson(res, 404, { error: "Not found" });
+    }
+    /**
+     * The auth routes of the browser agent.
+     *
+     * The browser agent knows two of them: the start of a login and the
+     * reset of a session. Both are a POST.
+     */
+    async handleAuthRoute(res, provider, action, method) {
+        if (action !== "start" && action !== "reset") {
+            this.sendJson(res, 404, { error: "Not found" });
+            return;
+        }
+        if (method !== "POST") {
+            this.sendJson(res, 405, { error: "Method not allowed" });
+            return;
+        }
+        if (action === "start") {
+            await this.handleAuthStart(res, provider);
+        }
+        else {
+            await this.handleAuthReset(res, provider);
         }
     }
     authenticateRequest(req, res) {
@@ -228,7 +307,7 @@ export class LocalRuntimeAgent extends EventEmitter {
         // Check if browser agent is reachable
         let browserAgentHealthy = false;
         try {
-            const response = await this.fetchWithTimeout(`${this.config.browserAgentUrl}/health`);
+            const response = await this.fetchWithTimeout(this.browserAgentEndpoint(["health"]));
             browserAgentHealthy = response.ok;
         }
         catch {
@@ -242,8 +321,12 @@ export class LocalRuntimeAgent extends EventEmitter {
         });
     }
     async handleQuota(res, provider) {
+        const resolved = this.resolveProviderOrReject(res, provider);
+        if (!resolved) {
+            return;
+        }
         try {
-            const summary = await this.getQuota(provider);
+            const summary = await this.getQuota(resolved);
             this.sendJson(res, 200, summary);
         }
         catch (error) {
@@ -253,15 +336,23 @@ export class LocalRuntimeAgent extends EventEmitter {
         }
     }
     async handleAuthStart(res, provider) {
-        const result = await this.startAuth(provider);
+        const resolved = this.resolveProviderOrReject(res, provider);
+        if (!resolved) {
+            return;
+        }
+        const result = await this.startAuth(resolved);
         this.sendJson(res, result.started ? 200 : 500, result);
     }
     async handleAuthReset(res, provider) {
+        const resolved = this.resolveProviderOrReject(res, provider);
+        if (!resolved) {
+            return;
+        }
         try {
-            const url = `${this.config.browserAgentUrl}/auth/${provider}/reset`;
+            const url = this.browserAgentEndpoint(["auth", resolved, "reset"]);
             const response = await this.fetchWithTimeout(url, { method: "POST" });
             if (response.ok) {
-                this.authSessions.delete(provider);
+                this.authSessions.delete(resolved);
                 this.sendJson(res, 200, { message: "Auth session reset" });
             }
             else {
@@ -279,14 +370,98 @@ export class LocalRuntimeAgent extends EventEmitter {
             sessions: this.getAuthSessions(),
         });
     }
+    /**
+     * The base of the browser agent.
+     *
+     * The base is operator-configured, so it is validated: only an http
+     * or https address may serve a request.
+     */
+    browserAgentBase() {
+        let base;
+        try {
+            base = new URL(this.config.browserAgentUrl);
+        }
+        catch {
+            throw new InvalidBrowserAgentUrlError("it is not an absolute URL");
+        }
+        if (base.protocol !== "http:" && base.protocol !== "https:") {
+            throw new InvalidBrowserAgentUrlError(`the scheme "${base.protocol}" is not http or https`);
+        }
+        return base;
+    }
+    /**
+     * The URL of a browser agent route.
+     *
+     * Every segment is encoded on its own, so a segment can never carry a
+     * path, a query or an authority of its own. The result is checked
+     * against the base: it stays on the origin of the base and under its
+     * path.
+     */
+    browserAgentEndpoint(segments) {
+        const base = this.browserAgentBase();
+        const prefix = base.pathname.replace(/\/+$/, "");
+        const path = segments
+            .map((segment) => encodeURIComponent(segment))
+            .join("/");
+        const target = new URL(`${prefix}/${path}`, base.origin);
+        if (target.origin !== base.origin) {
+            throw new InvalidBrowserAgentUrlError("the route leaves the origin");
+        }
+        if (!target.pathname.startsWith(`${prefix}/`)) {
+            throw new InvalidBrowserAgentUrlError("the route leaves the path");
+        }
+        return target.toString();
+    }
+    /**
+     * The provider of a request as the browser agent knows it.
+     *
+     * The value comes from the request, so it is checked against the
+     * providers the browser agent serves. An unknown provider raises
+     * before a request is built and before an auth session exists.
+     */
+    resolveProvider(provider) {
+        const id = String(provider ?? "")
+            .trim()
+            .toLowerCase();
+        if (!isSupportedBrowserAgentProvider(id)) {
+            throw new UnsupportedProviderError(describeProvider(provider));
+        }
+        return id;
+    }
+    /**
+     * The provider of a request, or an answer that refuses it.
+     *
+     * A provider the browser agent does not serve is a bad request, not a
+     * failure of the agent.
+     */
+    resolveProviderOrReject(res, provider) {
+        try {
+            return this.resolveProvider(provider);
+        }
+        catch (error) {
+            this.sendJson(res, 400, {
+                error: error instanceof Error ? error.message : "Unsupported provider",
+            });
+            return null;
+        }
+    }
     async fetchWithTimeout(url, options = {}) {
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), this.config.requestTimeoutMs);
         try {
             const response = await fetch(url, {
                 ...options,
+                // A redirect is never followed: the browser agent is a fixed
+                // destination, and a redirect would send the request
+                // somewhere else.
+                redirect: "manual",
                 signal: controller.signal,
             });
+            if (response.status >= 300 && response.status < 400) {
+                // The location of the redirect is not reported: it is an
+                // untrusted address.
+                throw new Error(`The browser agent answered with a redirect (${response.status}); the redirect was not followed.`);
+            }
             return response;
         }
         finally {

@@ -113,7 +113,7 @@ test("the reply of the intake is written when the session took the work", async 
 	assert.equal(replies[0].plan.id, "handoff-1");
 });
 
-test("a delivery that fails writes no reply of the intake", async () => {
+test("a delivery that fails is reported as a failed handover", async () => {
 	const replies = [];
 	const plan = message("handoff-2", "exchange-2");
 	const receiver = receiverWith(replies, [plan], () => {
@@ -122,7 +122,11 @@ test("a delivery that fails writes no reply of the intake", async () => {
 
 	await receiver.poll();
 
-	assert.equal(replies.length, 0, "a refused delivery wrote a reply");
+	// A handover that failed has its own meaning: the sender learns that
+	// the delivery broke instead of waiting for a plan that never comes.
+	assert.equal(replies.length, 1, "the failed delivery wrote no reply");
+	assert.equal(replies[0].event, "failed");
+	assert.match(replies[0].detail, /the session refused the plan/);
 });
 
 test("the state of the replies names the states of the plan", () => {

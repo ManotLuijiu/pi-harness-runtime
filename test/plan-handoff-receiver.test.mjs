@@ -714,3 +714,123 @@ test("the lease of a handoff is given back when the plan was not handed over", a
 	assert.equal(handed, 0);
 	assert.deepEqual(released, ["released"]);
 });
+
+// ---------------------------------------------------------------------------
+// The acknowledgement of a delivery
+// ---------------------------------------------------------------------------
+
+/**
+ * A bridge that collects the replies of the exchange.
+ *
+ * @param fixture The stores of the fixture.
+ * @param reg The registration of the instance.
+ * @returns The bridge and the replies it collected.
+ */
+function bridgeWithReplies(fixture, reg) {
+	const replies = [];
+	const bridge = {
+		receive: (options) => receivePlans(options),
+		claim: (agentId, messageId, box) => claimPlan(agentId, messageId, box),
+		acknowledge: (agentId, messageId, box) =>
+			acknowledgePlan(agentId, messageId, box),
+		reply: (message, event, detail) => {
+			replies.push({ id: message.id, event, detail });
+		},
+	};
+	return { bridge, replies };
+}
+
+test("a plan that waits is reported to the sender with the reason", async () => {
+	const fixture = stores();
+	const workspace = temporary();
+	const reg = registration("agent-a", "session-a", workspace);
+
+	route(fixture, { workspace, registrations: [reg] });
+
+	const { bridge, replies } = bridgeWithReplies(fixture, reg);
+	const receiver = startPlanReceiver({
+		registration: reg,
+		mailbox: fixture.mailbox(reg.agentId),
+		bridge,
+		defer: () => "the session is paused, so the plan waits",
+		deliver: () => {},
+	});
+
+	assert.equal(await receiver.poll(), 0);
+	assert.equal(replies.length, 1);
+	assert.equal(replies[0].event, "queued");
+	assert.equal(replies[0].detail, "the session is paused, so the plan waits");
+
+	// A round that finds the same reason does not write the reply again.
+	assert.equal(await receiver.poll(), 0);
+	assert.equal(replies.length, 1);
+});
+
+test("a plan that waits for the human is reported to the sender", async () => {
+	const fixture = stores();
+	const workspace = temporary();
+	const reg = registration("agent-a", "session-a", workspace);
+
+	route(fixture, { workspace, registrations: [reg] });
+
+	const { bridge, replies } = bridgeWithReplies(fixture, reg);
+	const receiver = startPlanReceiver({
+		registration: reg,
+		mailbox: fixture.mailbox(reg.agentId),
+		bridge,
+		hold: () => true,
+		deliver: () => {},
+	});
+
+	assert.equal(await receiver.poll(), 0);
+	assert.equal(replies.length, 1);
+	assert.equal(replies[0].event, "queued");
+	assert.equal(replies[0].detail, "the plan waits for the human");
+});
+
+test("a delivery that fails is reported to the sender", async () => {
+	const fixture = stores();
+	const workspace = temporary();
+	const reg = registration("agent-a", "session-a", workspace);
+
+	route(fixture, { workspace, registrations: [reg] });
+
+	const { bridge, replies } = bridgeWithReplies(fixture, reg);
+	const receiver = startPlanReceiver({
+		registration: reg,
+		mailbox: fixture.mailbox(reg.agentId),
+		bridge,
+		deliver: () => {
+			throw new Error("the session refused the delivery");
+		},
+	});
+
+	assert.equal(await receiver.poll(), 0);
+	assert.equal(replies.length, 1);
+	assert.equal(replies[0].event, "failed");
+	assert.match(replies[0].detail, /the session refused the delivery/);
+});
+
+test("a delivery that is taken is reported to the sender once", async () => {
+	const fixture = stores();
+	const workspace = temporary();
+	const reg = registration("agent-a", "session-a", workspace);
+
+	route(fixture, { workspace, registrations: [reg] });
+
+	const { bridge, replies } = bridgeWithReplies(fixture, reg);
+	const delivered = [];
+	const receiver = startPlanReceiver({
+		registration: reg,
+		mailbox: fixture.mailbox(reg.agentId),
+		bridge,
+		deliver: (message) => {
+			delivered.push(message);
+		},
+	});
+
+	assert.equal(await receiver.poll(), 1);
+	assert.equal(delivered.length, 1);
+	assert.equal(replies.length, 1);
+	assert.equal(replies[0].event, "received");
+});

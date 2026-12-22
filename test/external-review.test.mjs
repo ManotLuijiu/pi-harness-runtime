@@ -459,6 +459,8 @@ function askForChunk(review, root, options = {}) {
 		scope: "chunk",
 		chunkId: options.chunkId,
 		requirements: options.requirements ?? "the task adds a value to the module",
+		...(options.question ? { question: options.question } : {}),
+		...(options.checkpoint ? { checkpoint: options.checkpoint } : {}),
 		workspace: root,
 		sender: SENDER,
 		timeoutMs: options.timeoutMs,
@@ -993,6 +995,43 @@ test("a file that was deleted and a file that was added are part of the change",
 		const prompt = readFileSync(fixture.codex + ".prompt", "utf8");
 		assert.match(prompt, /src\/app\.ts deleted/);
 		assert.match(prompt, /src\/new\.ts added/);
+	} finally {
+		fixture.cleanup();
+		repo.cleanup();
+	}
+});
+
+test("the prompt of a review names the question, the checkpoint and the deadline", async () => {
+	const repo = repository();
+	const fixture = makeReview({
+		scope: () => taskScope(repo.revision, [
+			{ id: "chunk-1", files: ["src/app.ts"] },
+		]),
+		sessionFamily: () => "minimax",
+	});
+	try {
+		writeFileSync(
+			join(repo.root, "src/app.ts"),
+			"export const value = 1;\nexport const extra = 2;\n",
+		);
+		writeFileSync(
+			fixture.codex + ".answer",
+			codexAnswer(reviewPayload()),
+			"utf8",
+		);
+		const started = askForChunk(fixture.review, repo.root, {
+			question: "does the change of src/app.ts keep the value of the module?",
+			timeoutMs: 90_000,
+		});
+		const record = await fixture.review.wait(started.jobId, 30_000);
+		assert.ok(record);
+		assert.equal(record.status, "completed");
+		const prompt = readFileSync(fixture.codex + ".prompt", "utf8");
+		// The question of the slice is in the prompt.
+		assert.match(prompt, /does the change of src\/app\.ts keep the value of the module\?/);
+		// The checkpoint is asked for, and the deadline is named.
+		assert.match(prompt, /Give a short checkpoint first/);
+		assert.match(prompt, /You have 90 seconds/);
 	} finally {
 		fixture.cleanup();
 		repo.cleanup();
@@ -2057,11 +2096,69 @@ test("a reviewer that runs out of time is a timeout", async () => {
 		);
 		// The worker never answers.
 		writeFileSync(fixture.codex + ".hang", "", "utf8");
-		const started = askForChunk(fixture.review, repo.root, { timeoutMs: 1_000 });
+		const started = askForChunk(fixture.review, repo.root, {
+			timeoutMs: 1_000,
+			question: "does the change of src/app.ts keep the value of the module?",
+		});
 		const record = await fixture.review.wait(started.jobId, 30_000);
 		assert.ok(record);
 		assert.equal(record.status, "timed-out");
 		assert.equal(record.payload, undefined);
+		// A timeout leaves the review open: the input did not change, so the
+		// record is not stale, and the scope that is still open is named.
+		assert.equal(record.stale, false);
+		assert.deepEqual(record.outstandingFiles, ["src/app.ts"]);
+		assert.equal(record.question, "does the change of src/app.ts keep the value of the module?");
+		// The agent is told that the review stays open and what is left.
+		const text = reviewText(record);
+		assert.match(text, /the review stays open/);
+		assert.match(text, /src\/app\.ts/);
+	} finally {
+		fixture.cleanup();
+		repo.cleanup();
+	}
+});
+
+test("a review that ran out of time leaves the scope another review of the slice covered alone", async () => {
+	const repo = repository();
+	const fixture = makeReview({
+		scope: () => taskScope(repo.revision, [
+			{ id: "chunk-1", files: ["src/app.ts"] },
+		]),
+		sessionFamily: () => "minimax",
+		timeoutMs: 1_000,
+	});
+	try {
+		writeFileSync(
+			join(repo.root, "src/app.ts"),
+			"export const value = 1;\nexport const extra = 2;\n",
+		);
+		// The first review of the slice answers and finds nothing.
+		writeFileSync(
+			fixture.codex + ".answer",
+			codexAnswer(reviewPayload({ verdict: "approved", findings: [] })),
+			"utf8",
+		);
+		const first = askForChunk(fixture.review, repo.root);
+		const firstRecord = await fixture.review.wait(first.jobId, 30_000);
+		assert.ok(firstRecord, "the first review has to answer");
+		assert.equal(firstRecord.status, "completed");
+		assert.equal(firstRecord.payload.findings.length, 0);
+		// The coverage of a review is the scope it read: a file that was
+		// read and found sound is covered, although it has no finding.
+		assert.deepEqual(firstRecord.coveredFiles, ["src/app.ts"]);
+
+		// The second reviewer of the same slice never answers.
+		writeFileSync(fixture.codex + ".hang", "", "utf8");
+		const second = askForChunk(fixture.review, repo.root, {
+			timeoutMs: 1_000,
+		});
+		const record = await fixture.review.wait(second.jobId, 30_000);
+		assert.ok(record);
+		assert.equal(record.status, "timed-out");
+		// The scope of the slice was covered by the review that answered:
+		// the timeout leaves nothing outstanding.
+		assert.deepEqual(record.outstandingFiles, []);
 	} finally {
 		fixture.cleanup();
 		repo.cleanup();

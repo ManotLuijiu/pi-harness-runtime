@@ -752,3 +752,35 @@ test("a new request forgets the progress of the old one", async () => {
 	assert.equal(second.action, "continue");
 	assert.equal(controller.terminal, false);
 });
+
+test("the request continues the work with the highest priority", () => {
+	const view = readRequestWork({
+		available: true,
+		items: [
+			{ id: 1, status: "pending", subject: "routine follow-up", metadata: { priority: 2 } },
+			{ id: 2, status: "pending", subject: "release blocker", metadata: { priority: 0 } },
+		],
+		ownItems: [
+			{ id: 1, status: "pending", subject: "routine follow-up", metadata: { priority: 2 } },
+			{ id: 2, status: "pending", subject: "release blocker", metadata: { priority: 0 } },
+		],
+	});
+	const decision = decideContinuation(view, { recoveries: 0 });
+	assert.equal(decision.action, "continue");
+	assert.equal(decision.candidates[0].id, 2);
+	assert.equal(decision.selected.id, 2);
+	assert.equal(decision.selected.priority, 0);
+	// The instruction names the work that comes first.
+	assert.ok(decision.instruction.indexOf("release blocker") < decision.instruction.indexOf("routine follow-up"));
+});
+
+test("the request keeps the order of a list without a priority", () => {
+	const view = readRequestWork({
+		available: true,
+		items: [todo(1, "pending", "first"), todo(2, "pending", "second")],
+		ownItems: [todo(1, "pending", "first"), todo(2, "pending", "second")],
+	});
+	const decision = decideContinuation(view, { recoveries: 0 });
+	assert.equal(decision.candidates[0].id, 1);
+	assert.equal(decision.selected.priority, 2);
+});

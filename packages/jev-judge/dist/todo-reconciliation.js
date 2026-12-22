@@ -12,6 +12,7 @@
  * reminder never closes anything by itself - only the agent may, and only
  * after it compared the item with the work.
  */
+import { DEFAULT_TODO_PRIORITY, orderByPriority, todoPriority, } from "./priority-scheduling.js";
 /**
  * The reminder the agent receives before a continuation or a completion.
  *
@@ -408,6 +409,9 @@ export function classifyReconciliationItem(item, context = {}) {
     };
     if (item.id !== undefined && item.id !== null)
         classified.id = item.id;
+    // The priority of the item travels with the classification: the report
+    // orders the work and names the gate that holds a higher priority.
+    classified.priority = todoPriority(item);
     if (condition)
         classified.completionCondition = condition;
     if (facts)
@@ -481,6 +485,13 @@ export function reconcileTodos(items, context = {}) {
     // the request, in the order of the list: the list is the order of the
     // work, and the report names the blocker the human clears first.
     const leading = blocked[0] ?? uncertain[0];
+    // The Priority habit names the work that comes next. The selection is
+    // made among the items that may run now: the gates ran before, so an
+    // item that waits for an owner is not in the eligible set.
+    const selected = selectReconciliationItem(actionable);
+    // The item of a higher priority that the gates hold back stays visible:
+    // the report says what holds the work that matters most.
+    const held = selectHeldItem(selected, [...blocked, ...uncertain]);
     return {
         items: classified,
         ready,
@@ -488,6 +499,8 @@ export function reconcileTodos(items, context = {}) {
         blocked,
         uncertain,
         leading,
+        ...(selected ? { selected } : {}),
+        ...(held ? { held } : {}),
         fingerprint: reconciliationFingerprint(classified),
         counts: {
             open: classified.length,
@@ -495,8 +508,68 @@ export function reconcileTodos(items, context = {}) {
             actionable: actionable.length,
             blocked: blocked.length,
             uncertain: uncertain.length,
+            // The work that can run now: the items the request may continue
+            // with, and the items that are proven and ready for closure.
+            runnable: actionable.length + ready.length,
+            // The blockers that a human or an outside system has to clear.
+            externalBlockers: blocked.length + uncertain.length,
         },
     };
+}
+/**
+ * The item of the eligible set that the report selected.
+ *
+ * The rule is the rule of the priority: the highest priority wins, and at
+ * equal priority the work that is in progress continues first. The rule
+ * lives in one place, so the continuation of Jev and the lifecycle of the
+ * request select the same item.
+ */
+function selectReconciliationItem(actionable) {
+    const sources = orderByPriority(actionable.map((entry) => entry.source));
+    const source = sources[0];
+    if (!source)
+        return undefined;
+    const entry = actionable.find((candidate) => candidate.source === source);
+    if (!entry)
+        return undefined;
+    const selection = {
+        key: entry.key,
+        subject: entry.subject,
+        priority: todoPriority(source),
+        source,
+    };
+    if (entry.id !== undefined && entry.id !== null)
+        selection.id = entry.id;
+    return selection;
+}
+/**
+ * The item of a higher priority that the gates hold back.
+ *
+ * An item that waits for an approval, for a dependency or for evidence
+ * that could not be read is not eligible. When such an item has a higher
+ * priority than the selected one, the report names it and the gate that
+ * holds it: the blocker of the work that matters most is never invisible.
+ */
+function selectHeldItem(selected, held) {
+    const priority = selected?.priority ?? DEFAULT_TODO_PRIORITY;
+    const candidate = held.find((entry) => {
+        const entryPriority = todoPriority(entry.source);
+        return entryPriority < priority;
+    });
+    if (!candidate)
+        return undefined;
+    const result = {
+        key: candidate.key,
+        subject: candidate.subject,
+        priority: todoPriority(candidate.source),
+        gate: candidate.classification,
+        reason: candidate.reason,
+        source: candidate.source,
+    };
+    if (candidate.id !== undefined && candidate.id !== null) {
+        result.id = candidate.id;
+    }
+    return result;
 }
 /**
  * The fingerprint of the state of the items.
@@ -533,6 +606,7 @@ export function reconciliationFingerprint(items) {
             entry.classification,
             dependencies,
             entry.completionCondition ?? "",
+            String(entry.priority ?? ""),
             blocker,
             facts,
         ].join(":");
@@ -560,8 +634,14 @@ export function reconciliationLabel(report) {
  */
 export function reconciliationStatusText(report) {
     const blocked = report.blocked.length;
-    const actionable = report.actionable.length + report.ready.length;
-    return `[TASK] ${reconciliationLabel(report)} · ${blocked} blocked · ${actionable} actionable`;
+    const actionable = report.counts.runnable;
+    const selected = report.selected
+        ? ` · next #${report.selected.id ?? report.selected.key} (priority ${report.selected.priority})`
+        : "";
+    const held = report.held
+        ? ` · held #${report.held.id ?? report.held.key} by ${report.held.gate}`
+        : "";
+    return `[TASK] ${reconciliationLabel(report)} · ${blocked} blocked · ${actionable} actionable${selected}${held}`;
 }
 /**
  * The marker of the instruction of the reconciliation.
@@ -581,6 +661,19 @@ export function buildReconciliationInstruction(report) {
     const lines = [
         `${RECONCILIATION_INSTRUCTION_MARKER} The task list of this request holds open items that need a decision.`,
     ];
+    if (report.selected) {
+        const identity = report.selected.id !== undefined && report.selected.id !== null
+            ? String(report.selected.id)
+            : report.selected.key;
+        lines.push(`The work that comes first: ${identity} (priority ${report.selected.priority}): ${report.selected.subject}`);
+    }
+    if (report.held) {
+        const identity = report.held.id !== undefined && report.held.id !== null
+            ? String(report.held.id)
+            : report.held.key;
+        lines.push(`A work of a higher priority is held by the gate "${report.held.gate}": ${identity} (priority ${report.held.priority}): ${report.held.reason}`);
+    }
+    lines.push(`${report.counts.runnable} work item(s) can run now, ${report.counts.externalBlockers} item(s) wait for an owner or for the outside.`);
     for (const entry of report.items) {
         const identity = entry.id !== undefined && entry.id !== null
             ? String(entry.id)

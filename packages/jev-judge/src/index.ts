@@ -814,11 +814,28 @@ export type {
 	ReconciliationBlockItem,
 	ReconciliationCountItem,
 	ReconciliationContext,
+	ReconciliationHeld,
 	ReconciliationItem,
 	ReconciliationReport,
 	ReconciliationRequestItem,
+	ReconciliationSelection,
 	ReconciliationValidation,
 } from "./todo-reconciliation.js";
+
+// Export the priority of a todo and the rule that selects the next one
+export {
+	DEFAULT_TODO_PRIORITY,
+	comparePriority,
+	isInProgress,
+	orderByPriority,
+	selectByPriority,
+	selectWithPriority,
+	todoPriority,
+} from "./priority-scheduling.js";
+export type {
+	PrioritySelection,
+	PriorityTodoLike,
+} from "./priority-scheduling.js";
 
 // Export staged validation plans
 export {

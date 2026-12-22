@@ -23,5 +23,5 @@ export type { BridgeOptions } from "./bridge.js";
 export { BRIDGE_TOOLS, callBridgeTool, readSendInput, } from "./tools.js";
 export type { BridgeTool, BridgeToolResult } from "./tools.js";
 export { handleBridgeRequest, readLines, runBridgeServer } from "./server.js";
-export type { BridgeAction, BridgeAgent, BridgeBoardResult, BridgeCancelResult, BridgeIdentity, BridgeReply, BridgeResult, BridgeResultStatus, BridgeSendInput, BridgeSendResult, } from "./types.js";
+export type { BridgeAction, BridgeAgent, BridgeBoardResult, BridgeCancelResult, BridgeIdentity, BridgeReceiver, BridgeReply, BridgeResult, BridgeResultStatus, BridgeSendInput, BridgeSendResult, } from "./types.js";
 //# sourceMappingURL=index.d.ts.map

@@ -113,6 +113,57 @@ export interface HandoffStatusOptions {
  * exchange that was received and then blocked is blocked, and an exchange
  * that was blocked and then completed is completed.
  */
+/**
+ * The meaning of the acknowledgement of a delivery.
+ *
+ * Every acknowledgement of a delivery means exactly one thing: the work
+ * was taken (accepted), the work waits in this session (queued), the
+ * work was refused (refused) or the handover failed (failed). A reply
+ * about the work that runs after the handover carries a board, so it
+ * never changes the meaning of the delivery.
+ */
+export type HandoffAcknowledgement =
+	| "accepted"
+	| "queued"
+	| "refused"
+	| "failed"
+	| "unknown";
+
+/**
+ * The meaning of the last acknowledgement of a delivery.
+ *
+ * The replies of an exchange are read oldest first, so the last delivery
+ * acknowledgement is the latest one: a plan that waited and was taken
+ * afterwards means accepted, and a plan that was refused and handed over
+ * again means accepted as well.
+ *
+ * An exchange without an acknowledgement means unknown: a delivery that
+ * has not been reported has not been proved.
+ */
+export function acknowledgementOf(
+	replies: readonly HandoffReply[],
+): HandoffAcknowledgement {
+	const deliveries = replies.filter((reply) => !reply.board);
+	const last = deliveries[deliveries.length - 1];
+	if (!last) return "unknown";
+	switch (last.event) {
+		case "received":
+		case "started":
+		case "result":
+		case "completed":
+		case "question":
+			return "accepted";
+		case "queued":
+			return "queued";
+		case "blocked":
+			return "refused";
+		case "failed":
+			return "failed";
+		default:
+			return "unknown";
+	}
+}
+
 export function stateOfReplies(
 	replies: readonly HandoffReply[],
 ): HandoffStatusState {
@@ -124,6 +175,12 @@ export function stateOfReplies(
 	if (events.has("received") || events.has("started") || events.has("result")) {
 		return "accepted";
 	}
+	// A handover that failed waits for the sender: the plan was not
+	// handed over, and the failure names what went wrong.
+	if (events.has("failed")) return "blocked";
+	// A plan that waits here is not handed over yet, so the exchange
+	// stays in the state of a plan that waits.
+	if (events.has("queued")) return "pending";
 	return "pending";
 }
 
@@ -137,6 +194,19 @@ export function stateOfReplies(
 export function blockerOfReplies(
 	replies: readonly HandoffReply[],
 ): string | undefined {
+	// The blocker of a delivery that did not happen: the plan waits
+	// here, the handover failed or the work was refused. The reason of
+	// the last of them is the blocker, because it is the state the
+	// exchange is in now.
+	const meaning = acknowledgementOf(replies);
+	if (meaning === "queued" || meaning === "failed" || meaning === "refused") {
+		const deliveries = replies.filter((reply) => !reply.board);
+		const last = deliveries[deliveries.length - 1];
+		const detail = last?.detail?.trim();
+		return detail ? detail : undefined;
+	}
+	// The delivery happened: the blocker of the work is the last reply
+	// that names one.
 	const blocking = replies.filter(
 		(reply) => reply.event === "blocked" || reply.event === "question",
 	);

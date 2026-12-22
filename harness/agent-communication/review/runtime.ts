@@ -123,6 +123,23 @@ export interface ReviewRequest {
 	chunkId?: string;
 	/** The requirements of the task, as they are given to the reviewer. */
 	requirements?: string;
+	/**
+	 * The question of this slice of the review.
+	 *
+	 * A reviewer that reads a diff and answers in prose drifts: the
+	 * question names what the slice has to answer, so the answer is about
+	 * the slice and not about the change in general.
+	 */
+	question?: string;
+	/**
+	 * The checkpoint the reviewer is asked for.
+	 *
+	 * The checkpoint is a short note of what the reviewer has read and
+	 * what it has not. A reviewer that ran out of time leaves a
+	 * checkpoint, and the checkpoint is what a fresh session reads before
+	 * it reviews the scope that is still open.
+	 */
+	checkpoint?: string;
 	/** How long the reviewer may take. */
 	timeoutMs?: number;
 	/** The canonical absolute path of the workspace of the reviewer. */
@@ -272,6 +289,10 @@ interface ReviewContext {
 	contentDigest: string;
 	/** The requirements of the task. */
 	requirements: string;
+	/** The question of this slice of the review. */
+	question?: string;
+	/** The checkpoint the reviewer is asked for. */
+	checkpoint?: string;
 	/** The capture of the scope. */
 	captureFiles: string[];
 	/**
@@ -307,6 +328,13 @@ interface ReviewContext {
 	 * change was not reviewed. The record names them.
 	 */
 	withheld: string[];
+	/**
+	 * The files of the scope whose change was not shown as text.
+	 *
+	 * A file that is not text cannot be shown as a difference of lines,
+	 * so the change of such a file was never shown to the reviewer.
+	 */
+	notTextFiles: string[];
 }
 
 /**
@@ -595,6 +623,9 @@ export class ReviewRuntime {
 		});
 		const prompt = this.buildPrompt({
 			requirements,
+			question: request.question,
+			checkpoint: request.checkpoint,
+			deadlineMs: request.timeoutMs ?? this.defaultTimeoutMs,
 			scopeId: resolved.scopeId,
 			files,
 			manifest: capture.manifest,
@@ -663,8 +694,11 @@ export class ReviewRuntime {
 			scopeFiles: resolved.files,
 			contentDigest: contentDigest(capture.files),
 			requirements,
+			...(request.question ? { question: request.question } : {}),
+			...(request.checkpoint ? { checkpoint: request.checkpoint } : {}),
 			captureFiles: files,
 			withheld: capture.withheld ?? [],
+			notTextFiles: capture.notTextFiles ?? [],
 			deliveredFiles,
 			...(undelivered.length > 0 ? { undeliveredFiles: undelivered } : {}),
 			// The copy of the workspace exists while the worker runs: it
@@ -687,6 +721,8 @@ export class ReviewRuntime {
 			durationMs: 0,
 			startedAt: this.now(),
 			stale: false,
+			...(request.question ? { question: request.question } : {}),
+			...(request.checkpoint ? { checkpoint: request.checkpoint } : {}),
 			workspace,
 			contentDigest: context.contentDigest,
 			requirementsDigest,
@@ -771,9 +807,9 @@ export class ReviewRuntime {
 			return;
 		}
 		this.finish(jobId, context, {
-			status: "failed",
+			status: "timed-out",
 			answer: "",
-			diagnostic: "the reviewer did not answer",
+			diagnostic: `the reviewer did not answer in time; the review stays open and only the scope it did not read has to be reviewed again`,
 		});
 	}
 
@@ -804,6 +840,58 @@ export class ReviewRuntime {
 		);
 		if (comparison.agrees) return undefined;
 		return comparison.mismatches.join(", ");
+	}
+
+	/**
+	 * The files of the scope that a finished review of the same slice
+	 * already covered.
+	 *
+	 * A slice that was reviewed by several reviewers is covered file by
+	 * file: the scope that a timed-out reviewer did not read is the scope
+	 * that no other reviewer of the slice covered either.
+	 *
+	 * The evidence of the coverage is the scope the finished review read,
+	 * not the findings it made: a finding names a file that is defective,
+	 * and a file that the reviewer read and found sound is covered
+	 * although it has no finding at all.
+	 *
+	 * A review of another content covers nothing of this one: the input
+	 * of a review is its content, and a review of a content that is not
+	 * the content in front of us says nothing about it.
+	 */
+	private coveredFilesOf(context: ReviewContext): Set<string> {
+		const covered = new Set<string>();
+		for (const other of this.store.list()) {
+			if (other.taskId !== context.source.taskId) continue;
+			if (other.scopeId !== context.scopeId) continue;
+			if (other.status !== "completed" || !other.payload) continue;
+			if (other.stale) continue;
+			if (
+				other.contentDigest &&
+				context.contentDigest &&
+				other.contentDigest !== context.contentDigest
+			) {
+				continue;
+			}
+			// The files the review did not read: the change of a file
+			// whose patch was cut, of a file that is not text and of a
+			// path the policy held back was never shown to the reviewer.
+			const unread = new Set([
+				...(other.undeliveredFiles ?? []),
+				...(other.notTextFiles ?? []),
+				...(other.withheld ?? []),
+			]);
+			// The coverage of the review is the scope it read. A record
+			// that names it is the proof; a record that does not name it
+			// is about the scope of the slice, which is the best that is
+			// known about it.
+			const files = other.coveredFiles ?? other.scopeFiles;
+			for (const file of files) {
+				if (unread.has(file)) continue;
+				covered.add(file);
+			}
+		}
+		return covered;
 	}
 
 	/**
@@ -839,6 +927,25 @@ export class ReviewRuntime {
 			diagnostic: result.diagnostic,
 		};
 		if (result.model) finished.model = result.model;
+		if (result.status === "timed-out") {
+			// A timeout leaves the review open.
+			//
+			// The findings that were verified are kept: a review that
+			// answered partly is not thrown away because the time ran out.
+			// The scope that no review of this slice covered is named, so
+			// the next request reviews exactly that and not the whole slice
+			// again. The record is not stale: the input of the review did
+			// not change, the reviewer only ran out of time.
+			const covered = this.coveredFilesOf(context);
+			const outstanding = context.captureFiles.filter(
+				(file) => !covered.has(file),
+			);
+			finished.outstandingFiles = outstanding;
+			finished.stale = false;
+			this.store.write(finished);
+			this.contexts.delete(jobId);
+			return finished;
+		}
 		if (result.status === "completed" && result.truncated) {
 			// The output of the worker was cut off: the answer may hold a
 			// whole payload by chance, and a payload of a cut answer is
@@ -876,6 +983,13 @@ export class ReviewRuntime {
 			}
 			if (validation.ok && validation.payload) {
 				finished.payload = validation.payload;
+				// The coverage of the review: the files whose change was
+				// shown to the reviewer. A file that is not text was never
+				// shown as a difference, so it was not read.
+				const notText = new Set(context.notTextFiles);
+				finished.coveredFiles = context.deliveredFiles.filter(
+					(file) => !notText.has(file),
+				);
 				// The findings about a file the reviewer did not read are
 				// named: they are not part of the review, and Pi may
 				// check them against the code.
@@ -1380,6 +1494,9 @@ export class ReviewRuntime {
 	 */
 	private buildPrompt(input: {
 		requirements: string;
+		question?: string;
+		checkpoint?: string;
+		deadlineMs?: number;
 		scopeId: string;
 		files: string[];
 		manifest: string[];
@@ -1426,6 +1543,27 @@ export class ReviewRuntime {
 						...input.notTextFiles.map((path) => `  - ${path}`),
 					]
 				: [];
+		// The question of the slice: the reviewer answers this question and
+		// not the change in general.
+		const questionLines =
+			input.question && input.question.trim().length > 0
+				? [
+						"The question of this slice of the review:",
+						input.question.trim(),
+						"Answer this question. Keep the answer about the files of the scope above.",
+					]
+				: [];
+		// The checkpoint: a short note of what the reviewer read. The
+		// checkpoint is what a fresh session reads when a reviewer ran out
+		// of time, so it names the scope that is still open.
+		const checkpointLines = [
+			"",
+			"Give a short checkpoint first: what you have read, what you have not, and what is left. Keep it to a few lines.",
+			"Keep the answer concise: the verdict, the findings with their evidence, and the limitations of the coverage.",
+			input.deadlineMs
+				? `You have ${Math.round(input.deadlineMs / 1000)} seconds. When the time is up, the review stays open: the checkpoint and the findings you have verified are kept, and only the scope you have not read is reviewed again.`
+				: "When the time is up, the review stays open: the checkpoint and the findings you have verified are kept, and only the scope you have not read is reviewed again.",
+		];
 		return [
 			"You are a reviewer of a change of a software project.",
 			"Another author wrote the change, and your job is to find what is wrong with it.",
@@ -1433,6 +1571,8 @@ export class ReviewRuntime {
 			"The requirements of the task:",
 			input.requirements.length > 0 ? input.requirements : "(none were given)",
 			"",
+			...questionLines,
+			...checkpointLines,
 			`The scope of the review: ${input.scopeId}`,
 			"The files of the scope:",
 			...input.files.map((file) => `  - ${file}`),

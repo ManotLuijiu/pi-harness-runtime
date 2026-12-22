@@ -45,6 +45,7 @@ export type {
 	BridgeBoardResult,
 	BridgeCancelResult,
 	BridgeIdentity,
+	BridgeReceiver,
 	BridgeReply,
 	BridgeResult,
 	BridgeResultStatus,

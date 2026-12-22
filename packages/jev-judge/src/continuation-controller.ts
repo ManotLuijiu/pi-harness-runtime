@@ -20,6 +20,7 @@ import {
 	type ValidationState,
 } from "./validation-plan.js";
 import type { ValidationLedger } from "./validation-ledger.js";
+import { orderByPriority } from "./priority-scheduling.js";
 
 /**
  * Simple debug logger that writes to file, not stdout
@@ -1034,48 +1035,23 @@ export class TodoContinuationController {
 		);
 		const eligibleReady = this.eligibleItems(ready, allItems, candidates);
 
-		// 5. Continue unblocked in-progress work first
-		if (unblockedInProgress.length > 0) {
-			const item = unblockedInProgress[0];
+		// 5. Continue the eligible work that comes first
+		//
+		// The Priority habit orders the eligible set: the highest priority
+		// wins, and at equal priority the work that is in progress
+		// continues first. The gates ran before this point, so an item that
+		// waits for an owner answer is not in the eligible set at all.
+		const eligible = orderByPriority([
+			...unblockedInProgress,
+			...eligibleReady,
+		]);
+		if (eligible.length > 0) {
+			const item = eligible[0];
 
 			// The attempt budget is per item; switching items does not reset it
 			this.state.lastItemContinued = item.id;
 			this.state.steerAttemptsForCurrentItem = this.attemptsFor(item.id);
 
-			// Check per-task attempt limit
-			if (this.state.steerAttemptsForCurrentItem >= this.config.maxSteerAttempts) {
-				return { action: "stop", reason: `max attempts (${this.config.maxSteerAttempts}) reached for task ${item.id}` };
-			}
-			// Session-wide cap: alternating between two items would never
-			// exhaust the per-item budget.
-			if (this._totalAttempts >= this._maxTotalSteerAttempts) {
-				return { action: "stop", reason: `max total attempts (${this._maxTotalSteerAttempts}) reached` };
-			}
-
-			// A declared time budget that is spent pauses the item at a safe
-			// boundary: the work stays open, the report says what is pending.
-			const budget = this.budgetStatusFor(item);
-			if (budget.exhausted) {
-				return {
-					action: "stop",
-					reason: this.budgetAbortReason(item, budget),
-					budget,
-				};
-			}
-
-			this.state.currentItemId = item.id;
-			this.state.nextItemId = item.id;
-			return { action: "continue", nextItemId: item.id };
-		}
-
-		// 5. Continue ready pending work (not blocked)
-		if (eligibleReady.length > 0) {
-			const item = eligibleReady[0];
-			
-			// The attempt budget is per item; switching items does not reset it
-			this.state.lastItemContinued = item.id;
-			this.state.steerAttemptsForCurrentItem = this.attemptsFor(item.id);
-			
 			// Check per-task attempt limit
 			if (this.state.steerAttemptsForCurrentItem >= this.config.maxSteerAttempts) {
 				return { action: "stop", reason: `max attempts (${this.config.maxSteerAttempts}) reached for task ${item.id}` };

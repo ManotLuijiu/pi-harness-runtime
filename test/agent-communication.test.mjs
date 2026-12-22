@@ -31,10 +31,19 @@ import {
 	bridgeConfig,
 	bridgeRequested,
 } from "../harness/agent-communication/bridge-config.ts";
-import { CLAUDE_ARGV } from "../harness/agent-communication/claude.ts";
+import { CLAUDE_ARGV, claudeBridgeArgv } from "../harness/agent-communication/claude.ts";
+import {
+	CLAUDE_BRIDGE_SENDER,
+	claudeMcpEntry,
+	registerClaudeProjectMcpEntry,
+	writeClaudeMcpConfigFile,
+} from "../harness/agent-communication/claude-setup.ts";
 import { readClaudeAnswer } from "../harness/agent-communication/claude.ts";
 import { classifyWorkerFailure } from "../harness/agent-communication/diagnose.ts";
-import { AgentCommunicationRuntime } from "../harness/agent-communication/runtime.ts";
+import {
+	AgentCommunicationRuntime,
+	bridgeIdentityOf,
+} from "../harness/agent-communication/runtime.ts";
 import { JobStore } from "../harness/agent-communication/store.ts";
 import {
 	agentConsultTool,
@@ -84,6 +93,134 @@ test("the bridge is asked for by name", () => {
 	assert.equal(bridgeRequested({}), false);
 	assert.equal(bridgeRequested({ PI_AGENT_COMMUNICATION_BRIDGE: "0" }), false);
 	assert.equal(bridgeRequested({ PI_AGENT_COMMUNICATION_BRIDGE: "1" }), true);
+});
+
+test("the configuration of the bridge carries only what the bridge needs", () => {
+	const config = bridgeConfig("/home/frappe/pi-harness-runtime", {
+		command: "/usr/bin/node",
+		serverPath: "/tmp/cli.js",
+		env: {
+			PI_AGENT_BRIDGE_REGISTRY_DIR: "/tmp/registry",
+			PI_AGENT_BRIDGE_MAILBOX_DIR: "/tmp/mailbox",
+			// The environment of the machine never travels this way.
+			AWS_SECRET_ACCESS_KEY: "the-secret",
+			OPENAI_API_KEY: "the-secret",
+			PI_LOG_WEBHOOK_TOKEN: "the-secret",
+			PI_AGENT_COMMUNICATION_BRIDGE: "1",
+		},
+	});
+	assert.deepEqual(Object.keys(config.env).sort(), [
+		"PI_AGENT_BRIDGE_MAILBOX_DIR",
+		"PI_AGENT_BRIDGE_REGISTRY_DIR",
+		"PI_AGENT_BRIDGE_WORKSPACE",
+	]);
+	// The workspace of the user is the canonical one, even when the
+	// environment names another one.
+	assert.equal(
+		bridgeConfig("/home/frappe/pi-harness-runtime", {
+			env: { PI_AGENT_BRIDGE_WORKSPACE: "/tmp/copy" },
+		}).env.PI_AGENT_BRIDGE_WORKSPACE,
+		"/home/frappe/pi-harness-runtime",
+	);
+});
+
+test("the command line of the bridge carries no credential of the machine", () => {
+	const config = bridgeConfig("/home/frappe/pi-harness-runtime", {
+		env: {
+			AWS_SECRET_ACCESS_KEY: "the-secret",
+			ANTHROPIC_API_KEY: "the-secret",
+		},
+	});
+	assert.ok(!claudeBridgeArgv(config).join(" ").includes("the-secret"));
+	assert.ok(!codexBridgeArgv(config).join(" ").includes("the-secret"));
+});
+
+test("the bridge names the worker and gives every run its own identity", () => {
+	const first = bridgeIdentityOf("claude");
+	const second = bridgeIdentityOf("claude");
+	assert.equal(first.agentId, "claude");
+	assert.equal(first.label, "Claude Code");
+	assert.notEqual(first.sessionId, second.sessionId);
+	assert.match(first.sessionId, /^claude-/);
+});
+
+test("the setup of the bridge keeps the MCP entries that are already there", () => {
+	const dir = mkdtempSync(join(tmpdir(), "claude-setup-"));
+	try {
+		const file = join(dir, ".mcp.json");
+		writeFileSync(
+			file,
+			JSON.stringify({
+				mcpServers: {
+					filesystem: { command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem"] },
+					pi_bridge: { command: "old", args: ["old"] },
+				},
+			}),
+			"utf8",
+		);
+		const result = registerClaudeProjectMcpEntry(dir, { file });
+		assert.equal(result.path, file);
+		assert.equal(result.server, "pi_bridge");
+		assert.deepEqual(result.kept, ["filesystem"]);
+		const written = JSON.parse(readFileSync(file, "utf8"));
+		assert.equal(written.mcpServers.filesystem.command, "npx");
+		// The entry of the bridge is ours: it is the only one that is
+		// written.
+		assert.ok(written.mcpServers.pi_bridge.args.length > 0);
+		assert.equal(written.mcpServers.pi_bridge.env.PI_AGENT_BRIDGE_WORKSPACE, dir);
+		assert.equal(written.mcpServers.pi_bridge.env.PI_AGENT_BRIDGE_AGENT_ID, "claude");
+		assert.equal(written.mcpServers.pi_bridge.env.PI_AGENT_BRIDGE_LABEL, "Claude Code");
+		// The identity of the run is not written: the bridge names it
+		// after itself, so every session of Claude Code is its own sender.
+		assert.equal(written.mcpServers.pi_bridge.env.PI_AGENT_BRIDGE_SESSION_ID, undefined);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("the setup of the bridge never writes over a file it cannot read", () => {
+	const dir = mkdtempSync(join(tmpdir(), "claude-setup-"));
+	try {
+		const file = join(dir, ".mcp.json");
+		writeFileSync(file, "{not json", "utf8");
+		assert.throws(() => registerClaudeProjectMcpEntry(dir, { file }));
+		assert.equal(readFileSync(file, "utf8"), "{not json");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("the launcher of Claude Code names the canonical workspace and changes nothing", () => {
+	const dir = mkdtempSync(join(tmpdir(), "claude-setup-"));
+	try {
+		const result = writeClaudeMcpConfigFile(dir, { file: join(dir, "launch.json") });
+		assert.equal(result.path, join(dir, "launch.json"));
+		assert.equal(result.kept.length, 0);
+		const written = JSON.parse(readFileSync(result.path, "utf8"));
+		assert.equal(
+			written.mcpServers.pi_bridge.env.PI_AGENT_BRIDGE_WORKSPACE,
+			dir,
+		);
+		assert.ok(result.text.includes(`claude --mcp-config ${result.path}`));
+		// Nothing of the project changed.
+		assert.deepEqual(readdirSync(dir), ["launch.json"]);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("the entry of the bridge carries the allowlisted values only", () => {
+	const entry = claudeMcpEntry("/home/frappe/pi-harness-runtime", {
+		command: "/usr/bin/node",
+		serverPath: "/tmp/cli.js",
+	});
+	assert.deepEqual(Object.keys(entry.env).sort(), [
+		"PI_AGENT_BRIDGE_AGENT_ID",
+		"PI_AGENT_BRIDGE_LABEL",
+		"PI_AGENT_BRIDGE_WORKSPACE",
+	]);
+	assert.equal(entry.env.PI_AGENT_BRIDGE_AGENT_ID, CLAUDE_BRIDGE_SENDER.agentId);
+	assert.equal(entry.args[0], "/tmp/cli.js");
 });
 
 /**
@@ -754,6 +891,7 @@ test("the consultation is off by default and the switch turns it on", async () =
 			on.tools,
 		);
 		assert.deepEqual(registered.sort(), [
+			"agent_bridge_setup",
 			"agent_consult",
 			"agent_job_cancel",
 			"agent_job_status",
@@ -986,6 +1124,35 @@ test("the consult of Claude offers the read tools and nothing else", () => {
 	assert.match(argv, /--permission-prompts none/);
 	assert.match(argv, /--strict-mcp-config/);
 	assert.ok(!argv.includes("acceptEdits"));
+});
+
+test("the bridge launch of Claude asks for nothing and names the bridge", () => {
+	const argv = claudeBridgeArgv({
+		command: "node",
+		args: ["/tmp/pi-bridge.js"],
+		env: { PI_AGENT_BRIDGE_WORKSPACE: "/tmp/workspace" },
+	});
+	const joined = argv.join(" ");
+	// The flag of the permissions is spelled the way the installed CLI
+	// knows it: an unknown flag is refused before the worker asks anything.
+	assert.match(joined, /--permission-prompts none/);
+	assert.ok(!joined.includes("--permission-prommts"));
+	assert.match(joined, /--tools Read,Glob,Grep/);
+	assert.match(joined, /--permission-mode dontAsk/);
+	assert.match(joined, /--strict-mcp-config/);
+	// The bridge is the one server that is there.
+	assert.match(joined, /--mcp-config/);
+	assert.match(joined, /pi_bridge/);
+	// The two launches share every argument but the servers they know, so
+	// they cannot drift apart again.
+	for (const argument of CLAUDE_ARGV.filter(
+		(argument) => argument !== "--strict-mcp-config",
+	)) {
+		assert.ok(
+			argv.includes(argument),
+			`the bridge launch lost the argument ${argument}`,
+		);
+	}
 });
 
 /**

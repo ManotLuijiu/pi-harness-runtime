@@ -239,6 +239,11 @@ describe("the report of the open items", () => {
 			actionable: 1,
 			blocked: 1,
 			uncertain: 0,
+			// The work that can run now: the actionable item and the item
+			// that is proven and ready for closure.
+			runnable: 2,
+			// The item that waits for an owner or for the outside.
+			externalBlockers: 1,
 		});
 		expect(report.leading?.blocker?.reason).toBe(
 			"the owner did not authorize the reboot",
@@ -252,7 +257,7 @@ describe("the report of the open items", () => {
 		});
 		expect(reconciliationLabel(report)).toBe("Waiting for external evidence");
 		expect(reconciliationStatusText(report)).toBe(
-			"[TASK] Waiting for external evidence · 1 blocked · 2 actionable",
+			"[TASK] Waiting for external evidence · 1 blocked · 2 actionable · next #1 (priority 2)",
 		);
 	});
 

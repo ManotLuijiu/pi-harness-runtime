@@ -10,6 +10,7 @@
  * a copy of the workspace, and the copy is not the workspace of the user.
  */
 
+import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 
 import { runBridgeServer } from "./server.js";
@@ -26,8 +27,12 @@ export function bridgeOptionsFromEnv(
 		workspace,
 		host: env.PI_AGENT_BRIDGE_HOST ?? hostname(),
 		sender: {
+			// The name of the worker is the same for every run of it, so
+			// the rules that name a worker keep naming it. The identity
+			// of the run is unique: two runs of the worker never write
+			// into the same mailbox identity.
 			agentId: env.PI_AGENT_BRIDGE_AGENT_ID ?? "external-worker",
-			sessionId: env.PI_AGENT_BRIDGE_SESSION_ID ?? "external-worker",
+			sessionId: env.PI_AGENT_BRIDGE_SESSION_ID ?? randomUUID(),
 			label: env.PI_AGENT_BRIDGE_LABEL,
 		},
 	};
