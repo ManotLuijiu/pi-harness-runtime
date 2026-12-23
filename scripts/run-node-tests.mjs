@@ -13,7 +13,7 @@
  * Only a part of the root suite can do that, because some files cannot be
  * loaded by node at all:
  *
- *   - four import `bun:test`, which node's ESM loader rejects outright,
+ *   - five import `bun:test`, which node's ESM loader rejects outright,
  *   - two read a source that uses a TypeScript parameter property, which
  *     node's strip-only mode cannot transform (a file can carry both
  *     reasons, and then it is counted in each),
