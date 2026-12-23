@@ -29,7 +29,7 @@
  * same package, so the dispatch boundary and the tests of the policy use the
  * same numbers.
  */
-import { REVIEW_CHECKPOINT_BEFORE_DEADLINE_MS, REVIEW_DEADLINE_MS, } from "./review-deadline.js";
+import { REVIEW_CHECKPOINT_BEFORE_DEADLINE_MS, REVIEW_DEADLINE_MS, selectEffectiveProfile, } from "./review-deadline.js";
 /**
  * Is the value a positive integer number of milliseconds?
  *
@@ -58,9 +58,11 @@ function resolveProfileTimeout(request) {
         return undefined;
     if (!request.agentName)
         return undefined;
-    // The selection of the effective profile is the policy of the package;
-    // the guard only reads the timeout it declares.
-    const effective = profiles.find((profile) => profile.name === request.agentName && profile.timeoutMs !== undefined);
+    // The selection of the effective profile is the policy of the package,
+    // and the guard uses it: the scope that shadows wins, and the profile
+    // of that scope decides. A shadowed profile never decides here, and an
+    // effective profile without a declared timeout contributes nothing.
+    const effective = selectEffectiveProfile(profiles, request.agentName);
     return effective?.timeoutMs;
 }
 /**

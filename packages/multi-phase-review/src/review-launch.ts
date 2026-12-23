@@ -33,6 +33,7 @@
 import {
 	REVIEW_CHECKPOINT_BEFORE_DEADLINE_MS,
 	REVIEW_DEADLINE_MS,
+	selectEffectiveProfile,
 } from "./review-deadline.js";
 import type { ReviewProfile } from "./review-deadline.js";
 
@@ -207,11 +208,11 @@ function resolveProfileTimeout(
 	const profiles = request.profiles;
 	if (!profiles || profiles.length === 0) return undefined;
 	if (!request.agentName) return undefined;
-	// The selection of the effective profile is the policy of the package;
-	// the guard only reads the timeout it declares.
-	const effective = profiles.find(
-		(profile) => profile.name === request.agentName && profile.timeoutMs !== undefined,
-	);
+	// The selection of the effective profile is the policy of the package,
+	// and the guard uses it: the scope that shadows wins, and the profile
+	// of that scope decides. A shadowed profile never decides here, and an
+	// effective profile without a declared timeout contributes nothing.
+	const effective = selectEffectiveProfile(profiles, request.agentName);
 	return effective?.timeoutMs;
 }
 

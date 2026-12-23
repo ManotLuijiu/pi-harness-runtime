@@ -207,6 +207,71 @@ test("the effective profile of a composite child decides its deadline", () => {
 	assert.equal(result.timeoutMs, 900_000);
 });
 
+test("the effective profile decides the deadline across the scopes", () => {
+	// The project scope shadows the user scope, so the number of the project
+	// profile is the bound of the launch - not the number of the shadowed one.
+	const result = resolveReviewLaunch({
+		kind: "composite-child",
+		profiles: [
+			{
+				name: "reviewer",
+				path: "/home/user/.agents/reviewer.md",
+				scope: "user",
+				timeoutMs: 900_000,
+			},
+			{
+				name: "reviewer",
+				path: "/project/.agents/reviewer.md",
+				scope: "project",
+				timeoutMs: 60_000,
+			},
+		],
+		agentName: "reviewer",
+		now: NOW,
+	});
+	assert.equal(result.ok, true);
+	assert.equal(result.source, "profile");
+	assert.equal(result.timeoutMs, 60_000);
+	assert.equal(result.deadlineAt, NOW + 60_000);
+});
+
+test("a shadowed profile never decides the deadline of a composite child", () => {
+	// The effective profile declares no timeout, so the child has no profile
+	// deadline. The shadowed profile of the user scope must not stand in for
+	// it: the child falls back to the configuration of the run.
+	const shadowed = {
+		name: "reviewer",
+		path: "/home/user/.agents/reviewer.md",
+		scope: "user",
+		timeoutMs: 900_000,
+	};
+	const effective = {
+		name: "reviewer",
+		path: "/project/.agents/reviewer.md",
+		scope: "project",
+	};
+
+	const withConfiguration = resolveReviewLaunch({
+		kind: "composite-child",
+		profiles: [shadowed, effective],
+		agentName: "reviewer",
+		configTimeoutMs: 120_000,
+		now: NOW,
+	});
+	assert.equal(withConfiguration.ok, true);
+	assert.equal(withConfiguration.source, "config");
+	assert.equal(withConfiguration.timeoutMs, 120_000);
+
+	const withoutDeadline = resolveReviewLaunch({
+		kind: "composite-child",
+		profiles: [shadowed, effective],
+		agentName: "reviewer",
+		now: NOW,
+	});
+	assert.equal(withoutDeadline.ok, false);
+	assert.equal(withoutDeadline.failure, "configuration-gap");
+});
+
 test("the checkpoint always lies before the deadline", () => {
 	for (const timeoutMs of [1, 1000, 120_000, 900_000]) {
 		const result = resolveReviewLaunch({
