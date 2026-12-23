@@ -53,6 +53,7 @@
 * **omnigraph:** the row of the graph, on every machine ([3075341](https://github.com/ManotLuijiu/pi-harness-runtime/commit/307534173eab68431dde52fd9296aa830c7ddfbe))
 * **phase:** the agent owns the todo list and the harness says so ([c489370](https://github.com/ManotLuijiu/pi-harness-runtime/commit/c489370bd7926aece8cb1a77aa20ca2d2672f1fb))
 * **plan-handoff:** add the blackboard of the handoffs ([c8f3f67](https://github.com/ManotLuijiu/pi-harness-runtime/commit/c8f3f67290565e4dbbc47530f711c39d1edeb5f9))
+* **priority:** order the work of a request by its priority, the in-progress work first ([14d20ab](https://github.com/ManotLuijiu/pi-harness-runtime/commit/14d20abb4f9deafc358a8644b8695bfd61b869e4))
 * **providers:** a shared registry of the pending automatic actions and a bounded recovery ([c5f955b](https://github.com/ManotLuijiu/pi-harness-runtime/commit/c5f955bc82adcb6999a89d5bc278fa87fccee022))
 * **providers:** one failure has one executor, and the retry bridge is checked ([e73c4c7](https://github.com/ManotLuijiu/pi-harness-runtime/commit/e73c4c76ff20a9708083659bdcefe74870a84837))
 * **questions:** refuse the deletion of a temporary path without the judge ([ab29694](https://github.com/ManotLuijiu/pi-harness-runtime/commit/ab29694f36c1ff020b3b19ca542a27b37847055c))

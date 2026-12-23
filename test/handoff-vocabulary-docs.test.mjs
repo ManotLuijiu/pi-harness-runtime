@@ -69,17 +69,45 @@ describe("the vocabulary of a handoff", () => {
 	});
 });
 
-describe("the release notes of 1.1.568", () => {
-	for (const file of ["CHANGELOG.latest.md", "CHANGELOG.md"]) {
-		test(`${file} describes the priority ordering rule`, () => {
-			const text = read(file);
-			const start = text.indexOf("## [1.1.568]");
-			expect(start).toBeGreaterThan(-1);
-			const rest = text.slice(start);
-			const end = rest.indexOf("\n## [");
-			const section = end === -1 ? rest : rest.slice(0, end);
-			expect(section).toContain("**priority:**");
-			expect(section).toContain("its priority");
-		});
-	}
+/**
+ * The sections of a changelog, newest first.
+ *
+ * A section starts at the heading of a release and ends at the heading of
+ * the next release, so a check reads the notes of one release and not the
+ * notes of another one. The sections do not name a version, so a check
+ * stays true when a newer release is cut.
+ *
+ * @param {string} text The content of a changelog.
+ * @returns {string[]} the sections, newest first.
+ */
+function releaseSections(text) {
+	const starts = [...text.matchAll(/^## \[/gm)].map((match) => match.index);
+	return starts.map((start, index) => {
+		const end = index + 1 < starts.length ? starts[index + 1] : text.length;
+		return text.slice(start, end);
+	});
+}
+
+describe("the release notes", () => {
+	test("the history names the release that introduced the priority rule", () => {
+		const naming = releaseSections(read("CHANGELOG.md")).filter((section) =>
+			section.includes("**priority:**"),
+		);
+		expect(naming.length).toBeGreaterThan(0);
+		expect(naming[0]).toContain("its priority");
+	});
+
+	test("the installed notes name the priority rule of the newest release", () => {
+		const sections = releaseSections(read("CHANGELOG.latest.md"));
+		expect(sections.length).toBeGreaterThan(0);
+		expect(sections[0]).toContain("**priority:**");
+		expect(sections[0]).toContain("its priority");
+	});
+
+	test("the installed notes are the newest section of the history", () => {
+		const history = releaseSections(read("CHANGELOG.md"));
+		const installed = releaseSections(read("CHANGELOG.latest.md"));
+		expect(history.length).toBeGreaterThan(0);
+		expect(installed[0].trim()).toBe(history[0].trim());
+	});
 });
