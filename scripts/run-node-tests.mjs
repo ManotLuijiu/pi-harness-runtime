@@ -13,9 +13,10 @@
  * Only a part of the root suite can do that, because some files cannot be
  * loaded by node at all:
  *
- *   - one imports `bun:test`, which node's ESM loader rejects outright,
- *   - one reads a source that uses a TypeScript parameter property, which
- *     node's strip-only mode cannot transform,
+ *   - four import `bun:test`, which node's ESM loader rejects outright,
+ *   - two read a source that uses a TypeScript parameter property, which
+ *     node's strip-only mode cannot transform (a file can carry both
+ *     reasons, and then it is counted in each),
  *   - the rest reach a root-level or harness module whose internal
  *     specifiers use the compiled ".js" convention. Bun maps such a
  *     specifier to the TypeScript source; node resolves it to a real file.
@@ -80,6 +81,18 @@ const NOT_NODE_COMPATIBLE = new Map([
 	[
 		"test/tracker.test.mjs",
 		"reaches a root-level module that imports siblings with the compiled '.js' convention, and the published package ships the root sources as TypeScript",
+	],
+	[
+		"test/handoff-vocabulary-docs.test.mjs",
+		"imports bun:test, which node's ESM loader rejects",
+	],
+	[
+		"test/live-pilot-evidence.test.mjs",
+		"imports bun:test, which node's ESM loader rejects, and reaches a source that uses a TypeScript parameter property, which node's strip-only mode cannot transform",
+	],
+	[
+		"test/release-lockfile.test.mjs",
+		"imports bun:test, which node's ESM loader rejects",
 	],
 ]);
 

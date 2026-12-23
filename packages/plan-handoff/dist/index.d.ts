@@ -22,6 +22,8 @@ export { awaitingInWorkspace, DEFAULT_HANDOFF_RETENTION_MS, isMoveUnfinished, mo
 export type { HandoffMove, HandoffMoveEndpoint, HandoffMoveStep, HandoffState, PendingHandoff, PendingHandoffAbsent, PendingHandoffFound, PendingHandoffLookup, PendingHandoffUnreadable, } from "./retention.js";
 export { describeCandidates, publishPlan, recipientIdentity } from "./publish.js";
 export type { PublicationOutcome, PublicationResult, PublishPlanContent, PublishPlanOptions, } from "./publish.js";
+export { exchangeVerdictOf } from "./exchange.js";
+export type { HandoffDeliveryOutcome, HandoffExchangeState, HandoffExchangeVerdict, } from "./exchange.js";
 export { Mailbox, ReplyStore, isStoreName } from "./mailbox.js";
 export type { HandoffReply, InvalidationOutcome, MailboxAbsent, MailboxEntry, MailboxFound, MailboxLookup, MailboxState, MailboxUnreadable, } from "./mailbox.js";
 export { BLACKBOARD_MAX_ENTRIES, BLACKBOARD_MAX_SOURCES, BLACKBOARD_MAX_TEXT, BLACKBOARD_SCHEMA_VERSION, BlackboardStore, boardEntriesFromReply, handoffBoard, isBlackboardEntry, isTerminalWorkState, HANDOFF_BOARD_VERSION, } from "./blackboard.js";

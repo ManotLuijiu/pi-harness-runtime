@@ -106,23 +106,44 @@ export interface ClaudeSetupResult {
 }
 
 /**
+ * Is the failure the absence of the file?
+ *
+ * Only the absence of the file means "the project has no configuration
+ * of its own". Every other failure means the file is there and cannot
+ * be read, and such a file is never written over.
+ */
+function isMissingFile(error: unknown): boolean {
+	return (
+		typeof error === "object" &&
+		error !== null &&
+		(error as { code?: unknown }).code === "ENOENT"
+	);
+}
+
+/**
  * The MCP configuration of a project.
  *
  * @param path The path of the file.
- * @returns The servers of the configuration, or null when the file is
- *   not there.
+ * @returns The whole document of the configuration, or null when the
+ *   file is not there. The document is returned whole so the keys that
+ *   sit beside "mcpServers" survive a registration.
  * @throws When the file is there and cannot be read as a configuration.
  */
-function readProjectMcp(
-	path: string,
-): { mcpServers?: Record<string, unknown> } | null {
+function readProjectMcp(path: string): Record<string, unknown> | null {
 	let raw: string;
 	try {
 		raw = readFileSync(path, "utf8");
-	} catch {
-		// The file is not there: a project without a configuration of
-		// its own is a project that gets one.
-		return null;
+	} catch (error) {
+		if (isMissingFile(error)) {
+			// The file is not there: a project without a configuration of
+			// its own is a project that gets one.
+			return null;
+		}
+		// The file is there and cannot be read: a file that cannot be
+		// read is never written over.
+		throw new Error(
+			`the MCP configuration of the project (${path}) could not be read and was not changed`,
+		);
 	}
 	let parsed: unknown;
 	try {
@@ -137,18 +158,19 @@ function readProjectMcp(
 			`the MCP configuration of the project (${path}) is not an object and was not changed`,
 		);
 	}
-	const servers = (parsed as { mcpServers?: unknown }).mcpServers;
-	if (servers === undefined) return {};
+	const document = parsed as Record<string, unknown>;
+	const servers = document.mcpServers;
 	if (
-		typeof servers !== "object" ||
-		servers === null ||
-		Array.isArray(servers)
+		servers !== undefined &&
+		(typeof servers !== "object" ||
+			servers === null ||
+			Array.isArray(servers))
 	) {
 		throw new Error(
 			`the MCP configuration of the project (${path}) does not name its servers as an object and was not changed`,
 		);
 	}
-	return { mcpServers: servers as Record<string, unknown> };
+	return document;
 }
 
 /**
@@ -168,7 +190,9 @@ export function registerClaudeProjectMcpEntry(
 ): ClaudeSetupResult {
 	const path = options.file ?? join(workspace, CLAUDE_PROJECT_MCP_FILE);
 	const existing = readProjectMcp(path) ?? {};
-	const servers = { ...(existing.mcpServers ?? {}) };
+	const servers = {
+		...((existing.mcpServers as Record<string, unknown> | undefined) ?? {}),
+	};
 	const kept = Object.keys(servers).filter((name) => name !== BRIDGE_SERVER_NAME);
 	servers[BRIDGE_SERVER_NAME] = claudeMcpEntry(workspace, options);
 	const document = {

@@ -30,6 +30,12 @@ import { join } from "node:path";
 
 import { publishPlanThroughBridge } from "../harness/plan-handoff-bridge.ts";
 import { planHandoffReceipts } from "../harness/plan-handoff-bridge.ts";
+import {
+	cleanupPilotSessions,
+	missingProofError,
+	toolCallsOf,
+	transcriptNamesOf,
+} from "./lib/pilot-evidence.ts";
 
 const REPO = "/home/frappe/pi-harness-runtime";
 const TODO_EXTENSION =
@@ -81,22 +87,18 @@ function registrationOf(sessionId: string): {
 }
 
 /**
- * The tools of the session, read from the durable session file.
+ * The transcript of the session, read from the durable session file.
  */
-function toolInventoryOf(sessionId: string): string[] {
+function sessionTranscriptOf(sessionId: string): string {
 	const files = existsSync(SESSION_DIR)
 		? readdirSync(SESSION_DIR).filter((name) => name.endsWith(".jsonl"))
 		: [];
 	for (const name of files) {
 		const text = readFileSync(join(SESSION_DIR, name), "utf8");
 		if (!text.includes(sessionId)) continue;
-		const names = new Set<string>();
-		for (const match of text.matchAll(/"name":"([a-z_]+)"/g)) {
-			names.add(match[1] as string);
-		}
-		return [...names].sort();
+		return text;
 	}
-	return [];
+	return "";
 }
 
 /**
@@ -181,10 +183,14 @@ try {
 	}
 	report.sessionId = sessionId || "NONE";
 
-	const inventory = toolInventoryOf(sessionId);
+	const transcript = sessionTranscriptOf(sessionId);
+	// The proof of the tools: the calls that the session really made.
+	const inventory = toolCallsOf(transcript);
 	report.tools = inventory.join(",") || "NONE";
 	report.hasIntake = inventory.includes("plan_handoff_intake");
 	report.hasTodo = inventory.includes("todo");
+	// The names that the transcript mentions: a diagnostic, never a proof.
+	report.transcriptNames = transcriptNamesOf(transcript).join(",") || "NONE";
 
 	// The registration of the session, read from the durable store.
 	let registration = null;
@@ -248,6 +254,11 @@ try {
 	report.todoCarriesHandoff = todos.filter((todo) =>
 		String(todo.line).includes(handoffId),
 	).length;
+
+	if (!receipt) {
+		// The proof of the pilot never arrived: the run failed.
+		throw new Error(missingProofError("the durable intake receipt"));
+	}
 } catch (error) {
 	report.error = error instanceof Error ? error.message : String(error);
 } finally {
@@ -265,8 +276,14 @@ try {
 	}
 }
 
+// The session directory of the pilot is temporary, so a repeated run does
+// not accumulate the evidence of the earlier runs.
+const cleaned = cleanupPilotSessions(SESSION_DIR, KEEP);
+report.cleanup = cleaned.join(",") || "NONE";
+
 console.log(JSON.stringify(report, null, 2));
-if (!KEEP) {
-	// The session directory of the pilot is temporary, so a repeated run
-	// does not accumulate the evidence of the earlier runs.
+if (report.error) {
+	// The report and the exit status of a pilot say the same thing: a
+	// missing proof is a failure, not a diagnostic.
+	process.exitCode = 1;
 }

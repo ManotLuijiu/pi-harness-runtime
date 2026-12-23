@@ -19,7 +19,9 @@
 import { isMessageHeld } from "./plan-handoff-bridge.ts";
 import {
 	canonicalizePath,
+	exchangeVerdictOf,
 	isMoveUnfinished,
+	type HandoffDeliveryOutcome,
 	type HandoffReply,
 	type Mailbox,
 	type MailboxEntry,
@@ -107,13 +109,6 @@ export interface HandoffStatusOptions {
 }
 
 /**
- * The state of an exchange, from its replies.
- *
- * The order matters: the end of the work wins over its beginning, so an
- * exchange that was received and then blocked is blocked, and an exchange
- * that was blocked and then completed is completed.
- */
-/**
  * The meaning of the acknowledgement of a delivery.
  *
  * Every acknowledgement of a delivery means exactly one thing: the work
@@ -122,12 +117,7 @@ export interface HandoffStatusOptions {
  * about the work that runs after the handover carries a board, so it
  * never changes the meaning of the delivery.
  */
-export type HandoffAcknowledgement =
-	| "accepted"
-	| "queued"
-	| "refused"
-	| "failed"
-	| "unknown";
+export type HandoffAcknowledgement = HandoffDeliveryOutcome;
 
 /**
  * The meaning of the last acknowledgement of a delivery.
@@ -143,76 +133,36 @@ export type HandoffAcknowledgement =
 export function acknowledgementOf(
 	replies: readonly HandoffReply[],
 ): HandoffAcknowledgement {
-	const deliveries = replies.filter((reply) => !reply.board);
-	const last = deliveries[deliveries.length - 1];
-	if (!last) return "unknown";
-	switch (last.event) {
-		case "received":
-		case "started":
-		case "result":
-		case "completed":
-		case "question":
-			return "accepted";
-		case "queued":
-			return "queued";
-		case "blocked":
-			return "refused";
-		case "failed":
-			return "failed";
-		default:
-			return "unknown";
-	}
+	return exchangeVerdictOf(replies).delivery;
 }
 
+/**
+ * The state of an exchange, from its replies.
+ *
+ * The state is the one rule of the exchange, so the status of a handoff
+ * and the gate of its intake never tell two different stories: the end
+ * of the work wins over its beginning, so an exchange that was received
+ * and then blocked is blocked, and an exchange that was blocked and then
+ * completed is completed.
+ */
 export function stateOfReplies(
 	replies: readonly HandoffReply[],
 ): HandoffStatusState {
-	if (replies.length === 0) return "pending";
-	const events = new Set(replies.map((reply) => reply.event));
-	if (events.has("completed")) return "completed";
-	if (events.has("blocked")) return "blocked";
-	if (events.has("question")) return "needs_review";
-	if (events.has("received") || events.has("started") || events.has("result")) {
-		return "accepted";
-	}
-	// A handover that failed waits for the sender: the plan was not
-	// handed over, and the failure names what went wrong.
-	if (events.has("failed")) return "blocked";
-	// A plan that waits here is not handed over yet, so the exchange
-	// stays in the state of a plan that waits.
-	if (events.has("queued")) return "pending";
-	return "pending";
+	return exchangeVerdictOf(replies).state;
 }
 
 /**
  * The blocker of an exchange, from its replies.
  *
- * The blocker is the detail of the last reply that blocked the work. A
- * question is a blocker too: the work waits for the owner, and the owner
- * is the one who can clear it.
+ * The blocker is the reason of the state the exchange is in now: the
+ * detail of the reply that decided that state. A question is a blocker
+ * too: the work waits for the owner, and the owner is the one who can
+ * clear it.
  */
 export function blockerOfReplies(
 	replies: readonly HandoffReply[],
 ): string | undefined {
-	// The blocker of a delivery that did not happen: the plan waits
-	// here, the handover failed or the work was refused. The reason of
-	// the last of them is the blocker, because it is the state the
-	// exchange is in now.
-	const meaning = acknowledgementOf(replies);
-	if (meaning === "queued" || meaning === "failed" || meaning === "refused") {
-		const deliveries = replies.filter((reply) => !reply.board);
-		const last = deliveries[deliveries.length - 1];
-		const detail = last?.detail?.trim();
-		return detail ? detail : undefined;
-	}
-	// The delivery happened: the blocker of the work is the last reply
-	// that names one.
-	const blocking = replies.filter(
-		(reply) => reply.event === "blocked" || reply.event === "question",
-	);
-	const last = blocking[blocking.length - 1];
-	if (!last) return undefined;
-	return last.detail?.trim() ? last.detail.trim() : undefined;
+	return exchangeVerdictOf(replies).blocker;
 }
 
 /**

@@ -150,6 +150,25 @@ test("the end of the work wins over its beginning", () => {
 	);
 });
 
+test("a handover that failed is blocked", () => {
+	// The plan was not handed over, so the sender waits for a human: the
+	// reader reports a blocked exchange and not a plan that still waits.
+	assert.equal(stateOfReplies([{ event: "failed" }]), "blocked");
+	assert.equal(
+		stateOfReplies([{ event: "received" }, { event: "failed" }]),
+		"blocked",
+	);
+});
+
+test("a plan that was blocked and handed over again is accepted", () => {
+	// The end of the work wins over its beginning, so the refusal that
+	// came first is history.
+	assert.equal(
+		stateOfReplies([{ event: "blocked" }, { event: "received" }]),
+		"accepted",
+	);
+});
+
 test("the reply of an exchange survives a restart of the reader", () => {
 	const base = temporary("plan-handoff-result-");
 	const store = new ReplyStore(join(base, "replies"));

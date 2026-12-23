@@ -118,7 +118,7 @@ test("the final failure of the compaction is the failure of the quota", () => {
 	assert.equal(failure.provider, "minimax", "the provider is the plan");
 	assert.equal(
 		failure.failureKey,
-		"compaction:s-1:2067",
+		"compaction:s-1:2067:0",
 		"the failure of a compaction has a key of its own",
 	);
 });
@@ -228,6 +228,85 @@ test("a repeated compaction failure produces no second countdown", () => {
 	);
 });
 
+test("two compactions of one session have two failures of their own", () => {
+	const first = compactionQuotaFailure({
+		errorMessage: PAYLOAD_2067,
+		willRetry: false,
+		sessionId: "s-1",
+		occurrence: 1,
+	});
+	const copy = compactionQuotaFailure({
+		errorMessage: PAYLOAD_2067,
+		willRetry: false,
+		sessionId: "s-1",
+		occurrence: 1,
+	});
+	const later = compactionQuotaFailure({
+		errorMessage: PAYLOAD_2067,
+		willRetry: false,
+		sessionId: "s-1",
+		occurrence: 2,
+	});
+
+	assert.equal(
+		first.failureKey,
+		copy.failureKey,
+		"a copy of one failure keeps the identity of its occurrence",
+	);
+	assert.notEqual(
+		first.failureKey,
+		later.failureKey,
+		"a later compaction of the same session has a failure of its own",
+	);
+});
+
+test("a later compaction failure of the same session starts a new recovery cycle", () => {
+	const clock = createFakeClock();
+	const { runtime, controller } = createRuntime(clock);
+
+	const note = (occurrence) => {
+		const failure = compactionQuotaFailure({
+			errorMessage: PAYLOAD_2067,
+			willRetry: false,
+			sessionId: "s-1",
+			occurrence,
+		});
+		runtime.noteFailure(failure.failure, failure.failureKey, {
+			provider: failure.provider,
+			boundedEligible: true,
+			piRetryOutcome: "not-retried",
+		});
+		runtime.noteSettled();
+	};
+	const attemptOfCycle = () =>
+		controller.cycle({
+			sessionId: "s-1",
+			provider: "minimax",
+			kind: "usage-exhausted",
+		})?.attempt;
+
+	note(1);
+	assert.equal(attemptOfCycle(), 1, "the exhaustion of the plan starts the cycle");
+
+	// The attempt of the cycle ran: the clock is past its deadline, so the
+	// pending attempt no longer protects the cycle.
+	clock.advance(30 * MINUTE);
+
+	note(1);
+	assert.equal(
+		attemptOfCycle(),
+		1,
+		"a copy of the failure does not move the cycle",
+	);
+
+	note(2);
+	assert.equal(
+		attemptOfCycle(),
+		2,
+		"a later compaction starts a new attempt of the cycle",
+	);
+});
+
 test("the handler of the compaction is the one of the funnel", () => {
 	assert.match(
 		indexSource,
@@ -236,8 +315,13 @@ test("the handler of the compaction is the one of the funnel", () => {
 	);
 	assert.match(
 		indexSource,
-		/const compactionFailure = compactionQuotaFailure\(\{\s*errorMessage,\s*willRetry: event\.willRetry,\s*sessionId: activeSessionId,\s*\}\);/,
-		"the compaction reads the failure of the quota",
+		/const compactionFailure = compactionQuotaFailure\(\{\s*errorMessage,\s*willRetry: event\.willRetry,\s*sessionId: activeSessionId,\s*occurrence: compactionOccurrence,\s*\}\);/,
+		"the compaction reads the failure of the quota, with the number of its occurrence",
+	);
+	assert.match(
+		indexSource,
+		/onOptionalEvent<SessionBeforeCompactEvent>\(\s*pi,\s*"session_before_compact"/,
+		"the number of the compactions is counted by its name, so a core without the event stays safe",
 	);
 	assert.match(
 		indexSource,

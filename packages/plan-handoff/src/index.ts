@@ -60,6 +60,13 @@ export type {
 	PublishPlanOptions,
 } from "./publish.js";
 
+export { exchangeVerdictOf } from "./exchange.js";
+export type {
+	HandoffDeliveryOutcome,
+	HandoffExchangeState,
+	HandoffExchangeVerdict,
+} from "./exchange.js";
+
 export { Mailbox, ReplyStore, isStoreName } from "./mailbox.js";
 export type {
 	HandoffReply,

@@ -784,3 +784,52 @@ test("the request keeps the order of a list without a priority", () => {
 	assert.equal(decision.candidates[0].id, 1);
 	assert.equal(decision.selected.priority, 2);
 });
+
+test("the report and the request name the same work of a mixed set", () => {
+	const items = [
+		{
+			id: 1,
+			status: "pending",
+			subject: "routine work",
+			metadata: { priority: 2 },
+		},
+		{
+			id: 2,
+			status: "pending",
+			subject: "work with an unreadable validation",
+			metadata: { priority: 0 },
+		},
+		{
+			id: 3,
+			status: "pending",
+			subject: "work that waits for the owner",
+			metadata: { priority: 1, blockedReason: "the owner did not answer" },
+		},
+	];
+	const view = readRequestWork({
+		available: true,
+		items,
+		ownItems: items,
+		// The ledger of the second item cannot be read: the evidence that
+		// decides it is missing.
+		validationState: (item) =>
+			item.id === 2
+				? undefined
+				: { hasPlan: true, tierStatus: "not-run", finalTierPending: true },
+	});
+	const report = view.reconciliation;
+	assert.equal(report.actionable.length, 1);
+	assert.equal(report.uncertain.length, 1);
+	assert.equal(report.blocked.length, 1);
+	const decision = decideContinuation(view, { recoveries: 0 });
+	// One rule, one eligible set: the request continues exactly the work
+	// that the report names. The work whose validation cannot be read
+	// keeps running, so it may be the work that comes first.
+	assert.equal(report.selected.id, 2);
+	assert.equal(decision.selected.id, report.selected.id);
+	// The work that waits for a person or for the outside is not continued.
+	assert.deepEqual(
+		decision.candidates.map((item) => item.id),
+		[2, 1],
+	);
+});

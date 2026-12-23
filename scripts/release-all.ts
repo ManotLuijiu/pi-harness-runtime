@@ -317,7 +317,96 @@ async function tagReleaseBranch(): Promise<void> {
  * residue stays in the working tree of the next release.
  */
 export function releaseCommitPaths(): string[] {
-	return ["packages/*/package.json", "package.json", "CHANGELOG.md", LATEST_RELEASE_NOTES_FILE];
+	// The lockfile carries the version of every workspace package, so it
+	// belongs to the release commit next to the manifests. A release that
+	// stages the manifests alone leaves the lockfile at the version before
+	// the release, and the frozen installation of the continuous
+	// integration then reads a workspace that the manifests do not
+	// describe.
+	return [
+		"packages/*/package.json",
+		"package.json",
+		"CHANGELOG.md",
+		LATEST_RELEASE_NOTES_FILE,
+		"bun.lock",
+	];
+}
+
+/**
+ * Write the version of the release into the workspace entries of the
+ * lockfile.
+ *
+ * Bun writes the version of a workspace package into the lockfile when it
+ * rewrites the entry of the package, and it rewrites the entry when the
+ * dependencies of the package change. A release that only changes the
+ * version of the packages therefore leaves the lockfile at the version
+ * before the release, and the lockfile of the release commit names a
+ * version that the manifests of the same commit do not carry. The release
+ * owns the version of the packages, so the release writes the version into
+ * the lockfile itself.
+ *
+ * @param version The version of the release.
+ * @param lockfilePath The lockfile of the workspace.
+ * @returns The number of the workspace entries that were written.
+ * @throws When the lockfile cannot be read or written, or when it has no
+ * entry for a workspace of the repository. A release that carries a stale
+ * lockfile is a broken release, so the release stops here.
+ */
+export function syncLockfileWorkspaceVersions(
+	version: string,
+	lockfilePath: string = join(ROOT, "bun.lock"),
+): number {
+	let raw: string;
+	try {
+		raw = readFileSync(lockfilePath, "utf-8");
+	} catch (err) {
+		throw new Error(
+			`Cannot read the lockfile ${lockfilePath}: ${String(err)}`,
+		);
+	}
+	let updated = 0;
+	for (const workspace of getWorkspaceDirs()) {
+		const relative = workspace.replace(`${ROOT}/`, "");
+		const header = `"${relative}": {`;
+		const start = raw.indexOf(header);
+		if (start < 0) {
+			throw new Error(
+				`The lockfile has no entry for the workspace ${relative}. The refresh of the lockfile has to run first.`,
+			);
+		}
+		const end = raw.indexOf("\n    },", start);
+		const block = end < 0 ? raw.slice(start) : raw.slice(start, end);
+		const field = /"version": "[^"]*"/.exec(block);
+		// The root entry of the workspace carries no version of its own.
+		if (!field) continue;
+		const replacement = `"version": "${version}"`;
+		const written = block.replace(field[0], replacement);
+		raw =
+			raw.slice(0, start) + written + raw.slice(start + block.length);
+		updated += 1;
+	}
+	writeFileSync(lockfilePath, raw);
+	return updated;
+}
+
+/**
+ * Refresh the lockfile of the workspace and write the version of the
+ * release into its workspace entries.
+ *
+ * The refresh lets bun write the dependency graph of the lockfile, and
+ * the version of the release is written afterwards, because bun keeps the
+ * version of a workspace package until it rewrites the entry of the
+ * package. The refresh writes the lockfile alone: the installed
+ * dependencies stay as they are.
+ *
+ * @param version The version of the release.
+ */
+export function refreshLockfile(version: string): void {
+	execSync("bun install --lockfile-only", { cwd: ROOT, stdio: "inherit" });
+	const updated = syncLockfileWorkspaceVersions(version);
+	console.log(
+		`   Refreshed the lockfile and wrote ${updated} workspace versions.`,
+	);
 }
 
 function gitAmendCommit(): void {
@@ -599,6 +688,16 @@ async function main(): Promise<void> {
 			const name = ws.replace(`${ROOT}/`, "");
 			console.log(`  [dry-run] Would sync ${name} → ${newVersion}`);
 		}
+	}
+
+	// Step 3b: Refresh the lockfile of the workspace.
+	//
+	// The lockfile carries the version of every workspace package, so it
+	// is refreshed after the versions were written and before the release
+	// commit stages it.
+	if (!isDryRun) {
+		console.log("\n🔒 Step 3b: Refreshing the lockfile of the workspace...");
+		refreshLockfile(newVersion);
 	}
 
 	// Step 4: Amend commit to include workspace changes

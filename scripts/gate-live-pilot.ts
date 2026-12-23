@@ -30,6 +30,7 @@ import {
 	publishPlanThroughBridge,
 } from "../harness/plan-handoff-bridge.ts";
 import { readResult } from "../packages/agent-bridge/dist/bridge.js";
+import { missingProofError } from "./lib/pilot-evidence.ts";
 
 const REPO = "/home/frappe/pi-harness-runtime";
 const TODO_EXTENSION =
@@ -223,6 +224,11 @@ try {
 		correlationId,
 	);
 	report.result = JSON.stringify(result);
+
+	if (!queued) {
+		// The proof of the pilot never arrived: the run failed.
+		throw new Error(missingProofError("the durable queued reply"));
+	}
 } catch (error) {
 	report.error = error instanceof Error ? error.message : String(error);
 } finally {
@@ -241,3 +247,8 @@ try {
 }
 
 console.log(JSON.stringify(report, null, 2));
+if (report.error) {
+	// The report and the exit status of a pilot say the same thing: a
+	// missing proof is a failure, not a diagnostic.
+	process.exitCode = 1;
+}

@@ -52,6 +52,7 @@ import {
 } from "./harness/plan-handoff-bridge.ts";
 import {
 	planDeliveryText,
+	planWaitingReason,
 	startPlanReceiver,
 	type PlanReceiver,
 } from "./harness/plan-handoff-receiver.ts";
@@ -1943,6 +1944,17 @@ const providerRecovery = createProviderRecoveryController();
  * of it cannot be mistaken for a later attempt.
  */
 let providerFailureCounter = 0;
+
+/**
+ * The counter of the compactions of the run.
+ *
+ * The failure of a compaction needs an identity of its own: two
+ * compactions of one session can fail with the same exhaustion of the
+ * plan, and only the number tells the harness that the second one is
+ * a later failure and not a copy of the first one. The count grows
+ * when a compaction starts, so a copy of one failure keeps its number.
+ */
+let compactionOccurrence = 0;
 
 /**
  * The number of provider failures of the current run.
@@ -5565,19 +5577,14 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 						defer: () => {
 							// The reason names what waits the plan, so the
 							// sender learns why the handover did not happen.
-							if (
-								(sharedState.todoContinuationController as any)
-									?.isExplicitlyPaused?.() === true
-							) {
-								return "the session is paused, so the plan waits";
-							}
-							if (!ctx.isIdle()) {
-								return "the session is busy with other work, so the plan waits";
-							}
-							if (ctx.hasPendingMessages()) {
-								return "the session has messages that wait, so the plan waits";
-							}
-							return false;
+							const reason = planWaitingReason({
+								paused: () =>
+									(sharedState.todoContinuationController as any)
+										?.isExplicitlyPaused?.() === true,
+								busy: () => !ctx.isIdle(),
+								pendingMessages: () => ctx.hasPendingMessages(),
+							});
+							return reason ?? false;
 						},
 						// The handoffs that wait for this instance are claimed
 						// by it and published into its mailbox, so a plan
@@ -11344,6 +11351,18 @@ interface SessionCompactFailedEvent {
 }
 
 /**
+ * The start of a compaction.
+ *
+ * The core of Pi fires this event before every compaction. The harness
+ * reads nothing of it: it counts the compactions, so the failure of a
+ * compaction can carry the identity of the compaction it belongs to.
+ */
+interface SessionBeforeCompactEvent {
+	/** What triggered the compaction. */
+	reason: "manual" | "threshold" | "overflow";
+}
+
+/**
  * Fire a Telegram notification event. Logs delivery outcomes.
  * Silently skips if Telegram is not configured.
  */
@@ -16139,6 +16158,22 @@ issue is not authorized work of the current request).
 	// the provider is the same overload as a failed turn, and it shares the
 	// executor of the overload: one countdown, one resume, and the same
 	// limit of attempts. A second countdown would continue the work twice.
+	// The number of the compactions of the session.
+	//
+	// The failure of a compaction needs an identity of its own: two
+	// compactions of one session can fail with the same exhaustion of the
+	// plan, and only the number tells them apart. The count grows when a
+	// compaction starts, so a copy of one failure keeps its number and
+	// stays a duplicate, while a later compaction brings a new number
+	// and can start a new recovery cycle.
+	onOptionalEvent<SessionBeforeCompactEvent>(
+		pi,
+		"session_before_compact",
+		() => {
+			compactionOccurrence += 1;
+		},
+	);
+
 	onOptionalEvent<SessionCompactFailedEvent>(
 		pi,
 		"session_compact_failed",
@@ -16164,10 +16199,14 @@ issue is not authorized work of the current request).
 				// failure is a key of its own, so it does not collide with
 				// the attempts of a turn, and the capture is the one of the
 				// funnel: one countdown, one dispatch.
+				// The number of the compaction names the occurrence of the
+				// failure: a copy of this failure keeps it, and a later
+				// compaction of the session brings a new one.
 				const compactionFailure = compactionQuotaFailure({
 					errorMessage,
 					willRetry: event.willRetry,
 					sessionId: activeSessionId,
+					occurrence: compactionOccurrence,
 				});
 				if (compactionFailure) {
 					providerRecoveryRuntime?.noteFailure(

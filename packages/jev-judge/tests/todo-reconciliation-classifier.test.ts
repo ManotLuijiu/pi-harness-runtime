@@ -13,6 +13,7 @@ import { describe, it, expect } from "bun:test";
 import {
 	buildReconciliationInstruction,
 	classifyReconciliationItem,
+	eligibleReconciliationItems,
 	reconcileTodos,
 	reconciliationFingerprint,
 	reconciliationKeyOf,
@@ -279,6 +280,46 @@ describe("the report of the open items", () => {
 			{ validationState: () => pending() },
 		);
 		expect(reconciliationLabel(report)).toBe("Waiting for owner approval");
+	});
+
+	it("counts an uncertain item as work that runs now and not as a blocker", () => {
+		const report = reconcileTodos(
+			[
+				{
+					id: 1,
+					subject: "Prove the reconciliation",
+					status: "in_progress",
+				},
+				{ id: 2, subject: "Read the ledger of the item", status: "pending" },
+				{
+					id: 3,
+					subject: "Reboot the receiver",
+					status: "pending",
+					metadata: { blockedReason: "the owner did not authorize the reboot" },
+				},
+			],
+			{
+				// The ledger of the second item cannot be read: the evidence
+				// that decides it is missing.
+				validationState: (item) => (item.id === 2 ? undefined : pending()),
+			},
+		);
+		// The item whose evidence cannot be read is work that runs now: it
+		// waits for its own check, not for a person or for the outside.
+		expect(report.uncertain.map((entry) => entry.id)).toEqual([2]);
+		expect(report.counts.runnable).toBe(2);
+		expect(report.counts.externalBlockers).toBe(1);
+		// Every item of the request is in exactly one bucket.
+		expect(report.counts.runnable + report.counts.externalBlockers).toBe(
+			report.counts.open,
+		);
+		// The eligible set holds the work that may run now, and the report
+		// names the first item of it.
+		expect(eligibleReconciliationItems(report).map((item) => item.id)).toEqual([
+			1,
+			2,
+		]);
+		expect(report.selected?.id).toBe(1);
 	});
 
 	it("asks the agent to verify the evidence before it closes an item", () => {

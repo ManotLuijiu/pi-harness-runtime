@@ -27,6 +27,7 @@ import type {
 	HandoffReply,
 	MailboxEntry,
 } from "../packages/plan-handoff/dist/index.js";
+import { exchangeVerdictOf } from "../packages/plan-handoff/dist/index.js";
 
 /**
  * The states of a handoff, as the plan names them.
@@ -45,20 +46,15 @@ export type HandoffState =
 /**
  * The state of an exchange, from its replies.
  *
- * The order matters: the end of the work wins over its beginning, so an
- * exchange that was received and then blocked is blocked, and an exchange
- * that was blocked and then completed is completed.
+ * The rule is the one of the package of the handoff, so the result of
+ * the codex reader and the status of the harness never tell two
+ * different stories about the same exchange. The order matters: the end
+ * of the work wins over its beginning, so an exchange that was received
+ * and then blocked is blocked, and an exchange that was blocked and then
+ * completed is completed.
  */
 export function stateOfReplies(replies: readonly HandoffReply[]): HandoffState {
-	if (replies.length === 0) return "pending";
-	const events = new Set(replies.map((reply) => reply.event));
-	if (events.has("completed")) return "completed";
-	if (events.has("blocked")) return "blocked";
-	if (events.has("question")) return "needs_review";
-	if (events.has("received") || events.has("started") || events.has("result")) {
-		return "accepted";
-	}
-	return "pending";
+	return exchangeVerdictOf(replies).state;
 }
 
 /** A state that will not change by waiting. */
