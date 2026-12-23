@@ -40,6 +40,19 @@ const TSC = join(ROOT, "node_modules", ".bin", "tsc");
  */
 const SKIPPED = new Set<string>();
 
+/**
+ * The packages that import the built artifact of another package.
+ *
+ * The build has no dependency graph of its own: the packages are compiled
+ * in the order of the directory, and a package that imports the `dist` of
+ * another package needs the types of that artifact to exist while it is
+ * compiled. The order is therefore declared here instead of being left to
+ * the order of the filesystem.
+ */
+const DEPENDS_ON: Record<string, string[]> = {
+	"write-review": ["multi-phase-review"],
+};
+
 interface BuildResult {
 	package: string;
 	failed: boolean;
@@ -59,6 +72,47 @@ function packageDirs(): string[] {
 			}
 		})
 		.filter((dir) => existsSync(join(dir, "tsconfig.json")));
+}
+
+/**
+ * The names of the packages, in the order they have to be built.
+ *
+ * A package that imports the built artifact of another package is built
+ * after it, so the types of that artifact exist while the dependent is
+ * compiled. The order of the directory is the order of the packages that
+ * declare no dependency.
+ */
+function orderedPackageNames(): string[] {
+	const names = packageDirs().map((dir) => dir.slice(PACKAGES_DIR.length + 1));
+	const pending = new Set(names);
+	const built = new Set<string>();
+	const ordered: string[] = [];
+	while (pending.size > 0) {
+		let progressed = false;
+		for (const name of names) {
+			if (!pending.has(name)) continue;
+			const dependencies = DEPENDS_ON[name] ?? [];
+			// A dependency that this script does not build is satisfied by
+			// the artifact that is already committed.
+			const ready = dependencies.every(
+				(dependency) => built.has(dependency) || !pending.has(dependency),
+			);
+			if (!ready) continue;
+			ordered.push(name);
+			built.add(name);
+			pending.delete(name);
+			progressed = true;
+		}
+		if (!progressed) {
+			// The dependencies form a cycle: the rest keeps the order of the
+			// directory, and the compiler reports the real problem.
+			for (const name of names) {
+				if (pending.has(name)) ordered.push(name);
+			}
+			break;
+		}
+	}
+	return ordered;
 }
 
 /** The files a package manifest promises to publish. */
@@ -108,8 +162,8 @@ if (!existsSync(TSC)) {
 
 const results: BuildResult[] = [];
 
-for (const dir of packageDirs()) {
-	const name = dir.slice(PACKAGES_DIR.length + 1);
+for (const name of orderedPackageNames()) {
+	const dir = join(PACKAGES_DIR, name);
 	if (SKIPPED.has(name)) {
 		console.log(`skip  ${name} (excluded from the build)`);
 		continue;

@@ -7,6 +7,7 @@
 import { REVIEW_FIX_PREFIX, REVIEW_PREFIX, TEST_PREFIX, classifyTodo, summarizeTodos, } from "./classify.js";
 import { summarizeSignals } from "./signals.js";
 import { describeValidationGate, } from "./validation.js";
+import { buildReviewDeadlineRequirement } from "./review-launch.js";
 /** The contract of the workflow. */
 export const TWO_PHASE_CONTRACT = `## Three-phase implementation, review and validation
 
@@ -183,7 +184,7 @@ export function buildChunkTodoDescription(chunk) {
     if (deleted.length > 0) {
         lines.push("", `Deleted by the task: ${deleted.join(", ")}. The content that is gone is in the snapshot above.`);
     }
-    lines.push("", `Review only this chunk. Record confirmed findings as ${REVIEW_FIX_PREFIX} todos grouped by root cause and severity.`);
+    lines.push("", `Review only this chunk. Record confirmed findings as ${REVIEW_FIX_PREFIX} todos grouped by root cause and severity.`, "", buildReviewDeadlineRequirement());
     return lines.join("\n");
 }
 /** Does the todo item belong to the review chunk? */
@@ -257,6 +258,7 @@ export function buildPhaseInstruction(state, view) {
             `[three-phase] Phase 2 (review): the implementation is done. Review scope: ${view.scopeFiles} file(s) in ${view.chunks.length} chunk(s).`,
             ...chunkLines,
             `Review each chunk in scope (never the whole repository). Record confirmed findings as ${REVIEW_FIX_PREFIX} todos grouped by root cause and severity, fix them after the pass, then run one final integration review over the task diff. The request is not complete while review or fix items remain.`,
+            buildReviewDeadlineRequirement(),
         ].join("\n");
     }
     if (state.phase === "review_fixes") {

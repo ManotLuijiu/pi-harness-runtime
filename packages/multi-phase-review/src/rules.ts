@@ -19,6 +19,7 @@ import {
 	describeValidationGate,
 	type ValidationGateState,
 } from "./validation.js";
+import { buildReviewDeadlineRequirement } from "./review-launch.js";
 
 /** The contract of the workflow. */
 export const TWO_PHASE_CONTRACT = `## Three-phase implementation, review and validation
@@ -258,6 +259,8 @@ export function buildChunkTodoDescription(chunk: ReviewChunk): string {
 	lines.push(
 		"",
 		`Review only this chunk. Record confirmed findings as ${REVIEW_FIX_PREFIX} todos grouped by root cause and severity.`,
+		"",
+		buildReviewDeadlineRequirement(),
 	);
 	return lines.join("\n");
 }
@@ -340,6 +343,7 @@ export function buildPhaseInstruction(state: TwoPhaseState, view: PhaseView): st
 			`[three-phase] Phase 2 (review): the implementation is done. Review scope: ${view.scopeFiles} file(s) in ${view.chunks.length} chunk(s).`,
 			...chunkLines,
 			`Review each chunk in scope (never the whole repository). Record confirmed findings as ${REVIEW_FIX_PREFIX} todos grouped by root cause and severity, fix them after the pass, then run one final integration review over the task diff. The request is not complete while review or fix items remain.`,
+			buildReviewDeadlineRequirement(),
 		].join("\n");
 	}
 

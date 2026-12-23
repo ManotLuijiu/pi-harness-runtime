@@ -139,6 +139,24 @@ export type {
 	ReviewDeadline,
 	ReviewDeadlineSource,
 } from "./review-deadline.js";
+export {
+	isPositiveIntegerMs,
+	resolveReviewLaunch,
+	buildReviewDeadlineInstruction,
+	buildReviewDeadlineRequirement,
+	REVIEW_SUPERVISOR_SIGNAL_NOTICE,
+	REVIEW_RECOVERY_NOTICE,
+} from "./review-launch.js";
+export type {
+	ReviewLaunchKind,
+	ReviewLaunchFailure,
+	ReviewLaunchSource,
+	ReviewLaunchRequest,
+	ReviewLaunchSuccess,
+	ReviewLaunchFailureResult,
+	ReviewLaunchResolution,
+	ReviewDeadlineRequirementOptions,
+} from "./review-launch.js";
 
 export {
 	HARNESS_MESSAGE_MARKER,

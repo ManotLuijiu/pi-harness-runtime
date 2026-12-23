@@ -8,6 +8,7 @@
 import { describe, it, expect } from "bun:test";
 import {
 	TWO_PHASE_CONTRACT,
+	buildChunkTodoDescription,
 	buildChunkTodoSubject,
 	buildPhaseInstruction,
 	buildPhaseView,
@@ -240,5 +241,51 @@ describe("the status line", () => {
 		const state = createState("t");
 		const line = formatPhaseStatus(state, buildPhaseView(state, []));
 		expect(/^[\x20-\x7e]+$/.test(line)).toBe(true);
+	});
+});
+
+describe("the bounded review", () => {
+	const chunk: ReviewChunk = {
+		id: "chunk-1",
+		label: "packages/notification (1 file)",
+		files: ["packages/notification/index.ts"],
+		status: "pending",
+	};
+
+	it("names the deadline and the checkpoint in the description of a chunk", () => {
+		const description = buildChunkTodoDescription(chunk);
+		expect(description).toContain("positive finite deadline");
+		expect(description).toContain("900000 ms");
+		expect(description).toContain("120000 ms before the deadline");
+	});
+
+	it("names the signal of the supervisor in the description of a chunk", () => {
+		const description = buildChunkTodoDescription(chunk);
+		expect(description).toContain("does not extend the deadline");
+	});
+
+	it("names the recovery in the description of a chunk", () => {
+		const description = buildChunkTodoDescription(chunk);
+		expect(description).toContain("the review stays open");
+		expect(description).toContain(
+			"only the scope you have not read is reviewed again",
+		);
+	});
+
+	it("names the same rule in the instruction of the review phase", () => {
+		const pending = transitionToReviewPending(createState("t"), ["a.ts"]);
+		const state = startReview(pending, [
+			{ id: "chunk-1", label: "a", files: ["a.ts"], status: "pending" },
+		]);
+		const instruction = buildPhaseInstruction(state, buildPhaseView(state, []));
+		expect(instruction).toContain("positive finite deadline");
+		expect(instruction).toContain("does not extend the deadline");
+		expect(instruction).toContain("the review stays open");
+	});
+
+	it("keeps the rule out of the implementation phase", () => {
+		const state = createState("t");
+		const instruction = buildPhaseInstruction(state, buildPhaseView(state, []));
+		expect(instruction).not.toContain("positive finite deadline");
 	});
 });
