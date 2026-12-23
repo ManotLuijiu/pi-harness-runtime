@@ -113,6 +113,34 @@ export type {
 } from "./validation.js";
 
 export {
+	REVIEW_DEADLINE_MS,
+	REVIEW_CHECKPOINT_BEFORE_DEADLINE_MS,
+	REVIEW_PROFILE_SCOPES,
+	reviewProfileScopePriority,
+	readFrontmatter,
+	parseReviewProfile,
+	isLegacyAgentSkillPath,
+	isAcceptedDefinitionFile,
+	readDefinitionFiles,
+	bindReviewProfileFileSystem,
+	collectReviewProfiles,
+	selectEffectiveProfile,
+	isReviewCapableProfile,
+	reviewCapableProfiles,
+	resolveReviewDeadline,
+	resolveEffectiveReviewDeadline,
+	unboundedReviewProfiles,
+} from "./review-deadline.js";
+export type {
+	ReviewProfileScope,
+	ReviewProfileDirectory,
+	ReviewProfile,
+	ReviewProfileFrontmatter,
+	ReviewDeadline,
+	ReviewDeadlineSource,
+} from "./review-deadline.js";
+
+export {
 	HARNESS_MESSAGE_MARKER,
 	initTwoPhaseReview,
 } from "./runtime.js";
