@@ -153,6 +153,72 @@ test("a child whose channel cannot carry a deadline falls back to the profile", 
 	assert.equal(dispatch.children[0].launch.source, "profile");
 });
 
+test("a child whose channel cannot carry a deadline names the configuration of the run as its source", () => {
+	const dispatch = resolveCompositeReviewDispatch({
+		composite: { kind: "direct", requestedTimeoutMs: 900_000, now: NOW },
+		children: [
+			{
+				kind: "composite-child",
+				configTimeoutMs: 450_000,
+				now: NOW,
+			},
+		],
+	});
+	assert.equal(dispatch.ok, true);
+	assert.equal(dispatch.children[0].launch.source, "config");
+	assert.equal(dispatch.children[0].launch.timeoutMs, 450_000);
+	assert.equal(dispatch.children[0].launch.launchOptions.timeoutMs, undefined);
+});
+
+test("the prompt names the real source of a bound that the channel cannot carry", () => {
+	const fromProfile = resolveCompositeReviewDispatch({
+		composite: { kind: "direct", requestedTimeoutMs: 900_000, now: NOW },
+		children: [
+			{
+				kind: "composite-child",
+				profiles: [
+					{
+						name: "reviewer",
+						path: "/home/user/.agents/reviewer.md",
+						scope: "user",
+						timeoutMs: 600_000,
+					},
+				],
+				agentName: "reviewer",
+				now: NOW,
+			},
+		],
+	});
+	const fromConfig = resolveCompositeReviewDispatch({
+		composite: { kind: "direct", requestedTimeoutMs: 900_000, now: NOW },
+		children: [
+			{ kind: "composite-child", configTimeoutMs: 450_000, now: NOW },
+		],
+	});
+	const profilePrompt = buildParallelReviewPrompt(
+		["packages/write-review/src/review.ts"],
+		"/tmp/project",
+		fromProfile,
+	);
+	const configPrompt = buildParallelReviewPrompt(
+		["packages/write-review/src/review.ts"],
+		"/tmp/project",
+		fromConfig,
+	);
+	assert.match(
+		profilePrompt,
+		/none \(the bound comes from the profile of the reviewer\)/,
+	);
+	assert.match(
+		configPrompt,
+		/none \(the bound comes from the configuration of the run\)/,
+	);
+	assert.doesNotMatch(
+		configPrompt,
+		/none \(the bound comes from the profile/,
+	);
+});
+
 test("a child without a deadline is a configuration gap, reported before the dispatch", () => {
 	const dispatch = resolveCompositeReviewDispatch({
 		composite: { kind: "direct", requestedTimeoutMs: 900_000, now: NOW },

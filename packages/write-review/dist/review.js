@@ -68,15 +68,46 @@ export function resolveCompositeReviewDispatch(request) {
     return { ok: true, composite, children };
 }
 /**
+ * The name of the place the bound comes from, for a launch whose channel
+ * cannot carry the timeout itself.
+ *
+ * The source decides the name: a bound that the configuration of the run
+ * declares does not come from the profile of the reviewer.
+ */
+function boundSourceName(source) {
+    switch (source) {
+        case "config":
+            return "the configuration of the run";
+        case "requested":
+            return "the request";
+        case "default":
+            return "the policy default";
+        case "inherited":
+            return "the inherited deadline";
+        case "profile":
+        default:
+            return "the profile of the reviewer";
+    }
+}
+/**
+ * The launch options of a launch, named with the real source of the bound.
+ */
+function describeLaunchOptions(launch) {
+    const timeout = launch.launchOptions.timeoutMs;
+    const named = timeout === undefined
+        ? `none (the bound comes from ${boundSourceName(launch.source)})`
+        : String(timeout);
+    return `timeoutMs=${named}, options.checkpointBeforeDeadlineMs=${launch.checkpointBeforeDeadlineMs}`;
+}
+/**
  * The block that names the effective deadline of a launch.
  */
 function describeLaunch(dispatch) {
     const launch = dispatch.launch;
-    const timeout = launch.launchOptions.timeoutMs;
     return [
         `Effective deadline: ${launch.timeoutMs} ms (source: ${launch.source}).`,
         `Deadline at ${launch.deadlineAt}, checkpoint at ${launch.checkpointAt}.`,
-        `Launch options: timeoutMs=${timeout ?? "none (the bound comes from the profile)"}, options.checkpointBeforeDeadlineMs=${launch.checkpointBeforeDeadlineMs}.`,
+        `Launch options: ${describeLaunchOptions(launch)}.`,
         dispatch.instruction,
     ].join("\n");
 }
@@ -197,7 +228,7 @@ export const REVIEW_ANGLES = [
  */
 export function buildParallelReviewPrompt(codeFiles, projectPath, dispatch) {
     const children = dispatch.children
-        .map((child, index) => `- child ${index + 1}: effective deadline ${child.launch.timeoutMs} ms (source: ${child.launch.source}), launch options timeoutMs=${child.launch.launchOptions.timeoutMs ?? "none (the bound comes from the profile)"}, options.checkpointBeforeDeadlineMs=${child.launch.checkpointBeforeDeadlineMs}.`)
+        .map((child, index) => `- child ${index + 1}: effective deadline ${child.launch.timeoutMs} ms (source: ${child.launch.source}), launch options ${describeLaunchOptions(child.launch)}.`)
         .join("\n");
     return `Run parallel reviewers on this code:
 
