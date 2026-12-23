@@ -17,7 +17,15 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	readdirSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -590,6 +598,69 @@ test("the result of a handover that failed after the receipt is blocked", () => 
 		// that failed afterwards is blocked.
 		assert.equal(result.status, "blocked");
 		assert.equal(result.reason, "the handover failed");
+	} finally {
+		state.cleanup();
+	}
+});
+
+/**
+ * True when the directory can be listed.
+ */
+function listable(path) {
+	try {
+		readdirSync(path);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+test("a mailbox that cannot be read is no proof that nobody polled", (t) => {
+	const state = bridgeState();
+	try {
+		register(state);
+		const sent = sendToAgent(options(state), {
+			correlationId: "exchange-1",
+			agentId: "agent-one",
+			action: "inform",
+			summary: "the plan is ready",
+			payload: "the plan",
+		});
+		assert.equal(sent.status, "accepted");
+
+		// The message of the exchange is in the mailbox of the instance,
+		// so the receiver of the exchange is proved.
+		const mailboxDir = join(state.mailboxDir, "agent-one");
+		const mailbox = new Mailbox(mailboxDir);
+		assert.equal(mailbox.entries().length, 1);
+		const before = readResult(options(state), "exchange-1");
+		assert.equal(before.receiver?.agentId, "agent-one");
+		assert.equal(before.receiver?.polled, false);
+
+		// The mailbox cannot be listed any more: the message may be in
+		// it, so nothing is known about the receiver of the exchange.
+		chmodSync(mailboxDir, 0o000);
+		try {
+			if (listable(mailboxDir)) {
+				t.skip("the mailbox is still readable: the test cannot prove anything");
+				return;
+			}
+			const result = readResult(options(state), "exchange-1");
+			assert.equal(
+				result.receiver,
+				undefined,
+				"no receiver is proved by a mailbox that cannot be read",
+			);
+			assert.equal(
+				result.status,
+				"pending",
+				"the exchange waits: the delivery is not proved",
+			);
+			assert.equal(result.reason, "the instance did not answer yet");
+			assert.equal(result.replies.length, 0);
+		} finally {
+			chmodSync(mailboxDir, 0o700);
+		}
 	} finally {
 		state.cleanup();
 	}
