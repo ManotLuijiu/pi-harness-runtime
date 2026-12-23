@@ -104,16 +104,20 @@ export function resolveReviewLaunch(request) {
         }
         const deadlineAt = request.absoluteDeadlineAt;
         const checkpointAt = Math.max(now, deadlineAt - checkpointBefore);
+        // The inherited deadline governs the resume, so it is the bound and
+        // the launch option carries it: the reported bound and the launched
+        // option never name two different numbers.
+        const inheritedTimeoutMs = deadlineAt - now;
         return {
             ok: true,
             kind: request.kind,
-            timeoutMs: deadlineAt - now,
-            source: request.requestedTimeoutMs !== undefined ? "requested" : "profile",
+            timeoutMs: inheritedTimeoutMs,
+            source: "inherited",
             deadlineAt,
             checkpointAt,
             checkpointBeforeDeadlineMs: checkpointBefore,
             launchOptions: {
-                timeoutMs: request.requestedTimeoutMs,
+                timeoutMs: inheritedTimeoutMs,
                 checkpointBeforeDeadlineMs: checkpointBefore,
             },
         };

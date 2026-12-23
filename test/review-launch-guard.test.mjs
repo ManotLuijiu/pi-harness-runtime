@@ -124,6 +124,39 @@ test("a resume inherits the absolute deadline of the run it resumes", () => {
 	assert.ok(result.checkpointAt <= absoluteDeadlineAt);
 });
 
+test("a resume names the inherited deadline, not a profile", () => {
+	// The bound of a resume comes from the run that is resumed. No profile
+	// decides it, so the source has to say that.
+	const absoluteDeadlineAt = NOW + 60_000;
+	const result = resolveReviewLaunch({
+		kind: "resume",
+		absoluteDeadlineAt,
+		now: NOW,
+	});
+	assert.equal(result.ok, true);
+	assert.equal(result.source, "inherited");
+	assert.equal(result.timeoutMs, 60_000);
+	assert.equal(result.deadlineAt, absoluteDeadlineAt);
+	assert.equal(result.launchOptions.timeoutMs, 60_000);
+});
+
+test("a resume names one bound, whatever the caller asked for", () => {
+	// The runner prefers the inherited deadline over the timeout of the
+	// resume, so the reported bound and the launched option have to be the
+	// same number.
+	const absoluteDeadlineAt = NOW + 60_000;
+	const result = resolveReviewLaunch({
+		kind: "resume",
+		requestedTimeoutMs: 900_000,
+		absoluteDeadlineAt,
+		now: NOW,
+	});
+	assert.equal(result.ok, true);
+	assert.equal(result.source, "inherited");
+	assert.equal(result.timeoutMs, 60_000);
+	assert.equal(result.launchOptions.timeoutMs, 60_000);
+});
+
 test("a resume of an expired deadline is refused", () => {
 	const result = resolveReviewLaunch({
 		kind: "resume",

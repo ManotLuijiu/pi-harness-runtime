@@ -54,8 +54,9 @@ export type ReviewLaunchFailure = "invalid-timeout" | "configuration-gap" | "exp
  * - `profile` - the effective profile of the reviewer declares it.
  * - `config` - the configuration of the run declares it.
  * - `default` - the policy default stands in for it.
+ * - `inherited` - the run that is resumed declared the absolute deadline.
  */
-export type ReviewLaunchSource = "requested" | "profile" | "config" | "default";
+export type ReviewLaunchSource = "requested" | "profile" | "config" | "default" | "inherited";
 /**
  * The launch that is about to happen.
  */
