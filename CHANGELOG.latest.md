@@ -1,4 +1,4 @@
-## [1.1.568](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.568) (2026-12-22)
+## [1.1.569](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.569) (2026-12-23)
 
 
 ### Features
@@ -53,7 +53,6 @@
 * **omnigraph:** the row of the graph, on every machine ([3075341](https://github.com/ManotLuijiu/pi-harness-runtime/commit/307534173eab68431dde52fd9296aa830c7ddfbe))
 * **phase:** the agent owns the todo list and the harness says so ([c489370](https://github.com/ManotLuijiu/pi-harness-runtime/commit/c489370bd7926aece8cb1a77aa20ca2d2672f1fb))
 * **plan-handoff:** add the blackboard of the handoffs ([c8f3f67](https://github.com/ManotLuijiu/pi-harness-runtime/commit/c8f3f67290565e4dbbc47530f711c39d1edeb5f9))
-* **priority:** order the work of a request by its priority, the in-progress work first ([14d20ab](https://github.com/ManotLuijiu/pi-harness-runtime/commit/14d20abb4f9deafc358a8644b8695bfd61b869e4))
 * **providers:** a shared registry of the pending automatic actions and a bounded recovery ([c5f955b](https://github.com/ManotLuijiu/pi-harness-runtime/commit/c5f955bc82adcb6999a89d5bc278fa87fccee022))
 * **providers:** one failure has one executor, and the retry bridge is checked ([e73c4c7](https://github.com/ManotLuijiu/pi-harness-runtime/commit/e73c4c76ff20a9708083659bdcefe74870a84837))
 * **questions:** refuse the deletion of a temporary path without the judge ([ab29694](https://github.com/ManotLuijiu/pi-harness-runtime/commit/ab29694f36c1ff020b3b19ca542a27b37847055c))
@@ -245,6 +244,7 @@
 * **resume:** keep a review-pending request alive when a late resume is suppressed ([3e8cd0c](https://github.com/ManotLuijiu/pi-harness-runtime/commit/3e8cd0c26b07983e6368078fcf5183932ab9a7e1))
 * **resume:** keep the actionable steer of the workflow alive and classify the review todo by its kind ([67a2db5](https://github.com/ManotLuijiu/pi-harness-runtime/commit/67a2db5de53dff3b7cbd399135c8d13ec52e9d56))
 * **review:** a worker that cannot be started is a failure, not a block ([198d8ec](https://github.com/ManotLuijiu/pi-harness-runtime/commit/198d8ece842d3acb8914bf30ccfb19b19cb66916))
+* **review:** repair the confirmed defects of the task diff ([904da21](https://github.com/ManotLuijiu/pi-harness-runtime/commit/904da2121f2e77460f35524f92e3e8491fb80e31))
 * **review:** repair the findings of the outside review ([641dc05](https://github.com/ManotLuijiu/pi-harness-runtime/commit/641dc0529df6049cb38bdc768cb5a90612e411b1))
 * **review:** the budget of the test of the potential author is an option ([eabf8a2](https://github.com/ManotLuijiu/pi-harness-runtime/commit/eabf8a21f47510d0ae87b0c739d621cb5a82efd2))
 * **review:** the capture binds the patch to the bytes that were hashed ([5175853](https://github.com/ManotLuijiu/pi-harness-runtime/commit/5175853c42add7105c761f04e5fe4d73bb9ac368))
