@@ -1364,6 +1364,78 @@ describe("TodoContinuationController - validation budget and ledger", () => {
 		expect(sent.length).toBe(0);
 	});
 
+	it("continues the work of the other item when the steer attempts of the first one are spent", async () => {
+		const provider = new MockTodoProvider();
+		provider.addItem({
+			subject: "the first work",
+			status: "in_progress",
+			metadata: { priority: 0 },
+		} as never);
+		provider.addItem({
+			subject: "the second work",
+			status: "in_progress",
+			metadata: { priority: 1 },
+		} as never);
+
+		const sent: string[] = [];
+		const controller = makeController({
+			provider,
+			dispatch: async (content) => {
+				sent.push(content);
+			},
+			maxSteerAttempts: 1,
+		});
+
+		const first = await controller.decide();
+		expect(first.action).toBe("continue");
+		expect(first.nextItemId).toBe(1);
+		const steered = await controller.steerToContinue(1);
+		expect(steered.dispatched).toBe(true);
+
+		// The steer attempts of the first item are spent. The gate of the
+		// item runs before the priority, so the item waits at its safe
+		// boundary and the work of the other item moves.
+		controller.releaseContinuationGuard("settled");
+		const second = await controller.decide();
+		expect(second.action).toBe("continue");
+		expect(second.nextItemId).toBe(2);
+	});
+
+	it("continues the work of the other item when the declared budget of the first one is spent", async () => {
+		const provider = new MockTodoProvider();
+		provider.addItem({
+			subject: "the budgeted work",
+			status: "in_progress",
+			metadata: {
+				priority: 0,
+				validationPlan: {
+					fast: { command: "bun test tests/fast" },
+					budgetMinutes: 0,
+				},
+			},
+		} as never);
+		provider.addItem({
+			subject: "the other work",
+			status: "in_progress",
+			metadata: { priority: 1 },
+		} as never);
+
+		const sent: string[] = [];
+		const controller = makeController({
+			provider,
+			dispatch: async (content) => {
+				sent.push(content);
+			},
+		});
+
+		const result = await controller.decide();
+		expect(result.action).toBe("continue");
+		expect(result.nextItemId).toBe(2);
+		// The work of the budgeted item stays open at its safe boundary.
+		expect((await controller.budgetStatusOfItem(1))?.exhausted).toBe(true);
+		expect(sent.length).toBe(0);
+	});
+
 	it("does not put a continuation on the wire when the budget is spent", async () => {
 		const provider = new MockTodoProvider();
 		provider.addItem({

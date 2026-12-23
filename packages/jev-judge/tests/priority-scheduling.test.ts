@@ -15,6 +15,7 @@
 import { describe, it, expect } from "bun:test";
 import {
 	buildReconciliationInstruction,
+	eligibleReconciliationItems,
 	reconcileTodos,
 } from "../src/todo-reconciliation.js";
 import {
@@ -76,8 +77,10 @@ describe("the priority of a todo", () => {
 		);
 	});
 
-	it("reads a number that a string carries", () => {
-		expect(todoPriority({ metadata: { priority: "1" } })).toBe(1);
+	it("uses the default when the value carries a number in a string", () => {
+		expect(todoPriority({ metadata: { priority: "1" } })).toBe(
+			DEFAULT_TODO_PRIORITY,
+		);
 	});
 });
 
@@ -163,6 +166,99 @@ describe("the report of the reconciliation", () => {
 		expect(report.held?.gate).toBe("blocked");
 		expect(report.counts.runnable).toBe(1);
 		expect(report.counts.externalBlockers).toBe(1);
+	});
+
+	it("names the held work of the highest priority, not the first one of the list", () => {
+		const report = reconcileTodos(
+			[
+				{ id: 1, subject: "routine follow-up", status: "pending", metadata: { priority: 2 } },
+				{
+					id: 2,
+					subject: "the blocked work of a lower priority",
+					status: "pending",
+					metadata: { priority: 1, blockedReason: "the approval of the owner" },
+				},
+				{
+					id: 3,
+					subject: "the release blocker",
+					status: "pending",
+					metadata: { priority: 0, blockedReason: "the approval of the owner" },
+				},
+			],
+			{ validationState: () => noPlan() },
+		);
+		expect(report.selected?.id).toBe(1);
+		expect(report.held?.id).toBe(3);
+		expect(report.held?.priority).toBe(0);
+		expect(report.held?.gate).toBe("blocked");
+	});
+
+	it("keeps a held work of the same priority hidden while work runs now", () => {
+		const report = reconcileTodos(
+			[
+				{ id: 1, subject: "routine follow-up", status: "pending", metadata: { priority: 2 } },
+				{
+					id: 2,
+					subject: "the gated work",
+					status: "pending",
+					metadata: { priority: 2, blockedReason: "the approval of the owner" },
+				},
+			],
+			{ validationState: () => noPlan() },
+		);
+		expect(report.selected?.id).toBe(1);
+		expect(report.held).toBeUndefined();
+	});
+
+	it("names a held work of the default priority when no work runs now", () => {
+		const report = reconcileTodos(
+			[
+				{
+					id: 1,
+					subject: "the gated work",
+					status: "pending",
+					metadata: { blockedReason: "the approval of the owner" },
+				},
+			],
+			{ validationState: () => noPlan() },
+		);
+		expect(report.selected).toBeUndefined();
+		expect(report.held?.id).toBe(1);
+		expect(report.held?.priority).toBe(DEFAULT_TODO_PRIORITY);
+		expect(report.held?.gate).toBe("blocked");
+	});
+
+	it("keeps the order of the request across the work that runs now and the work whose check cannot be read", () => {
+		const report = reconcileTodos(
+			[
+				{ id: 1, subject: "the uncertain work", status: "pending", metadata: { priority: 2 } },
+				{ id: 2, subject: "the actionable work", status: "pending", metadata: { priority: 2 } },
+				{
+					id: 3,
+					subject: "the blocked work",
+					status: "pending",
+					metadata: { priority: 2, blockedReason: "the approval of the owner" },
+				},
+			],
+			{
+				// The ledger of the first item cannot be read: the evidence
+				// that decides it is missing.
+				validationState: (item) => {
+					if (item.id === 1) throw new Error("the ledger of the validation cannot be read");
+					return noPlan();
+				},
+			},
+		);
+		// The work that runs now keeps the order of the request: the work
+		// the request lists first continues first.
+		expect(eligibleReconciliationItems(report).map((item) => item.id)).toEqual([
+			1,
+			2,
+		]);
+		expect(report.selected?.id).toBe(1);
+		// The blocked work of the same priority is not held: it does not
+		// outrank the work that runs now.
+		expect(report.held).toBeUndefined();
 	});
 
 	it("names the selected work in the instruction of the reconciliation", () => {

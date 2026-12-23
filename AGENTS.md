@@ -540,6 +540,28 @@ done.
 
 ---
 
+### The vocabulary of a handoff (CRITICAL)
+
+A handoff between two agents has a fixed vocabulary, and the agent that
+receives one has to produce it.
+
+**The delivery acknowledgement** is exactly one of `accepted`, `queued`,
+`refused`, `failed` or `unknown`. A reply that carries a board describes
+the work and never changes the meaning of the acknowledgement.
+
+**The reply event** is one of `received`, `started`, `result`, `question`,
+`blocked`, `completed`, `queued` or `failed`. A plan that waits is
+reported as `queued` with the reason of the wait.
+
+**An informational message** (`inform`) is recorded as delivered and
+produces neither a todo nor a receipt.
+
+**A blocked todo** carries three metadata keys: `blockedReason` (why the
+work waits), `whoCanClear` (who may release it) and `nextAction` (what
+unblocks it). The release of the blocker clears all three with `null`.
+
+---
+
 ### Habit: Detect New Tasks from User Prompts (CRITICAL)
 
 **When a new user prompt arrives with tasks that differ from the current in-progress task — add ALL new tasks to the todo list immediately.**

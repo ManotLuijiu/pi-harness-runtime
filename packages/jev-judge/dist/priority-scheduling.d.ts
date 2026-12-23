@@ -49,6 +49,11 @@ export interface PriorityTodoLike {
  * that is not a number and a value that is not finite all use the
  * default: an item without a priority is an ordinary item, and it never
  * outranks an item that declared one.
+ *
+ * A value that carries a number in a string is not a number: the
+ * contract of the priority is a number, and a string is a value the
+ * contract calls invalid. Such a value uses the default, so a string
+ * never silently outranks the default.
  */
 export declare function todoPriority(item: PriorityTodoLike | null | undefined): number;
 /**

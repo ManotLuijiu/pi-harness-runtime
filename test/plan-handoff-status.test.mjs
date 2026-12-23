@@ -431,6 +431,118 @@ test("a reply about the work never changes the meaning of the delivery", () => {
 	assert.equal(acknowledgementOf([reply("received", 1), work]), "accepted");
 });
 
+test("a plan that was refused and handed over again is accepted", () => {
+	const fixture = stores();
+	fixture.mailbox.publish(message("h1", "e1"));
+	fixture.replies.write({
+		id: "h1-blocked",
+		correlationId: "e1",
+		event: "blocked",
+		createdAt: 1_100,
+		detail: "the artifact changed on the way",
+	});
+	fixture.replies.write({
+		id: "h1-received",
+		correlationId: "e1",
+		event: "received",
+		createdAt: 1_200,
+	});
+
+	const rows = handoffStatus({
+		mailboxes: [fixture.mailbox],
+		replies: fixture.replies,
+	});
+
+	// The plan was handed over after the refusal, so the exchange is
+	// accepted and the refusal is history.
+	assert.equal(rows[0].state, "accepted");
+	assert.equal(rows[0].blocker, undefined);
+});
+
+test("a handover that failed after the receipt is blocked", () => {
+	const fixture = stores();
+	fixture.mailbox.publish(message("h1", "e1"));
+	fixture.replies.write({
+		id: "h1-received",
+		correlationId: "e1",
+		event: "received",
+		createdAt: 1_100,
+	});
+	fixture.replies.write({
+		id: "h1-failed",
+		correlationId: "e1",
+		event: "failed",
+		createdAt: 1_200,
+		detail: "the session could not take the delivery",
+	});
+
+	const rows = handoffStatus({
+		mailboxes: [fixture.mailbox],
+		replies: fixture.replies,
+	});
+
+	// The end of the exchange wins over its beginning: the handover that
+	// failed afterwards is blocked, and the failure is the reason.
+	assert.equal(rows[0].state, "blocked");
+	assert.equal(rows[0].blocker, "the session could not take the delivery");
+});
+
+test("a reply about the work names the blocker of the state it decides", () => {
+	const fixture = stores();
+	fixture.mailbox.publish(message("h1", "e1"));
+	fixture.replies.write({
+		id: "h1-received",
+		correlationId: "e1",
+		event: "received",
+		createdAt: 1_100,
+	});
+	fixture.replies.write({
+		id: "h1-question",
+		correlationId: "e1",
+		event: "question",
+		createdAt: 1_200,
+		detail: "which plan do you mean?",
+		board: { nextAction: "the owner answers the question" },
+	});
+
+	const rows = handoffStatus({
+		mailboxes: [fixture.mailbox],
+		replies: fixture.replies,
+	});
+
+	// The work waits for the owner, so the row names the question and
+	// not the receipt of the plan.
+	assert.equal(rows[0].state, "needs_review");
+	assert.equal(rows[0].blocker, "which plan do you mean?");
+});
+
+test("the blocker of a reply without a detail is the reason of its board", () => {
+	const fixture = stores();
+	fixture.mailbox.publish(message("h1", "e1"));
+	fixture.replies.write({
+		id: "h1-received",
+		correlationId: "e1",
+		event: "received",
+		createdAt: 1_100,
+	});
+	fixture.replies.write({
+		id: "h1-blocked",
+		correlationId: "e1",
+		event: "blocked",
+		createdAt: 1_200,
+		board: { blocker: "the owner decides" },
+	});
+
+	const rows = handoffStatus({
+		mailboxes: [fixture.mailbox],
+		replies: fixture.replies,
+	});
+
+	// A reply without a detail still names its reason on its board.
+	assert.equal(rows[0].state, "blocked");
+	assert.equal(rows[0].blocker, "the owner decides");
+});
+
 test("a plan that waits names what waits it", () => {
 	const fixture = stores();
 	fixture.mailbox.publish(message("h1", "e1"));

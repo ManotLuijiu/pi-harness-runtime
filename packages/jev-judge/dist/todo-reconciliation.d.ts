@@ -497,6 +497,18 @@ export declare function classifyReconciliationItem<T extends ReconciliationTodo>
  */
 export declare function reconcileTodos<T extends ReconciliationTodo>(items: readonly T[], context?: ReconciliationContext<T>): ReconciliationReport<T>;
 /**
+ * The items that the request may continue now.
+ *
+ * The eligible set is built once, so the report and the lifecycle of the
+ * request read the same set and name the same work. The work whose
+ * validation cannot be read is eligible: the work continues, it only waits
+ * for its own check. The work that waits for a person or for the outside
+ * is not eligible. The work that is ready for closure follows the work
+ * that still has to be done, and the rule of the priority orders both
+ * groups.
+ */
+export declare function eligibleReconciliationItems<T extends ReconciliationTodo>(report: ReconciliationReport<T>): T[];
+/**
  * The fingerprint of the state of the items.
  *
  * The fingerprint is what decides whether the state changed: the identity

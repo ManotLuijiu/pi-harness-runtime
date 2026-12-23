@@ -138,6 +138,16 @@ export function compactionQuotaFailure(options: {
 	willRetry?: boolean;
 	/** The session the compaction belongs to. */
 	sessionId?: string;
+	/**
+	 * The number of the compaction of the session.
+	 *
+	 * The key of the failure needs it: two compactions of one session can
+	 * fail with the same exhaustion of the plan, and only the number tells
+	 * them apart. A copy of one failure keeps its number, so it stays a
+	 * duplicate, and a later compaction brings a new number, so its
+	 * failure can start a new recovery cycle.
+	 */
+	occurrence?: number;
 }): CompactionQuotaFailure | null {
 	// Pi retries the compaction itself: the harness takes over only the
 	// failure that Pi does not retry any more.
@@ -148,10 +158,22 @@ export function compactionQuotaFailure(options: {
 	const failure = classifyProviderFailure(text);
 	if (!failure) return null;
 	const provider = (failure.provider ?? "minimax").toLowerCase();
+	// The occurrence is a part of the identity of the failure: a number
+	// that is not a number is no occurrence. The harness counts the
+	// compactions of a session from one, so the first compaction of a
+	// session carries the number one. A Pi that never reports the start
+	// of a compaction leaves the number at zero, so every compaction of
+	// that session then shares one identity.
+	const occurrence =
+		typeof options.occurrence === "number" &&
+		Number.isFinite(options.occurrence) &&
+		options.occurrence > 0
+			? Math.floor(options.occurrence)
+			: 0;
 	return {
 		failure,
 		provider,
-		failureKey: `compaction:${options.sessionId ?? ""}:${failure.code ?? "quota"}`,
+		failureKey: `compaction:${options.sessionId ?? ""}:${failure.code ?? "quota"}:${occurrence}`,
 	};
 }
 

@@ -24,6 +24,7 @@
 
 import {
 	buildReconciliationInstruction,
+	eligibleReconciliationItems,
 	reconcileTodos,
 	RECONCILIATION_INSTRUCTION_MARKER,
 	type ReconciliationReport,
@@ -542,17 +543,16 @@ export function decideContinuation(
 		// The Priority habit orders the candidates: the work that comes
 		// first is the work with the highest priority, and the items that
 		// are ready for closure follow the work that still has to be done.
-		const actionable = report
-			? [
-					...orderByPriority(
-						[...report.actionable, ...report.uncertain].map(
-							(entry) => entry.source,
-						),
-					),
-					...orderByPriority(report.ready.map((entry) => entry.source)),
-				]
+		//
+		// The eligible set is the one of the report: the same rule names
+		// the work in both places, so the request continues exactly the
+		// work that the report names. An item whose validation cannot be
+		// read is eligible: the work continues, it only waits for its own
+		// check.
+		const eligible = report
+			? eligibleReconciliationItems(report)
 			: orderByPriority(view.open);
-		if (report && actionable.length === 0) {
+		if (report && eligible.length === 0) {
 			// Every open item of the request waits for something outside
 			// the agent: the request parks with the reason of the blocker
 			// instead of waking the agent for work it cannot do.
@@ -576,11 +576,11 @@ export function decideContinuation(
 				? buildReconciliationInstruction(report)
 				: buildContinuationInstruction({
 						...view,
-						open: actionable,
+						open: eligible,
 					}),
 			work: view.work,
-			candidates: actionable,
-			selected: selectedItem(actionable),
+			candidates: eligible,
+			selected: selectedItem(eligible),
 		};
 	}
 	if (view.work === "complete") {

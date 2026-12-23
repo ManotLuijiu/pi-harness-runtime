@@ -387,6 +387,16 @@ export declare class TodoContinuationController {
      */
     private budgetAbortReason;
     /**
+     * The gate that holds an item back, when one of the gates of the item
+     * is closed.
+     *
+     * The steer attempts of the item and the declared budget of the item
+     * are the gates of the item: an item that spent them may not continue.
+     * The gates run before the priority, so the work of the other items
+     * still moves while this one waits at its safe boundary.
+     */
+    private gateOfItem;
+    /**
      * True while the circuit breaker forbids a send.
      *
      * After the cooldown a single trial dispatch is allowed again, so a

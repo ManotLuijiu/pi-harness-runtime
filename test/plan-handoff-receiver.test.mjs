@@ -734,7 +734,10 @@ function bridgeWithReplies(fixture, reg) {
 		acknowledge: (agentId, messageId, box) =>
 			acknowledgePlan(agentId, messageId, box),
 		reply: (message, event, detail) => {
-			replies.push({ id: message.id, event, detail });
+			// The identity of a reply is the one the production writes:
+			// the plan and the event name it, so a receiver that is
+			// started again writes the same reply.
+			replies.push({ id: `${message.id}-${event}`, event, detail });
 		},
 	};
 	return { bridge, replies };
@@ -760,6 +763,9 @@ test("a plan that waits is reported to the sender with the reason", async () => 
 	assert.equal(replies.length, 1);
 	assert.equal(replies[0].event, "queued");
 	assert.equal(replies[0].detail, "the session is paused, so the plan waits");
+	// The reply carries the identity the bridge looks it up by.
+	const [entry] = fixture.mailbox("agent-a").entries();
+	assert.equal(replies[0].id, `${entry.message.id}-queued`);
 
 	// A round that finds the same reason does not write the reply again.
 	assert.equal(await receiver.poll(), 0);
@@ -833,4 +839,7 @@ test("a delivery that is taken is reported to the sender once", async () => {
 	assert.equal(delivered.length, 1);
 	assert.equal(replies.length, 1);
 	assert.equal(replies[0].event, "received");
+	// The reply carries the identity the bridge looks it up by.
+	const [entry] = fixture.mailbox("agent-a").entries();
+	assert.equal(replies[0].id, `${entry.message.id}-received`);
 });

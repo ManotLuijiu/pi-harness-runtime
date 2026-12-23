@@ -12,7 +12,7 @@
  * reminder never closes anything by itself - only the agent may, and only
  * after it compared the item with the work.
  */
-import { DEFAULT_TODO_PRIORITY, orderByPriority, todoPriority, } from "./priority-scheduling.js";
+import { orderByPriority, todoPriority } from "./priority-scheduling.js";
 /**
  * The reminder the agent receives before a continuation or a completion.
  *
@@ -487,11 +487,17 @@ export function reconcileTodos(items, context = {}) {
     const leading = blocked[0] ?? uncertain[0];
     // The Priority habit names the work that comes next. The selection is
     // made among the items that may run now: the gates ran before, so an
-    // item that waits for an owner is not in the eligible set.
-    const selected = selectReconciliationItem(actionable);
+    // item that waits for an owner is not in the eligible set. The
+    // eligible set is the one of the lifecycle of the request, so the
+    // report and the continuation name the same work.
+    const eligible = eligibleEntries(classified);
+    const selected = selectReconciliationItem(eligible);
     // The item of a higher priority that the gates hold back stays visible:
-    // the report says what holds the work that matters most.
-    const held = selectHeldItem(selected, [...blocked, ...uncertain]);
+    // the report says what holds the work that matters most. The candidates
+    // keep the order of the request, so a candidate that the request lists
+    // later never hides one that it lists earlier.
+    const held = selectHeldItem(selected, classified.filter((entry) => entry.classification === "blocked" ||
+        entry.classification === "uncertain"));
     return {
         items: classified,
         ready,
@@ -509,10 +515,14 @@ export function reconcileTodos(items, context = {}) {
             blocked: blocked.length,
             uncertain: uncertain.length,
             // The work that can run now: the items the request may continue
-            // with, and the items that are proven and ready for closure.
-            runnable: actionable.length + ready.length,
+            // with, the items whose evidence is missing but whose work
+            // continues, and the items that are proven and ready for
+            // closure.
+            runnable: actionable.length + uncertain.length + ready.length,
             // The blockers that a human or an outside system has to clear.
-            externalBlockers: blocked.length + uncertain.length,
+            // The item whose evidence cannot be read is not one of them:
+            // its work continues, it only waits for its own check.
+            externalBlockers: blocked.length,
         },
     };
 }
@@ -524,23 +534,58 @@ export function reconcileTodos(items, context = {}) {
  * lives in one place, so the continuation of Jev and the lifecycle of the
  * request select the same item.
  */
-function selectReconciliationItem(actionable) {
-    const sources = orderByPriority(actionable.map((entry) => entry.source));
-    const source = sources[0];
-    if (!source)
-        return undefined;
-    const entry = actionable.find((candidate) => candidate.source === source);
+function selectReconciliationItem(eligible) {
+    const entry = eligible[0];
     if (!entry)
         return undefined;
     const selection = {
         key: entry.key,
         subject: entry.subject,
-        priority: todoPriority(source),
-        source,
+        priority: todoPriority(entry.source),
+        source: entry.source,
     };
     if (entry.id !== undefined && entry.id !== null)
         selection.id = entry.id;
     return selection;
+}
+/**
+ * The items that the request may continue now.
+ *
+ * The eligible set is built once, so the report and the lifecycle of the
+ * request read the same set and name the same work. The work whose
+ * validation cannot be read is eligible: the work continues, it only waits
+ * for its own check. The work that waits for a person or for the outside
+ * is not eligible. The work that is ready for closure follows the work
+ * that still has to be done, and the rule of the priority orders both
+ * groups.
+ */
+export function eligibleReconciliationItems(report) {
+    return eligibleEntries(report.items).map((entry) => entry.source);
+}
+/**
+ * The eligible entries of the report, in the order of the continuation.
+ *
+ * The eligible set holds the work that the request may continue now: the
+ * work that is actionable, the work whose validation cannot be read (the
+ * work continues, it only waits for its own check), and the work that is
+ * proven and ready for closure. The work that waits for a person or for
+ * the outside is not eligible.
+ *
+ * The order of the request breaks the tie of an equal priority: the
+ * entries keep the order of the list they came from, so the work that the
+ * request lists first continues first.
+ */
+function eligibleEntries(classified) {
+    const continuing = classified.filter((entry) => entry.classification === "actionable" ||
+        entry.classification === "uncertain");
+    const ready = classified.filter((entry) => entry.classification === "ready");
+    const ordered = (entries) => {
+        const sources = orderByPriority(entries.map((entry) => entry.source));
+        return sources
+            .map((source) => entries.find((candidate) => candidate.source === source))
+            .filter((entry) => entry !== undefined);
+    };
+    return [...ordered(continuing), ...ordered(ready)];
 }
 /**
  * The item of a higher priority that the gates hold back.
@@ -549,13 +594,24 @@ function selectReconciliationItem(actionable) {
  * that could not be read is not eligible. When such an item has a higher
  * priority than the selected one, the report names it and the gate that
  * holds it: the blocker of the work that matters most is never invisible.
+ *
+ * The candidate is the one of the highest priority, and the order of the
+ * request breaks the tie: the rule of the priority is the rule of the
+ * report, so the report and the continuation of Jev name the same work.
+ * When no work runs now, every gated item is a candidate: the gate of the
+ * most important work stays visible even without a selection.
  */
 function selectHeldItem(selected, held) {
-    const priority = selected?.priority ?? DEFAULT_TODO_PRIORITY;
-    const candidate = held.find((entry) => {
-        const entryPriority = todoPriority(entry.source);
-        return entryPriority < priority;
-    });
+    const candidates = selected
+        ? held.filter((entry) => todoPriority(entry.source) < selected.priority)
+        : held;
+    if (candidates.length === 0)
+        return undefined;
+    const sources = orderByPriority(candidates.map((entry) => entry.source));
+    const source = sources[0];
+    if (!source)
+        return undefined;
+    const candidate = candidates.find((entry) => entry.source === source);
     if (!candidate)
         return undefined;
     const result = {
@@ -671,7 +727,13 @@ export function buildReconciliationInstruction(report) {
         const identity = report.held.id !== undefined && report.held.id !== null
             ? String(report.held.id)
             : report.held.key;
-        lines.push(`A work of a higher priority is held by the gate "${report.held.gate}": ${identity} (priority ${report.held.priority}): ${report.held.reason}`);
+        // The wording names the relation only while work runs now: without
+        // a selection the held work is not higher than anything, it is
+        // simply the work that a gate holds back.
+        const relation = report.selected
+            ? "A work of a higher priority is held by the gate"
+            : "A work is held by the gate";
+        lines.push(`${relation} "${report.held.gate}": ${identity} (priority ${report.held.priority}): ${report.held.reason}`);
     }
     lines.push(`${report.counts.runnable} work item(s) can run now, ${report.counts.externalBlockers} item(s) wait for an owner or for the outside.`);
     for (const entry of report.items) {

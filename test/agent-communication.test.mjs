@@ -190,6 +190,46 @@ test("the setup of the bridge never writes over a file it cannot read", () => {
 	}
 });
 
+test("the setup of the bridge never writes over a file it cannot read as a file", () => {
+	const dir = mkdtempSync(join(tmpdir(), "claude-setup-"));
+	try {
+		// The path is there and it cannot be read as a file: that is not
+		// the absence of a configuration, so it is never written over.
+		const file = join(dir, ".mcp.json");
+		mkdirSync(file);
+		assert.throws(() => registerClaudeProjectMcpEntry(dir, { file }));
+		assert.equal(statSync(file).isDirectory(), true);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("the setup of the bridge keeps the keys that sit beside the servers", () => {
+	const dir = mkdtempSync(join(tmpdir(), "claude-setup-"));
+	try {
+		const file = join(dir, ".mcp.json");
+		writeFileSync(
+			file,
+			JSON.stringify({
+				enableAllProjectMcpServers: true,
+				mcpServers: {
+					filesystem: { command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem"] },
+				},
+			}),
+			"utf8",
+		);
+		registerClaudeProjectMcpEntry(dir, { file });
+		const written = JSON.parse(readFileSync(file, "utf8"));
+		// A registration replaces the entry of the bridge and nothing
+		// else: the other keys of the document survive.
+		assert.equal(written.enableAllProjectMcpServers, true);
+		assert.equal(written.mcpServers.filesystem.command, "npx");
+		assert.ok(written.mcpServers.pi_bridge.args.length > 0);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("the launcher of Claude Code names the canonical workspace and changes nothing", () => {
 	const dir = mkdtempSync(join(tmpdir(), "claude-setup-"));
 	try {

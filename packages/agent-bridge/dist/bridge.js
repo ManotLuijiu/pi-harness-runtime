@@ -22,7 +22,7 @@
 import { readdirSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { basename, join } from "node:path";
-import { BlackboardStore, HANDOFF_BOARD_VERSION, Mailbox, RegistrationStore, ReplyStore, canonicalizePath, createPlanHandoffMessage, hashPlanPayload, handoffBoard, isStoreName, resolveRecipient, } from "../../plan-handoff/dist/index.js";
+import { BlackboardStore, HANDOFF_BOARD_VERSION, Mailbox, RegistrationStore, ReplyStore, canonicalizePath, createPlanHandoffMessage, exchangeVerdictOf, hashPlanPayload, handoffBoard, isStoreName, resolveRecipient, } from "../../plan-handoff/dist/index.js";
 /**
  * The actions a message may ask for.
  */
@@ -249,83 +249,45 @@ export function sendToAgent(options, input) {
     };
 }
 /**
- * The state of an exchange.
+ * The state of an exchange, in the words of the bridge.
  *
- * The order is the order of the harness: the end of the work wins over
- * its beginning, so an exchange that was received and then blocked is
- * blocked, and an exchange that was blocked and then completed is
- * completed.
- *
- * A plan that waits in the session stays pending, and a handover that
- * failed is blocked: the plan was not handed over, and the sender waits
- * for a human.
+ * The bridge publishes the state of the exchange in its own vocabulary,
+ * so a question of the receiver is a question here and not a review: the
+ * worker of another vendor reads the state of the exchange, not the state
+ * of the plan of the harness.
  */
 function statusOf(replies) {
-    if (replies.length === 0)
-        return "pending";
-    const events = new Set(replies.map((reply) => reply.event));
-    if (events.has("completed"))
-        return "completed";
-    if (events.has("blocked"))
-        return "blocked";
-    if (events.has("question"))
-        return "question";
-    if (events.has("received") || events.has("started") || events.has("result")) {
-        return "accepted";
-    }
-    if (events.has("failed"))
-        return "blocked";
-    return "pending";
+    return bridgeStatusOf(exchangeVerdictOf(replies).state);
 }
 /**
- * The meaning of the last acknowledgement of a delivery.
+ * The state of the exchange, in the vocabulary of the bridge.
  *
- * Only a reply without a board is about the delivery: a reply about the
- * work that runs after the handover never changes the meaning of the
- * delivery.
+ * The rule is the one of the package of the handoff, so the result of the
+ * bridge and the status of the harness never tell two different stories
+ * about the same exchange.
  */
-function acknowledgementOf(replies) {
-    const deliveries = replies.filter((reply) => !reply.board);
-    const last = deliveries[deliveries.length - 1];
-    if (!last)
-        return "unknown";
-    switch (last.event) {
-        case "received":
-        case "started":
-        case "result":
-        case "completed":
-        case "question":
+function bridgeStatusOf(state) {
+    switch (state) {
+        case "accepted":
             return "accepted";
-        case "queued":
-            return "queued";
         case "blocked":
-            return "refused";
-        case "failed":
-            return "failed";
-        default:
-            return "unknown";
+            return "blocked";
+        case "completed":
+            return "completed";
+        case "needs_review":
+            return "question";
+        case "pending":
+            return "pending";
     }
 }
 /**
  * The blocker of an exchange, from its replies.
  *
- * The blocker is the reason of the last delivery that did not happen: the
- * plan waits in the session, the handover failed or the work was refused.
+ * The blocker is the reason of the state the exchange is in now: the
+ * detail of the reply that decided that state.
  */
 function blockerOf(replies) {
-    const meaning = acknowledgementOf(replies);
-    if (meaning === "queued" || meaning === "failed" || meaning === "refused") {
-        const deliveries = replies.filter((reply) => !reply.board);
-        const last = deliveries[deliveries.length - 1];
-        const detail = last?.detail?.trim();
-        return detail ? detail : undefined;
-    }
-    const blocking = replies.filter((reply) => reply.event === "blocked" || reply.event === "question");
-    const last = blocking[blocking.length - 1];
-    if (!last)
-        return undefined;
-    const detail = last.detail?.trim();
-    return detail ? detail : undefined;
+    return exchangeVerdictOf(replies).blocker;
 }
 /**
  * The directories of the mailboxes of the instances.
@@ -427,8 +389,14 @@ function receiverOf(options, dirs, correlationId, replies) {
     const queued = replies.find((reply) => reply.id === `${found.message.id}-queued`);
     // The gate is a live property: it says why the session holds the
     // plan now. A receiver that is gone holds nothing, so its gate is
-    // not reported as the state of the delivery.
-    const gate = registration !== undefined ? queued?.detail?.trim() : undefined;
+    // not reported as the state of the delivery. A reply that
+    // acknowledges the delivery later supersedes the queued reply, so
+    // the gate is reported only while the delivery of the exchange still
+    // waits in this session.
+    const delivery = exchangeVerdictOf(replies).delivery;
+    const gate = registration !== undefined && delivery === "queued"
+        ? queued?.detail?.trim()
+        : undefined;
     return {
         agentId: recipient.agentId,
         sessionId: recipient.sessionId,

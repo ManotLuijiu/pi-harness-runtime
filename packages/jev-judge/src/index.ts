@@ -794,6 +794,7 @@ export {
 	blockerOf,
 	reconcileTodos,
 	classifyReconciliationItem,
+	eligibleReconciliationItems,
 	reconciliationKeyOf,
 	reconciliationCounts,
 	reconciliationFingerprint,

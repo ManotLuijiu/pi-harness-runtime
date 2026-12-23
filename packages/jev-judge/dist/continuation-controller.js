@@ -271,6 +271,24 @@ export class TodoContinuationController {
         return `budget exhausted for task ${item.id} (${spent} of ${total}) - pausing at a safe boundary`;
     }
     /**
+     * The gate that holds an item back, when one of the gates of the item
+     * is closed.
+     *
+     * The steer attempts of the item and the declared budget of the item
+     * are the gates of the item: an item that spent them may not continue.
+     * The gates run before the priority, so the work of the other items
+     * still moves while this one waits at its safe boundary.
+     */
+    gateOfItem(item) {
+        if (this.attemptsFor(item.id) >= this.config.maxSteerAttempts) {
+            return "attempts";
+        }
+        if (this.budgetStatusFor(item).exhausted) {
+            return "budget";
+        }
+        return undefined;
+    }
+    /**
      * True while the circuit breaker forbids a send.
      *
      * After the cooldown a single trial dispatch is allowed again, so a
@@ -717,18 +735,40 @@ export class TodoContinuationController {
         // wins, and at equal priority the work that is in progress
         // continues first. The gates ran before this point, so an item that
         // waits for an owner answer is not in the eligible set at all.
-        const eligible = orderByPriority([
+        //
+        // The gates of the item run before the priority too: an item whose
+        // steer attempts are spent, or whose declared budget is spent, may
+        // not continue. Such an item is skipped, so the work of the other
+        // items of the request still moves.
+        const ordered = orderByPriority([
             ...unblockedInProgress,
             ...eligibleReady,
         ]);
+        const eligible = ordered.filter((item) => !this.gateOfItem(item));
         if (eligible.length > 0) {
             const item = eligible[0];
             // The attempt budget is per item; switching items does not reset it
             this.state.lastItemContinued = item.id;
             this.state.steerAttemptsForCurrentItem = this.attemptsFor(item.id);
+            // Session-wide cap: alternating between two items would never
+            // exhaust the per-item budget.
+            if (this._totalAttempts >= this._maxTotalSteerAttempts) {
+                return { action: "stop", reason: `max total attempts (${this._maxTotalSteerAttempts}) reached` };
+            }
+            this.state.currentItemId = item.id;
+            this.state.nextItemId = item.id;
+            return { action: "continue", nextItemId: item.id };
+        }
+        // Every candidate is held by a gate of its own: the reason of the
+        // first one is reported and the work stays open.
+        const held = ordered[0];
+        if (held) {
+            // The attempt budget is per item; switching items does not reset it
+            this.state.lastItemContinued = held.id;
+            this.state.steerAttemptsForCurrentItem = this.attemptsFor(held.id);
             // Check per-task attempt limit
             if (this.state.steerAttemptsForCurrentItem >= this.config.maxSteerAttempts) {
-                return { action: "stop", reason: `max attempts (${this.config.maxSteerAttempts}) reached for task ${item.id}` };
+                return { action: "stop", reason: `max attempts (${this.config.maxSteerAttempts}) reached for task ${held.id}` };
             }
             // Session-wide cap: alternating between two items would never
             // exhaust the per-item budget.
@@ -737,17 +777,14 @@ export class TodoContinuationController {
             }
             // A declared time budget that is spent pauses the item at a safe
             // boundary: the work stays open, the report says what is pending.
-            const budget = this.budgetStatusFor(item);
+            const budget = this.budgetStatusFor(held);
             if (budget.exhausted) {
                 return {
                     action: "stop",
-                    reason: this.budgetAbortReason(item, budget),
+                    reason: this.budgetAbortReason(held, budget),
                     budget,
                 };
             }
-            this.state.currentItemId = item.id;
-            this.state.nextItemId = item.id;
-            return { action: "continue", nextItemId: item.id };
         }
         // 6. Only report blocked when nothing can proceed
         if (blocked.length > 0) {

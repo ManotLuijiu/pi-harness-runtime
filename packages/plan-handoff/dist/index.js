@@ -17,6 +17,7 @@ export { DEFAULT_HEARTBEAT_TTL_MS, RegistrationStore } from "./registry.js";
 export { matchingRegistrations, resolveRecipient } from "./routing.js";
 export { awaitingInWorkspace, DEFAULT_HANDOFF_RETENTION_MS, isMoveUnfinished, moveOf, PendingHandoffStore, } from "./retention.js";
 export { describeCandidates, publishPlan, recipientIdentity } from "./publish.js";
+export { exchangeVerdictOf } from "./exchange.js";
 export { Mailbox, ReplyStore, isStoreName } from "./mailbox.js";
 export { BLACKBOARD_MAX_ENTRIES, BLACKBOARD_MAX_SOURCES, BLACKBOARD_MAX_TEXT, BLACKBOARD_SCHEMA_VERSION, BlackboardStore, boardEntriesFromReply, handoffBoard, isBlackboardEntry, isTerminalWorkState, HANDOFF_BOARD_VERSION, } from "./blackboard.js";
 export { PairingStore } from "./pairing.js";

@@ -496,6 +496,50 @@ function reconcileRecordedWork(context: {
 }
 
 /**
+ * The state of the session that decides whether a plan may go.
+ *
+ * Every reader is optional and is asked only when the reason before it
+ * did not hold, so the state of a session is never read further than the
+ * reason needs.
+ */
+export interface PlanReceiverSessionState {
+	/** Is the session explicitly paused, so it does not act at all? */
+	paused?: () => boolean;
+	/** Is the session busy with other work? */
+	busy?: () => boolean;
+	/** Has the session messages that wait? */
+	pendingMessages?: () => boolean;
+}
+
+/**
+ * The reason why a plan waits in this session, from the state of the
+ * session.
+ *
+ * The order of the reasons is the order of the waits: a paused session
+ * does not act at all, a busy session has other work, and a session with
+ * messages that wait reads them first. The reason names the wait, so the
+ * sender learns why the handover did not happen.
+ *
+ * @param state The state of the session.
+ * @returns The reason why the plan waits, or null when the session may
+ * take the plan now.
+ */
+export function planWaitingReason(
+	state: PlanReceiverSessionState,
+): string | null {
+	if (state.paused?.() === true) {
+		return "the session is paused, so the plan waits";
+	}
+	if (state.busy?.() === true) {
+		return "the session is busy with other work, so the plan waits";
+	}
+	if (state.pendingMessages?.() === true) {
+		return "the session has messages that wait, so the plan waits";
+	}
+	return null;
+}
+
+/**
  * The reason why a plan waits in this session, or null when it may go.
  *
  * The hold of the message wins over the environment of the receiver: a
