@@ -68,6 +68,11 @@ export interface HandoffExchangeVerdict {
  * latest one: a plan that waited and was taken afterwards means accepted,
  * and a plan that was blocked and handed over again means accepted as
  * well.
+ *
+ * A completion is terminal. The work of the exchange is done, so a reply
+ * that arrives later - the acknowledgement of a delivery that the
+ * receiver writes after the work was finished - does not move the
+ * exchange out of the state it reached.
  */
 export declare function exchangeVerdictOf(replies: readonly HandoffReply[]): HandoffExchangeVerdict;
 //# sourceMappingURL=exchange.d.ts.map

@@ -51,7 +51,9 @@ export type HandoffState =
  * different stories about the same exchange. The order matters: the end
  * of the work wins over its beginning, so an exchange that was received
  * and then blocked is blocked, and an exchange that was blocked and then
- * completed is completed.
+ * completed is completed. A completion is the end of the work, so it
+ * stays: an exchange that completed and is acknowledged afterwards is
+ * still completed.
  */
 export function stateOfReplies(replies: readonly HandoffReply[]): HandoffState {
 	return exchangeVerdictOf(replies).state;
