@@ -87,6 +87,10 @@ const NOT_NODE_COMPATIBLE = new Map([
 		"imports bun:test, which node's ESM loader rejects",
 	],
 	[
+		"test/bounded-review-docs.test.mjs",
+		"imports bun:test, which node's ESM loader rejects",
+	],
+	[
 		"test/live-pilot-evidence.test.mjs",
 		"imports bun:test, which node's ESM loader rejects, and reaches a source that uses a TypeScript parameter property, which node's strip-only mode cannot transform",
 	],

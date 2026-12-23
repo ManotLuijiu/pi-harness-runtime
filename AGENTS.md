@@ -585,6 +585,36 @@ User: "Also, can you check the logs for errors?"
 
 **Tip**: You may assign this habit to Jev to consider this strictly. If another prompt comes in before the current task is done, Jev should flag that new tasks need to be added to the todo list.
 
+## The bounded review (CRITICAL)
+
+A review runs in the background and nobody watches it while it works. A
+review without a bound is therefore a run that ends only when the machine
+is restarted. The bound is decided before the launch, never while the
+reviewer is already running.
+
+**The rule.** Every reviewer launch carries a positive finite deadline
+(900000 ms by policy, or the timeout that the effective profile of the
+reviewer declares) and the checkpoint that comes 120000 ms before the
+deadline. A requested timeout that is not a positive integer is refused
+before the dispatch. Waiting for a reply of the supervisor does not extend the deadline.
+When the time is up, the review stays open: the checkpoint and the findings you have verified are kept, and only the scope you have not read is reviewed again.
+
+**The composite.** The bound of the composite does not bound its children: every child carries its own deadline.
+A child whose channel cannot carry a deadline and whose profile declares
+none is a configuration gap: report it before the dispatch instead of
+starting an unbounded run.
+
+**The resume.** A resume inherits the deadline of the run it resumes, and a
+resume of a run whose deadline has passed is refused.
+
+**The dispatch boundary.** The boundary resolves the deadline and the
+checkpoint, refuses a request that carries no positive bound, and names the
+effective deadline in the instruction of the reviewer, so the reviewer knows
+the bound it works under and the supervisor knows the bound it waits for.
+
+The shared rule lives in `packages/multi-phase-review/src/review-launch.ts`
+and the deadline policy in `packages/multi-phase-review/src/review-deadline.ts`.
+
 ## Remote Server Commands (SSH)
 
 **ALWAYS use detached SSH pattern to prevent long hangs.**
