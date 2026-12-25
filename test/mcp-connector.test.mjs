@@ -667,3 +667,85 @@ test("the watcher of the Honcho tools stops with the session", () => {
 		"the watcher stops on the shutdown of the session",
 	);
 });
+
+test("a server that the scope of the session excludes is never connected", async () => {
+	const { createMcpConnector } = loadConnector();
+	const { library, calls } = fakeLibrary([{ name: "disassemble" }]);
+	const registered = [];
+	const connector = createMcpConnector(
+		{
+			getMcpServers: () => [httpServer("rea"), httpServer("honcho")],
+			getAllTools: () => [],
+			registerTool: (tool) => registered.push(tool),
+		},
+		{
+			loadLibrary: async () => library,
+			delay: async () => {},
+			policy: {
+				allows: (server) => server !== "rea",
+				reason: (server) => `the scope of Pi excludes the server "${server}"`,
+			},
+		},
+	);
+
+	await connector.connectPending();
+
+	assert.equal(
+		calls.transports.length,
+		1,
+		"the refused server never creates a transport",
+	);
+	assert.equal(
+		calls.transports[0].options.url,
+		"https://mcp.example.com/honcho",
+		"the server that the scope allows is connected",
+	);
+	assert.equal(
+		connector.statuses.get("rea").state,
+		"refused",
+		"the refusal is reported",
+	);
+	assert.match(
+		connector.statuses.get("rea").reason,
+		/excludes the server/,
+		"the reason names the scope",
+	);
+	assert.equal(
+		connector.statuses.get("rea").tools.length,
+		0,
+		"a refused server has no tools",
+	);
+	assert.equal(
+		registered.filter((tool) => tool.name.startsWith("mcp__rea__")).length,
+		0,
+		"no tool of the refused server is registered",
+	);
+});
+
+test("the refusal of the scope survives the end of the session", async () => {
+	const { createMcpConnector } = loadConnector();
+	const { library } = fakeLibrary([]);
+	const connector = createMcpConnector(
+		{
+			getMcpServers: () => [httpServer("rea")],
+			getAllTools: () => [],
+		},
+		{
+			loadLibrary: async () => library,
+			delay: async () => {},
+			policy: {
+				allows: () => false,
+				reason: () => "the scope of Pi excludes the server",
+			},
+		},
+	);
+
+	await connector.connectPending();
+	await connector.stop();
+
+	assert.equal(
+		connector.statuses.get("rea").state,
+		"refused",
+		"a refusal is not a server that ended with the session",
+	);
+});

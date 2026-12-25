@@ -141,6 +141,37 @@ export interface McpConnectorOptions {
 	log?: (message: string) => void;
 	/** The wait, replaced by the tests. */
 	delay?: (ms: number) => Promise<void>;
+	/**
+	 * The scope of the servers of the session.
+	 *
+	 * The policy decides before the connector creates a transport: a server
+	 * that the policy refuses is never connected, so its tools never enter
+	 * the session.
+	 */
+	policy?: McpServerPolicy;
+}
+
+/**
+ * The scope of the servers of a session.
+ *
+ * The policy is Pi's own: it names the servers that Pi may connect, and it
+ * never touches the configuration of another client.
+ */
+export interface McpServerPolicy {
+	/**
+	 * Whether the session may connect the server.
+	 *
+	 * @param server The name of the server
+	 * @returns Whether the server may be connected
+	 */
+	allows(server: string): boolean;
+	/**
+	 * The reason of a refusal.
+	 *
+	 * @param server The name of the server
+	 * @returns The reason, in words a reader understands
+	 */
+	reason(server: string): string;
 }
 
 /** What the connector knows about a server. */
@@ -153,8 +184,10 @@ export interface McpServerStatus {
 	 *   reason says why.
 	 * - "ended": the session ended before the connection was made. The
 	 *   server was not refused; there was no session left to connect it to.
+	 * - "refused": the scope of the session excludes the server, so the
+	 *   connector did not connect it. The reason names the scope.
 	 */
-	state: "connected" | "skipped" | "failed" | "ended";
+	state: "connected" | "skipped" | "failed" | "ended" | "refused";
 	/** The names of the tools of the server. */
 	tools: string[];
 	/** The reason of a failure, of a skip or of an end. */
@@ -396,6 +429,31 @@ export function redactConfigSecrets(
 }
 
 /**
+ * The refusal of the scope of a session, when the scope excludes the server.
+ *
+ * The scope decides before the connector creates a transport: a server that
+ * the scope excludes is never connected, so its tools never enter the
+ * session.
+ *
+ * @param policy The scope of the session
+ * @param server The server of the session
+ * @returns The refusal, or undefined when the scope allows the server
+ */
+function refusalOf(
+	policy: McpServerPolicy | undefined,
+	server: RegisteredMcpServerLike,
+): McpServerStatus | undefined {
+	if (!policy || policy.allows(server.name)) {
+		return undefined;
+	}
+	return {
+		state: "refused",
+		tools: [],
+		reason: policy.reason(server.name),
+	};
+}
+
+/**
  * The connector of the session.
  *
  * The connector connects the servers that no other connector connected, and
@@ -543,40 +601,51 @@ export function createMcpConnector(
 			// works on a session that is gone reports a failure that never
 			// happened, so the work stops here.
 			if (stopped) return;
-			for (const server of wanted) {
-				const known = statuses.get(server.name);
-				// A server that was connected is done, and a server that
-				// another connector connected belongs to it. A server that
-				// failed may be tried again.
-				if (known && known.state !== "failed") continue;
-				const foreign = serverToolNames(api, server.name);
-				if (foreign.length > 0) {
-					statuses.set(server.name, {
-						state: "skipped",
-						tools: foreign,
-						reason: "another connector connected the server",
-					});
-					log(
-						`MCP server "${server.name}" was connected by another connector (${foreign.length} tools)`,
-					);
-					continue;
-				}
-				// Two calls may be at work (the start of the session and a
-				// change of the servers). The server is connected once: the
-				// second call waits for the attempt of the first one.
-				const running = inFlight.get(server.name);
-				if (running) {
-					statuses.set(server.name, await running);
-					continue;
-				}
-				const attempt = connectServer(server);
-				inFlight.set(server.name, attempt);
-				try {
-					statuses.set(server.name, await attempt);
-				} finally {
-					inFlight.delete(server.name);
-				}
+		for (const server of wanted) {
+			// The scope of the session decides first: a server that the scope
+			// excludes is never connected, so its tools never enter the
+			// session.
+			const refusal = refusalOf(options.policy, server);
+			if (refusal) {
+				statuses.set(server.name, refusal);
+				log(
+					`MCP server "${server.name}" was refused: ${refusal.reason ?? ""}`,
+				);
+				continue;
 			}
+		const known = statuses.get(server.name);
+			// A server that was connected is done, and a server that
+			// another connector connected belongs to it. A server that
+			// failed may be tried again.
+			if (known && known.state !== "failed") continue;
+			const foreign = serverToolNames(api, server.name);
+			if (foreign.length > 0) {
+				statuses.set(server.name, {
+					state: "skipped",
+					tools: foreign,
+					reason: "another connector connected the server",
+				});
+				log(
+					`MCP server "${server.name}" was connected by another connector (${foreign.length} tools)`,
+				);
+				continue;
+			}
+			// Two calls may be at work (the start of the session and a
+			// change of the servers). The server is connected once: the
+			// second call waits for the attempt of the first one.
+			const running = inFlight.get(server.name);
+			if (running) {
+				statuses.set(server.name, await running);
+				continue;
+			}
+			const attempt = connectServer(server);
+			inFlight.set(server.name, attempt);
+			try {
+				statuses.set(server.name, await attempt);
+			} finally {
+				inFlight.delete(server.name);
+			}
+		}
 		},
 
 		async close(): Promise<void> {
@@ -589,7 +658,11 @@ export function createMcpConnector(
 			// would be read as a broken server.
 			stopped = true;
 			for (const [name, status] of statuses) {
-				if (status.state === "connected" || status.state === "skipped") {
+				if (
+					status.state === "connected" ||
+					status.state === "skipped" ||
+					status.state === "refused"
+				) {
 					continue;
 				}
 				statuses.set(name, {

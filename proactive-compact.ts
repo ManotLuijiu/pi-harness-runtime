@@ -229,13 +229,172 @@ export function shouldQueuePostCompactionResume(
 		reason?: "manual" | "threshold" | "overflow" | string;
 	},
 	hasPendingMessages: boolean,
-	options?: { force?: boolean },
+	options?: {
+		lastStopReason?: string;
+		newPromptPending?: boolean;
+	},
 ): boolean {
-	if (event.reason === "manual" && options?.force !== true) {
+	if (event.reason === "manual") {
 		return false;
 	}
 
-	return (
-		(options?.force === true || event.willRetry !== true) && !hasPendingMessages
-	);
+	// A compaction that belongs to the prompt of the human is Pi's own work:
+	// Pi compacts before it sends that prompt and it sends the prompt itself,
+	// so a resume would start a second run for the same prompt.
+	if (options?.newPromptPending === true) {
+		return false;
+	}
+
+	// A compaction between two tool calls does not end the run: Pi continues on
+	// its own after the summary, so a queued resume is a duplicate. Only a run
+	// that really stopped (or an unknown stop) needs the resume.
+	if (options?.lastStopReason === "toolUse") {
+		return false;
+	}
+
+	return event.willRetry !== true && !hasPendingMessages;
+}
+
+/**
+ * What the measured headroom says about another attempt.
+ *
+ * "enough" and "insufficient" are measurements, and "unknown" is the absence
+ * of a measurement. The difference matters: a measurement that says the
+ * context has no room stops the recovery, and the absence of a measurement
+ * does not.
+ */
+export type RecoveryHeadroom = "enough" | "insufficient" | "unknown";
+
+export interface SettledRecoveryInput {
+	/** The recovery of the interrupted run is still owed. */
+	owed: boolean;
+	/** The human aborted the run: the decision of the human is never overridden. */
+	aborted: boolean;
+	/** A prompt of the human is on its way: it replaces the interrupted run. */
+	newPromptPending?: boolean;
+	/** What the headroom says about another attempt. */
+	headroom?: RecoveryHeadroom;
+	/** The tokens of the room that is left, for the report. */
+	headroomTokens?: number;
+	/** Where the numbers of the headroom came from. */
+	headroomSource?: string;
+	/**
+	 * Pi reported the terminal truncation failure: its own retry of the
+	 * truncated turn is over, so the recovery of that run is over with it.
+	 */
+	retryExhausted?: boolean;
+}
+
+export interface SettledRecoveryDecision {
+	/** Whether the harness dispatches the resume. */
+	dispatch: boolean;
+	/** Why the decision came out the way it did. */
+	reason: string;
+}
+
+/**
+ * Whether the harness takes over the recovery of an interrupted run.
+ *
+ * The decision is made once, at the boundary of the settled run: the run is
+ * over, the retry of Pi is over, and nothing else will continue the work.
+ * Every reason that forbids the resume is named, so the report says why the
+ * work stops.
+ */
+export function decideSettledRecovery(
+	input: SettledRecoveryInput,
+): SettledRecoveryDecision {
+	if (!input.owed) {
+		return { dispatch: false, reason: "the run needs no recovery" };
+	}
+	if (input.aborted) {
+		return { dispatch: false, reason: "the human aborted the run" };
+	}
+	if (input.newPromptPending === true) {
+		return {
+			dispatch: false,
+			reason: "the prompt of the human replaces the interrupted run",
+		};
+	}
+	if (input.headroom === "insufficient") {
+		const detail =
+			input.headroomTokens !== undefined
+				? ` (${input.headroomTokens} tokens of headroom left)`
+				: "";
+		return {
+			dispatch: false,
+			reason: `the context has no room for another attempt${detail}`,
+		};
+	}
+	if (input.retryExhausted === true) {
+		return {
+			dispatch: false,
+			reason: "pi exhausted its own retry of the truncated turn",
+		};
+	}
+	return { dispatch: true, reason: "the run settled without a recovery" };
+}
+
+/**
+ * Whether the text is the report of the terminal truncation failure of Pi.
+ *
+ * Pi retries a truncated turn once. When that retry is over, Pi reports the
+ * exhaustion of its attempt with one of these two texts, and the recovery of
+ * that run is over with it: the pending recovery is invalidated before any
+ * dispatch, because the harness must not start a second recovery of a turn
+ * that Pi already recovered and could not finish.
+ *
+ * A compaction that failed for another reason (the summary of the
+ * compaction did not arrive, for example) is not this text: the turn is not
+ * recovered by Pi in that case, so the debt of the harness stays and the
+ * measured room decides what happens.
+ */
+export function isTerminalTruncationFailure(text: string | undefined | null): boolean {
+	if (typeof text !== "string" || text.trim().length === 0) {
+		return false;
+	}
+	return /recovery failed after one compact-and-retry attempt/i.test(text);
+}
+
+/**
+ * The tracker of the reason the last assistant message stopped with.
+ *
+ * A compaction between two tool calls does not end the run: Pi continues on
+ * its own after the summary, so a resume that is queued for that compaction
+ * is a duplicate of the work Pi does anyway. The reason of the last
+ * assistant message tells the two apart: "toolUse" means the run asked for
+ * a tool and goes on.
+ *
+ * The tracker belongs to a run. A run that ends and a run that begins
+ * forget the reason of the run before, so a reason of an old run can never
+ * suppress the recovery of a later one.
+ */
+export interface StopReasonTracker {
+	/** The reason the last assistant message of the run stopped with. */
+	readonly lastStopReason: string | undefined;
+	/** Remember the reason an assistant message stopped with. */
+	noteAssistantStop(reason: string | undefined): void;
+	/** Forget the reason: the run ended, or a new run begins. */
+	reset(): void;
+}
+
+/**
+ * The tracker of the reason the last assistant message stopped with.
+ *
+ * The tracker is the memory of the run. It is written when an assistant
+ * message ends and cleared at the boundaries of a run, so the reason it
+ * holds always describes the run that is going.
+ */
+export function createStopReasonTracker(): StopReasonTracker {
+	let lastStopReason: string | undefined;
+	return {
+		get lastStopReason(): string | undefined {
+			return lastStopReason;
+		},
+		noteAssistantStop(reason: string | undefined): void {
+			lastStopReason = reason;
+		},
+		reset(): void {
+			lastStopReason = undefined;
+		},
+	};
 }

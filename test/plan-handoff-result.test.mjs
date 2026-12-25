@@ -160,6 +160,47 @@ test("a handover that failed is blocked", () => {
 	);
 });
 
+test("a completed exchange stays completed when a late acknowledgement arrives", () => {
+	// The receiver acknowledges a delivery after the work of the exchange
+	// is done: the acknowledgement arrives later and must not reopen an
+	// exchange that already reported its completion.
+	assert.equal(
+		stateOfReplies([{ event: "completed" }, { event: "received" }]),
+		"completed",
+	);
+});
+
+test("the late acknowledgement of a completed exchange keeps the completion", () => {
+	// The real store: the acknowledgement of the receiver carries the id
+	// of the message and the event, so it is written beside the
+	// completion and sorted after it by its creation.
+	const base = temporary("plan-handoff-result-");
+	const store = new ReplyStore(join(base, "replies"));
+	store.write({
+		id: "handoff-1-received",
+		correlationId: "exchange-1",
+		event: "received",
+		createdAt: 500,
+	});
+	store.write({
+		id: "handoff-1-completed",
+		correlationId: "exchange-1",
+		event: "completed",
+		createdAt: 1_000,
+	});
+	store.write({
+		id: "handoff-1-received",
+		correlationId: "exchange-1",
+		event: "received",
+		createdAt: 2_000,
+	});
+
+	const replies = new ReplyStore(join(base, "replies")).read("exchange-1");
+	assert.equal(replies.length, 2);
+	assert.equal(replies[replies.length - 1].event, "received");
+	assert.equal(stateOfReplies(replies), "completed");
+});
+
 test("a plan that was blocked and handed over again is accepted", () => {
 	// The end of the work wins over its beginning, so the refusal that
 	// came first is history.

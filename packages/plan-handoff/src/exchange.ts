@@ -147,6 +147,11 @@ function waitsForSomeone(state: HandoffExchangeState): boolean {
  * latest one: a plan that waited and was taken afterwards means accepted,
  * and a plan that was blocked and handed over again means accepted as
  * well.
+ *
+ * A completion is terminal. The work of the exchange is done, so a reply
+ * that arrives later - the acknowledgement of a delivery that the
+ * receiver writes after the work was finished - does not move the
+ * exchange out of the state it reached.
  */
 export function exchangeVerdictOf(
 	replies: readonly HandoffReply[],
@@ -160,7 +165,10 @@ export function exchangeVerdictOf(
 		if (!reply.board) delivery = deliveryOf(reply.event);
 		// The end of the work wins over its beginning, so every reply
 		// moves the state of the exchange to the state it carries.
-		state = stateOf(reply.event);
+		// A completion is the end of the work: it is terminal, so a
+		// late acknowledgement of the delivery does not reopen an
+		// exchange that is already done.
+		if (state !== "completed") state = stateOf(reply.event);
 		deciding = reply;
 	}
 	const blocker =

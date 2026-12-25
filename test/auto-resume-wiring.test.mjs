@@ -117,10 +117,7 @@ test("a resume of a replaced request is consumed", () => {
 });
 
 test("the resumes of the output limit keep the scope of the turn", () => {
-	for (const needle of [
-		'queueAutoResume("output-limit", OUTPUT_LIMIT_RESUME_PROMPT, "steer", {',
-		'"post-compact-output-limit",',
-	]) {
+	for (const needle of ['"output-limit-settled",']) {
 		const region = around(needle, 0, 400);
 		assert.ok(region, `the resume is registered: ${needle}`);
 		assert.match(
@@ -129,6 +126,110 @@ test("the resumes of the output limit keep the scope of the turn", () => {
 			`the resume of a cut turn is not guarded: ${needle}`,
 		);
 	}
+});
+
+test("the tracker of the stop reason lives in the scope of the extension", () => {
+	const declared = indexSource.indexOf(
+		"const stopReasonTracker = createStopReasonTracker();",
+	);
+	assert.notEqual(declared, -1, "the tracker is declared once");
+	assert.equal(
+		indexSource.split("const stopReasonTracker = createStopReasonTracker();").length - 1,
+		1,
+		"the tracker is declared once",
+	);
+	assert.ok(
+		declared > indexSource.indexOf("export default async function"),
+		"the tracker belongs to the extension and not to a handler of its own",
+	);
+});
+
+test("the assistant message writes the reason the run stopped with", () => {
+	const region = around(
+		"const effectiveMessage = quotaExhaustion ?? event.message;",
+		0,
+		1400,
+	);
+	assert.ok(region, "the message of the turn is read");
+	assert.match(
+		region,
+		/stopReasonTracker\.noteAssistantStop\(/,
+		"the reason of the stop is written",
+	);
+	assert.match(
+		region,
+		/effectiveMessage\.role === "assistant"/,
+		"only the assistant writes the reason",
+	);
+});
+
+test("the tracker is cleared at the boundaries of a run", () => {
+	for (const needle of [
+		'pi.on("before_agent_start", (_event, ctx) => {',
+		'pi.on("agent_end", () => {',
+	]) {
+		const region = around(needle, 0, 900);
+		assert.ok(region, `the boundary exists: ${needle}`);
+		assert.match(
+			region,
+			/stopReasonTracker\.reset\(\);/,
+			`the reason of the run before is forgotten: ${needle}`,
+		);
+	}
+});
+
+test("the start of the agent loop does not clear the reason of the run", () => {
+	const region = around('pi.on("agent_start"', 0, 900);
+	assert.ok(region, "the start of the agent loop exists");
+	assert.equal(
+		region.includes("stopReasonTracker.reset()"),
+		false,
+		"Pi emits the start of the agent loop for the continuation of a run as well, so a reset there would erase the signal of the run that is going on",
+	);
+});
+
+test("the compaction reads the reason the run stopped with", () => {
+	const region = around(
+		"!shouldQueuePostCompactionResume(event, ctx.hasPendingMessages(), {",
+		0,
+		600,
+	);
+	assert.ok(region, "the guard of the resume is called");
+	assert.match(
+		region,
+		/lastStopReason: stopReasonTracker\.lastStopReason,/,
+		"the guard knows whether the run really stopped",
+	);
+	assert.equal(
+		indexSource.split("shouldQueuePostCompactionResume(event").length - 1,
+		1,
+		"the guard of the resume has a single place",
+	);
+});
+
+test("a compaction the guard refuses queues no resume", () => {
+	const region = around(
+		"!shouldQueuePostCompactionResume(event, ctx.hasPendingMessages(), {",
+		0,
+		1600,
+	);
+	assert.ok(region, "the guard of the resume is called");
+	assert.match(
+		region,
+		/\)\s*\{\s*return;\s*\}/,
+		"the handler returns before it queues a resume",
+	);
+	const guarded = region.slice(
+		0,
+		region.indexOf("queueAutoResume(") === -1
+			? region.length
+			: region.indexOf("queueAutoResume("),
+	);
+	assert.equal(
+		guarded.includes("queueAutoResume("),
+		false,
+		"no resume is queued before the guard has spoken",
+	);
 });
 
 test("the resume of the request keeps the scope of the request", () => {

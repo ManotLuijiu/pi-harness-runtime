@@ -15,13 +15,13 @@
  * The cast lives in this helper and nowhere else: the caller stays typed
  * by the shape of the event it reads.
  */
-export function onOptionalEvent<TEvent>(
+export function onOptionalEvent<TEvent, TResult = void>(
 	api: unknown,
 	eventName: string,
-	handler: (event: TEvent) => void,
+	handler: (event: TEvent) => TResult,
 ): void {
 	const register = api as {
-		on(event: string, handler: (event: TEvent) => void): void;
+		on(event: string, handler: (event: TEvent) => TResult): void;
 	};
 	register.on(eventName, handler);
 }

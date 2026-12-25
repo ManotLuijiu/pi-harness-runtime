@@ -272,6 +272,12 @@ import {
 	isCaptureSource,
 } from "./harness/quota-capture-exhaustion.ts";
 import { mergeMirrorRecord } from "./harness/mirror-record-merge.ts";
+import {
+	contextWaitNotice,
+	headroomVerdict,
+	measureRecoveryHeadroom,
+	type RecoveryHeadroomMeasurement,
+} from "./harness/recovery-headroom.ts";
 import { onOptionalEvent } from "./harness/optional-event.ts";
 import { registerExplorationContext } from "./harness/exploration-context.ts";
 import {
@@ -436,6 +442,15 @@ import {
 	type McpConnector,
 	type McpConnectorApi,
 } from "./harness/mcp-connector.ts";
+// The scope of the servers of Pi. The decision belongs to Pi alone: the
+// configuration of another client is never read and never written here.
+import {
+	resolveMcpScopePolicy,
+	type McpScopePolicy,
+} from "./harness/mcp-scope-policy.ts";
+// The filter of the surface of REA at the boundary where the provider reads
+// the transcript.
+import { filterReaMessages } from "./harness/mcp-scope-filter.ts";
 // The Honcho contract lives with the Honcho integration. A type-only import
 // is erased at runtime, so the startup keeps loading the module lazily.
 import type {
@@ -488,6 +503,9 @@ import {
 	shouldQueuePostCompactionResume,
 	shouldTriggerProactiveCompact,
 	isProviderOverloadText,
+	createStopReasonTracker,
+	decideSettledRecovery,
+	isTerminalTruncationFailure,
 } from "./proactive-compact.ts";
 import { aggregateWindows } from "./windows.ts";
 
@@ -2603,6 +2621,33 @@ const requestProgress = new RequestProgress({
  * The row of the footer that names the pause of the request.
  */
 const REQUEST_STALL_STATUS_KEY = "harness-request-stall";
+
+/**
+ * The row of the footer that names the wait of a recovery that has no room.
+ *
+ * The row says why the recovery stopped, how much room is left and what the
+ * work does now. The work of the request stays open: a recovery that waits
+ * is not a failure of the request.
+ */
+const CONTEXT_WAIT_STATUS_KEY = "harness-context-wait";
+
+/**
+ * The scope of the servers of Pi.
+ *
+ * The scope belongs to Pi alone: REA stays out of Pi by default, while Codex
+ * and Claude Code keep their own registration untouched. The opt-in is
+ * deliberate: the environment variable PI_MCP_ALLOWED_SERVERS names the
+ * servers that Pi may connect to in addition to the default set.
+ */
+const mcpScopePolicy: McpScopePolicy = resolveMcpScopePolicy(process.env);
+
+/**
+ * The setter of the row of the wait.
+ *
+ * The row belongs to the session, so it is bound when the session starts
+ * and it is gone when the session ends.
+ */
+let setContextWaitStatus: ((text: string) => void) | null = null;
 
 /**
  * The setter of the row of the pause.
@@ -5729,6 +5774,13 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				setRequestStallStatus = ctx.ui.setStatus.bind(
 					ctx.ui,
 					REQUEST_STALL_STATUS_KEY,
+				);
+				// The wait of a recovery that has no room gets its own row:
+				// a stopped recovery has to stay visible next to the other
+				// statuses.
+				setContextWaitStatus = ctx.ui.setStatus.bind(
+					ctx.ui,
+					CONTEXT_WAIT_STATUS_KEY,
 				);
 				// The notice of the pause needs the interface of the
 				// session, which only exists while it runs.
@@ -10074,6 +10126,10 @@ function initMcpConnector(pi: ExtensionAPI): void {
 	};
 	// SAFETY: the host is the API of the connector (the registration of the events and the sessions of the tools).
 	const connector = createMcpConnector(pi as unknown as McpConnectorApi, {
+		// The scope decides before the connector creates a transport: a
+		// server that the scope of Pi excludes is never connected, so its
+		// tools never enter the session.
+		policy: mcpScopePolicy,
 		loadLibrary: async (): Promise<McpClientLibrary> => {
 			const mod = await import("@earendil-works/pi-mcp");
 			// SAFETY: the package exports the client and the two transports
@@ -11363,6 +11419,20 @@ interface SessionBeforeCompactEvent {
 }
 
 /**
+ * The transcript of the session, as it goes to the provider.
+ *
+ * The core of Pi fires this event before every request of the provider. The
+ * declaration of the extension API that the harness compiles against does
+ * not name it yet, so the shape is described here: the messages are the
+ * whole transcript, the system messages included, and the result of the
+ * handler is sent as it is returned.
+ */
+interface ContextWithSystemEventLike {
+	/** The messages of the transcript, the system messages included. */
+	messages: unknown[];
+}
+
+/**
  * Fire a Telegram notification event. Logs delivery outcomes.
  * Silently skips if Telegram is not configured.
  */
@@ -12279,6 +12349,30 @@ export default async function (pi: ExtensionAPI) {
 	// connected, so the tools of Honcho reach the model even when the
 	// built-in support is disabled or replaced.
 	initMcpConnector(pi);
+
+	// --- mcp-scope: the REA surface of the prompt of Pi ----
+	// The connector refuses the server of REA before it creates a transport,
+	// but another owner may register the server: the ownership-scoped API of
+	// Pi cannot remove a registration of another owner. The transcript is
+	// therefore filtered at the boundary where the provider reads it: the
+	// declarations of the tools of REA and the text of the sections that
+	// name the server leave the prompt, and everything else stays.
+	if (!mcpScopePolicy.allows("rea")) {
+		onOptionalEvent<ContextWithSystemEventLike>(
+			pi,
+			"context_with_system",
+			(event) => {
+				const messages = Array.isArray(event.messages)
+					? event.messages
+					: [];
+				const filtered = filterReaMessages(messages);
+				if (filtered === messages) {
+					return undefined;
+				}
+				return { messages: filtered };
+			},
+		);
+	}
 
 	// --- line-voice-queue: Watch for LINE voice commands ----
 	void initLineVoiceQueue(pi);
@@ -13288,6 +13382,11 @@ issue is not authorized work of the current request).
 	pi.on("input", (event) => {
 		if (event.source === "extension") return;
 		providerRecoveryRuntime?.cancelPending();
+		// A prompt of the human is on its way. Pi compacts before it sends
+		// that prompt, so a compaction which arrives now belongs to the
+		// prompt of the human: Pi sends the prompt itself, and a resume
+		// would start a second run for the same prompt.
+		humanPromptPending = true;
 		// The words of the human are remembered here: Pi reports the input
 		// of the human before the message arrives, and this handler runs
 		// before the message arrives, so a message of the human that repeats
@@ -13930,6 +14029,13 @@ issue is not authorized work of the current request).
 		);
 	});
 
+	// The reason the last assistant message of the run stopped with.
+	//
+	// The tracker is the memory of the run: it is written when an assistant
+	// message ends and it is cleared at the boundaries of a run, so the
+	// reason it holds always belongs to the run that is going.
+	const stopReasonTracker = createStopReasonTracker();
+
 	pi.on("message_end", async (event, ctx) => {
 		// The context of the running extension: the resume checks it before
 		// it dispatches, so it does not compete with the user.
@@ -13951,6 +14057,19 @@ issue is not authorized work of the current request).
 		// The message that is really there from now on: the replacement
 		// where there is one, the original everywhere else.
 		const effectiveMessage = quotaExhaustion ?? event.message;
+		// The reason the assistant stopped. A compaction between two tool
+		// calls does not end the run: Pi goes on by itself after the
+		// summary, so a resume that is queued for that compaction would be
+		// a duplicate of the work Pi does anyway. The reason of the stop
+		// tells the two apart, and it is written before every way out of
+		// the handler, so a turn that ends early still tells the truth.
+		if (effectiveMessage.role === "assistant") {
+			const stopReason = (effectiveMessage as { stopReason?: unknown })
+				.stopReason;
+			stopReasonTracker.noteAssistantStop(
+				typeof stopReason === "string" ? stopReason : undefined,
+			);
+		}
 		// The replacement travels back to Pi on every way out of the
 		// handler, so the message that Pi keeps, the message that Pi decides
 		// the retry on and the history of the session are the compact one.
@@ -13976,6 +14095,35 @@ issue is not authorized work of the current request).
 		// failure of the turn is classified, so a turn that fails is captured
 		// like a turn that succeeds.
 		recordProviderObservationOfTurn(event.message);
+
+		// The size of the context as the provider counted it. The number is
+		// the measurement of the room that is left: it contains the system
+		// instructions, the tool definitions, the skills and the whole
+		// history, so nothing is counted twice.
+		if (effectiveMessage.role === "assistant") {
+			const usage = (
+				effectiveMessage as {
+					usage?: {
+						input?: number;
+						cacheRead?: number;
+						cacheWrite?: number;
+					};
+				}
+			).usage;
+			const inputTokens =
+				(typeof usage?.input === "number" ? usage.input : 0) +
+				(typeof usage?.cacheRead === "number" ? usage.cacheRead : 0) +
+				(typeof usage?.cacheWrite === "number" ? usage.cacheWrite : 0);
+			if (inputTokens > 0) {
+				lastProviderInputTokens = inputTokens;
+				if (compactionSinceLastUsage) {
+					// The first provider call after a compaction measures the
+					// context that the compaction left behind.
+					postCompactionProviderInputTokens = inputTokens;
+					compactionSinceLastUsage = false;
+				}
+			}
+		}
 
 		// An answer that carries the frame of an invocation of the provider
 		// is not an answer of the request: the provider delivered its tool
@@ -14215,9 +14363,17 @@ issue is not authorized work of the current request).
 				OUTPUT_LIMIT_CONTINUATION_ID,
 				"the output limit continues the turn",
 			);
-			await queueAutoResume("output-limit", OUTPUT_LIMIT_RESUME_PROMPT, "steer", {
-				scope: "turn",
-			});
+			// The follow-up is not enqueued here. Pi owns the retry of the
+			// turn that the output limit cut off: an early follow-up is
+			// delivered in the middle of that retry, the work continues
+			// twice, and the recovery of the run is no longer the decision
+			// of one owner. The debt stays owed until the run settles, and
+			// the settled boundary decides whether the harness takes it
+			// over and whether the context has room for it.
+			logToFile(
+				"[auto-continue]",
+				`the output limit cut off the turn (attempt ${outputLimitResumeAttempts}); the recovery is owed and the decision comes when the run settles`,
+			);
 			// Emit OutputLimitContinued to Telegram
 			await nc("OutputLimitContinued", {
 				requirement: "Session output",
@@ -14462,6 +14618,116 @@ issue is not authorized work of the current request).
 	let outputLimitResumeAttempts = 0;
 	let pendingOutputLimitResumeAfterCompact = false;
 	let pendingOutputLimitResumeAfterSettled = false;
+	// The input usage that the provider measured for the last turn of the
+	// run: the size of the context as the provider counted it.
+	let lastProviderInputTokens: number | undefined;
+	// The input usage that the provider measured for the first call after
+	// the last compaction: the size of the context that the compaction left
+	// behind.
+	let postCompactionProviderInputTokens: number | undefined;
+	// A compaction happened and no provider call followed it yet, so the
+	// next measurement is the one of the compacted context.
+	let compactionSinceLastUsage = false;
+	// Pi reported the terminal truncation failure: its own retry of the
+	// truncated turn is over.
+	let piRetryExhausted = false;
+
+	/**
+	 * The room that is left for another attempt, measured at the boundary of
+	 * a settled run.
+	 *
+	 * The window and the estimate of the context come from pi, the reserve is
+	 * the one that pi uses for its own compaction, and the size of the
+	 * context is the input usage that the provider measured after the
+	 * compaction.
+	 */
+	function measureSettledHeadroom(
+		ctx: ExtensionContext,
+	): RecoveryHeadroomMeasurement {
+		let contextWindow: number | undefined;
+		let estimatedContextTokens: number | undefined;
+		try {
+			const usage = ctx.getContextUsage?.();
+			contextWindow =
+				typeof usage?.contextWindow === "number" &&
+				Number.isFinite(usage.contextWindow)
+					? usage.contextWindow
+					: undefined;
+			estimatedContextTokens =
+				typeof usage?.tokens === "number" && Number.isFinite(usage.tokens)
+					? usage.tokens
+					: undefined;
+		} catch {
+			// A context that cannot be read stays unknown: the harness
+			// measures the room with the numbers it has.
+		}
+		return measureRecoveryHeadroom({
+			contextWindow,
+			postCompactionInputTokens: postCompactionProviderInputTokens,
+			estimatedContextTokens,
+			lastInputTokens: lastProviderInputTokens,
+			reserveTokens: readCompactionReserveTokens(),
+		});
+	}
+
+	/**
+	 * The reserve that the output of the next turn needs.
+	 *
+	 * It is the reserve that pi uses for its own compaction, so the harness
+	 * measures the room against the same number and both decisions agree on
+	 * the size of the room. A pi that does not publish its settings leaves
+	 * the reserve unknown, and an unknown reserve is no reserve.
+	 */
+	function readCompactionReserveTokens(): number | undefined {
+		try {
+			const settings = (
+				pi as unknown as {
+					getSettings?: () => {
+						compaction?: { reserveTokens?: number };
+					};
+				}
+			).getSettings?.();
+			const reserve = settings?.compaction?.reserveTokens;
+			return typeof reserve === "number" && Number.isFinite(reserve)
+				? reserve
+				: undefined;
+		} catch {
+			return undefined;
+		}
+	}
+
+	/**
+	 * The row of the footer that names a recovery that waits for room.
+	 *
+	 * The row is published when the harness stops a recovery because the
+	 * context has no room, and it is cleared when the work continues. The
+	 * work of the request stays open while it waits: the checkpoint and the
+	 * open todos stay available.
+	 */
+	function publishContextWait(
+		measurement: RecoveryHeadroomMeasurement,
+		options?: { retryExhausted?: boolean },
+	): void {
+		const notice = contextWaitNotice(measurement, {
+			...(options?.retryExhausted === true ? { retryExhausted: true } : {}),
+		});
+		logToFile("[auto-continue]", notice);
+		setContextWaitStatus?.(notice);
+	}
+
+	/**
+	 * The wait of a recovery is over: the row of the footer leaves.
+	 */
+	function clearContextWait(): void {
+		setContextWaitStatus?.("");
+	}
+	// A prompt of the human is on its way. Pi compacts before it sends that
+	// prompt, so the harness knows that a compaction which arrives now belongs
+	// to the prompt of the human and not to a run that has to be continued.
+	let humanPromptPending = false;
+	// The run of the human was aborted: the decision of the human is never
+	// overridden by a recovery of the harness.
+	let lastRunAborted = false;
 
 	// --- Context-usage escalating warning tiers -----------------------------
 	// Amber at 75%, red at 85%. No notify above 90% (proactive compact handles it).
@@ -16032,6 +16298,19 @@ issue is not authorized work of the current request).
 	});
 
 	pi.on("before_agent_start", (_event, ctx) => {
+		// A new run of the human begins: the reason the last assistant
+		// message of the run before stopped with says nothing about this
+		// one, so the tracker of the run forgets it.
+		//
+		// The boundary is the run of the human and not the start of the
+		// agent loop: Pi emits its own start for the continuation of a run
+		// as well, and a reset there would erase the signal of the run
+		// that is going on.
+		stopReasonTracker.reset();
+		// The prompt of the human reached the run: the compaction that
+		// belongs to it is behind the harness, and a compaction from now on
+		// belongs to the run that goes on.
+		humanPromptPending = false;
 		// The provider of the run is known before the run can edit the
 		// task or ask for a review of it: the model that runs the turn
 		// is the model that may have written the change. The handler
@@ -16071,18 +16350,76 @@ issue is not authorized work of the current request).
 	});
 
 	pi.on("agent_end", () => {
-		setTimeout(() => {
-			if (!pendingOutputLimitResumeAfterSettled) {
-				return;
-			}
-			pendingOutputLimitResumeAfterSettled = false;
-			void queueAutoResume(
-				"output-limit-settled",
-				OUTPUT_LIMIT_RESUME_PROMPT,
-				"followUp",
-				{ scope: "turn" },
+		// The run is over: the reason its last assistant message stopped
+		// with belongs to that run and not to the next one. The tracker is
+		// cleared here as well, because this is the only boundary that
+		// every run reaches, whatever the reason it ended for.
+		stopReasonTracker.reset();
+		// The state of the run is remembered here: the boundary that decides
+		// about a recovery comes after this one, and the signal of the run
+		// is cleared there.
+		lastRunAborted = activeRunAbortSignal?.aborted === true;
+	});
+
+	// The run settled. This is the one place where the harness decides
+	// whether it takes over the recovery of a run that the output limit cut
+	// off: Pi owns the retry of the turn it cut off and the compaction that
+	// follows it, and both are over when the run settles. A decision that
+	// dispatches nothing leaves the work to the human, and a decision that
+	// dispatches twice continues the work twice.
+	pi.on("agent_settled", async (event, ctx) => {
+		// The compaction of the next run is not the recovery of this one.
+		pendingOutputLimitResumeAfterCompact = false;
+		const stoppedByHarness =
+			readInternalControlTurnStop() || repetitionGuard.stoppedByGuard();
+		const abortedRun =
+			("aborted" in event && event.aborted === true) || lastRunAborted;
+		// The room that is left for another attempt. A recovery that does
+		// not fit only produces an overflow error, so the room is measured
+		// before the harness takes the recovery over.
+		const measurement = measureSettledHeadroom(ctx);
+		const headroom = headroomVerdict(measurement);
+		const retryExhausted = piRetryExhausted;
+		const decision = decideSettledRecovery({
+			owed: pendingOutputLimitResumeAfterSettled,
+			// The stop of the harness is not the stop of the human: the
+			// recovery of a run that the harness stopped itself stays owed.
+			aborted: abortedRun && !stoppedByHarness,
+			// A prompt of the human is on its way: it replaces the run that
+			// was interrupted, so the harness does not continue the old run
+			// behind the back of the human.
+			newPromptPending: humanPromptPending,
+			headroom,
+			headroomTokens: measurement.headroomTokens,
+			headroomSource: measurement.source,
+			retryExhausted,
+		});
+		// The recovery of this run is over either way: a later run does not
+		// inherit it.
+		pendingOutputLimitResumeAfterSettled = false;
+		piRetryExhausted = false;
+		if (!decision.dispatch) {
+			logToFile(
+				"[auto-continue]",
+				`the recovery of the run stops: ${decision.reason}`,
 			);
-		}, 0);
+			// A recovery that waits for room is visible: the work of the
+			// request stays open, and the checkpoint and the open todos stay
+			// available. A run that needs no recovery at all is not a wait.
+			if (headroom === "insufficient" || retryExhausted) {
+				publishContextWait(measurement, { retryExhausted });
+			} else {
+				clearContextWait();
+			}
+			return;
+		}
+		clearContextWait();
+		await queueAutoResume(
+			"output-limit-settled",
+			OUTPUT_LIMIT_RESUME_PROMPT,
+			"followUp",
+			{ scope: "turn" },
+		);
 	});
 
 	pi.on("session_compact", async (event, ctx) => {
@@ -16107,31 +16444,44 @@ issue is not authorized work of the current request).
 		// the request.
 		explorationGuard?.saveCheckpoint();
 
-		const forceOutputLimitResume = pendingOutputLimitResumeAfterCompact;
+		// The compaction of the output limit belongs to the recovery of the
+		// output limit. Pi owns the retry of the turn it cut off, and the
+		// harness decides once at the boundary of the settled run whether it
+		// takes over: a resume here would be a second recovery of the same
+		// run.
+		const outputLimitCompaction = pendingOutputLimitResumeAfterCompact;
 		pendingOutputLimitResumeAfterCompact = false;
 
-		if (
-			!shouldQueuePostCompactionResume(event, ctx.hasPendingMessages(), {
-				force: forceOutputLimitResume,
-			})
-		) {
+		// The compaction changes the context of the run: the next provider
+		// call measures the context that the compaction left behind. The
+		// measurement of the room is that number.
+		compactionSinceLastUsage = true;
+		postCompactionProviderInputTokens = undefined;
+
+		// Pi takes the recovery over when it retries the turn itself. The
+		// debt of the harness is over then: the settled boundary must not
+		// continue a turn that Pi already continued and finished.
+		if (event.willRetry === true) {
+			pendingOutputLimitResumeAfterSettled = false;
+		}
+
+		if (outputLimitCompaction) {
 			return;
 		}
 
-		if (forceOutputLimitResume) {
-			registerQueuedContinuation(
-				POST_COMPACTION_CONTINUATION_ID,
-				"the compaction continues the turn",
-			);
-			await queueAutoResume(
-				"post-compact-output-limit",
-				OUTPUT_LIMIT_RESUME_PROMPT,
-				event.willRetry ? "steer" : "followUp",
-				// The output limit cut the turn off, so the turn is
-				// unfinished: the guard of a completed request does not
-				// apply to it.
-				{ scope: "turn" },
-			);
+		if (
+			!shouldQueuePostCompactionResume(event, ctx.hasPendingMessages(), {
+				// A prompt of the human is on its way: Pi compacts before it
+				// sends that prompt and it sends the prompt itself, so a
+				// resume here would start a second run for the same prompt.
+				newPromptPending: humanPromptPending,
+				// The reason the last assistant message stopped with: a
+				// compaction in the middle of a run does not end the run, so
+				// a resume for it would be a duplicate of the work Pi does
+				// anyway.
+				lastStopReason: stopReasonTracker.lastStopReason,
+			})
+		) {
 			return;
 		}
 
@@ -16180,6 +16530,20 @@ issue is not authorized work of the current request).
 		(event) => {
 			const errorMessage =
 				typeof event.errorMessage === "string" ? event.errorMessage : "";
+			if (isTerminalTruncationFailure(errorMessage)) {
+				// Pi exhausted its own retry of the truncated turn. The
+				// recovery of that run is over with it, so the pending
+				// output-limit recovery is invalidated before any dispatch:
+				// the harness does not continue a run that Pi already
+				// continued and that Pi could not finish.
+				piRetryExhausted = true;
+				pendingOutputLimitResumeAfterSettled = false;
+				logToFile(
+					"[pi-harness]",
+					`Pi exhausted its retry of the truncated turn (${errorMessage}); the pending recovery of the run is invalidated`,
+				);
+				return;
+			}
 			if (event.aborted) {
 				// The user aborted the compaction: a decision of the user and
 				// not an overload. An automatic resume would fight it.
