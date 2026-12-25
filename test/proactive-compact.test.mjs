@@ -15,6 +15,7 @@ const {
 	shouldQueueProviderOverloadResume,
 	shouldQueuePostCompactionResume,
 	shouldTriggerProactiveCompact,
+	createStopReasonTracker,
 } = await import("../proactive-compact.ts");
 
 test("shouldTriggerProactiveCompact returns false when usage is unavailable", () => {
@@ -203,7 +204,7 @@ test("getProviderOverloadResumeDelayMs returns bounded jitter", () => {
 	);
 });
 
-test("shouldQueuePostCompactionResume respects reason, retry, force, and pending messages", () => {
+test("shouldQueuePostCompactionResume respects reason, retry, and pending messages", () => {
 	assert.equal(
 		shouldQueuePostCompactionResume(
 			{ willRetry: false, reason: "manual" },
@@ -236,9 +237,17 @@ test("shouldQueuePostCompactionResume respects reason, retry, force, and pending
 		shouldQueuePostCompactionResume(
 			{ willRetry: true, reason: "manual" },
 			false,
-			{ force: true },
+			{ lastStopReason: "stop" },
 		),
-		true,
+		false,
+	);
+	assert.equal(
+		shouldQueuePostCompactionResume(
+			{ willRetry: false, reason: "threshold" },
+			false,
+			{ newPromptPending: true },
+		),
+		false,
 	);
 	assert.equal(
 		shouldQueuePostCompactionResume(
@@ -246,6 +255,118 @@ test("shouldQueuePostCompactionResume respects reason, retry, force, and pending
 			true,
 		),
 		false,
+	);
+});
+
+test("the resume after a compaction follows the reason the assistant stopped with", () => {
+	// A compaction in the middle of a run does not end the run: Pi goes on
+	// by itself after the summary, so a resume for it is a duplicate.
+	assert.equal(
+		shouldQueuePostCompactionResume(
+			{ willRetry: false, reason: "threshold" },
+			false,
+			{ lastStopReason: "toolUse" },
+		),
+		false,
+	);
+	// A run that really stopped needs the resume.
+	assert.equal(
+		shouldQueuePostCompactionResume(
+			{ willRetry: false, reason: "threshold" },
+			false,
+			{ lastStopReason: "stop" },
+		),
+		true,
+	);
+	// A compaction that belongs to the prompt of the human queues no
+	// resume: Pi compacts before it sends that prompt and sends it itself.
+	assert.equal(
+		shouldQueuePostCompactionResume(
+			{ willRetry: false, reason: "threshold" },
+			false,
+			{ lastStopReason: "stop", newPromptPending: true },
+		),
+		false,
+	);
+	// An unknown stop is treated as a stop: the work of the request may
+	// still be open.
+	assert.equal(
+		shouldQueuePostCompactionResume(
+			{ willRetry: false, reason: "threshold" },
+			false,
+			{ lastStopReason: undefined },
+		),
+		true,
+	);
+	// A compaction the human asked for never queues a resume.
+	assert.equal(
+		shouldQueuePostCompactionResume(
+			{ willRetry: false, reason: "manual" },
+			false,
+			{ lastStopReason: "stop" },
+		),
+		false,
+	);
+	// Pi retries the run itself: a resume would be a second run.
+	assert.equal(
+		shouldQueuePostCompactionResume(
+			{ willRetry: true, reason: "overflow" },
+			false,
+			{ lastStopReason: "toolUse" },
+		),
+		false,
+	);
+	// A message of the human is waiting: it is the turn of the human.
+	assert.equal(
+		shouldQueuePostCompactionResume(
+			{ willRetry: false, reason: "threshold" },
+			true,
+			{ lastStopReason: "stop" },
+		),
+		false,
+	);
+});
+
+test("the tracker of the stop reason belongs to the run", () => {
+	const tracker = createStopReasonTracker();
+	assert.equal(tracker.lastStopReason, undefined);
+	tracker.noteAssistantStop("toolUse");
+	assert.equal(tracker.lastStopReason, "toolUse");
+	tracker.reset();
+	assert.equal(tracker.lastStopReason, undefined);
+});
+
+test("three compactions during one active run queue no resume", () => {
+	const tracker = createStopReasonTracker();
+	// The assistant asked for a tool, so the run goes on.
+	tracker.noteAssistantStop("toolUse");
+	let queued = 0;
+	for (let index = 0; index < 3; index += 1) {
+		if (
+			shouldQueuePostCompactionResume(
+				{ willRetry: false, reason: "threshold" },
+				false,
+				{ lastStopReason: tracker.lastStopReason },
+			)
+		) {
+			queued += 1;
+		}
+	}
+	assert.equal(queued, 0);
+});
+
+test("the stop reason of an old run does not suppress the recovery of a new run", () => {
+	const tracker = createStopReasonTracker();
+	tracker.noteAssistantStop("toolUse");
+	// The new run of the human begins: the tracker forgets the old reason.
+	tracker.reset();
+	assert.equal(
+		shouldQueuePostCompactionResume(
+			{ willRetry: false, reason: "threshold" },
+			false,
+			{ lastStopReason: tracker.lastStopReason },
+		),
+		true,
 	);
 });
 
