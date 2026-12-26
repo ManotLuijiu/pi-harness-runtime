@@ -29,6 +29,16 @@ test("the runtime of the decisions is created with the delegations of the worksp
 	assert.match(source, /workspace:\s*delegationWorkspace\(\)/);
 });
 
+test("repeated or malformed assistant text is rejected before question and decision intake", () => {
+	const source = around(indexSource, "const result = pqController.detectQuestion(", 1100, 1400);
+	const guard = /if\s*\(\s*repetitionGuard\.stoppedByGuard\(\)\s*\|\|\s*detectMalformedFraming\(\{ text: content, hadToolCall: hasToolUsage \}\)\.detected\s*\)\s*\{\s*return;\s*\}/;
+	const gate = source.search(guard);
+	assert.ok(gate >= 0, "malformed text and guard aborts must exit intake");
+	assert.ok(gate < source.indexOf("pqController.detectQuestion("));
+	assert.ok(gate < source.indexOf("decisionRuntime.acknowledge("));
+	assert.ok(gate < source.indexOf("pqController.detectDecisions("));
+});
+
 test("the message of the agent is planned beside the question", () => {
 	const source = around(indexSource, "const result = pqController.detectQuestion(");
 	assert.ok(source, "the question is not detected");

@@ -1,4 +1,4 @@
-## [1.1.571](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.571) (2026-12-26)
+## [1.1.572](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.572) (2026-12-26)
 
 
 ### Features
@@ -72,6 +72,7 @@
 * **skills:** the OmniGraph source, read-only, with its row in the startup ([cc42e5f](https://github.com/ManotLuijiu/pi-harness-runtime/commit/cc42e5f50edc9be4b8415c039a42a935ecc16072))
 * **status:** the status line names the phase, the progress and the children ([0167bf3](https://github.com/ManotLuijiu/pi-harness-runtime/commit/0167bf396a0b987c1d44f3b869351976a951dd65))
 * **test:** the task waits for the final tier of the validation plan ([fa147db](https://github.com/ManotLuijiu/pi-harness-runtime/commit/fa147dbf7d50d56e6ea48c6d8fbb4fcb190caf8a))
+* updated 01 ([560839e](https://github.com/ManotLuijiu/pi-harness-runtime/commit/560839ecfd520bb34c55a7bf869aaa8e37081313))
 * updated Omnigraph status ([d46d56e](https://github.com/ManotLuijiu/pi-harness-runtime/commit/d46d56ef2a2317cbefbe89c5a7b3e1a082af0e9a))
 * updated RULES.md ([460003d](https://github.com/ManotLuijiu/pi-harness-runtime/commit/460003d96a5c6d3fef1cbcd8d02c298f424d4748))
 * **validation:** a large job starts with a measured pilot ([425964b](https://github.com/ManotLuijiu/pi-harness-runtime/commit/425964b04a3d4fa02adfabed47ff62c5ec2b9c28))

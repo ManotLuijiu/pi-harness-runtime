@@ -138,11 +138,19 @@ export interface PlanHandoffMessage {
      */
     held?: boolean;
     /** Where the reply goes. */
-    replyRef?: {
-        agentId: string;
-        sessionId: string;
-        correlationId: string;
-    };
+    replyRef?: PlanHandoffReplyRef;
+}
+/**
+ * The address a reply of a plan goes to.
+ *
+ * The address travels with the message, so it survives the retention and
+ * the rebind: a reply that comes back after the handoff was handed over
+ * still reaches the side that asked.
+ */
+export interface PlanHandoffReplyRef {
+    agentId: string;
+    sessionId: string;
+    correlationId: string;
 }
 /**
  * The hash of a payload.
@@ -174,6 +182,13 @@ export interface CreatePlanHandoffMessage {
      * rebind and a receiver whose manual mode is off.
      */
     held?: boolean;
+    /**
+     * Where the reply of the plan goes.
+     *
+     * The address travels with the message, so it survives the retention
+     * and the rebind.
+     */
+    replyRef?: PlanHandoffReplyRef;
     correlationId?: string;
     createdAt?: string;
     now?: () => number;

@@ -600,7 +600,7 @@ test("the countdown is stopped on every way out of the wait", () => {
 		["// The stale decision is discarded: the wait and", "a discarded decision"],
 		["// The work pauses for a human: the wait and the", "the pause of the judge"],
 		["// The question is closed: the wait and the countdown of", "the judge that continues"],
-		['endWait("session-switched")', "the switch of the session"],
+		['endWaitOfSession?.("session-switched")', "the switch of the session"],
 		['endWait("session-ended")', "the end of the session"],
 	];
 
@@ -618,10 +618,21 @@ test("the countdown is stopped on every way out of the wait", () => {
 	for (const [marker, label] of waysOut) {
 		assert.match(
 			codeAfter(marker),
-			/clearWait\(|releaseWait\(|endWait\(|pendingCountdown\??\.stop\(\)/,
+			/clearWait\(|releaseWait\(|endWait\(|endWaitOfSession\?\.\(|pendingCountdown\??\.stop\(\)/,
 			`the way out "${label}" stops the countdown`,
 		);
 	}
+
+	// The switch of the session ends the wait through the hook of the
+	// module: the scope of a session is captured by the module, so the
+	// release of the wait has to be reachable from the module too. The
+	// hook is the release of the wait, so the countdown of the old
+	// session is over with it.
+	assert.match(
+		indexSource,
+		/endWaitOfSession = endWait;/,
+		"the hook of the module releases the wait of a session that changed",
+	);
 
 	// The shutdown of the auto-continue, not the first shutdown of the
 	// source: several owners listen to the end of the session.

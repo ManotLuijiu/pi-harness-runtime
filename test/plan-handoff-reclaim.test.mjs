@@ -116,6 +116,7 @@ function messageOf(state, handoffId, correlationId, agentId, sessionId, options 
 		},
 		action: options.action ?? "inform",
 		...(options.held !== undefined ? { held: options.held } : {}),
+		...(options.replyRef ? { replyRef: options.replyRef } : {}),
 	});
 }
 
@@ -176,6 +177,37 @@ test("the work of an agent that runs no more reaches the instance that runs", ()
 	assert.equal(message.recipient.sessionId, "session-live");
 });
 
+test("the address of the reply survives the reclaim", () => {
+	const state = fixture();
+	const live = registration("agent-live", "session-live", state.workspace);
+	const replyRef = {
+		agentId: "claude",
+		sessionId: "claude-session",
+		correlationId: "exchange-1",
+	};
+
+	// The copy of the work waits in the mailbox of an agent that exited.
+	const built = messageOf(state, "handoff-1", "exchange-1", "agent-gone", "session-gone", {
+		replyRef,
+	});
+	state.mailbox("agent-gone").publish(built);
+
+	const result = reclaimOrphanedWork(options(state, [live]));
+	assert.equal(result.reclaimed.length, 1, "the work of the departed agent was not reclaimed");
+
+	// The address of the reply travels with the work: a reply that comes
+	// back after the handoff was handed over still reaches the side that
+	// asked.
+	const queued = state.mailbox("agent-live").pending();
+	assert.equal(queued.length, 1, "the work was not published in the mailbox of the live instance");
+	const message = queued[0].message;
+	assert.deepEqual(
+		message.replyRef,
+		replyRef,
+		"the work lost the address of its reply",
+	);
+});
+
 test("the copy of the departed agent becomes the tombstone of the move", () => {
 	const state = fixture();
 	const live = registration("agent-live", "session-live", state.workspace);
@@ -215,6 +247,74 @@ test("the work of an agent that runs is not touched", () => {
 	const copy = state.mailbox("agent-live").lookup("handoff-1");
 	assert.equal(copy.outcome, "found");
 	assert.equal(copy.entry.state, "pending", "the copy of a running agent was moved");
+});
+
+test("the copy of a running owner is not taken over, even for a departed addressee", () => {
+	const state = fixture();
+	const live = registration("agent-live", "session-live", state.workspace);
+
+	// The copy waits in the mailbox of an owner that runs, but it waits
+	// for an addressee that runs no more. The owner delivers its own
+	// copy: a second copy would fork the work.
+	state
+		.mailbox("agent-live")
+		.publish(messageOf(state, "handoff-1", "exchange-1", "agent-gone", "session-gone"));
+
+	const result = reclaimOrphanedWork(options(state, [live]));
+
+	assert.equal(result.reclaimed.length, 0, "the copy of a running owner was reclaimed");
+	assert.equal(result.waiting.length, 0);
+	const copy = state.mailbox("agent-live").lookup("handoff-1");
+	assert.equal(copy.outcome, "found");
+	assert.equal(copy.entry.state, "pending", "the copy of a running owner was moved");
+});
+
+test("the copy of a departed owner is not taken over for a running addressee", () => {
+	const state = fixture();
+	// The addressee runs, but it runs in another session than the one the
+	// copy names: the copy waits for that addressee, and a second copy of
+	// the work would fork it.
+	const live = registration("agent-live", "session-live", state.workspace);
+
+	// The copy waits in the mailbox of an owner that runs no more, but it
+	// waits for an addressee that runs: that addressee is the one the copy
+	// waits for.
+	state
+		.mailbox("agent-gone")
+		.publish(messageOf(state, "handoff-1", "exchange-1", "agent-live", "session-old"));
+
+	const result = reclaimOrphanedWork(options(state, [live]));
+
+	assert.equal(result.reclaimed.length, 0, "the copy of a running addressee was reclaimed");
+	assert.equal(result.waiting.length, 0);
+	const copy = state.mailbox("agent-gone").lookup("handoff-1");
+	assert.equal(copy.outcome, "found");
+	assert.equal(copy.entry.state, "pending", "the copy of a running addressee was moved");
+});
+
+test("a copy without an addressee is never taken over", () => {
+	const state = fixture();
+	const live = registration("agent-live", "session-live", state.workspace);
+
+	// The copy names no addressee: the work cannot be routed, so the
+	// sweep hands nothing over and the copy waits where it is.
+	const { recipient, ...withoutRecipient } = messageOf(
+		state,
+		"handoff-1",
+		"exchange-1",
+		"agent-gone",
+		"session-gone",
+	);
+	void recipient;
+	state.mailbox("agent-gone").publish(withoutRecipient);
+
+	const result = reclaimOrphanedWork(options(state, [live]));
+
+	assert.equal(result.reclaimed.length, 0, "a copy without an addressee was reclaimed");
+	assert.equal(result.waiting.length, 0);
+	const copy = state.mailbox("agent-gone").lookup("handoff-1");
+	assert.equal(copy.outcome, "found");
+	assert.equal(copy.entry.state, "pending", "a copy without an addressee was moved");
 });
 
 test("the work of another project is not taken over", () => {

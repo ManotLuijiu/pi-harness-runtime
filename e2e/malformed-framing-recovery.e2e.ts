@@ -223,7 +223,11 @@ class SyntheticModelProvider {
 	 * arrives as the answer of the agent, and nothing fails.
 	 */
 	private answerCompletedMalformed(res: ServerResponse): void {
-		this.answer(res, null, `Continue the review.${MARKER}[]<]minimax[>[Record the result.`);
+		this.answer(
+			res,
+			null,
+			`${MARKER}<invoke name="todo">${MARKER}<action>update${MARKER}</action>\nI need your explicit approval before I continue. Want me to implement A, or A+B?`,
+		);
 	}
 
 	/** The answer that records the work of the request in the task list. */
@@ -752,8 +756,8 @@ async function main(): Promise<void> {
 		"the framing of the provider arrived as the answer of the agent",
 	);
 	checklist.check(
-		completed.markedResumes > 0,
-		`a bounded continuation ran without human input (the harness marked ${completed.markedResumes} resume(s))`,
+		completed.markedResumes === 1,
+		`the malformed Todo update recovered exactly once without human input (the harness marked ${completed.markedResumes} resume(s))`,
 	);
 	checklist.check(
 		completed.answers > 1,

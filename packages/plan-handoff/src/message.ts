@@ -184,11 +184,20 @@ export interface PlanHandoffMessage {
 	 */
 	held?: boolean;
 	/** Where the reply goes. */
-	replyRef?: {
-		agentId: string;
-		sessionId: string;
-		correlationId: string;
-	};
+	replyRef?: PlanHandoffReplyRef;
+}
+
+/**
+ * The address a reply of a plan goes to.
+ *
+ * The address travels with the message, so it survives the retention and
+ * the rebind: a reply that comes back after the handoff was handed over
+ * still reaches the side that asked.
+ */
+export interface PlanHandoffReplyRef {
+	agentId: string;
+	sessionId: string;
+	correlationId: string;
 }
 
 /**
@@ -222,6 +231,13 @@ export interface CreatePlanHandoffMessage {
 	 * rebind and a receiver whose manual mode is off.
 	 */
 	held?: boolean;
+	/**
+	 * Where the reply of the plan goes.
+	 *
+	 * The address travels with the message, so it survives the retention
+	 * and the rebind.
+	 */
+	replyRef?: PlanHandoffReplyRef;
 	correlationId?: string;
 	createdAt?: string;
 	now?: () => number;
@@ -259,6 +275,9 @@ export function createPlanHandoffMessage(
 	// travels as well: the human decided, so the receiver does not hold
 	// the plan again.
 	if (input.held !== undefined) message.held = input.held;
+	// The address of the reply travels with the message, so it survives the
+	// retention and the rebind.
+	if (input.replyRef) message.replyRef = { ...input.replyRef };
 	return message;
 }
 

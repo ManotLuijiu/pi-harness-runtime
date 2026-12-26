@@ -31,7 +31,11 @@ import {
 	bridgeConfig,
 	bridgeRequested,
 } from "../harness/agent-communication/bridge-config.ts";
-import { CLAUDE_ARGV, claudeBridgeArgv } from "../harness/agent-communication/claude.ts";
+import {
+	CLAUDE_ARGV,
+	CLAUDE_BRIDGE_TOOLS,
+	claudeBridgeArgv,
+} from "../harness/agent-communication/claude.ts";
 import {
 	CLAUDE_BRIDGE_SENDER,
 	claudeMcpEntry,
@@ -1193,6 +1197,31 @@ test("the bridge launch of Claude asks for nothing and names the bridge", () => 
 			`the bridge launch lost the argument ${argument}`,
 		);
 	}
+});
+
+test("the bridge launch allows the two tools of the bridge and nothing else", () => {
+	const argv = claudeBridgeArgv({
+		command: "node",
+		args: ["/tmp/pi-bridge.js"],
+		env: { PI_AGENT_BRIDGE_WORKSPACE: "/tmp/workspace" },
+	});
+	const index = argv.indexOf("--allowedTools");
+	assert.ok(index >= 0, "the bridge launch allows no tool of the bridge");
+	const allowed = argv[index + 1].split(",");
+	assert.deepEqual(allowed, [...CLAUDE_BRIDGE_TOOLS]);
+	assert.deepEqual(allowed, [
+		"mcp__pi_bridge__agent_send",
+		"mcp__pi_bridge__agent_result",
+	]);
+	// The other tools of the bridge stay closed: a worker that sends a
+	// message may not read the board of the harness and may not cancel the
+	// work of another worker.
+	for (const tool of ["agent_list", "agent_board", "agent_cancel"]) {
+		assert.ok(!allowed.includes(`mcp__pi_bridge__${tool}`));
+	}
+	// The ordinary consultation asks nobody and may not call the bridge.
+	assert.ok(!CLAUDE_ARGV.includes("--allowedTools"));
+	assert.ok(!CLAUDE_ARGV.join(" ").includes("mcp__pi_bridge__"));
 });
 
 /**

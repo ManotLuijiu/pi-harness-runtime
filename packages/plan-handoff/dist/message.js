@@ -91,6 +91,10 @@ export function createPlanHandoffMessage(input) {
     // the plan again.
     if (input.held !== undefined)
         message.held = input.held;
+    // The address of the reply travels with the message, so it survives the
+    // retention and the rebind.
+    if (input.replyRef)
+        message.replyRef = { ...input.replyRef };
     return message;
 }
 /**
