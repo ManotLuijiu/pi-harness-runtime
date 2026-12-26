@@ -14258,6 +14258,9 @@ issue is not authorized work of the current request).
 			pendingOutputLimitResumeAfterSettled = false;
 			return replacement;
 		}
+		if (effectiveMessage.role === "toolResult" && !effectiveMessage.isError) {
+			malformedFramingGuard.noteSuccessfulToolResult();
+		}
 		if (effectiveMessage.role !== "assistant") return replacement;
 
 		// The turn is over, so the layers of its answer are recorded when the

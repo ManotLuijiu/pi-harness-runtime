@@ -98,9 +98,9 @@ const checklist = new Checklist();
  * The first answer of the agent is malformed: it carries the marker and the
  * frame of the provider as text and its stream ends without a message_stop,
  * so the adapter of pi fails the turn with a real error. Every later answer
- * is well formed: the first of them records the work of the request in the
- * task list, so the request has work of its own and the scope guard of the
- * harness does not suppress a recovery.
+ * in the truncated case is well formed. In the completed case a second
+ * leak follows a successful Todo call, so the fixture can distinguish a
+ * new interruption from a recovery that made no progress.
  */
 class SyntheticModelProvider {
 	private readonly server: Server;
@@ -137,6 +137,10 @@ class SyntheticModelProvider {
 			}
 			if (this.requests === 2) {
 				this.answerToolCall(res);
+				return;
+			}
+			if (this.mode === "completed" && this.requests === 3) {
+				this.answer(res, null, `${MARKER}<invoke name="ctx_execute">${MARKER}<code>check status`);
 				return;
 			}
 			this.answerText(res);
@@ -665,15 +669,22 @@ async function runCase(mode: ProviderMode): Promise<CaseOutcome> {
 			await waitFor(() => provider.requests >= 2, RECOVERY_TIMEOUT_MS);
 			await waitFor(() => host.messageEndTexts.length > 0, RECOVERY_TIMEOUT_MS);
 		} else {
-			// The turn of the malformed answer ends without an error, so the
-			// run settles. A bounded continuation has to follow it, without
-			// human input.
+			// Both malformed answers settle without a provider error. Each
+			// should receive one continuation, with a successful Todo call
+			// separating the two.
 			await waitFor(() => host.settled >= 1, RECOVERY_TIMEOUT_MS);
 			await waitFor(
-				() => markedResumesOf(sessionDir) > 0,
+				() => markedResumesOf(sessionDir) >= 2,
 				RECOVERY_TIMEOUT_MS,
 			);
-			await waitFor(() => host.messageEndTexts.length > 1, RECOVERY_TIMEOUT_MS);
+			// The second leak is an answer as well: the case is over when an
+			// answer without the framing followed it.
+			await waitFor(
+				() =>
+					host.messageEndTexts.length > 2 &&
+					!(host.messageEndTexts.at(-1) ?? "").includes(MARKER),
+				RECOVERY_TIMEOUT_MS,
+			);
 		}
 
 		// The intake of the request is asked by the harness: the stand-in of
@@ -756,8 +767,8 @@ async function main(): Promise<void> {
 		"the framing of the provider arrived as the answer of the agent",
 	);
 	checklist.check(
-		completed.markedResumes === 1,
-		`the malformed Todo update recovered exactly once without human input (the harness marked ${completed.markedResumes} resume(s))`,
+		completed.markedResumes === 2,
+		`each leak recovered once, with a successful tool call between them (the harness marked ${completed.markedResumes} resume(s))`,
 	);
 	checklist.check(
 		completed.answers > 1,
