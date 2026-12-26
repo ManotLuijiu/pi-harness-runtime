@@ -62,6 +62,186 @@ export interface ExplorationCheckpointToolOptions {
 		| { bdIssueId?: string; handoffId?: string; correlationId?: string }
 		| null
 		| Promise<{ bdIssueId?: string; handoffId?: string; correlationId?: string } | null>;
+	/**
+	 * The identity of the request the session runs in.
+	 *
+	 * The identity changes when the request changes. A retry after a
+	 * failure waits for the request to change or for an active request to
+	 * be confirmed, and the identity is how the change of the request is
+	 * seen.
+	 */
+	requestIdentity?: () => string;
+	/**
+	 * The bound of the wait of a retry, in milliseconds.
+	 *
+	 * The wait is bounded: a probe that never ends is not a wait. The
+	 * bound is a part of the turn of the agent, so a retry that waits
+	 * still leaves the agent a turn to answer.
+	 */
+	retryWaitMs?: number;
+	/**
+	 * The interval between two looks of a retry, in milliseconds.
+	 */
+	retryPollMs?: number;
+}
+
+/**
+ * The bound of the wait of a retry.
+ */
+const DEFAULT_RETRY_WAIT_MS = 15_000;
+
+/**
+ * The interval between two looks of a retry.
+ */
+const DEFAULT_RETRY_POLL_MS = 250;
+
+/**
+ * The parameters of a checkpoint.
+ */
+type CheckpointParams = {
+	findings?: { statement: string; locations?: string[] }[];
+	hypotheses?: { statement: string; rejected?: boolean }[];
+	openQuestions?: string[];
+	nextAction?: string;
+	references?: { path: string; contentHash?: string }[];
+};
+
+/**
+ * The answer of the tool.
+ */
+type CheckpointResult = {
+	content: { type: "text"; text: string }[];
+	details: {
+		recorded: boolean;
+		reason?: string;
+		waited?: boolean;
+		bdIssueId?: string;
+		handoffId?: string;
+		correlationId?: string;
+	};
+};
+
+/**
+ * The outcome of the wait of a retry.
+ */
+type WaitOutcome =
+	| { kind: "recorder"; recorder: ExplorationCheckpointRecorder }
+	| { kind: "changed"; identity: string }
+	| { kind: "timeout" };
+
+/**
+ * The wait of a retry.
+ *
+ * The wait ends when an active request is confirmed, when the request
+ * changes or when the bound is reached. The wait never ends without one
+ * of the three: a wait without a bound is a probe that never returns.
+ */
+async function waitForRequest(
+	options: ExplorationCheckpointToolOptions,
+	identity: string,
+): Promise<WaitOutcome> {
+	const bound = Math.max(0, options.retryWaitMs ?? DEFAULT_RETRY_WAIT_MS);
+	const poll = Math.max(1, options.retryPollMs ?? DEFAULT_RETRY_POLL_MS);
+	const deadline = Date.now() + bound;
+	while (Date.now() < deadline) {
+		await new Promise((resolve) =>
+			setTimeout(resolve, Math.min(poll, Math.max(0, deadline - Date.now()))),
+		);
+		const recorder = options.current();
+		if (recorder) return { kind: "recorder", recorder };
+		const now = options.requestIdentity?.() ?? "";
+		if (now !== identity) return { kind: "changed", identity: now };
+	}
+	return { kind: "timeout" };
+}
+
+/**
+ * The answer of a call that had no request to record into.
+ *
+ * The answer says in its details whether the findings were recorded and
+ * why they were not, so a reader of the result must not have to guess it
+ * from the text.
+ */
+function nothingRecorded(
+	text: string,
+	hint: string,
+	reason: string,
+	waited: boolean,
+): CheckpointResult {
+	return {
+		content: [{ type: "text", text: `${text} ${hint}` }],
+		details: { recorded: false, reason, waited },
+	};
+}
+
+/**
+ * The record of a checkpoint in a request that runs.
+ */
+async function recordCheckpoint(
+	options: ExplorationCheckpointToolOptions,
+	recorder: ExplorationCheckpointRecorder,
+	params: CheckpointParams,
+): Promise<CheckpointResult> {
+	const link = (await options.link?.()) ?? null;
+	const recorded = recorder.recordCheckpoint({
+		findings: params.findings,
+		hypotheses: params.hypotheses,
+		openQuestions: params.openQuestions,
+		nextAction: params.nextAction,
+		references: params.references,
+		bdIssueId: link?.bdIssueId,
+		handoffId: link?.handoffId,
+		correlationId: link?.correlationId,
+	});
+	if (!recorded) {
+		return {
+			content: [
+				{
+					type: "text",
+					text: "The checkpoint of the request could not be recorded.",
+				},
+			],
+			details: { recorded: false, reason: "not-recorded" },
+		};
+	}
+	// The answer names what was recorded: the agent must be able to
+	// see that the record holds its findings, and a record of
+	// nothing is a record that says nothing.
+	const parts: string[] = [];
+	if (params.findings?.length) {
+		parts.push(`${params.findings.length} finding(s)`);
+	}
+	if (params.hypotheses?.length) {
+		parts.push(`${params.hypotheses.length} hypothesis(es)`);
+	}
+	if (params.openQuestions?.length) {
+		parts.push(`${params.openQuestions.length} open question(s)`);
+	}
+	if (params.references?.length) {
+		parts.push(`${params.references.length} file reference(s)`);
+	}
+	if (params.nextAction) {
+		parts.push("a next action");
+	}
+	// The result carries the identifiers of the handoff: the
+	// checkpoint and the result of a work of a handoff name the
+	// same issue.
+	const outcome: CheckpointResult["details"] = { recorded: true };
+	if (link?.bdIssueId) outcome.bdIssueId = link.bdIssueId;
+	if (link?.handoffId) outcome.handoffId = link.handoffId;
+	if (link?.correlationId) outcome.correlationId = link.correlationId;
+	return {
+		content: [
+			{
+				type: "text",
+				text:
+					parts.length > 0
+						? `The checkpoint of the request was recorded: ${parts.join(", ")}.`
+						: "The checkpoint of the request was recorded, but it was empty.",
+			},
+		],
+		details: outcome,
+	};
 }
 
 /**
@@ -145,6 +325,10 @@ const parameters = Type.Object({
 export function explorationCheckpointTool(
 	options: ExplorationCheckpointToolOptions,
 ): ToolDefinition<typeof parameters> {
+	// The failure of the last call, when no request was running. The
+	// identity is the identity of the request that had none: a retry
+	// waits for the request to change or for a request to be confirmed.
+	let lastFailure: { identity: string } | null = null;
 	return defineTool({
 		name: EXPLORATION_CHECKPOINT_TOOL,
 		label: "Exploration checkpoint",
@@ -154,86 +338,72 @@ export function explorationCheckpointTool(
 			"It records evidence: it does not authorise a change, it does not write anything and it does not start another task.",
 		parameters,
 		async execute(_toolCallId, params) {
+			const identity = options.requestIdentity?.() ?? "";
 			const recorder = options.current();
+			if (recorder && lastFailure && lastFailure.identity !== identity) {
+				// The request changed while the findings waited: the
+				// recorder that is there now belongs to another request,
+				// and the findings of the request that ended are not the
+				// evidence of the request that replaced it.
+				lastFailure = { identity };
+				return nothingRecorded(
+					"The request changed, so the findings belong to a request that no longer runs and were not recorded.",
+					"Record the findings of the running request again.",
+					"request-changed",
+					false,
+				);
+			}
 			if (!recorder) {
-				return {
-					content: [
-						{
-							type: "text",
-							text: "There is no running request, so there is no exploration to record.",
-						},
-					],
-					// The answer says in its details whether the findings
-					// were recorded. A reader of the result must not have
-					// to guess it from the text.
-					details: { recorded: false },
-				};
+				if (!lastFailure) {
+					// The first failure answers at once: the agent learns
+					// that there is nothing to record. The retry that
+					// follows waits instead of failing the same way.
+					lastFailure = { identity };
+					return nothingRecorded(
+						"There is no running request, so there is no exploration to record.",
+						"A retry waits for the request to change or for an active request to be confirmed.",
+						"no-running-request",
+						false,
+					);
+				}
+				if (lastFailure.identity !== identity) {
+					// The request changed: the findings belong to the
+					// request that no longer runs, and recording them
+					// into another request would be false evidence.
+					lastFailure = { identity };
+					return nothingRecorded(
+						"The request changed, so the findings belong to a request that no longer runs and were not recorded.",
+						"A retry waits for an active request to be confirmed.",
+						"request-changed",
+						false,
+					);
+				}				// A retry waits: the request may start while the agent
+				// waits, and the wait ends when it does.
+				const outcome = await waitForRequest(options, identity);
+				if (outcome.kind === "changed") {
+					lastFailure = { identity: outcome.identity };
+					return nothingRecorded(
+						"The request changed while the retry waited, so the findings belong to a request that no longer runs and were not recorded.",
+						"A retry waits for an active request to be confirmed.",
+						"request-changed",
+						true,
+					);
+				}
+				if (outcome.kind === "timeout") {
+					return nothingRecorded(
+						"No request ran while the retry waited, so there is no exploration to record.",
+						"The findings belong to the request that had no recorder; keep them in the todo of the request instead.",
+						"no-running-request",
+						true,
+					);
+				}
+				// The active request is confirmed: the findings belong to
+				// it, and the wait is over.
+				lastFailure = null;
+				return recordCheckpoint(options, outcome.recorder, params);
 			}
-			const link = (await options.link?.()) ?? null;
-			const recorded = recorder.recordCheckpoint({
-				findings: params.findings,
-				hypotheses: params.hypotheses,
-				openQuestions: params.openQuestions,
-				nextAction: params.nextAction,
-				references: params.references,
-				bdIssueId: link?.bdIssueId,
-				handoffId: link?.handoffId,
-				correlationId: link?.correlationId,
-			});
-			if (!recorded) {
-				return {
-					content: [
-						{
-							type: "text",
-							text: "The checkpoint of the request could not be recorded.",
-						},
-					],
-					details: { recorded: false },
-				};
-			}
-			// The answer names what was recorded: the agent must be able to
-			// see that the record holds its findings, and a record of
-			// nothing is a record that says nothing.
-			const parts: string[] = [];
-			if (params.findings?.length) {
-				parts.push(`${params.findings.length} finding(s)`);
-			}
-			if (params.hypotheses?.length) {
-				parts.push(`${params.hypotheses.length} hypothesis(es)`);
-			}
-			if (params.openQuestions?.length) {
-				parts.push(`${params.openQuestions.length} open question(s)`);
-			}
-			if (params.references?.length) {
-				parts.push(`${params.references.length} file reference(s)`);
-			}
-			if (params.nextAction) {
-				parts.push("a next action");
-			}
-			// The result carries the identifiers of the handoff: the
-			// checkpoint and the result of a work of a handoff name the
-			// same issue.
-			const outcome: {
-				recorded: boolean;
-				bdIssueId?: string;
-				handoffId?: string;
-				correlationId?: string;
-			} = { recorded: true };
-			if (link?.bdIssueId) outcome.bdIssueId = link.bdIssueId;
-			if (link?.handoffId) outcome.handoffId = link.handoffId;
-			if (link?.correlationId) outcome.correlationId = link.correlationId;
-			return {
-				content: [
-					{
-						type: "text",
-						text:
-							parts.length > 0
-								? `The checkpoint of the request was recorded: ${parts.join(", ")}.`
-								: "The checkpoint of the request was recorded, but it was empty.",
-					},
-				],
-				details: outcome,
-			};
+			lastFailure = null;
+			return recordCheckpoint(options, recorder, params);
 		},
 	});
 }

@@ -43,10 +43,25 @@ test("the delta of the stream is remembered while the answer arrives", () => {
 });
 
 test("the layers of the turn are recorded when the turn ends", () => {
-	assert.match(
-		indexSource,
-		/pi\.on\("message_end",[\s\S]{0,3000}?recordProviderObservationOfTurn\(event\.message\)/,
-		"the message end seam records the layers of the turn",
+	// The call must live in the handler of the message end seam. A fixed
+	// window of characters is not the shape of the handler: a handler that
+	// grows by a line moves the call out of the window without changing
+	// the wiring, and the window then fails on a change that is not a
+	// defect of the wiring.
+	const call = indexSource.indexOf("recordProviderObservationOfTurn(event.message)");
+	assert.ok(call > 0, "the message end seam records the layers of the turn");
+
+	// The handler that holds the call is the last registration of the
+	// message end seam before it.
+	const handler = indexSource.lastIndexOf('pi.on("message_end"', call);
+	assert.ok(handler > 0, "the call is inside the handler of the message end seam");
+
+	// And the call comes before the next registration, so it belongs to
+	// that handler and to no other.
+	const next = indexSource.indexOf('pi.on("', handler + 1);
+	assert.ok(
+		next > call,
+		"the call belongs to the handler of the message end seam",
 	);
 });
 

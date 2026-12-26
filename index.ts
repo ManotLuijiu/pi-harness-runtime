@@ -12362,6 +12362,12 @@ export default async function (pi: ExtensionAPI) {
 	try {
 		registerExplorationCheckpointTool(pi, {
 			current: () => explorationGuard,
+			// The identity of the request: a retry after a failure waits
+			// for the request to change or for an active request to be
+			// confirmed, and the identity is how the change of the request
+			// is seen. The generation of the request scope changes with
+			// every request, and the session id names the session.
+			requestIdentity: () => `${_piSessionId}:${requestScopeTracker.generation}`,
 			// The checkpoint of a request that works on a handoff names the
 			// handoff: the identifiers are evidence, and they never change
 			// the identity of the request.
