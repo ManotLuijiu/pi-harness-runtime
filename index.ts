@@ -13584,11 +13584,9 @@ issue is not authorized work of the current request).
 		// that prompt, so a compaction which arrives now belongs to the
 		// prompt of the human: Pi sends the prompt itself, and a resume
 		// would start a second run for the same prompt. A message that is
-		// steered into the run that goes starts no run of its own, so
-		// nothing would clear the flag and the recovery of that run would
-		// be lost. A queued follow-up is a prompt of the human that runs
-		// after the run that goes, so it announces a run like a prompt
-		// that is sent right away.
+		// queued while a run goes, steered or as a follow-up, is drained
+		// inside that run and starts no run of its own, so nothing would
+		// clear the flag and the recovery of that run would be lost.
 		if (humanInputAnnouncesRun(event.streamingBehavior)) {
 			humanPromptPending = true;
 		}
@@ -14899,6 +14897,9 @@ issue is not authorized work of the current request).
 		return resolveCompactionReserveTokens({
 			published,
 			cwd: ctx.cwd,
+			modelKey: ctx.model
+				? `${ctx.model.provider}/${ctx.model.id}`
+				: undefined,
 			defaultReserve: DEFAULT_COMPACTION_SETTINGS.reserveTokens,
 		});
 	}

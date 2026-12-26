@@ -461,6 +461,70 @@ It is off by default on purpose: a question uses the quota of your own Codex
 or Claude subscription and sends content of the project to that provider.
 Messages from Codex and Claude Code to Pi do not need this switch.
 
+On Linux, Codex also needs a working sandbox: see
+[The sandbox of Codex on Ubuntu](#the-sandbox-of-codex-on-ubuntu).
+
+### The sandbox of Codex on Ubuntu
+
+Pi only asks Codex when the sandbox of Codex works, so check it once on
+**each** machine that runs Pi and Codex.
+
+**Step 1. Check the machine.** Run this as your normal user:
+
+```bash
+codex sandbox -- /bin/true && echo "sandbox OK"
+```
+
+- `sandbox OK`: stop here, this machine needs nothing.
+- `bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted`: go on with
+  step 2. Ubuntu 24.04 blocks the sandbox by default.
+- Another error: the steps below are not the repair for it.
+
+macOS and Windows do not need these steps.
+
+**Step 2. Download the AppArmor profile of Ubuntu.** This only unpacks the
+package into a temporary folder and installs nothing:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y bubblewrap
+cd "$(mktemp -d)"
+apt-get download apparmor-profiles
+dpkg-deb -x apparmor-profiles_*.deb .
+ls -l usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+```
+
+The last line must show the file. Stay in this folder for step 3.
+
+**Step 3. Install and load the profile.** It stays active after a reboot:
+
+```bash
+sudo install -m 644 usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap-userns-restrict
+sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+```
+
+**Step 4. Check again, then restart Pi.** Pi remembers the result of the check
+until it restarts:
+
+```bash
+codex sandbox -- /bin/true && echo "sandbox OK"
+```
+
+| Problem | What to do |
+|---|---|
+| `install: cannot stat ...` | You left the folder of step 2. Run step 2 again and then step 3 in the same terminal. |
+| `File ... not found, skipping...` | The file was not installed. Repeat step 3. |
+| Step 4 still shows the `bwrap` error | Run `command -v bwrap`. The profile covers `/usr/bin/bwrap` only. |
+
+The profile applies to every program that uses `/usr/bin/bwrap`: it lets
+`bwrap` create a sandbox, and the programs inside get no extra rights. To
+undo it:
+
+```bash
+sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict
+sudo rm /etc/apparmor.d/bwrap-userns-restrict
+```
+
 ### Connect Claude Code
 
 Run this once in the project, and then start Claude Code again:

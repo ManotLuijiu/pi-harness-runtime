@@ -454,7 +454,7 @@ test("the resume of the output limit is a marked message of the harness", () => 
 	);
 });
 
-test("a steered message starts no run, a queued follow-up does", () => {
+test("a message that is queued into the run starts no run of its own", () => {
 	assert.equal(
 		humanInputAnnouncesRun(undefined),
 		true,
@@ -462,8 +462,8 @@ test("a steered message starts no run, a queued follow-up does", () => {
 	);
 	assert.equal(
 		humanInputAnnouncesRun("followUp"),
-		true,
-		"a queued follow-up runs after the run that goes, so it announces a run",
+		false,
+		"pi drains a queued follow-up inside the run that goes",
 	);
 	assert.equal(
 		humanInputAnnouncesRun("steer"),
@@ -476,11 +476,18 @@ test("a steered message starts no run, a queued follow-up does", () => {
 		/humanInputAnnouncesRun\(event\.streamingBehavior\)/,
 		"the handler asks the decision",
 	);
-	assert.doesNotMatch(
-		input,
-		/!event\.streamingBehavior/,
-		"the handler does not treat a queued follow-up like a steer",
-	);
+	for (const queued of ["steer", "followUp"]) {
+		assert.equal(
+			decideSettledRecovery({
+				owed: true,
+				aborted: false,
+				newPromptPending: humanInputAnnouncesRun(queued),
+				headroom: "sufficient",
+			}).dispatch,
+			true,
+			`a ${queued} message leaves the recovery of the run alone`,
+		);
+	}
 	const settled = around("const decision = decideSettledRecovery({", 0, 1600);
 	assert.match(
 		settled,
