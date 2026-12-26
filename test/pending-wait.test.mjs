@@ -137,10 +137,18 @@ test("a question that cannot be closed is logged as closed", () => {
 });
 
 test("the session switch and the shutdown end the wait in the harness", () => {
+	// The scope of a session is captured by the module, so the release of
+	// the wait of the session before it belongs to the module too: the
+	// shared path ends the wait through the hook of the module.
 	const switchHandler = indexSource.match(
-		/if \(_piSessionId && _piSessionId !== sessionId\) \{[^}]*endWait\("session-switched"\);/,
+		/if \(_piSessionId && _piSessionId !== sessionId\) \{[^}]*endWaitOfSession\?\.\("session-switched"\);/,
 	);
 	assert.ok(switchHandler, "a changed session ends the wait of the old session");
+	assert.match(
+		indexSource,
+		/endWaitOfSession = endWait;/,
+		"the hook of the module releases the wait of a session that changed",
+	);
 
 	// The shutdown of the auto-continue, not the first shutdown of the
 	// source: several owners listen to the end of the session.
