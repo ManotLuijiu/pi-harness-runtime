@@ -66,6 +66,7 @@ import type { PlanIntakeGate } from "./harness/plan-handoff-intake.ts";
 import { registerPlanHandoffIntakeTool } from "./harness/plan-handoff-intake-tool.ts";
 import type { HandoffLifecycleTodo } from "./harness/plan-handoff-completion.ts";
 import { rebindRetainedHandoffs } from "./harness/plan-handoff-rebind.ts";
+import { reclaimOrphanedWork } from "./harness/plan-handoff-reclaim.ts";
 import {
 	acknowledgementOf,
 	blockerOfReplies,
@@ -5643,6 +5644,22 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 							// work is never handed over a second time over
 							// a state that is unknown.
 							const deployment = planHandoffDeploymentMailboxes();
+							// The work of an agent that runs no more is
+							// reclaimed before the rebind: a copy that
+							// waits in the mailbox of a departed agent
+							// is moved into the store of the retained
+							// handoffs, so the rebind that follows hands
+							// it over to the instance that runs in the
+							// workspace.
+							reclaimOrphanedWork({
+								retained: planHandoffRetained(),
+								registrations: planHandoffRegistry().live(),
+								mailbox: planHandoffMailbox,
+								mailboxes: deployment.mailboxes,
+								mailboxEnumerationError: deployment.error,
+								workspace:
+									planHandoffAgent.registration.workspace,
+							});
 							rebindRetainedHandoffs({
 								retained: planHandoffRetained(),
 								registrations: planHandoffRegistry().live(),
