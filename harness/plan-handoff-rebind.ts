@@ -503,7 +503,7 @@ function rebindOneHandoff(
 		// moved elsewhere, and a crash between the two leaves the work in
 		// the record that claimed it.
 		const moved = invalidateMovedCopies(copies, registration, work);
-		if (!moved.moved) {
+		if (moved.moved === false) {
 			// A copy of the work is not the tombstone of the move: a
 			// decision that arrived while the move ran is preserved, and
 			// the work is not published.

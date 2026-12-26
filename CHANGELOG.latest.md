@@ -1,4 +1,4 @@
-## [1.1.572](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.572) (2026-12-26)
+## [1.1.573](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.573) (2026-12-26)
 
 
 ### Features
@@ -111,6 +111,7 @@
 * **diagnostics:** send the installation id of the machine with the trace of the session ([5499fdc](https://github.com/ManotLuijiu/pi-harness-runtime/commit/5499fdc2bb12ea57475eaf88e70952dff9bb81ab))
 * **diagnostics:** show one concise row when the local and the global logging are healthy ([e3279dc](https://github.com/ManotLuijiu/pi-harness-runtime/commit/e3279dc68349f11e1bb549366d73721c25030eba))
 * **disk:** name the results of a threshold so the root program type checks ([d0ae1f7](https://github.com/ManotLuijiu/pi-harness-runtime/commit/d0ae1f7e2b70c459880135eaa39b6078da21fff9))
+* **exploration:** let a retry of the checkpoint wait for the request ([cdeb5b2](https://github.com/ManotLuijiu/pi-harness-runtime/commit/cdeb5b2f94a5e363751b355a37782c29e80185bc))
 * **guard:** contain the control token family of a provider ([f9d6818](https://github.com/ManotLuijiu/pi-harness-runtime/commit/f9d6818c7ee4325ab7a3fdfce7f4477641c3d52f))
 * **guard:** contain the dense form of the provider control token ([52fb490](https://github.com/ManotLuijiu/pi-harness-runtime/commit/52fb490021f035d778cbfee2846483497c3a97af))
 * **guard:** preserve message blocks during repetition recovery ([92b0baf](https://github.com/ManotLuijiu/pi-harness-runtime/commit/92b0baff0795f8b3c3a3f44f19e7172c8aa884b2))
@@ -238,6 +239,8 @@
 * **recovery:** a cancelled countdown does not own the next attempt ([7b79f30](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7b79f301389fae48201e696d3086d257ed722fb9))
 * **recovery:** a cancelled retry of Pi is a cancelled decision, a spent budget is not ([7e13f15](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7e13f156a279cded2b2d4b0c99358100b3d5e038))
 * **recovery:** a manual request takes the work back from the countdown ([fa81d8f](https://github.com/ManotLuijiu/pi-harness-runtime/commit/fa81d8fd9d6160166a095e07bdf17049bbafa32d))
+* **recovery:** measure the real room and let a checkpoint retry end ([0496542](https://github.com/ManotLuijiu/pi-harness-runtime/commit/04965427bd0a9b9c34f8a88bfb2b9fe3063394c6))
+* **recovery:** recover each malformed answer that follows real progress ([e2e9591](https://github.com/ManotLuijiu/pi-harness-runtime/commit/e2e95915e912637aac69b89ac10769e80c5ab18c))
 * **recovery:** the predicate of Pi decides the retry, the provider identity is normalized ([6c8c17b](https://github.com/ManotLuijiu/pi-harness-runtime/commit/6c8c17b53302cea1602d192251eacd0ebbd3e8c9))
 * **release:** a manual release keeps the version of its manifest ([122e661](https://github.com/ManotLuijiu/pi-harness-runtime/commit/122e661ea48cb8aff14c71dbd0221a4cf0ba4c8e))
 * **release:** allow the presentation changelog in the published package ([e48c0fd](https://github.com/ManotLuijiu/pi-harness-runtime/commit/e48c0fd36411b3d3754de39c5762e833855856e7))

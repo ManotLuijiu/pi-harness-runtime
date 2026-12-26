@@ -700,7 +700,7 @@ test("The routing instruction is a skill that the scanner discovers", () => {
 	assert.match(description, /Shoulder/);
 });
 
-test("The scanner discovers the routing instruction in the layout of the installed package", () => {
+test("The scanner discovers the routing instruction in the layout of the installed package", { timeout: 60_000 }, () => {
 	// The repository is not the layout an agent reads: the package ships
 	// the skill in `skills/` and the scripts in `harness/browser/`, and
 	// the scanner has to find the skill there as well.

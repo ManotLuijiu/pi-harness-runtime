@@ -118,8 +118,32 @@ test("a question of the human holds the continuation back", () => {
 
 test("the spent budget of the continuations is respected", () => {
 	const decision = decideMalformedFramingRecovery(facts({ budgetSpent: true }));
-	assert.equal(decision.action, "skip");
+	assert.equal(decision.action, "block", "the human hears that open work is stranded");
 	assert.match(decision.reason, /budget/);
+	assert.equal(
+		decideMalformedFramingRecovery(
+			facts({ budgetSpent: true, work: "complete" }),
+		).action,
+		"skip",
+		"complete work is not reported as stranded",
+	);
+});
+
+test("a third leak after two recoveries that made progress is reported", () => {
+	const guard = new MalformedFramingGuard();
+	const actions = [];
+	for (let leak = 0; leak < 3; leak += 1) {
+		const { action } = decideMalformedFramingRecovery(
+			facts({
+				recoveryTried: guard.recoveryTried(),
+				budgetSpent: guard.budgetSpent(3),
+			}),
+		);
+		actions.push(action);
+		if (action === "recover") guard.claimRecovery(3);
+		guard.noteSuccessfulToolResult();
+	}
+	assert.deepEqual(actions, ["recover", "recover", "block"]);
 });
 
 test("the complete work of the request is not continued", () => {
@@ -170,21 +194,15 @@ test("one continuation is claimed per run", () => {
 
 test("the budget of the continuations belongs to the request", () => {
 	const guard = new MalformedFramingGuard();
-	// The cap is a deliberate number: a change of it is a change of the
-	// guard, not a detail of the test.
 	assert.equal(MALFORMED_FRAMING_MAX_RECOVERIES, 2);
 	for (let attempt = 0; attempt < MALFORMED_FRAMING_MAX_RECOVERIES; attempt += 1) {
-		guard.mark({
-			sessionId: "session-1",
-			requestGeneration: 3,
-			reason: "the marker of the provider arrived as text",
-		});
-		guard.claimRecovery(3);
-		// A new message does not drop the claim: the framing that comes back
-		// after the continuation is the state of the loop.
-		guard.resetRun();
+		assert.equal(guard.claimRecovery(3), true);
+		assert.equal(guard.claimRecovery(3), false);
+		guard.noteSuccessfulToolResult();
+		assert.equal(guard.recoveryTried(), false);
 	}
 	assert.equal(guard.budgetSpent(3), true);
+	assert.equal(guard.claimRecovery(3), false);
 	assert.equal(guard.budgetSpent(4), false);
 });
 

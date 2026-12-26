@@ -237,16 +237,18 @@ export function decideMalformedFramingRecovery(
 			reason: "a question of the human waits for an answer",
 		};
 	}
-	if (input.budgetSpent) {
-		return {
-			action: "skip",
-			reason: "the budget of the continuations is spent",
-		};
-	}
 	if (input.work === "complete") {
 		return {
 			action: "skip",
 			reason: "the work of the request is complete",
+		};
+	}
+	// Open work that gets no further continuation is stranded, so the
+	// human has to hear about it: a skip is only written to the log.
+	if (input.budgetSpent) {
+		return {
+			action: "block",
+			reason: "the budget of the continuations is spent",
 		};
 	}
 	return {
@@ -346,13 +348,16 @@ export class MalformedFramingGuard {
 	/**
 	 * Was the continuation of the run already sent?
 	 *
-	 * The claim survives a new message: the continuation starts its own
-	 * message, and a framing that comes back after it is the state of the
-	 * loop. A new request drops the claim, because a new request is a new
-	 * run.
+	 * The claim survives new messages until a tool succeeds. Another leak
+	 * before tool progress is a failed recovery.
 	 */
 	recoveryTried(): boolean {
 		return this.recovered;
+	}
+
+	/** Rearm after tool progress without replenishing the request budget. */
+	noteSuccessfulToolResult(): void {
+		this.recovered = false;
 	}
 
 	/**
@@ -362,7 +367,7 @@ export class MalformedFramingGuard {
 	 * not continued forever.
 	 */
 	claimRecovery(requestGeneration: number): boolean {
-		if (this.recovered) return false;
+		if (this.recovered || this.budgetSpent(requestGeneration)) return false;
 		this.recovered = true;
 		this.recoveries.set(
 			requestGeneration,

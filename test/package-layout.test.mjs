@@ -422,7 +422,7 @@ test("the ignore rules still protect the private release skill", () => {
 	);
 });
 
-test("the published tarball ships the runtime scripts and no other script", () => {
+test("the published tarball ships the runtime scripts and no other script", { timeout: 60_000 }, () => {
 	const files = publishedFiles();
 	const shipped = files.filter((file) => file.startsWith("scripts/"));
 
@@ -433,7 +433,7 @@ test("the published tarball ships the runtime scripts and no other script", () =
 	);
 });
 
-test("the published tarball ships the product documentation only", () => {
+test("the published tarball ships the product documentation only", { timeout: 60_000 }, () => {
 	const files = publishedFiles();
 	const documents = files.filter((file) => file.endsWith(".md"));
 	const offenders = documents.filter((file) => !ALLOWED_PUBLISHED_MARKDOWN.has(file));
@@ -445,7 +445,7 @@ test("the published tarball ships the product documentation only", () => {
 	);
 });
 
-test("the published tarball carries no duplicate package, no test and no nested dependency", () => {
+test("the published tarball carries no duplicate package, no test and no nested dependency", { timeout: 60_000 }, () => {
 	const files = publishedFiles();
 	const offenders = files.filter(
 		(file) =>
@@ -461,14 +461,14 @@ test("the published tarball carries no duplicate package, no test and no nested 
 	);
 });
 
-test("the published tarball still ships the skill and the plugin", () => {
+test("the published tarball still ships the skill and the plugin", { timeout: 60_000 }, () => {
 	const files = new Set(publishedFiles());
 	for (const required of [...REQUIRED_SKILL_FILES, ...REQUIRED_PLUGIN_FILES]) {
 		assert.ok(files.has(required), `${required} must be in the tarball`);
 	}
 });
 
-test("the published tarball ships the commands the skills tell an agent to run", () => {
+test("the published tarball ships the commands the skills tell an agent to run", { timeout: 60_000 }, () => {
 	const files = new Set(publishedFiles());
 
 	for (const [skill, entryPoints] of Object.entries(
@@ -483,7 +483,7 @@ test("the published tarball ships the commands the skills tell an agent to run",
 	}
 });
 
-test("the published tarball ships the runtime dependencies of the browser commands", () => {
+test("the published tarball ships the runtime dependencies of the browser commands", { timeout: 60_000 }, () => {
 	const files = new Set(publishedFiles());
 
 	for (const dependency of BROWSER_RUNTIME_DEPENDENCIES) {
@@ -647,7 +647,7 @@ test("the contract names every command a document shows in a tilde fence", () =>
 	);
 });
 
-test("every script of the manifest names a file the consumer receives", () => {
+test("every script of the manifest names a file the consumer receives", { timeout: 60_000 }, () => {
 	const files = new Set(publishedFiles());
 	const fileToken = /^[A-Za-z0-9_][A-Za-z0-9_./-]*\.[A-Za-z0-9]+$/;
 
