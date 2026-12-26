@@ -19,6 +19,7 @@ import type {
 	ExtensionCommandContext,
 	ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import { DEFAULT_COMPACTION_SETTINGS } from "@earendil-works/pi-coding-agent";
 import { HarnessStartupStatus, harnessStatusMarker, type HarnessStatus } from "./harness-startup-status.ts";
 import {
 	auditKeyFiles,
@@ -277,6 +278,8 @@ import {
 	contextWaitNotice,
 	headroomVerdict,
 	measureRecoveryHeadroom,
+	resolveReserveTokens,
+	type CompactionReserveSettings,
 	type RecoveryHeadroomMeasurement,
 } from "./harness/recovery-headroom.ts";
 import { onOptionalEvent } from "./harness/optional-event.ts";
@@ -13550,8 +13553,10 @@ issue is not authorized work of the current request).
 		// A prompt of the human is on its way. Pi compacts before it sends
 		// that prompt, so a compaction which arrives now belongs to the
 		// prompt of the human: Pi sends the prompt itself, and a resume
-		// would start a second run for the same prompt.
-		humanPromptPending = true;
+		// would start a second run for the same prompt. A message that is
+		// queued into the run that goes starts no run of its own, so nothing
+		// would clear the flag and the recovery of that run would be lost.
+		if (!event.streamingBehavior) humanPromptPending = true;
 		// The words of the human are remembered here: Pi reports the input
 		// of the human before the message arrives, and this handler runs
 		// before the message arrives, so a message of the human that repeats
@@ -14281,12 +14286,9 @@ issue is not authorized work of the current request).
 				(typeof usage?.cacheWrite === "number" ? usage.cacheWrite : 0);
 			if (inputTokens > 0) {
 				lastProviderInputTokens = inputTokens;
-				if (compactionSinceLastUsage) {
-					// The first provider call after a compaction measures the
-					// context that the compaction left behind.
-					postCompactionProviderInputTokens = inputTokens;
-					compactionSinceLastUsage = false;
-				}
+				// Every call measures the context again: the context grows
+				// after a compaction, so its first call is soon outdated.
+				postCompactionProviderInputTokens = inputTokens;
 			}
 		}
 
@@ -14786,13 +14788,10 @@ issue is not authorized work of the current request).
 	// The input usage that the provider measured for the last turn of the
 	// run: the size of the context as the provider counted it.
 	let lastProviderInputTokens: number | undefined;
-	// The input usage that the provider measured for the first call after
-	// the last compaction: the size of the context that the compaction left
-	// behind.
+	// The input usage that the provider measured for the latest call since
+	// the last compaction. A compaction clears it, so it never describes a
+	// context that is gone.
 	let postCompactionProviderInputTokens: number | undefined;
-	// A compaction happened and no provider call followed it yet, so the
-	// next measurement is the one of the compacted context.
-	let compactionSinceLastUsage = false;
 	// Pi reported the terminal truncation failure: its own retry of the
 	// truncated turn is over.
 	let piRetryExhausted = false;
@@ -14831,7 +14830,7 @@ issue is not authorized work of the current request).
 			postCompactionInputTokens: postCompactionProviderInputTokens,
 			estimatedContextTokens,
 			lastInputTokens: lastProviderInputTokens,
-			reserveTokens: readCompactionReserveTokens(),
+			reserveTokens: readCompactionReserveTokens(ctx),
 		});
 	}
 
@@ -14840,25 +14839,25 @@ issue is not authorized work of the current request).
 	 *
 	 * It is the reserve that pi uses for its own compaction, so the harness
 	 * measures the room against the same number and both decisions agree on
-	 * the size of the room. A pi that does not publish its settings leaves
-	 * the reserve unknown, and an unknown reserve is no reserve.
+	 * the size of the room. Pi publishes only what the user wrote, so a
+	 * reserve that is not named is the default of pi.
 	 */
-	function readCompactionReserveTokens(): number | undefined {
+	function readCompactionReserveTokens(ctx: ExtensionContext): number {
+		let settings: CompactionReserveSettings | undefined;
 		try {
-			const settings = (
+			settings = (
 				pi as unknown as {
-					getSettings?: () => {
-						compaction?: { reserveTokens?: number };
-					};
+					getSettings?: () => { compaction?: CompactionReserveSettings };
 				}
-			).getSettings?.();
-			const reserve = settings?.compaction?.reserveTokens;
-			return typeof reserve === "number" && Number.isFinite(reserve)
-				? reserve
-				: undefined;
+			).getSettings?.()?.compaction;
 		} catch {
-			return undefined;
+			// Settings that cannot be read leave the default of pi.
 		}
+		return resolveReserveTokens(
+			settings,
+			ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
+			DEFAULT_COMPACTION_SETTINGS.reserveTokens,
+		);
 	}
 
 	/**
@@ -16563,6 +16562,8 @@ issue is not authorized work of the current request).
 		// inherit it.
 		pendingOutputLimitResumeAfterSettled = false;
 		piRetryExhausted = false;
+		// A prompt that was queued into this run after all is over with it.
+		humanPromptPending = false;
 		if (!decision.dispatch) {
 			logToFile(
 				"[auto-continue]",
@@ -16620,7 +16621,6 @@ issue is not authorized work of the current request).
 		// The compaction changes the context of the run: the next provider
 		// call measures the context that the compaction left behind. The
 		// measurement of the room is that number.
-		compactionSinceLastUsage = true;
 		postCompactionProviderInputTokens = undefined;
 
 		// Pi takes the recovery over when it retries the turn itself. The

@@ -333,7 +333,7 @@ test("the follow-up of the output limit waits for the settled boundary", () => {
 });
 
 test("the settled takeover measures the room before it continues anything", () => {
-	const region = around("const measurement = measureSettledHeadroom(ctx);", 200, 1400);
+	const region = around("const measurement = measureSettledHeadroom(ctx);", 200, 1800);
 	assert.ok(region, "the room is measured at the settled boundary");
 	assert.match(
 		region,
@@ -427,5 +427,35 @@ test("the resume of the output limit is a marked message of the harness", () => 
 		region,
 		/"followUp"/,
 		"the takeover of the harness starts a turn of its own: the turn that pi cut off is over",
+	);
+});
+
+test("a message that is queued into the run does not announce a new run", () => {
+	const input = around('pi.on("input", (event) => {', 0, 1000);
+	assert.match(
+		input,
+		/if \(!event\.streamingBehavior\) humanPromptPending = true;/,
+		"a steered message starts no run, so nothing would clear the flag",
+	);
+	const settled = around("const decision = decideSettledRecovery({", 0, 1600);
+	assert.match(
+		settled,
+		/humanPromptPending = false;/,
+		"the settled run leaves no flag behind",
+	);
+});
+
+test("every provider call since the compaction measures the room again", () => {
+	const usage = around("lastProviderInputTokens = inputTokens;", 0, 400);
+	assert.match(usage, /postCompactionProviderInputTokens = inputTokens;/);
+	assert.doesNotMatch(
+		indexSource,
+		/compactionSinceLastUsage/,
+		"the measurement is not frozen at the first call",
+	);
+	assert.match(
+		indexSource,
+		/postCompactionProviderInputTokens = undefined;/,
+		"a compaction clears the measurement of the context before it",
 	);
 });

@@ -8,9 +8,9 @@
  *
  * The measurement has three sources, and the report says which one it used:
  *
- * - The input usage that the provider measured for the first call after the
- *   compaction. This is the size of the context that the compaction left
- *   behind, counted by the provider itself: it already contains the system
+ * - The input usage that the provider measured for the latest call since the
+ *   last compaction. This is the size of the context as it is now, counted
+ *   by the provider itself: it already contains the system
  *   instructions, the tool definitions, the skills, the summary and the
  *   retained messages, so nothing is counted twice.
  * - The estimate of the context that pi keeps. It is an estimate, and it is
@@ -37,7 +37,7 @@ export type HeadroomVerdict = "enough" | "insufficient" | "unknown";
 export interface RecoveryHeadroomInput {
 	/** The size of the window of the model. */
 	contextWindow?: number | null;
-	/** The input usage that the provider measured for the first call after the compaction. */
+	/** The input usage that the provider measured for the latest call since the last compaction. */
 	postCompactionInputTokens?: number | null;
 	/** The tokens of the context that pi estimates now. */
 	estimatedContextTokens?: number | null;
@@ -63,6 +63,36 @@ export interface RecoveryHeadroomMeasurement {
 	headroomTokens?: number;
 	/** Where the numbers came from. */
 	source: string;
+}
+
+/** The settings of the compaction of Pi, as far as the reserve needs them. */
+export interface CompactionReserveSettings {
+	reserveTokens?: unknown;
+	modelOverrides?: Record<string, { reserveTokens?: unknown } | undefined>;
+}
+
+/**
+ * The reserve that Pi uses for its own compaction.
+ *
+ * Pi publishes the settings that the user wrote, without its defaults. A
+ * setting that is absent is therefore the default of Pi and not zero. The
+ * order is the order of Pi: the override of the model, the setting, the
+ * default.
+ */
+export function resolveReserveTokens(
+	settings: CompactionReserveSettings | undefined,
+	modelKey: string | undefined,
+	defaultReserve: number,
+): number {
+	const override = modelKey
+		? settings?.modelOverrides?.[modelKey]?.reserveTokens
+		: undefined;
+	for (const value of [override, settings?.reserveTokens]) {
+		if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+			return value;
+		}
+	}
+	return defaultReserve;
 }
 
 function finiteNumber(value: number | null | undefined): number | undefined {

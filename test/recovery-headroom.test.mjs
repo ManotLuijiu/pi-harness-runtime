@@ -13,6 +13,7 @@ import {
 	formatHeadroom,
 	headroomVerdict,
 	measureRecoveryHeadroom,
+	resolveReserveTokens,
 } from "../harness/recovery-headroom.ts";
 
 test("the usage that the provider measured after the compaction is the measurement", () => {
@@ -132,5 +133,29 @@ test("an exhausted retry of pi is reported when the headroom is unknown", () => 
 		notice,
 		/pi exhausted its retry and the headroom could not be measured/,
 		"the notice says that pi is out of retries and that nobody measured the room",
+	);
+});
+
+test("a reserve that the user did not set is the default of pi and not zero", () => {
+	assert.equal(resolveReserveTokens(undefined, "minimax/MiniMax-M2.7", 16384), 16384);
+	assert.equal(resolveReserveTokens({}, undefined, 16384), 16384);
+	assert.equal(resolveReserveTokens({ reserveTokens: 9000 }, undefined, 16384), 9000);
+	assert.equal(resolveReserveTokens({ reserveTokens: 0 }, undefined, 16384), 0);
+	const settings = {
+		reserveTokens: 9000,
+		modelOverrides: { "minimax/MiniMax-M2.7": { reserveTokens: 30000 } },
+	};
+	assert.equal(resolveReserveTokens(settings, "minimax/MiniMax-M2.7", 16384), 30000);
+	assert.equal(resolveReserveTokens(settings, "other/model", 16384), 9000);
+	assert.equal(
+		headroomVerdict(
+			measureRecoveryHeadroom({
+				contextWindow: 204800,
+				postCompactionInputTokens: 200000,
+				reserveTokens: resolveReserveTokens(undefined, undefined, 16384),
+			}),
+		),
+		"insufficient",
+		"a context of 200k in a window of 204.8k has no room",
 	);
 });

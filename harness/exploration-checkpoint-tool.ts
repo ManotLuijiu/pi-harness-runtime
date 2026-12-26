@@ -127,30 +127,51 @@ type CheckpointResult = {
 type WaitOutcome =
 	| { kind: "recorder"; recorder: ExplorationCheckpointRecorder }
 	| { kind: "changed"; identity: string }
-	| { kind: "timeout" };
+	| { kind: "timeout" }
+	| { kind: "aborted" };
+
+/**
+ * The pause between two looks. The stop of the human ends it at once.
+ */
+function pause(ms: number, signal: AbortSignal | undefined): Promise<void> {
+	return new Promise((resolve) => {
+		if (signal?.aborted) {
+			resolve();
+			return;
+		}
+		const done = (): void => {
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", done);
+			resolve();
+		};
+		const timer = setTimeout(done, ms);
+		signal?.addEventListener("abort", done, { once: true });
+	});
+}
 
 /**
  * The wait of a retry.
  *
  * The wait ends when an active request is confirmed, when the request
- * changes or when the bound is reached. The wait never ends without one
- * of the three: a wait without a bound is a probe that never returns.
+ * changes, when the human stops the run or when the bound is reached. The
+ * change of the request is read first: a new request may bring its recorder
+ * in the same look, and the findings of the old one do not belong to it.
  */
 async function waitForRequest(
 	options: ExplorationCheckpointToolOptions,
 	identity: string,
+	signal: AbortSignal | undefined,
 ): Promise<WaitOutcome> {
 	const bound = Math.max(0, options.retryWaitMs ?? DEFAULT_RETRY_WAIT_MS);
 	const poll = Math.max(1, options.retryPollMs ?? DEFAULT_RETRY_POLL_MS);
 	const deadline = Date.now() + bound;
 	while (Date.now() < deadline) {
-		await new Promise((resolve) =>
-			setTimeout(resolve, Math.min(poll, Math.max(0, deadline - Date.now()))),
-		);
-		const recorder = options.current();
-		if (recorder) return { kind: "recorder", recorder };
+		await pause(Math.min(poll, Math.max(0, deadline - Date.now())), signal);
+		if (signal?.aborted) return { kind: "aborted" };
 		const now = options.requestIdentity?.() ?? "";
 		if (now !== identity) return { kind: "changed", identity: now };
+		const recorder = options.current();
+		if (recorder) return { kind: "recorder", recorder };
 	}
 	return { kind: "timeout" };
 }
@@ -328,7 +349,9 @@ export function explorationCheckpointTool(
 	// The failure of the last call, when no request was running. The
 	// identity is the identity of the request that had none: a retry
 	// waits for the request to change or for a request to be confirmed.
-	let lastFailure: { identity: string } | null = null;
+	// A wait that ended without a request is not repeated for the same
+	// request: the calls that follow answer at once.
+	let lastFailure: { identity: string; waited?: boolean } | null = null;
 	return defineTool({
 		name: EXPLORATION_CHECKPOINT_TOOL,
 		label: "Exploration checkpoint",
@@ -337,7 +360,7 @@ export function explorationCheckpointTool(
 			"Use it when the investigation has produced an answer that a compaction or a later turn would otherwise lose, and when the guard asks for a checkpoint. " +
 			"It records evidence: it does not authorise a change, it does not write anything and it does not start another task.",
 		parameters,
-		async execute(_toolCallId, params) {
+		async execute(_toolCallId, params, signal) {
 			const identity = options.requestIdentity?.() ?? "";
 			const recorder = options.current();
 			if (recorder && lastFailure && lastFailure.identity !== identity) {
@@ -377,9 +400,26 @@ export function explorationCheckpointTool(
 						"request-changed",
 						false,
 					);
-				}				// A retry waits: the request may start while the agent
-				// waits, and the wait ends when it does.
-				const outcome = await waitForRequest(options, identity);
+				}
+				if (lastFailure.waited) {
+					return nothingRecorded(
+						"There is still no running request, so there is no exploration to record.",
+						"Do not call this tool again for this request; keep the findings in the todo of the request instead.",
+						"no-running-request",
+						false,
+					);
+				}
+				// The first retry waits: the request may start while the
+				// agent waits, and the wait ends when it does.
+				const outcome = await waitForRequest(options, identity, signal);
+				if (outcome.kind === "aborted") {
+					return nothingRecorded(
+						"The run was stopped while the retry waited, so nothing was recorded.",
+						"The findings were not saved.",
+						"aborted",
+						true,
+					);
+				}
 				if (outcome.kind === "changed") {
 					lastFailure = { identity: outcome.identity };
 					return nothingRecorded(
@@ -390,6 +430,7 @@ export function explorationCheckpointTool(
 					);
 				}
 				if (outcome.kind === "timeout") {
+					lastFailure = { identity, waited: true };
 					return nothingRecorded(
 						"No request ran while the retry waited, so there is no exploration to record.",
 						"The findings belong to the request that had no recorder; keep them in the todo of the request instead.",

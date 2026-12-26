@@ -414,3 +414,65 @@ test("a retry stops when the request changes while it waits", async () => {
 	assert.equal(result.details.reason, "request-changed");
 	assert.equal(result.details.waited, true);
 });
+
+test("a wait that found no request is not repeated for the same request", async () => {
+	let identity = "session-1:7";
+	const tool = explorationCheckpointTool({
+		current: () => null,
+		requestIdentity: () => identity,
+		retryWaitMs: 60,
+		retryPollMs: 10,
+	});
+	const call = () => tool.execute("call", { nextAction: "go on" });
+	const waited = [];
+	for (let i = 0; i < 4; i += 1) waited.push((await call()).details.waited);
+	assert.deepEqual(waited, [false, true, false, false]);
+
+	// Another request gets a wait of its own.
+	identity = "session-1:8";
+	assert.equal((await call()).details.reason, "request-changed");
+	assert.equal((await call()).details.waited, true);
+});
+
+test("the stop of the human ends the wait of a retry", async () => {
+	const tool = explorationCheckpointTool({
+		current: () => null,
+		requestIdentity: () => "session-1:7",
+		retryWaitMs: 5000,
+		retryPollMs: 2000,
+	});
+	await tool.execute("call-1", {});
+	const controller = new AbortController();
+	setTimeout(() => controller.abort(), 30);
+	const started = Date.now();
+	const result = await tool.execute("call-2", {}, controller.signal);
+	assert.equal(result.details.recorded, false);
+	assert.equal(result.details.reason, "aborted");
+	assert.ok(Date.now() - started < 1500, "the wait ends with the run");
+});
+
+test("a new request that brings its recorder gets no findings of the old one", async () => {
+	const calls = [];
+	let identity = "session-1:7";
+	let recorder = null;
+	const tool = explorationCheckpointTool({
+		current: () => recorder,
+		requestIdentity: () => identity,
+		retryWaitMs: 2000,
+		retryPollMs: 40,
+	});
+	await tool.execute("call-1", { nextAction: "old" });
+	setTimeout(() => {
+		// Both change between two looks of the wait.
+		identity = "session-1:8";
+		recorder = {
+			recordCheckpoint(input) {
+				calls.push(input);
+				return true;
+			},
+		};
+	}, 10);
+	const result = await tool.execute("call-2", { nextAction: "old" });
+	assert.equal(result.details.reason, "request-changed");
+	assert.equal(calls.length, 0);
+});
