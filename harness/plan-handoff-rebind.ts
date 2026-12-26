@@ -437,7 +437,7 @@ function preservedCopy(
  * without an owner is the mailbox of an agent that runs no more: its copy
  * is stranded and the work waits for a recipient once more.
  */
-function runsSomewhere(
+export function runsSomewhere(
 	agentId: string | undefined,
 	registrations: readonly AgentRegistration[],
 ): boolean {

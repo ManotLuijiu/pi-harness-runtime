@@ -1,6 +1,6 @@
 {
   "name": "@pi/session-export",
-  "version": "1.1.570",
+  "version": "1.1.571",
   "type": "module",
   "main": "src/index.ts",
   "exports": {

@@ -66,6 +66,7 @@ import type { PlanIntakeGate } from "./harness/plan-handoff-intake.ts";
 import { registerPlanHandoffIntakeTool } from "./harness/plan-handoff-intake-tool.ts";
 import type { HandoffLifecycleTodo } from "./harness/plan-handoff-completion.ts";
 import { rebindRetainedHandoffs } from "./harness/plan-handoff-rebind.ts";
+import { reclaimOrphanedWork } from "./harness/plan-handoff-reclaim.ts";
 import {
 	acknowledgementOf,
 	blockerOfReplies,
@@ -4377,6 +4378,272 @@ async function maybeRunToolingCheck(ctx: ExtensionContext): Promise<void> {
 	}
 }
 
+/**
+ * The session that owns the plan handoff of this instance.
+ *
+ * The lifecycle of the handoff is bound with the extension and not with
+ * the initializer of the harness: a reload re-evaluates the module and
+ * emits its session_start before the initializer is done, so a lifecycle
+ * that waits for the initializer loses the registration of the instance
+ * and every plan that waits for it.
+ */
+let planHandoffSessionId = "";
+
+/**
+ * The binding of the lifecycle of the plan handoff.
+ *
+ * The lifecycle belongs to this module, and the module is evaluated once
+ * per activation: a second binding would own the registration of the
+ * instance twice.
+ */
+let planHandoffLifecycleBound = false;
+
+/**
+ * Bind the lifecycle of the plan handoff with the extension.
+ *
+ * The binding happens while the extension activates, so the handlers of
+ * the lifecycle exist before Pi can emit the session that starts.
+ */
+function bindPlanHandoffLifecycle(pi: ExtensionAPI): void {
+	if (planHandoffLifecycleBound) return;
+	planHandoffLifecycleBound = true;
+	pi.on("session_start", (_event, ctx) => {
+		startPlanHandoffLifecycle(pi, ctx);
+	});
+	pi.on("session_shutdown", () => {
+		stopPlanHandoffLifecycle();
+	});
+}
+
+/**
+ * Start the lifecycle of the plan handoff of a session.
+ *
+ * The instance registers itself in its workspace, so a sender can find the
+ * recipient of a plan here. The registration proves that the instance is
+ * alive, never that it may start a task.
+ */
+function startPlanHandoffLifecycle(pi: ExtensionAPI, ctx: ExtensionContext): void {
+	const sessionId = (
+		ctx as { sessionManager?: { getSessionId?: () => string | undefined } }
+	).sessionManager?.getSessionId?.();
+	if (typeof sessionId !== "string" || !sessionId) return;
+	// One registration per session: a second start would leave the mailbox
+	// of the previous agent behind, and a plan that waits in it would wait
+	// for an agent that no longer runs.
+	if (planHandoffSessionId === sessionId && planHandoffAgent && planReceiver) {
+		return;
+	}
+	// The registration of the previous session leaves the store of the
+	// agents: a sender must not find an instance that runs no more.
+	stopPlanHandoffLifecycle();
+	// The owner of the handoffs follows the session: the lease of a handoff
+	// is claimed by the owner of the active session, so the owner is known
+	// before the receiver of this instance starts.
+	activeSessionId = sessionId;
+	planHandoffSessionId = sessionId;
+	startExplorationGuard(sessionId);
+	try {
+		planHandoffAgent = startPlanHandoffRegistration({
+			sessionId,
+			modelLabel: ctx.model?.id,
+		});
+		// The receiver reads the mailbox of this instance: a plan
+		// that was routed to this instance is handed to this
+		// session, and to no other session.
+		planReceiver = startPlanReceiver({
+			registration: planHandoffAgent.registration,
+			deliver: async (message) => {
+				// The plan is remembered before the session
+				// sees it: the tool of the intake records a
+				// plan only when this session received it.
+				planIntakeRegistry.add(message);
+				await sendHarnessMessage(pi, planDeliveryText(message), {
+					deliverAs: "steer",
+				});
+			},
+			// In manual mode the human decides: the plan waits in
+			// the mailbox instead of being handed over.
+			hold: (message) =>
+				process.env.CODEX_MANUAL_MODE === "true" &&
+				message.sender.agentId === "codex",
+			// The session takes the plan when it is free. A paused
+			// session does not act on it, and a session that is
+			// busy on other work receives it when it is idle
+			// again. The plan waits in the mailbox until then.
+			defer: () => {
+				// The reason names what waits the plan, so the
+				// sender learns why the handover did not happen.
+				const reason = planWaitingReason({
+					paused: () =>
+						(sharedState.todoContinuationController as any)
+							?.isExplicitlyPaused?.() === true,
+					busy: () => !ctx.isIdle(),
+					pendingMessages: () => ctx.hasPendingMessages(),
+				});
+				return reason ?? false;
+			},
+			// The handoffs that wait for this instance are claimed
+			// by it and published into its mailbox, so a plan
+			// that was published while no instance ran in the
+			// workspace reaches the session that registers there.
+			rebind: () => {
+				// The mailboxes of the whole deployment are
+				// handed over: a copy that waits in the
+				// mailbox of an agent that runs no more is
+				// checked before the work is claimed, so the
+				// work is never handed over a second time over
+				// a state that is unknown.
+				const deployment = planHandoffDeploymentMailboxes();
+				// The work of an agent that runs no more is
+				// reclaimed before the rebind: a copy that
+				// waits in the mailbox of a departed agent
+				// is moved into the store of the retained
+				// handoffs, so the rebind that follows hands
+				// it over to the instance that runs in the
+				// workspace.
+				reclaimOrphanedWork({
+					retained: planHandoffRetained(),
+					registrations: planHandoffRegistry().live(),
+					mailbox: planHandoffMailbox,
+					mailboxes: deployment.mailboxes,
+					mailboxEnumerationError: deployment.error,
+					workspace:
+						planHandoffAgent.registration.workspace,
+				});
+				rebindRetainedHandoffs({
+					retained: planHandoffRetained(),
+					registrations: planHandoffRegistry().live(),
+					mailbox: planHandoffMailbox,
+					mailboxes: deployment.mailboxes,
+					mailboxEnumerationError: deployment.error,
+					workspace: planHandoffAgent.registration.workspace,
+				});
+			},
+			// The result of the handoffs is reported back to the
+			// sender: the work that is recorded in the local Todo
+			// list becomes a durable reply of the exchange, so
+			// the sender can read the result even when it exited
+			// in between.
+			reportLifecycle: async () => {
+				const controller = sharedState.todoContinuationController as {
+					getSnapshot?: () => Promise<{ items?: unknown[] }>;
+					lastError?: string | null;
+				} | null;
+				if (!controller?.getSnapshot) return;
+				let items: unknown[];
+				try {
+					items = (await controller.getSnapshot())?.items ?? [];
+				} catch {
+					// The list could not be read: the result of the
+					// work is unknown, so nothing is reported.
+					return;
+				}
+				if (todoReadFailure(controller.lastError)) return;
+				await watchHandoffLifecycles({
+					mailbox: planHandoffMailbox(
+						planHandoffAgent.registration.agentId,
+					),
+					replies: planHandoffReplies(),
+					// The board holds what the lifecycle verified,
+					// so a session that starts again reads the
+					// checkpoint of the work and what happens next.
+					blackboard: planHandoffBlackboard(),
+					// SAFETY: the items are the todos of the handoff, and they carry the fields that the lifecycle of the handoff reads.
+					readTodos: () =>
+						items as unknown as readonly HandoffLifecycleTodo[],
+					// SAFETY: the items are the todos of the handoff, and they carry the phase that the checks of the handoff read.
+					checksOf: (handoffId) =>
+						handoffChecks(
+							handoffId,
+							// SAFETY: the items are the todos of the handoff, and they carry the phase that the checks read.
+							items as unknown as TwoPhaseTodoLike[],
+						),
+					log: (message) =>
+						logToFile("[plan-handoff]", message),
+				});
+			},
+			// The compact status of the handoffs is published as a
+			// row of the session: the identity of the handoffs
+			// that wait, their state and the blocker a human can
+			// act on, without a notification of its own.
+			publishStatus: () => {
+				const rows = handoffStatus({
+					mailboxes: [planHandoffMailbox(planHandoffAgent.registration.agentId)],
+					replies: planHandoffReplies(),
+					retained: planHandoffRetained(),
+					workspace: planHandoffAgent.registration.workspace,
+					held: (candidate) =>
+						process.env.CODEX_MANUAL_MODE === "true" &&
+						candidate.sender.agentId === "codex",
+				});
+				const line = handoffStatusLine(rows);
+				ctx.ui.setStatus?.("harness-handoff", line);
+			},
+			// The work of a handoff that is already recorded in the
+			// list of the session is not started again: the plan is
+			// acknowledged, so a retry of a delivery or a crash
+			// between the delivery and the acknowledgement
+			// reconciles instead of duplicating the work. A list
+			// that could not be read is not an answer.
+			alreadyRecorded: async (message) => {
+				// The receipt of a write survives the session that
+				// wrote it: after a crash the list of the new
+				// session does not hold the todo any more, but the
+				// receipt proves that the work was written.
+				if (planHandoffReceipts().read(message.id)) return true;
+				const controller = sharedState.todoContinuationController as {
+					getSnapshot?: () => Promise<{ items?: unknown[] }>;
+					lastError?: string | null;
+				} | null;
+				if (!controller?.getSnapshot) return false;
+				let snapshot: { items?: unknown[] };
+				try {
+					snapshot = await controller.getSnapshot();
+				} catch {
+					return false;
+				}
+				if (todoReadFailure(controller.lastError)) return false;
+				return handoffAlreadyRecorded(
+					(snapshot?.items ?? []) as HandoffTodoLike[],
+					message.id,
+				);
+			},
+			// The lease of the handoff is shared with the path of
+			// the store: the work of one handoff runs once, and
+			// the two paths meet on the correlation of the
+			// request.
+			lease: {
+				claim: (message) => claimPlanHandoffLease(message) !== null,
+				release: (message) => releasePlanHandoffLease(message),
+			},
+		});
+		planReceiver.start();
+	} catch (error) {
+		logToFile(
+			"[plan-handoff]",
+			"the registration of the instance failed:",
+			error instanceof Error ? error.message : String(error),
+		);
+	}
+}
+
+/**
+ * Stop the lifecycle of the plan handoff of this instance.
+ *
+ * The instance leaves the plan handoff store: a sender must not find an
+ * instance that is no longer running.
+ */
+function stopPlanHandoffLifecycle(): void {
+	if (planHandoffAgent) {
+		planHandoffAgent.stop();
+		planHandoffAgent = null;
+	}
+	if (planReceiver) {
+		planReceiver.stop();
+		planReceiver = null;
+	}
+	planHandoffSessionId = "";
+}
 async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 	addHarnessMessage("Jev", "initializing", "wait");
 	try {
@@ -5578,187 +5845,10 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					requestScopeTracker.reset();
 				}
 			}
-			// The instance registers itself in its workspace, so a sender can
-			// find the recipient of a plan here. The registration proves that
-			// the instance is alive, never that it may start a task.
-			if (planHandoffAgent) {
-				planHandoffAgent.stop();
-				planHandoffAgent = null;
-			}
-			if (planReceiver) {
-				planReceiver.stop();
-				planReceiver = null;
-			}
-			if (_piSessionId) {
-				startExplorationGuard(_piSessionId);
-				try {
-					planHandoffAgent = startPlanHandoffRegistration({
-						sessionId: _piSessionId,
-						modelLabel: ctx.model?.id,
-					});
-					// The receiver reads the mailbox of this instance: a plan
-					// that was routed to this instance is handed to this
-					// session, and to no other session.
-					planReceiver = startPlanReceiver({
-						registration: planHandoffAgent.registration,
-						deliver: async (message) => {
-							// The plan is remembered before the session
-							// sees it: the tool of the intake records a
-							// plan only when this session received it.
-							planIntakeRegistry.add(message);
-							await sendHarnessMessage(pi, planDeliveryText(message), {
-								deliverAs: "steer",
-							});
-						},
-						// In manual mode the human decides: the plan waits in
-						// the mailbox instead of being handed over.
-						hold: (message) =>
-							process.env.CODEX_MANUAL_MODE === "true" &&
-							message.sender.agentId === "codex",
-						// The session takes the plan when it is free. A paused
-						// session does not act on it, and a session that is
-						// busy on other work receives it when it is idle
-						// again. The plan waits in the mailbox until then.
-						defer: () => {
-							// The reason names what waits the plan, so the
-							// sender learns why the handover did not happen.
-							const reason = planWaitingReason({
-								paused: () =>
-									(sharedState.todoContinuationController as any)
-										?.isExplicitlyPaused?.() === true,
-								busy: () => !ctx.isIdle(),
-								pendingMessages: () => ctx.hasPendingMessages(),
-							});
-							return reason ?? false;
-						},
-						// The handoffs that wait for this instance are claimed
-						// by it and published into its mailbox, so a plan
-						// that was published while no instance ran in the
-						// workspace reaches the session that registers there.
-						rebind: () => {
-							// The mailboxes of the whole deployment are
-							// handed over: a copy that waits in the
-							// mailbox of an agent that runs no more is
-							// checked before the work is claimed, so the
-							// work is never handed over a second time over
-							// a state that is unknown.
-							const deployment = planHandoffDeploymentMailboxes();
-							rebindRetainedHandoffs({
-								retained: planHandoffRetained(),
-								registrations: planHandoffRegistry().live(),
-								mailbox: planHandoffMailbox,
-								mailboxes: deployment.mailboxes,
-								mailboxEnumerationError: deployment.error,
-								workspace: planHandoffAgent.registration.workspace,
-							});
-						},
-						// The result of the handoffs is reported back to the
-						// sender: the work that is recorded in the local Todo
-						// list becomes a durable reply of the exchange, so
-						// the sender can read the result even when it exited
-						// in between.
-						reportLifecycle: async () => {
-							const controller = sharedState.todoContinuationController as {
-								getSnapshot?: () => Promise<{ items?: unknown[] }>;
-								lastError?: string | null;
-							} | null;
-							if (!controller?.getSnapshot) return;
-							let items: unknown[];
-							try {
-								items = (await controller.getSnapshot())?.items ?? [];
-							} catch {
-								// The list could not be read: the result of the
-								// work is unknown, so nothing is reported.
-								return;
-							}
-							if (todoReadFailure(controller.lastError)) return;
-							await watchHandoffLifecycles({
-								mailbox: planHandoffMailbox(
-									planHandoffAgent.registration.agentId,
-								),
-								replies: planHandoffReplies(),
-								// The board holds what the lifecycle verified,
-								// so a session that starts again reads the
-								// checkpoint of the work and what happens next.
-								blackboard: planHandoffBlackboard(),
-								// SAFETY: the items are the todos of the handoff, and they carry the fields that the lifecycle of the handoff reads.
-								readTodos: () =>
-									items as unknown as readonly HandoffLifecycleTodo[],
-								// SAFETY: the items are the todos of the handoff, and they carry the phase that the checks of the handoff read.
-								checksOf: (handoffId) =>
-									handoffChecks(
-										handoffId,
-										// SAFETY: the items are the todos of the handoff, and they carry the phase that the checks read.
-										items as unknown as TwoPhaseTodoLike[],
-									),
-								log: (message) =>
-									logToFile("[plan-handoff]", message),
-							});
-						},
-						// The compact status of the handoffs is published as a
-						// row of the session: the identity of the handoffs
-						// that wait, their state and the blocker a human can
-						// act on, without a notification of its own.
-						publishStatus: () => {
-							const rows = handoffStatus({
-								mailboxes: [planHandoffMailbox(planHandoffAgent.registration.agentId)],
-								replies: planHandoffReplies(),
-								retained: planHandoffRetained(),
-								workspace: planHandoffAgent.registration.workspace,
-								held: (candidate) =>
-									process.env.CODEX_MANUAL_MODE === "true" &&
-									candidate.sender.agentId === "codex",
-							});
-							const line = handoffStatusLine(rows);
-							ctx.ui.setStatus?.("harness-handoff", line);
-						},
-						// The work of a handoff that is already recorded in the
-						// list of the session is not started again: the plan is
-						// acknowledged, so a retry of a delivery or a crash
-						// between the delivery and the acknowledgement
-						// reconciles instead of duplicating the work. A list
-						// that could not be read is not an answer.
-						alreadyRecorded: async (message) => {
-							// The receipt of a write survives the session that
-							// wrote it: after a crash the list of the new
-							// session does not hold the todo any more, but the
-							// receipt proves that the work was written.
-							if (planHandoffReceipts().read(message.id)) return true;
-							const controller = sharedState.todoContinuationController as {
-								getSnapshot?: () => Promise<{ items?: unknown[] }>;
-								lastError?: string | null;
-							} | null;
-							if (!controller?.getSnapshot) return false;
-							let snapshot: { items?: unknown[] };
-							try {
-								snapshot = await controller.getSnapshot();
-							} catch {
-								return false;
-							}
-							if (todoReadFailure(controller.lastError)) return false;
-							return handoffAlreadyRecorded(
-								(snapshot?.items ?? []) as HandoffTodoLike[],
-								message.id,
-							);
-						},
-						// The lease of the handoff is shared with the path of
-						// the store: the work of one handoff runs once, and
-						// the two paths meet on the correlation of the
-						// request.
-						lease: {
-							claim: (message) => claimPlanHandoffLease(message) !== null,
-							release: (message) => releasePlanHandoffLease(message),
-						},
-					});
-					planReceiver.start();
-				} catch (error) {
-					logToFile(
-						"[plan-handoff]",
-						"the registration of the instance failed:",
-						error instanceof Error ? error.message : String(error),
-					);
-				}
-			}
+			// The lifecycle of the handoff is owned by the module: the binding
+			// of the extension starts it, and the delegation covers the case
+			// that the binding did not run yet.
+			startPlanHandoffLifecycle(pi, ctx);
 			if (ctx.hasUI && ctx.ui) {
 				_setAutoContinueStatus = ctx.ui.setStatus.bind(ctx.ui, "harness-auto-continue");
 				// The pending actions of the session get their own row of the
@@ -5808,22 +5898,15 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 
 			// Clear status and cancel background work on session shutdown
 			pi.on("session_shutdown", () => {
-				// The instance leaves the plan handoff store: a sender must
-				// not find an instance that is no longer running.
-				if (planHandoffAgent) {
-					planHandoffAgent.stop();
-					planHandoffAgent = null;
-				}
-				if (planReceiver) {
-					planReceiver.stop();
-					planReceiver = null;
-				}
+				// The lifecycle of the handoff stops with the extension: the
+				// delegation covers the case that the binding did not run.
+				stopPlanHandoffLifecycle();
 
 				// Cancel the auto-continue interval
-			if (autoContinueTimer) {
-				clearInterval(autoContinueTimer);
-				autoContinueTimer = null;
-			}
+				if (autoContinueTimer) {
+					clearInterval(autoContinueTimer);
+					autoContinueTimer = null;
+				}
 
 			// A restart does not survive in memory: the wait state and the
 			// pending question are gone with the process. The question is
@@ -12066,6 +12149,13 @@ export default async function (pi: ExtensionAPI) {
 	pi.on("session_shutdown", () => {
 		toolLifecycleWiring.stop();
 	});
+
+	// --- plan-handoff: the lifecycle of the handoffs of this workspace ---
+	// The lifecycle is bound here and not with the initializer: a reload
+	// re-evaluates the module and emits its session_start before the
+	// initializer is done, so a lifecycle that waits for the initializer
+	// loses the registration of the instance.
+	bindPlanHandoffLifecycle(pi);
 
 	// --- jev-auto-continue: Agent autonomous decision when user unavailable -----
 	asyncInitPromises.push(initAutoContinue(pi));

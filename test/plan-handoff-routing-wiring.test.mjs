@@ -80,10 +80,20 @@ test("the receiver starts with the registration and stops with the session", () 
 		"the receiver starts after the registration",
 	);
 
+	// The owner of the lifecycle stops the receiver when the session ends,
+	// and the owner is called by the shutdown of the session.
+	const owner = bodyOf(indexSource, "function stopPlanHandoffLifecycle(");
+	assert.ok(owner, "the owner of the stop exists");
+	assert.ok(
+		owner.includes("planReceiver.stop()"),
+		"the receiver stops with the session",
+	);
 	const shutdownIndex = indexSource.indexOf('pi.on("session_shutdown"');
-	const stopIndex = indexSource.indexOf("planReceiver.stop()", shutdownIndex);
 	assert.ok(shutdownIndex >= 0, "the shutdown is handled");
-	assert.ok(stopIndex > shutdownIndex, "the receiver stops with the session");
+	assert.ok(
+		indexSource.includes("stopPlanHandoffLifecycle();"),
+		"the shutdown of the session stops the lifecycle of the handoff",
+	);
 });
 
 test("only the instance that was selected executes the plan", () => {

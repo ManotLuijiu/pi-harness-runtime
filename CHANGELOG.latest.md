@@ -1,4 +1,4 @@
-## [1.1.570](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.570) (2026-12-25)
+## [1.1.571](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.571) (2026-12-26)
 
 
 ### Features
@@ -218,6 +218,8 @@
 * **omnigraph:** the advice of the saas row names the endpoint and the credential ([d50f93e](https://github.com/ManotLuijiu/pi-harness-runtime/commit/d50f93e1abc0fe8419955ca7dbf171d34d990642))
 * **omnigraph:** the row of a machine without the graph keeps its promise ([ae2f6c7](https://github.com/ManotLuijiu/pi-harness-runtime/commit/ae2f6c7fa5775d4cd920e5b206f5acfccee84c25))
 * **omnigraph:** the row of the graph, with the mode and the missing parts ([71e3f8f](https://github.com/ManotLuijiu/pi-harness-runtime/commit/71e3f8f9f162ba87c5a83089ec58f5577b6f878a))
+* **plan-handoff:** bind the session lifecycle so a reload keeps the registration ([7637111](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7637111cd89feb9cf61a9ac8197a1459b8fc59c1))
+* **plan-handoff:** reclaim the pending work of an agent that no longer runs ([c2e15bf](https://github.com/ManotLuijiu/pi-harness-runtime/commit/c2e15bf55952781650792a441cf850286d8d00fb))
 * **priority:** keep the release notes naming its priority rule ([d07093a](https://github.com/ManotLuijiu/pi-harness-runtime/commit/d07093a7a62d93daf7c6a1119644b3e3d64d121b))
 * **providers:** the escape of the user stops the recovery, and a permanent failure clears it ([cfe5797](https://github.com/ManotLuijiu/pi-harness-runtime/commit/cfe57976bf463c327e45b874fd297c3e942246b8))
 * **providers:** the pause wins over a retry, and the retry starts when the run settles ([e016dd2](https://github.com/ManotLuijiu/pi-harness-runtime/commit/e016dd2a5add5b0f3c848a225a28a59e0f5fc7f3))

@@ -331,7 +331,10 @@ function cancelledOutcome(stored: StoredHandoff): RetryOutcome {
 /**
  * The copy of a message in a mailbox.
  */
-function mailboxCopy(entry: MailboxEntry, mailbox: Mailbox): StoredHandoff {
+export function mailboxCopy(
+	entry: MailboxEntry,
+	mailbox: Mailbox,
+): StoredHandoff {
 	const copy: StoredHandoff = {
 		place: "a mailbox of the deployment",
 		assignment: assignmentOfMessage(entry.message),
@@ -473,6 +476,19 @@ export function returnUndeliveredWork(
 }
 
 /**
+ * The workspace a message belongs to.
+ *
+ * The workspace of a message is the workspace of the sender: the work it
+ * carries belongs to the project it was sent from, so the routing of the
+ * work and the check of the boundary of a project use the same rule.
+ */
+export function workspaceOfMessage(message: PlanHandoffMessage): string {
+	const workspace =
+		message.sender.workspace ?? message.recipient.workspace ?? process.cwd();
+	return canonicalizePath(workspace);
+}
+
+/**
  * The record of a message that returns into the store of the retained
  * handoffs.
  */
@@ -480,8 +496,7 @@ function recordOfMessage(
 	message: PlanHandoffMessage,
 	now: number,
 ): Omit<PendingHandoff, "expiresAt"> {
-	const workspace =
-		message.sender.workspace ?? message.recipient.workspace ?? process.cwd();
+	const workspace = workspaceOfMessage(message);
 	const sender: NonNullable<PendingHandoff["sender"]> = {
 		agentId: message.sender.agentId,
 		sessionId: message.sender.sessionId,
