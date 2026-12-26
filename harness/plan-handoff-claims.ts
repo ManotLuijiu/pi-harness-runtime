@@ -488,6 +488,7 @@ export function messageOfClaimed(
 		action: (claimed.action ?? "inform") as PlanHandoffAction,
 		...(claimed.scope ? { scope: claimed.scope } : {}),
 		...(claimed.held !== undefined ? { held: claimed.held } : {}),
+		...(claimed.replyRef ? { replyRef: { ...claimed.replyRef } } : {}),
 		now: () => now,
 	});
 }

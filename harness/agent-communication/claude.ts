@@ -72,6 +72,24 @@ export const CLAUDE_ARGV = [
 ] as const;
 
 /**
+ * The MCP tools of the bridge that a worker of the bridge may call.
+ *
+ * The launch of the bridge asks nobody: a permission that is not given
+ * beforehand is a permission that is refused. Without a list of the tools
+ * of the bridge, the worker sees them and may not call them, so the
+ * message it was sent to send never leaves the box.
+ *
+ * The list names the send and the result of it, and nothing else. The
+ * board of the harness and the cancellation of a work item stay closed: a
+ * worker that sends a message has no reason to read the board of the
+ * harness or to cancel the work of another worker.
+ */
+export const CLAUDE_BRIDGE_TOOLS = [
+	"mcp__pi_bridge__agent_send",
+	"mcp__pi_bridge__agent_result",
+] as const;
+
+/**
  * The answer of Claude Code.
  *
  * The result of the worker is one JSON object. The answer is its `result`
@@ -185,6 +203,10 @@ export function claudeBridgeArgv(config: BridgeConfig): string[] {
 	return [
 		...CLAUDE_SHARED_ARGV,
 		...claudeBridgeArgs(config),
+		// The tools of the bridge are allowed by name: the worker may send
+		// a message and read the result of it, and may call nothing else.
+		"--allowedTools",
+		CLAUDE_BRIDGE_TOOLS.join(","),
 		"--strict-mcp-config",
 	];
 }

@@ -517,6 +517,7 @@ function recordOfMessage(
 	if (message.plan.hash) record.hash = message.plan.hash;
 	if (message.plan.payload) record.payload = message.plan.payload;
 	if (message.held !== undefined) record.held = message.held;
+	if (message.replyRef) record.replyRef = { ...message.replyRef };
 	if (message.scope) record.scope = message.scope;
 	return record;
 }

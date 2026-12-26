@@ -116,6 +116,7 @@ function messageOf(state, handoffId, correlationId, agentId, sessionId, options 
 		},
 		action: options.action ?? "inform",
 		...(options.held !== undefined ? { held: options.held } : {}),
+		...(options.replyRef ? { replyRef: options.replyRef } : {}),
 	});
 }
 
@@ -174,6 +175,37 @@ test("the work of an agent that runs no more reaches the instance that runs", ()
 	assert.equal(message.plan.payload, "the plan");
 	assert.equal(message.recipient.agentId, "agent-live");
 	assert.equal(message.recipient.sessionId, "session-live");
+});
+
+test("the address of the reply survives the reclaim", () => {
+	const state = fixture();
+	const live = registration("agent-live", "session-live", state.workspace);
+	const replyRef = {
+		agentId: "claude",
+		sessionId: "claude-session",
+		correlationId: "exchange-1",
+	};
+
+	// The copy of the work waits in the mailbox of an agent that exited.
+	const built = messageOf(state, "handoff-1", "exchange-1", "agent-gone", "session-gone", {
+		replyRef,
+	});
+	state.mailbox("agent-gone").publish(built);
+
+	const result = reclaimOrphanedWork(options(state, [live]));
+	assert.equal(result.reclaimed.length, 1, "the work of the departed agent was not reclaimed");
+
+	// The address of the reply travels with the work: a reply that comes
+	// back after the handoff was handed over still reaches the side that
+	// asked.
+	const queued = state.mailbox("agent-live").pending();
+	assert.equal(queued.length, 1, "the work was not published in the mailbox of the live instance");
+	const message = queued[0].message;
+	assert.deepEqual(
+		message.replyRef,
+		replyRef,
+		"the work lost the address of its reply",
+	);
 });
 
 test("the copy of the departed agent becomes the tombstone of the move", () => {

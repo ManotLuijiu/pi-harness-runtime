@@ -19,7 +19,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import type { AgentRegistration } from "./registry.js";
-import type { PlanHandoffScope } from "./message.js";
+import type { PlanHandoffReplyRef, PlanHandoffScope } from "./message.js";
 import { isStoreName, storePath } from "./mailbox.js";
 import { acquireLock, LOCK_TIMEOUT_MS, type LockLease } from "./lock.js";
 import { canonicalizePath } from "./workspace.js";
@@ -139,6 +139,14 @@ export interface PendingHandoff {
 	 * hold belongs to the handoff and not to the moment of the retention.
 	 */
 	held?: boolean;
+	/**
+	 * Where the reply of the handoff goes.
+	 *
+	 * The address survives the retention: a handoff that waits for an
+	 * instance keeps the address of its reply, so a rebind delivers a
+	 * message whose reply can still go back to the side that asked.
+	 */
+	replyRef?: PlanHandoffReplyRef;
 	/**
 	 * The scope the action is authorized for.
 	 *

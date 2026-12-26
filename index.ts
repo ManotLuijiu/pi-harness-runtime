@@ -1174,6 +1174,25 @@ function releaseQuestionPause(requestId?: string): boolean {
 let activeExtensionContext: ExtensionContext | null = null;
 
 /**
+ * The id of the session of the runtime.
+ *
+ * The id belongs to the module and not to the initializer: a reload emits
+ * the session that starts before the initializer of the extension is done,
+ * and the session that runs must know its own id.
+ */
+let _piSessionId = "";
+
+/**
+ * The end of the wait of a session that ended.
+ *
+ * The hook belongs to the module, because the scope of a session is
+ * captured by the module and not only by the initializer. The initializer
+ * sets the hook as soon as it runs; before it runs, no wait of a session
+ * can be open, because a wait belongs to a session that started.
+ */
+let endWaitOfSession: ((reason: string) => void) | null = null;
+
+/**
  * The registration of this instance in the plan handoff store.
  *
  * The instance registers itself, so a sender can find the recipient of a
@@ -4399,6 +4418,55 @@ let planHandoffSessionId = "";
 let planHandoffLifecycleBound = false;
 
 /**
+ * The id of the session of a context.
+ *
+ * The id belongs to the session that runs, so a handler of a session that
+ * ended reads nothing and changes nothing.
+ */
+function sessionIdOf(ctx: ExtensionContext): string | undefined {
+	const sessionId = (
+		ctx as { sessionManager?: { getSessionId?: () => string | undefined } }
+	).sessionManager?.getSessionId?.();
+	return typeof sessionId === "string" && sessionId ? sessionId : undefined;
+}
+
+/**
+ * Capture the scope of the session that starts.
+ *
+ * The scope belongs to the session: the context of the extension, the id of
+ * the session and the owner of the request that runs in it. The capture
+ * belongs to the module and not to an initializer, because a reload emits
+ * the session that starts before the initializer of the extension is done,
+ * and a session whose scope was never captured runs with the scope of the
+ * session before it.
+ *
+ * The capture is idempotent: the binding of the module and the initializer
+ * of the extension capture the scope of the same session.
+ */
+function captureSessionScope(ctx: ExtensionContext, sessionId: string): void {
+	activeExtensionContext = ctx;
+	// The session changed: the wait of the old session is over with it. The
+	// question is closed and the wait state is cleared, so the judge is not
+	// asked about a question that nobody can answer any more.
+	if (_piSessionId && _piSessionId !== sessionId) {
+		endWaitOfSession?.("session-switched");
+	}
+	_piSessionId = sessionId;
+	activeSessionId = sessionId;
+	// The owner of the request that was running in this session is
+	// restored: a session that is resumed continues the request that was
+	// running in it, and an advisory that waits in the queue of that
+	// session belongs to that request. A session that carries no owner owns
+	// nothing of an old request: it begins with a request of its own.
+	const restoredOwner = readIntakeOwner(sessionId);
+	if (restoredOwner) {
+		requestScopeTracker.restore(restoredOwner);
+	} else {
+		requestScopeTracker.reset();
+	}
+}
+
+/**
  * Bind the lifecycle of the plan handoff with the extension.
  *
  * The binding happens while the extension activates, so the handlers of
@@ -4408,6 +4476,11 @@ function bindPlanHandoffLifecycle(pi: ExtensionAPI): void {
 	if (planHandoffLifecycleBound) return;
 	planHandoffLifecycleBound = true;
 	pi.on("session_start", (_event, ctx) => {
+		// The scope of the session is captured before the lifecycle starts:
+		// the lifecycle belongs to the session, and a session whose scope
+		// was never captured runs with the scope of the session before it.
+		const sessionId = sessionIdOf(ctx);
+		if (sessionId) captureSessionScope(ctx, sessionId);
 		startPlanHandoffLifecycle(pi, ctx);
 	});
 	pi.on("session_shutdown", () => {
@@ -4423,10 +4496,8 @@ function bindPlanHandoffLifecycle(pi: ExtensionAPI): void {
  * alive, never that it may start a task.
  */
 function startPlanHandoffLifecycle(pi: ExtensionAPI, ctx: ExtensionContext): void {
-	const sessionId = (
-		ctx as { sessionManager?: { getSessionId?: () => string | undefined } }
-	).sessionManager?.getSessionId?.();
-	if (typeof sessionId !== "string" || !sessionId) return;
+	const sessionId = sessionIdOf(ctx);
+	if (!sessionId) return;
 	// One registration per session: a second start would leave the mailbox
 	// of the previous agent behind, and a plan that waits in it would wait
 	// for an agent that no longer runs.
@@ -5130,7 +5201,9 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 		let _sessionId = Date.now().toString(36); // Track session for cancellation
 		// The session of the Pi runtime. A countdown belongs to the session
 		// that asked the question.
-		let _piSessionId = "";
+		// The session id itself belongs to the module: the scope of a
+		// session is captured by the module, so a reload that misses this
+		// initializer still knows the session it runs in.
 		// The session the running countdown belongs to. A countdown of a
 		// session that is gone must not draw its status any more.
 		let _countdownSessionId = "";
@@ -5813,37 +5886,22 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					logQuestionTransition(requestId, outcome, why),
 			});
 		}
+		// The module ends the wait of a session that ended, so the scope of
+		// a session can be captured before this initializer ran.
+		endWaitOfSession = endWait;
 
 		// Capture UI context from session_start
 		pi.on("session_start", (_event, ctx) => {
-			activeExtensionContext = ctx;
 			// The session of the runtime: the countdown of a question belongs
 			// to the session that asked it.
-			const sessionId = (
-				ctx as { sessionManager?: { getSessionId?: () => string | undefined } }
-			).sessionManager?.getSessionId?.();
-			if (typeof sessionId === "string" && sessionId) {
-				if (_piSessionId && _piSessionId !== sessionId) {
-					// The session changed: the wait of the old session is
-					// over with it. The question is closed and the wait
-					// state is cleared, so the judge is not asked about a
-					// question that nobody can answer any more.
-					endWait("session-switched");
-				}
-				_piSessionId = sessionId;
-				activeSessionId = sessionId;
-				// The owner of the request that was running in this session
-				// is restored: a session that is resumed continues the
-				// request that was running in it, and an advisory that
-				// waits in the queue of that session belongs to that
-				// request. A session that carries no owner owns nothing of
-				// an old request: it begins with a request of its own.
-				const restoredOwner = readIntakeOwner(sessionId);
-				if (restoredOwner) {
-					requestScopeTracker.restore(restoredOwner);
-				} else {
-					requestScopeTracker.reset();
-				}
+			const sessionId = sessionIdOf(ctx);
+			if (sessionId) {
+				// The scope is captured by the module, so a reload that
+				// misses the initializer of the extension still runs in the
+				// scope of the session that starts.
+				captureSessionScope(ctx, sessionId);
+			} else {
+				activeExtensionContext = ctx;
 			}
 			// The lifecycle of the handoff is owned by the module: the binding
 			// of the extension starts it, and the delegation covers the case
@@ -6072,7 +6130,18 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			// Detect new work cycle: check if message contains tool usage
 			// Tool calls indicate actual work being done, not just status replies
 			const hasToolUsage = Array.isArray(msg.content) && 
-				msg.content.some((block) => block.type === "tool_use");
+				msg.content.some(
+					(block) => block.type === "toolCall" || block.type === "tool_use",
+				);
+
+			// Leaked tool framing cannot ask the owner a question. A wait
+			// created from it would block recovery of the same response.
+			if (
+				repetitionGuard.stoppedByGuard() ||
+				detectMalformedFraming({ text: content, hadToolCall: hasToolUsage }).detected
+			) {
+				return;
+			}
 			
 			// Only reset completion deduplication when new work is detected
 			// This prevents repeated notifications after informational replies
