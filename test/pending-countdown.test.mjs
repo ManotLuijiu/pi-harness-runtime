@@ -623,8 +623,18 @@ test("the countdown is stopped on every way out of the wait", () => {
 		);
 	}
 
-	const shutdown = indexSource.indexOf('pi.on("session_shutdown"');
+	// The shutdown of the auto-continue, not the first shutdown of the
+	// source: several owners listen to the end of the session.
+	const autoContinueShutdown = indexSource.indexOf("// Cancel the auto-continue interval");
+	const shutdown = indexSource.lastIndexOf(
+		'pi.on("session_shutdown"',
+		autoContinueShutdown,
+	);
 	assert.notEqual(shutdown, -1, "the shutdown of the session exists");
+	assert.ok(
+		shutdown < autoContinueShutdown,
+		"the shutdown of the auto-continue exists",
+	);
 	assert.ok(
 		indexSource.slice(shutdown, shutdown + 800).includes('endWait("session-ended")'),
 		"the shutdown of the session stops the countdown",
