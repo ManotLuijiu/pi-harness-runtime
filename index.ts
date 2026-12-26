@@ -278,7 +278,7 @@ import {
 	contextWaitNotice,
 	headroomVerdict,
 	measureRecoveryHeadroom,
-	resolveReserveTokens,
+	resolveCompactionReserveTokens,
 	type CompactionReserveSettings,
 	type RecoveryHeadroomMeasurement,
 } from "./harness/recovery-headroom.ts";
@@ -509,6 +509,7 @@ import {
 	isProviderOverloadText,
 	createStopReasonTracker,
 	decideSettledRecovery,
+	humanInputAnnouncesRun,
 	isTerminalTruncationFailure,
 } from "./proactive-compact.ts";
 import { aggregateWindows } from "./windows.ts";
@@ -13554,9 +13555,14 @@ issue is not authorized work of the current request).
 		// that prompt, so a compaction which arrives now belongs to the
 		// prompt of the human: Pi sends the prompt itself, and a resume
 		// would start a second run for the same prompt. A message that is
-		// queued into the run that goes starts no run of its own, so nothing
-		// would clear the flag and the recovery of that run would be lost.
-		if (!event.streamingBehavior) humanPromptPending = true;
+		// steered into the run that goes starts no run of its own, so
+		// nothing would clear the flag and the recovery of that run would
+		// be lost. A queued follow-up is a prompt of the human that runs
+		// after the run that goes, so it announces a run like a prompt
+		// that is sent right away.
+		if (humanInputAnnouncesRun(event.streamingBehavior)) {
+			humanPromptPending = true;
+		}
 		// The words of the human are remembered here: Pi reports the input
 		// of the human before the message arrives, and this handler runs
 		// before the message arrives, so a message of the human that repeats
@@ -14846,21 +14852,26 @@ issue is not authorized work of the current request).
 	 * reserve that is not named is the default of pi.
 	 */
 	function readCompactionReserveTokens(ctx: ExtensionContext): number {
-		let settings: CompactionReserveSettings | undefined;
+		// The api of Pi publishes no settings, so the harness reads the two
+		// files that Pi reads: the settings of the agent and the settings of
+		// the project, the project overriding the agent. A reserve that the
+		// api publishes wins over the files: the api of a later Pi may
+		// publish it.
+		let published: CompactionReserveSettings | undefined;
 		try {
-			settings = (
+			published = (
 				pi as unknown as {
 					getSettings?: () => { compaction?: CompactionReserveSettings };
 				}
 			).getSettings?.()?.compaction;
 		} catch {
-			// Settings that cannot be read leave the default of pi.
+			// Settings that cannot be read leave the files to answer.
 		}
-		return resolveReserveTokens(
-			settings,
-			ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
-			DEFAULT_COMPACTION_SETTINGS.reserveTokens,
-		);
+		return resolveCompactionReserveTokens({
+			published,
+			cwd: ctx.cwd,
+			defaultReserve: DEFAULT_COMPACTION_SETTINGS.reserveTokens,
+		});
 	}
 
 	/**

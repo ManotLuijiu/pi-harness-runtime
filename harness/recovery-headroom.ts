@@ -1,3 +1,7 @@
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
 /**
  * The room that is left for another attempt after a compaction.
  *
@@ -65,34 +69,146 @@ export interface RecoveryHeadroomMeasurement {
 	source: string;
 }
 
-/** The settings of the compaction of Pi, as far as the reserve needs them. */
+/**
+ * The compaction settings of Pi, as far as the reserve needs them.
+ *
+ * The compaction settings of Pi carry the reserve of the compaction and
+ * nothing else: the reserve is one number for the whole session and not one
+ * per model.
+ */
 export interface CompactionReserveSettings {
 	reserveTokens?: unknown;
-	modelOverrides?: Record<string, { reserveTokens?: unknown } | undefined>;
+}
+
+/**
+ * The reserve of a setting, when it is a number of tokens.
+ */
+function reserveOf(settings: CompactionReserveSettings | undefined): number | undefined {
+	const value = settings?.reserveTokens;
+	if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+		return value;
+	}
+	return undefined;
 }
 
 /**
  * The reserve that Pi uses for its own compaction.
  *
  * Pi publishes the settings that the user wrote, without its defaults. A
- * setting that is absent is therefore the default of Pi and not zero. The
- * order is the order of Pi: the override of the model, the setting, the
- * default.
+ * setting that is absent is therefore the default of Pi and not zero.
  */
 export function resolveReserveTokens(
 	settings: CompactionReserveSettings | undefined,
-	modelKey: string | undefined,
 	defaultReserve: number,
 ): number {
-	const override = modelKey
-		? settings?.modelOverrides?.[modelKey]?.reserveTokens
-		: undefined;
-	for (const value of [override, settings?.reserveTokens]) {
-		if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
-			return value;
-		}
+	const value = reserveOf(settings);
+	return value !== undefined ? value : defaultReserve;
+}
+
+/**
+ * The path of the core of Pi: a leading tilde is the home of the user.
+ */
+function expandTilde(path: string, home: string): string {
+	if (path === "~") return home;
+	if (path.startsWith("~/")) return join(home, path.slice(2));
+	return path;
+}
+
+/**
+ * The reserve of Pi, as the session sees it.
+ *
+ * The api of Pi publishes no settings, so the harness reads the two files
+ * that Pi reads: the settings of the agent and the settings of the project,
+ * the project overriding the agent. A reserve that the api publishes wins
+ * over the files: the api of a later Pi may publish it. A reserve that
+ * nobody knows is the default of Pi.
+ */
+export function resolveCompactionReserveTokens(options: {
+	published?: CompactionReserveSettings;
+	cwd?: string;
+	agentDir?: string;
+	defaultReserve: number;
+	readFile?: (path: string) => string | undefined;
+}): number {
+	const published = reserveOf(options.published);
+	if (published !== undefined) {
+		return published;
 	}
-	return defaultReserve;
+	const fromFiles = readPiCompactionReserveTokens({
+		cwd: options.cwd,
+		agentDir: options.agentDir,
+		readFile: options.readFile,
+	});
+	return resolveReserveTokens(
+		fromFiles === undefined ? undefined : { reserveTokens: fromFiles },
+		options.defaultReserve,
+	);
+}
+
+/**
+ * The reserve of Pi, read from the settings that Pi itself reads.
+ *
+ * The extension api of Pi publishes no settings, so the harness reads the
+ * two files that Pi reads: the settings of the agent and the settings of
+ * the project, the project overriding the agent. A file that is missing,
+ * unreadable or broken leaves the reserve unknown, and the unknown reserve
+ * is the default of Pi.
+ *
+ * Pi ignores the settings of the project when the project is not trusted,
+ * and the extension api publishes no trust state, so the harness cannot
+ * know it and reads the file of the project anyway. The reserve only moves
+ * the estimate of the room, and the room is measured again at every
+ * boundary.
+ */
+export function readPiCompactionReserveTokens(options?: {
+	cwd?: string;
+	agentDir?: string;
+	readFile?: (path: string) => string | undefined;
+}): number | undefined {
+	const read =
+		options?.readFile ??
+		((path: string): string | undefined => {
+			try {
+				if (!existsSync(path)) return undefined;
+				return readFileSync(path, "utf8");
+			} catch {
+				return undefined;
+			}
+		});
+
+	const home = process.env.HOME || process.env.USERPROFILE || homedir();
+	// The core of Pi reads the agent directory from this variable and
+	// expands a leading tilde, so the harness reads the same settings file
+	// as the core.
+	const agentDir = expandTilde(
+		options?.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? join(home, ".pi", "agent"),
+		home,
+	);
+	const cwd = options?.cwd ?? process.cwd();
+
+	const global = readSettings(read(join(agentDir, "settings.json")));
+	const project = readSettings(read(join(cwd, ".pi", "settings.json")));
+
+	const reserve =
+		project?.compaction?.reserveTokens ?? global?.compaction?.reserveTokens;
+	return typeof reserve === "number" && Number.isFinite(reserve) && reserve >= 0
+		? reserve
+		: undefined;
+}
+
+/** The compaction part of a settings file. A broken file is no file. */
+function readSettings(
+	text: string | undefined,
+): { compaction?: { reserveTokens?: unknown } } | undefined {
+	if (!text) return undefined;
+	try {
+		const parsed = JSON.parse(text) as {
+			compaction?: { reserveTokens?: unknown };
+		};
+		return parsed && typeof parsed === "object" ? parsed : undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 function finiteNumber(value: number | null | undefined): number | undefined {

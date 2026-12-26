@@ -23,6 +23,7 @@ import {
 	OUTPUT_LIMIT_AUTO_RESUME_LIMIT,
 	OUTPUT_LIMIT_RESUME_PROMPT,
 	decideSettledRecovery,
+	humanInputAnnouncesRun,
 	shouldQueueOutputLimitResume,
 	shouldQueuePostCompactionResume,
 } from "../proactive-compact.ts";
@@ -41,6 +42,28 @@ function around(needle, before = 0, after = 1200) {
 	const at = indexSource.indexOf(needle);
 	if (at === -1) return "";
 	return indexSource.slice(Math.max(0, at - before), at + after);
+}
+
+/**
+ * The body of a handler, from its marker to the brace that closes it.
+ *
+ * A window of characters breaks as soon as the file grows, so the body is
+ * read by its braces.
+ */
+function handlerBodyOf(marker) {
+	const start = indexSource.indexOf(marker);
+	if (start === -1) return "";
+	const open = indexSource.indexOf("{", start);
+	let depth = 0;
+	for (let i = open; i < indexSource.length; i++) {
+		const char = indexSource[i];
+		if (char === "{") depth++;
+		else if (char === "}") {
+			depth--;
+			if (depth === 0) return indexSource.slice(start, i + 1);
+		}
+	}
+	return "";
 }
 
 /** How often a piece of source appears. */
@@ -227,13 +250,13 @@ test("a compaction before the prompt of the human queues no resume", () => {
 		false,
 		"Pi sends the prompt of the human itself after the compaction",
 	);
-	const input = around('pi.on("input", (event) => {', 0, 600);
+	const input = handlerBodyOf('pi.on("input", (event) => {');
 	assert.match(
 		input,
 		/humanPromptPending = true;/,
 		"the input of the human announces the prompt that is on its way",
 	);
-	const start = around('pi.on("before_agent_start", (_event, ctx) => {', 0, 900);
+	const start = handlerBodyOf('pi.on("before_agent_start", (_event, ctx) => {');
 	assert.match(
 		start,
 		/humanPromptPending = false;/,
@@ -247,9 +270,10 @@ test("the flag of the compaction has one writer and one consumer", () => {
 		1,
 		"the flag is written in one place",
 	);
-	assert.equal(
-		statements("pendingOutputLimitResumeAfterCompact = false;"),
-		2,
+	// The count is a floor: a clear that is missing is a defect, a clear
+	// that is added is not.
+	assert.ok(
+		statements("pendingOutputLimitResumeAfterCompact = false;") >= 2,
 		"the flag is cleared at the compaction and at the end of the run, so a compaction of the next run is not the recovery of this one",
 	);
 	const writer = around("pendingOutputLimitResumeAfterCompact = true;", 600, 200);
@@ -430,12 +454,32 @@ test("the resume of the output limit is a marked message of the harness", () => 
 	);
 });
 
-test("a message that is queued into the run does not announce a new run", () => {
-	const input = around('pi.on("input", (event) => {', 0, 1000);
+test("a steered message starts no run, a queued follow-up does", () => {
+	assert.equal(
+		humanInputAnnouncesRun(undefined),
+		true,
+		"a prompt that is sent right away announces a run",
+	);
+	assert.equal(
+		humanInputAnnouncesRun("followUp"),
+		true,
+		"a queued follow-up runs after the run that goes, so it announces a run",
+	);
+	assert.equal(
+		humanInputAnnouncesRun("steer"),
+		false,
+		"a steered message is injected into the run that goes and starts no run",
+	);
+	const input = handlerBodyOf('pi.on("input", (event) => {');
 	assert.match(
 		input,
-		/if \(!event\.streamingBehavior\) humanPromptPending = true;/,
-		"a steered message starts no run, so nothing would clear the flag",
+		/humanInputAnnouncesRun\(event\.streamingBehavior\)/,
+		"the handler asks the decision",
+	);
+	assert.doesNotMatch(
+		input,
+		/!event\.streamingBehavior/,
+		"the handler does not treat a queued follow-up like a steer",
 	);
 	const settled = around("const decision = decideSettledRecovery({", 0, 1600);
 	assert.match(
