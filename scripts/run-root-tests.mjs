@@ -125,7 +125,10 @@ for (const file of files) {
 	// so both streams are needed for the summary. The path is relative to
 	// the repository root: bun treats an argument as a filter, and a
 	// relative path avoids the glob-like characters of an absolute one.
-	const result = spawnSync(bun, ["test", `./${file}`], {
+	// Bun allows a test five seconds by default, and a check that packs
+	// the tarball needs longer than that on a cold runner. The node runner
+	// gives its tests the same budget; bun gets it here.
+	const result = spawnSync(bun, ["test", `--timeout=${PER_FILE_TIMEOUT_MS}`, `./${file}`], {
 		cwd: root,
 		encoding: "utf8",
 		timeout: PER_FILE_TIMEOUT_MS,

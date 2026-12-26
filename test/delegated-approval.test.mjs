@@ -650,7 +650,12 @@ test("the deadline of the timer claims the decision", async () => {
 		// delays the timer of the runtime, and a slow timer is not a failure
 		// of the claim. The bound keeps the test finite when the claim never
 		// comes, so a real defect still fails the test.
-		const bound = Date.now() + 10_000;
+		// The suite runs its files in parallel and the checks that pack
+		// the tarball are heavy, so the timer of the runtime can wait
+		// longer than the fifty milliseconds of its deadline. The bound
+		// is generous on purpose: it decides how long the test waits for
+		// the claim, and a claim that never comes still fails the test.
+		const bound = Date.now() + 30_000;
 		while (runtime.get("q-1").state === "pending" && Date.now() < bound) {
 			await new Promise((resolve) => setTimeout(resolve, 10));
 		}
