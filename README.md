@@ -440,6 +440,55 @@ With the bridge on, the worker gets the MCP server of the bridge instead
 of the MCP servers of the machine. The server speaks MCP over stdio
 (`packages/agent-bridge/dist/cli.js`).
 
+### Let Pi ask Codex and Claude Code
+
+The other direction is a switch of its own. With it on, the agent in Pi gets
+the tool `agent_consult` and can ask the `codex` or the `claude` of your
+machine a question:
+
+```bash
+PI_AGENT_COMMUNICATION=1 pi
+```
+
+To keep it on, add this line to your `~/.zshrc` (or `~/.bashrc`), open a new
+terminal and start Pi again:
+
+```bash
+export PI_AGENT_COMMUNICATION=1
+```
+
+It is off by default on purpose: a question uses the quota of your own Codex
+or Claude subscription and sends content of the project to that provider.
+Messages from Codex and Claude Code to Pi do not need this switch.
+
+### Connect Claude Code
+
+Run this once in the project, and then start Claude Code again:
+
+```bash
+claude mcp add --scope local pi_bridge \
+  -e PI_AGENT_BRIDGE_WORKSPACE="$PWD" \
+  -e PI_AGENT_BRIDGE_AGENT_ID=claude \
+  -e PI_AGENT_BRIDGE_LABEL="Claude Code" \
+  -- node ~/.pi/agent/npm/node_modules/pi-harness-runtime/packages/agent-bridge/dist/cli.js
+```
+
+The local scope keeps the paths of your machine out of the repository.
+
+### Wait for the answer
+
+A message starts an idle Pi session by itself, and a busy one takes it when it
+is free. The sender waits for the answer with one command, which ends when the
+work is completed, blocked or has a question:
+
+```bash
+harness-codex-result --correlation <correlation id> --wait 600000
+```
+
+Claude Code can run it as a background command and goes on by itself when the
+answer is there. Pi cannot start a turn in a Codex or Claude Code session that
+is already open: `agent_consult` starts a new worker instead.
+
 ### The automatic setup of the bridge
 
 The registration of the bridge is automatic. An install or an update of the
@@ -510,7 +559,7 @@ own machine.
 |---|---|
 | `agent_list` | the live instances and their identity (agent id, session, generation, workspace, host, busy) |
 | `agent_send` | a message for one instance (`inform`, `review` or `implement`) |
-| `agent_result` | the replies of an exchange: accepted, completed, blocked or question |
+| `agent_result` | the replies of an exchange: accepted, completed, blocked or question. The completed reply carries the answer of the session |
 | `agent_cancel` | a message that shall not be delivered |
 
 ### The rules
@@ -1821,3 +1870,10 @@ These RFCs address real runtime failures:
 - The human needs mobile/tablet notifications.
 - Headless servers cannot open interactive login windows for MiniMax usage console.
 - The runtime must continue executing after the chat session ends, the SSH session disconnects, or the provider quota exhausts.
+
+## Credits
+
+The communication between Claude Code, Codex and the agent in Pi is inspired
+by [Frenemy](https://github.com/noblehacks/frenemy) by Zakariya Syed
+([noblehacks](https://github.com/noblehacks)), released under the MIT License.
+Thank you for showing that the agents can talk to each other.

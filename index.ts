@@ -67,6 +67,7 @@ import type { PlanIntakeGate } from "./harness/plan-handoff-intake.ts";
 import { registerPlanHandoffIntakeTool } from "./harness/plan-handoff-intake-tool.ts";
 import type { HandoffLifecycleTodo } from "./harness/plan-handoff-completion.ts";
 import { rebindRetainedHandoffs } from "./harness/plan-handoff-rebind.ts";
+import { HandoffAnswerTracker, spokenText } from "./harness/plan-handoff-answer.ts";
 import { reclaimOrphanedWork } from "./harness/plan-handoff-reclaim.ts";
 import {
 	acknowledgementOf,
@@ -1318,6 +1319,14 @@ const bdHandoffContext = new BdHandoffContext();
  * session is never recorded here.
  */
 const planIntakeRegistry = new PlanIntakeRegistry();
+
+/**
+ * The answers of this session to the handoffs it received.
+ *
+ * The sender of a handoff reads the words of the answer in the reply, and
+ * not only that the work is done.
+ */
+const planHandoffAnswers = new HandoffAnswerTracker();
 
 /**
  * The gate of an assignment, as the state of the handover names it.
@@ -4490,6 +4499,20 @@ function bindPlanHandoffLifecycle(pi: ExtensionAPI): void {
 	pi.on("session_shutdown", () => {
 		stopPlanHandoffLifecycle();
 	});
+	// The words of the session travel back to the sender of a handoff.
+	pi.on("message_end", (event) => {
+		const { role } = event.message;
+		if (role !== "user" && role !== "assistant") return;
+		const text = spokenText(event.message.content);
+		planHandoffAnswers.noteMessage({
+			role,
+			text,
+			fromHarness: role === "user" && messageProvenance.isHarnessText(text),
+		});
+	});
+	pi.on("agent_settled", () => {
+		planHandoffAnswers.noteSettled();
+	});
 }
 
 /**
@@ -4532,9 +4555,14 @@ function startPlanHandoffLifecycle(pi: ExtensionAPI, ctx: ExtensionContext): voi
 				// sees it: the tool of the intake records a
 				// plan only when this session received it.
 				planIntakeRegistry.add(message);
-				await sendHarnessMessage(pi, planDeliveryText(message), {
-					deliverAs: "steer",
-				});
+				const text = planDeliveryText(message);
+				planHandoffAnswers.noteDelivery(message.id, text);
+				try {
+					await sendHarnessMessage(pi, text, { deliverAs: "steer" });
+				} catch (error) {
+					planHandoffAnswers.forgetDelivery(text);
+					throw error;
+				}
 			},
 			// In manual mode the human decides: the plan waits in
 			// the mailbox instead of being handed over.
@@ -4633,6 +4661,7 @@ function startPlanHandoffLifecycle(pi: ExtensionAPI, ctx: ExtensionContext): voi
 							// SAFETY: the items are the todos of the handoff, and they carry the phase that the checks read.
 							items as unknown as TwoPhaseTodoLike[],
 						),
+					answerOf: (handoffId) => planHandoffAnswers.answerOf(handoffId),
 					log: (message) =>
 						logToFile("[plan-handoff]", message),
 				});

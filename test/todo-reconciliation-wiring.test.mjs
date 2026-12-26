@@ -84,7 +84,12 @@ test("the boundary before the settle asks the agent to reconcile", () => {
 });
 
 test("the settle handler asks before it returns", () => {
-	const region = around(indexSource, 'pi.on("agent_settled"', 0, 6000);
+	const region = around(
+		indexSource,
+		'pi.on("agent_settled", async (_event, ctx) => {',
+		0,
+		6000,
+	);
 	assert.ok(region, "the settle handler of the harness is registered");
 	const ask = region.indexOf("await runReconciliationCheckpoint();");
 	const group = region.indexOf("await sharedState.scopeRuntime?.checkGroupFinished();");
