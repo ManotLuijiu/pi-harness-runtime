@@ -59,13 +59,21 @@ test("the lifecycle of the plan handoff is bound with the extension", () => {
 		/function bindPlanHandoffLifecycle\(pi: ExtensionAPI\): void \{/,
 		"the binding exists",
 	);
+	// The handlers of the binding live in the body of the binding: a
+	// handler that waits elsewhere does not bind the lifecycle in time,
+	// and a search over the whole file accepts the handler of the
+	// initializer in the place of the handler of the binding.
+	const binding = functionBody(
+		"function bindPlanHandoffLifecycle(pi: ExtensionAPI): void {",
+	);
+	assert.ok(binding, "the body of the binding exists");
 	assert.match(
-		indexSource,
+		binding,
 		/pi\.on\("session_start",[\s\S]{0,200}?startPlanHandoffLifecycle\(pi, ctx\)/,
 		"the binding listens to the session that starts",
 	);
 	assert.match(
-		indexSource,
+		binding,
 		/pi\.on\("session_shutdown",[\s\S]{0,200}?stopPlanHandoffLifecycle\(\)/,
 		"the binding listens to the session that ends",
 	);

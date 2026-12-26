@@ -43,6 +43,31 @@ function bodyOf(source, marker, length = 4000) {
 }
 
 /**
+ * The body of a function of the source, from its signature to the brace
+ * that closes it.
+ *
+ * A window of a fixed size is not enough: the window of the binding of the
+ * lifecycle reaches the function that follows it, and that function calls
+ * the owner of the stop itself, so the window would accept a shutdown
+ * that the binding does not own.
+ */
+function functionBodyOf(source, marker) {
+	const start = source.indexOf(marker);
+	assert.ok(start >= 0, `the marker is in the source: ${marker}`);
+	const open = source.indexOf("{", start);
+	let depth = 0;
+	for (let i = open; i < source.length; i++) {
+		const char = source[i];
+		if (char === "{") depth++;
+		else if (char === "}") {
+			depth--;
+			if (depth === 0) return source.slice(start, i + 1);
+		}
+	}
+	return "";
+}
+
+/**
  * A predicate of the harness, flattened so that the line breaks of the
  * source do not matter.
  */
@@ -88,10 +113,21 @@ test("the receiver starts with the registration and stops with the session", () 
 		owner.includes("planReceiver.stop()"),
 		"the receiver stops with the session",
 	);
-	const shutdownIndex = indexSource.indexOf('pi.on("session_shutdown"');
-	assert.ok(shutdownIndex >= 0, "the shutdown is handled");
+	// The shutdown that stops the lifecycle belongs to the binding of the
+	// lifecycle: a search over the whole file accepts the shutdown of the
+	// initializer in its place, and the binding is the one that runs when
+	// the session is replaced before the initializer is done.
+	const binding = functionBodyOf(
+		indexSource,
+		"function bindPlanHandoffLifecycle(pi: ExtensionAPI): void {",
+	);
+	assert.ok(binding, "the body of the binding exists");
 	assert.ok(
-		indexSource.includes("stopPlanHandoffLifecycle();"),
+		binding.includes('pi.on("session_shutdown"'),
+		"the binding listens to the session that ends",
+	);
+	assert.ok(
+		binding.includes("stopPlanHandoffLifecycle();"),
 		"the shutdown of the session stops the lifecycle of the handoff",
 	);
 });
