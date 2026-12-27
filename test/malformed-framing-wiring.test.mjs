@@ -33,7 +33,7 @@ const scopeSource = readFileSync(
 test("the harness imports the guard of the framing", () => {
 	assert.match(
 		indexSource,
-		/import \{\s*MalformedFramingGuard,\s*MALFORMED_FRAMING_REASON,\s*MALFORMED_FRAMING_RESUME_PROMPT,\s*decideMalformedFramingRecovery,\s*detectMalformedFraming,\s*\} from "\.\/harness\/malformed-framing\.ts";/,
+		/import \{\s*MalformedFramingGuard,\s*MALFORMED_FRAMING_REASON,\s*MALFORMED_FRAMING_RESUME_PROMPT,\s*decideMalformedFramingRecovery,\s*detectMalformedFraming,\s*withoutStreamedInvocation,\s*\} from "\.\/harness\/malformed-framing\.ts";/,
 		"the harness imports the guard of the framing",
 	);
 });

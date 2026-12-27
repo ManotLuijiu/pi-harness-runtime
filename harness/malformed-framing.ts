@@ -52,6 +52,16 @@ export const MALFORMED_FRAMING_REASON = "malformed-framing";
  */
 const INVOKE_FRAME = /<invoke\s+name="[^"]{1,64}">|<\/invoke>/;
 
+// Require the provider marker next to an opening tag before interrupting a
+// live stream. Either signal on its own can appear in ordinary prose.
+const STREAMED_INVOCATION = /\]<\]minimax\[>\[\s{0,32}<invoke\s{1,32}name="[\w.:-]{1,64}">/;
+const STREAMED_INVOCATION_TAIL = MALFORMED_FRAMING_MARKER.length + 145;
+
+export function withoutStreamedInvocation(text: string): string {
+	const start = text.search(STREAMED_INVOCATION);
+	return start < 0 ? text : text.slice(0, start).trimEnd();
+}
+
 /**
  * The number of the continuations that one request may receive.
  *
@@ -300,6 +310,33 @@ export interface MalformedFramingState {
  * again and again is continued at most a few times.
  */
 export class MalformedFramingGuard {
+	private streamTail = "";
+	private stopped = false;
+
+	startMessage(): void {
+		this.streamTail = "";
+	}
+
+	observeTextDelta(delta: string): boolean {
+		if (this.stopped) return false;
+		const text = this.streamTail + delta;
+		this.streamTail = text.slice(-STREAMED_INVOCATION_TAIL);
+		return STREAMED_INVOCATION.test(text);
+	}
+
+	noteStreamStop(): void {
+		this.stopped = true;
+	}
+
+	stoppedStream(): boolean {
+		return this.stopped;
+	}
+
+	clearStreamStop(): void {
+		this.stopped = false;
+		this.startMessage();
+	}
+
 	/** The framing of the run that is alive now. */
 	private live: MalformedFramingState | undefined;
 	/** The continuation of the run was already sent. */
@@ -400,6 +437,7 @@ export class MalformedFramingGuard {
 	resetRun(): void {
 		this.live = undefined;
 		this.recovered = false;
+		this.clearStreamStop();
 	}
 
 	/**
@@ -409,8 +447,7 @@ export class MalformedFramingGuard {
 	 * not in it.
 	 */
 	reset(): void {
-		this.live = undefined;
-		this.recovered = false;
+		this.resetRun();
 		this.recoveries.clear();
 	}
 }

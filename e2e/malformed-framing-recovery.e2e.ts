@@ -84,9 +84,8 @@ const MALFORMED_TEXT = `${MARKER}\n${INVOKE_FRAME}`;
  * - "truncated": the stream of the malformed answer ends without a
  *   message_stop, so the adapter of the installed pi fails the turn with a
  *   real error and the auto-retry of the pi is the recovery that runs.
- * - "completed": the stream of the malformed answer is well formed and ends
- *   with a message_stop, so the turn ends without an error: the framing
- *   arrives as the answer of the agent and nothing fails.
+ * - "completed": the provider would finish normally. The harness should
+ *   interrupt the stream before the provider writes the checkpoint body.
  */
 type ProviderMode = "truncated" | "completed";
 
@@ -95,12 +94,8 @@ const checklist = new Checklist();
 /**
  * The synthetic model provider.
  *
- * The first answer of the agent is malformed: it carries the marker and the
- * frame of the provider as text and its stream ends without a message_stop,
- * so the adapter of pi fails the turn with a real error. Every later answer
- * in the truncated case is well formed. In the completed case a second
- * leak follows a successful Todo call, so the fixture can distinguish a
- * new interruption from a recovery that made no progress.
+ * The truncated case exercises Pi's transport retry. In the completed case
+ * two leaks are separated by a successful Todo call so each can recover.
  */
 class SyntheticModelProvider {
 	private readonly server: Server;
@@ -110,6 +105,7 @@ class SyntheticModelProvider {
 	readonly todoCalls: Array<Record<string, unknown>> = [];
 	/** The texts of the user messages of the requests. */
 	readonly userTexts: string[] = [];
+	checkpointPayloadSent = false;
 	port = 0;
 
 	constructor(private readonly mode: ProviderMode = "truncated") {
@@ -175,7 +171,7 @@ class SyntheticModelProvider {
 	/**
 	 * The malformed answer.
 	 *
-	 * The stream carries the marker and the frame of the provider as text
+	 * The stream carries the marker as text
 	 * and ends without a message_stop, so the adapter of pi fails the turn.
 	 */
 	private answerMalformed(res: ServerResponse): void {
@@ -206,7 +202,7 @@ class SyntheticModelProvider {
 			{
 				type: "content_block_delta",
 				index: 0,
-				delta: { type: "text_delta", text: MALFORMED_TEXT },
+				delta: { type: "text_delta", text: MARKER },
 			},
 			{ type: "content_block_stop", index: 0 },
 		];
@@ -219,18 +215,13 @@ class SyntheticModelProvider {
 		res.end();
 	}
 
-	/**
-	 * The malformed answer of a stream that ends normally.
-	 *
-	 * The stream is well formed and ends with a message_stop, so the turn of
-	 * the installed pi ends without an error: the framing of the provider
-	 * arrives as the answer of the agent, and nothing fails.
-	 */
+	/** The first leak is split across deltas and precedes a delayed payload. */
 	private answerCompletedMalformed(res: ServerResponse): void {
 		this.answer(
 			res,
 			null,
-			`${MARKER}<invoke name="todo">${MARKER}<action>update${MARKER}</action>\nI need your explicit approval before I continue. Want me to implement A, or A+B?`,
+			`Let me record the checkpoint. ${MARKER}<invoke\n name="exploration_checkpoint">`,
+			`${MARKER}<findings>Leaked checkpoint payload. Want me to continue?</findings>`,
 		);
 	}
 
@@ -257,6 +248,7 @@ class SyntheticModelProvider {
 		res: ServerResponse,
 		tool: { id: string; name: string; input: Record<string, unknown> } | null,
 		text?: string,
+		delayedPayload?: string,
 	): void {
 		const content = tool
 			? [{ type: "tool_use", id: tool.id, name: tool.name, input: tool.input }]
@@ -316,9 +308,30 @@ class SyntheticModelProvider {
 			},
 			{ type: "message_stop" },
 		];
-		for (const event of events) {
+		const write = (event: (typeof events)[number]) => {
 			res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+		};
+		if (delayedPayload !== undefined && text !== undefined) {
+			write(events[0]);
+			write(events[1]);
+			const sendText = (chunk: string) => write({
+				type: "content_block_delta",
+				index: 0,
+				delta: { type: "text_delta", text: chunk },
+			});
+			const split = text.indexOf(MARKER) + 7;
+			sendText(text.slice(0, split));
+			sendText(text.slice(split));
+			const timer = setTimeout(() => {
+				this.checkpointPayloadSent = true;
+				sendText(delayedPayload);
+				events.slice(3).forEach(write);
+				res.end();
+			}, 5000);
+			res.once("close", () => clearTimeout(timer));
+			return;
 		}
+		events.forEach(write);
 		res.end();
 	}
 
@@ -602,6 +615,7 @@ interface CaseOutcome {
 	settled: number;
 	/** The marked resumes of the harness in the transcript. */
 	markedResumes: number;
+	checkpointPayloadSent: boolean;
 	/** The tool calls of the todo list of the transcript. */
 	todoCalls: Array<Record<string, unknown>>;
 }
@@ -669,9 +683,8 @@ async function runCase(mode: ProviderMode): Promise<CaseOutcome> {
 			await waitFor(() => provider.requests >= 2, RECOVERY_TIMEOUT_MS);
 			await waitFor(() => host.messageEndTexts.length > 0, RECOVERY_TIMEOUT_MS);
 		} else {
-			// Both malformed answers settle without a provider error. Each
-			// should receive one continuation, with a successful Todo call
-			// separating the two.
+			// Each leak should receive one continuation, with a successful
+			// Todo call between the two.
 			await waitFor(() => host.settled >= 1, RECOVERY_TIMEOUT_MS);
 			await waitFor(
 				() => markedResumesOf(sessionDir) >= 2,
@@ -716,6 +729,7 @@ async function runCase(mode: ProviderMode): Promise<CaseOutcome> {
 			answerTexts: host.messageEndTexts,
 			settled: host.settled,
 			markedResumes: marked,
+			checkpointPayloadSent: provider.checkpointPayloadSent,
 			todoCalls,
 		};
 	} finally {
@@ -763,8 +777,12 @@ async function main(): Promise<void> {
 		`the run of the normally completed malformed answer settled (${completed.settled} settlement(s))`,
 	);
 	checklist.check(
-		(completed.answerTexts[0] ?? "").includes(MARKER),
-		"the framing of the provider arrived as the answer of the agent",
+		!completed.checkpointPayloadSent,
+		"Pi recovered before the provider sent the checkpoint payload",
+	);
+	checklist.check(
+		completed.answerTexts[0] === "Let me record the checkpoint.",
+		"the finalized answer preserves the preamble and removes the leaked frame",
 	);
 	checklist.check(
 		completed.markedResumes === 2,

@@ -336,6 +336,7 @@ import {
 	MALFORMED_FRAMING_RESUME_PROMPT,
 	decideMalformedFramingRecovery,
 	detectMalformedFraming,
+	withoutStreamedInvocation,
 } from "./harness/malformed-framing.ts";
 import {
 	buildAutoResumeMessage,
@@ -3139,6 +3140,10 @@ const repetitionGuard = new RepetitionGuardRuntime({
  */
 const malformedFramingGuard = new MalformedFramingGuard();
 
+function stoppedByOutputGuard(): boolean {
+	return repetitionGuard.stoppedByGuard() || malformedFramingGuard.stoppedStream();
+}
+
 /**
  * The identity of the row of the guard of the repetition.
  *
@@ -3722,7 +3727,7 @@ function recordRunStop(cause: RunStopCause): void {
 function recordSettledRunStop(aborted: boolean): void {
 	const cause = settleRunStop({
 		aborted,
-		stoppedByGuard: repetitionGuard.stoppedByGuard(),
+		stoppedByGuard: stoppedByOutputGuard(),
 		stoppedInternally: readInternalControlTurnStop(),
 	});
 	if (cause) recordRunStop(cause);
@@ -6170,7 +6175,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			// Leaked tool framing cannot ask the owner a question. A wait
 			// created from it would block recovery of the same response.
 			if (
-				repetitionGuard.stoppedByGuard() ||
+				stoppedByOutputGuard() ||
 				detectMalformedFraming({ text: content, hadToolCall: hasToolUsage }).detected
 			) {
 				return;
@@ -13650,6 +13655,7 @@ issue is not authorized work of the current request).
 		// clean, and the run that repeated itself does not follow the human
 		// into the new session.
 		repetitionGuard.reset();
+		malformedFramingGuard.reset();
 	});
 
 	pi.on("agent_start", async () => {
@@ -13660,6 +13666,7 @@ issue is not authorized work of the current request).
 		// The stop of the guard of a repetition belongs to the run that is
 		// going as well: the next run does not inherit it.
 		repetitionGuard.clearStoppedByGuard();
+		malformedFramingGuard.clearStreamStop();
 		// The component that stopped the run belongs to the run that is
 		// going: the next run of the model does not inherit the stop of
 		// this one, and it does not inherit its record either.
@@ -13716,7 +13723,7 @@ issue is not authorized work of the current request).
 			// recovery of that quota stays owed. The Escape of the human
 			// ends every pending resume.
 			const stoppedByHarness =
-				readInternalControlTurnStop() || repetitionGuard.stoppedByGuard();
+				readInternalControlTurnStop() || stoppedByOutputGuard();
 			if (stoppedByHarness) {
 				providerRecoveryRuntime?.cancelProviderResumes();
 			} else {
@@ -13808,34 +13815,35 @@ issue is not authorized work of the current request).
 		return typeof errorMessage === "string" && errorMessage.trim().length > 0;
 	}
 
-	/**
-	 * Mark an answer that carries a malformed framing of the provider.
-	 *
-	 * The answer is examined when it ends: the text of the answer and the
-	 * tool calls it carried are both known there. The fact is marked, and
-	 * the continuation is decided at the boundary of the run.
-	 */
-	function noteMalformedFramingOfAnswer(message: unknown): void {
-		const text = textBlocksOfMessage(message);
-		if (!text) return;
-		// A turn that failed is recovered by the failure path of the
-		// provider, and the guard of the framing stays out of it.
-		if (carriesError(message)) return;
-		const finding = detectMalformedFraming({
-			text,
-			hadToolCall: carriesToolCall(message),
-		});
-		if (!finding.detected) return;
+	function markMalformedFraming(reason: string): void {
 		malformedFramingGuard.mark({
 			sessionId: activeSessionId,
 			requestGeneration: requestScopeTracker.generation,
-			reason: finding.reason ?? "the answer carries a malformed framing",
+			reason,
 		});
 		logToFile(
 			"[malformed-framing]",
-			`the answer of the provider carries a malformed framing (${finding.reason})`,
+			reason,
 		);
 	}
+
+	function noteMalformedFramingOfAnswer(message: unknown): void {
+		// A stream stop already marked this run. Other failed turns use
+		// provider recovery.
+		if (malformedFramingGuard.stoppedStream()) return;
+		if (carriesError(message)) return;
+		const finding = detectMalformedFraming({
+			text: textBlocksOfMessage(message),
+			hadToolCall: carriesToolCall(message),
+		});
+		if (finding.detected) {
+			markMalformedFraming(finding.reason ?? "the answer carries malformed framing");
+		}
+	}
+
+	pi.registerMarkdownTransformer?.((markdown, context) =>
+		context.messageType === "assistant" ? withoutStreamedInvocation(markdown) : markdown,
+	);
 
 	/**
 	 * Record the observations of the turn that ended.
@@ -13867,12 +13875,25 @@ issue is not authorized work of the current request).
 	// The mark comes first: the stop of the guard is not the stop of the
 	// human, and only the stop of the guard may be recovered.
 	pi.on("message_update", (event, ctx) => {
+		if (event.assistantMessageEvent.type === "text_start") {
+			malformedFramingGuard.startMessage();
+		}
 		const delta = textDeltaOf(event.assistantMessageEvent);
 		if (!delta) return;
 		// The delta of the stream is one of the layers of the capture, and it
 		// is the only layer that the harness sees while the answer arrives.
 		if (providerObservationFile()) {
 			rememberProviderObservationDelta(delta);
+		}
+		if (ctx.signal?.aborted || stoppedByOutputGuard()) return;
+		if (
+			!carriesToolCall(event.message) &&
+			malformedFramingGuard.observeTextDelta(delta)
+		) {
+			markMalformedFraming("MiniMax streamed a tool invocation as text");
+			malformedFramingGuard.noteStreamStop();
+			ctx.abort();
+			return;
 		}
 		const state = repetitionGuard.observeDelta(delta, () => {
 			// The runtime marked the guard before it called this: the state
@@ -13904,6 +13925,7 @@ issue is not authorized work of the current request).
 	// survives it.
 	pi.on("message_start", () => {
 		repetitionGuard.newMessage();
+		malformedFramingGuard.startMessage();
 	});
 
 	// The run settled: the repetition that the guard stopped is decided
@@ -14002,26 +14024,25 @@ issue is not authorized work of the current request).
 		);
 	});
 
-	// The run settled: an answer that carried a malformed framing of the
-	// provider is decided here. The turn ended without an error, so nothing
-	// failed and no failure path could recover the run. The continuation
-	// waits for the boundary of the run, so the run that carried the
-	// framing is over before the work starts again.
+	// Recover at settlement, after either an intentional stream stop or
+	// detection in a completed answer.
 	pi.on("agent_settled", async (event) => {
 		const state = malformedFramingGuard.takeState();
 		if (!state) return;
-		// The stop of the human is never overridden: the continuation is not
-		// sent when the human aborted the run. The flag of the event is the
-		// primary fact, and the signal of the run is the fallback.
+		// A stream stop also sets Pi's abort flag. Use its recorded cause
+		// to distinguish it from Escape.
 		const abortedByHuman =
-			("aborted" in event && event.aborted === true) ||
-			activeRunAbortSignal?.aborted === true;
+			readRunStopAttribution() === "human" ||
+			(!malformedFramingGuard.stoppedStream() &&
+				(("aborted" in event && event.aborted === true) || lastRunAborted));
+		const work = await currentRequestWorkState();
 		const decision = decideMalformedFramingRecovery({
 			detected: true,
 			recoveryTried: malformedFramingGuard.recoveryTried(),
 			requestMatches:
+				state.sessionId === activeSessionId &&
 				state.requestGeneration === requestScopeTracker.generation,
-			work: await currentRequestWorkState(),
+			work,
 			paused: todoContinuationHandle?.isExplicitlyPaused() === true,
 			questionOpen: isQuestionOpen(
 				sharedState.pqController?.getCurrentQuestion?.(),
@@ -14057,6 +14078,8 @@ issue is not authorized work of the current request).
 				// neutralizes the continuation when the human replaced the
 				// request in the meantime.
 				scope: "request",
+				requestGeneration: state.requestGeneration,
+				sessionId: state.sessionId,
 			},
 		);
 	});
@@ -14370,7 +14393,7 @@ issue is not authorized work of the current request).
 			// too, because it has to tell a stop of the harness from the
 			// Escape of the human. The start of the next run forgets them,
 			// so the next run of the model does not inherit them.
-			stoppedByGuard: repetitionGuard.stoppedByGuard(),
+			stoppedByGuard: stoppedByOutputGuard(),
 			stoppedInternally: readInternalControlTurnStop(),
 			stopReason: m.stopReason,
 			signalAborted: ctx.signal?.aborted === true,
@@ -14386,13 +14409,27 @@ issue is not authorized work of the current request).
 		if (stop === "guard") {
 			// The guard stopped the run: the provider is not at fault, so
 			// the recovery of the provider does not start. The recovery of
-			// the repetition is decided at the boundary of the run.
+			// the output guards is decided at the boundary of the run.
 			//
 			// The human cancelled nothing, so a quota that is exhausted
 			// keeps waiting for its reset: only the automatic resumes of
 			// the provider die here.
 			providerRecoveryRuntime?.cancelProviderResumes();
 			providerFailureAttemptsInRun = 0;
+			if (malformedFramingGuard.stoppedStream() && event.message.role === "assistant") {
+				const message = event.message;
+				return {
+					message: {
+						...message,
+						content: message.content.map((part) => {
+							if (part.type !== "text") return part;
+							const text = withoutStreamedInvocation(part.text);
+							return text === part.text ? part : { type: "text" as const, text };
+						}),
+						errorMessage: "MiniMax sent a tool invocation as text. The harness stopped the stream.",
+					},
+				};
+			}
 			logToFile(
 				"[repetition-guard]",
 				"the run was stopped by the guard of the repetition",
@@ -16579,7 +16616,7 @@ issue is not authorized work of the current request).
 		// The compaction of the next run is not the recovery of this one.
 		pendingOutputLimitResumeAfterCompact = false;
 		const stoppedByHarness =
-			readInternalControlTurnStop() || repetitionGuard.stoppedByGuard();
+			readInternalControlTurnStop() || stoppedByOutputGuard();
 		const abortedRun =
 			("aborted" in event && event.aborted === true) || lastRunAborted;
 		// The room that is left for another attempt. A recovery that does
@@ -16902,6 +16939,8 @@ issue is not authorized work of the current request).
 			 * on only while that request has work.
 			 */
 			scope?: "request" | "turn";
+			requestGeneration?: number;
+			sessionId?: string;
 		} = {},
 	): Promise<ProviderRecoveryDispatchResult> {
 		try {
@@ -16922,6 +16961,13 @@ issue is not authorized work of the current request).
 					// recovery waits for it instead of losing it.
 					return { dispatched: false, reason: decision.reason };
 				}
+			}
+			if (
+				(options.requestGeneration !== undefined &&
+					options.requestGeneration !== requestScopeTracker.generation) ||
+				(options.sessionId !== undefined && options.sessionId !== activeSessionId)
+			) {
+				return { dispatched: false, reason: "the request was replaced before recovery could be sent" };
 			}
 			// The resume is a message of the harness, not a message of the
 			// human: it carries a marker, so the guard can recognize it when
