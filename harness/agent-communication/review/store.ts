@@ -194,6 +194,30 @@ export interface ReviewRecord {
 	 * when it ends.
 	 */
 	round?: number;
+	/**
+	 * The part of the change that this review carried.
+	 *
+	 * A change whose patch does not fit the limit is split into parts,
+	 * and every part is a review of its own. The record names the number
+	 * of the part and the number of the parts, so that a reader knows
+	 * that the change was read in parts.
+	 */
+	part?: { index: number; total: number };
+	/**
+	 * The digest of the part alone.
+	 *
+	 * The digest of the record names the whole change, because the parts
+	 * of a split are one input. This digest names what this job read.
+	 */
+	partDigest?: string;
+	/**
+	 * The files of the scope that a review does not read.
+	 *
+	 * The build output and the lock files are left out of a review. Their
+	 * change was not reviewed, and the record names them, so that a
+	 * reader of the review knows what it did not cover.
+	 */
+	excludedFiles?: string[];
 	/** The digest of the requirements of the task. */
 	requirementsDigest?: string;
 	/** The revision the task started at, for the re-check of the input. */

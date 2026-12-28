@@ -56,6 +56,9 @@ import {
 } from "./contract.ts";
 import type { ReviewVerdict } from "./contract.ts";
 import { contentDigest, hashText, scopeDigest } from "./digest.ts";
+import { excludeFromReview } from "./scope-filter.ts";
+import { splitPatchIntoParts } from "./parts.ts";
+import type { PatchPart } from "./parts.ts";
 import { ReviewStore, type FindingDisposition, type ReviewRecord } from "./store.ts";
 import { RoundStore } from "./rounds.ts";
 import { roundInstruction, type RoundAnswer, type RoundFinding } from "./round-request.ts";
@@ -383,6 +386,37 @@ interface ReviewContext {
 	 * so the change of such a file was never shown to the reviewer.
 	 */
 	notTextFiles: string[];
+	/**
+	 * The part of the change that this job carries.
+	 *
+	 * A change whose patch does not fit the limit is split into parts,
+	 * and every part is a review of its own.
+	 */
+	part?: { index: number; total: number };
+	/**
+	 * The parts of the change that follow this one.
+	 *
+	 * The parts are reviewed one after the other: the machine allows one
+	 * worker of a vendor at a time.
+	 */
+	remainingParts?: PatchPart[];
+	/**
+	 * The capture of the scope.
+	 *
+	 * The parts that follow read the same capture: the change is
+	 * captured once, and the capture is the input of every part.
+	 */
+	capture?: Awaited<ReturnType<typeof captureScope>>;
+	/** The session that asked for the review. */
+	sender: ConsultSender;
+	/** The worker that reviews. */
+	target: ConsultTarget;
+	/** The number of the round of the task. */
+	round?: number;
+	/**
+	 * The files of the scope that a review does not read.
+	 */
+	excludedFiles?: string[];
 }
 
 /**
@@ -625,6 +659,65 @@ export class ReviewRuntime {
 			return this.refuse(request, "the scope of the review has no change to review");
 		}
 		const requirements = (request.requirements ?? "").trim();
+		// A change whose patch does not fit the limit is split into
+		// parts: a cut patch is a patch that the reviewer did not read,
+		// and a review that reads half a change says nothing about the
+		// change. The parts belong to one round of the task.
+		const parts = splitPatchIntoParts(
+			this.patchEntriesOf(capture),
+			this.patchLimit,
+		);
+		const first = parts[0];
+		if (!first) {
+			return this.refuse(request, "the scope of the review has no change to review");
+		}
+		return this.runPart({
+			request,
+			source,
+			resolved,
+			capture,
+			workspace,
+			requirements,
+			part: first,
+			total: parts.length,
+			remaining: parts.slice(1),
+			round,
+		});
+	}
+
+	/**
+	 * Run one part of a review.
+	 *
+	 * Every part of a split change is a review of its own: it has its
+	 * own job, its own record and its own answer of the reviewer. The
+	 * parts share the round of the task, and the gate receives the
+	 * verdict of the whole round, so that a part that asks for changes
+	 * is not overwritten by a later clean part.
+	 */
+	private runPart(input: {
+		request: ReviewRequest;
+		source: ReviewScopeSource;
+		resolved: { scopeId: string; files: string[]; excluded: string[] };
+		capture: Awaited<ReturnType<typeof captureScope>>;
+		workspace: string;
+		requirements: string;
+		part: PatchPart;
+		total: number;
+		remaining: PatchPart[];
+		round?: number | null;
+	}): ReviewStart {
+		const {
+			request,
+			source,
+			resolved,
+			capture,
+			workspace,
+			requirements,
+			part,
+			total,
+			remaining,
+			round,
+		} = input;
 		const requirementsDigest = hashText(requirements);
 		const scopeKey = `${source.taskId}::${resolved.scopeId}`;
 		// The families of the session that asks for the review.
@@ -706,16 +799,29 @@ export class ReviewRuntime {
 			authorshipIncomplete && decision.independence === "independent"
 				? "unverified"
 				: decision.independence;
-		// The patch that the reviewer reads is the patch of the digest: a
-		// patch that was cut is a patch that the digest names.
-		const patch = this.patchText(capture.patch);
+		// The patch that the reviewer reads is the part of the change
+		// that this job carries. A part that does not fit even alone is
+		// cut, and the cut is a fact of the input.
+		const patch = this.patchText(part.text);
+		// The whole change as the review rebuilds it: the digest of the
+		// round and the re-check of the input both name it, so the two
+		// always agree.
+		const whole = this.patchText(capture.patch, this.patchLimit);
 		// The files whose patch was in the text that was sent: a review
-		// that was cut is a review of these files.
-		const { delivered, undelivered } = this.deliveredFiles(
-			capture.patches ?? [],
-			this.patchLimit,
+		// that was cut is a review of these files. The files of the
+		// other parts are read by the parts that follow.
+		const scopeFilePaths = capture.files.map((file) => file.path);
+		const partPatches = (capture.patches ?? []).filter((entry) =>
+			part.files.includes(entry.path),
 		);
-		const deliveredFiles = patch.truncated ? delivered : files;
+		const cut = this.deliveredFiles(partPatches, this.patchLimit);
+		const deliveredFiles = patch.truncated ? cut.delivered : part.files;
+		const undelivered = [
+			...new Set([
+				...scopeFilePaths.filter((file) => !part.files.includes(file)),
+				...cut.undelivered,
+			]),
+		];
 		const digest = scopeDigest({
 			taskId: source.taskId,
 			scopeId: resolved.scopeId,
@@ -724,8 +830,10 @@ export class ReviewRuntime {
 			requirements,
 			scopeFiles: resolved.files,
 			files: capture.files,
-			patchHash: hashText(patch.text),
-			patchTruncated: patch.truncated,
+			// The digest of a round names the whole change, not the part
+			// that one job carried: the parts of a split are one input.
+			patchHash: hashText(whole.text),
+			patchTruncated: whole.truncated,
 		});
 		const prompt = this.buildPrompt({
 			requirements,
@@ -733,14 +841,20 @@ export class ReviewRuntime {
 			checkpoint: request.checkpoint,
 			deadlineMs: request.timeoutMs ?? this.defaultTimeoutMs,
 			scopeId: resolved.scopeId,
-			files,
-			manifest: capture.manifest,
+			files: part.files,
+			manifest: this.manifestOfPart(capture.manifest, part.files),
 			patch: patch.text,
 			patchTruncated: patch.truncated,
 			withheld: capture.withheld ?? [],
 			undelivered,
 			stagedUncertain: capture.stagedUncertain ?? [],
 			notTextFiles: capture.notTextFiles ?? [],
+			// The change is read in parts: the reviewer knows that the
+			// part it reads is a part of the change.
+			...(total > 1 ? { part: { index: part.index, total } } : {}),
+			// The files that a review does not read: their change was
+			// not reviewed, and the reviewer has to know it.
+			...(resolved.excluded.length > 0 ? { excluded: resolved.excluded } : {}),
 			...(round !== undefined && round !== null
 				? {
 						round: this.roundQuestion(round, source.taskId, capture),
@@ -817,6 +931,19 @@ export class ReviewRuntime {
 			// is taken now, before a fast worker is gone.
 			stagedPath: this.consult.stagedPath(started.jobId),
 			timeoutMs: request.timeoutMs ?? this.defaultTimeoutMs,
+			// The part of the change that this job carries, and the parts
+			// that follow it.
+			...(total > 1 ? { part: { index: part.index, total } } : {}),
+			...(remaining.length > 0 ? { remainingParts: remaining } : {}),
+			// The capture of the scope: the parts that follow read it.
+			capture,
+			// The session that asked, and the worker that reviews: the
+			// part that follows is asked by the same session and of the
+			// same worker.
+			sender: request.sender,
+			target: request.target,
+			...(round !== undefined && round !== null ? { round } : {}),
+			...(resolved.excluded.length > 0 ? { excludedFiles: resolved.excluded } : {}),
 		};
 		this.contexts.set(started.jobId, context);
 		const record: ReviewRecord = {
@@ -851,9 +978,22 @@ export class ReviewRuntime {
 			baselineRevision: source.startRevision ?? null,
 			baselineFiles: source.baselineFiles ?? {},
 			...(source.baselineIndex ? { baselineIndex: source.baselineIndex } : {}),
-			patchHash: hashText(patch.text),
-			patchTruncated: patch.truncated,
+			// The hash of the whole change: the re-check of the input
+			// rebuilds it and compares it, so it names the change and not
+			// the part that this job read.
+			patchHash: hashText(whole.text),
+			patchTruncated: whole.truncated,
 			patchLimit: this.patchLimit,
+			// The part of the change that this job carried, and the digest
+			// of that part alone: the digest of the record names the
+			// whole change, because the parts of a split are one input.
+			...(total > 1 ? { part: { index: part.index, total } } : {}),
+			partDigest: contentDigest(
+				capture.files.filter((file) => part.files.includes(file.path)),
+			),
+			// The files of the scope that a review does not read: their
+			// change was not reviewed, and the record says so.
+			...(resolved.excluded.length > 0 ? { excludedFiles: resolved.excluded } : {}),
 			// The paths that the policy of the consultation held back:
 			// their change was not reviewed, and the record says so.
 			withheld: capture.withheld ?? [],
@@ -1236,10 +1376,65 @@ export class ReviewRuntime {
 		this.contexts.delete(jobId);
 		this.publishVerdict(finished);
 		this.recordRound(finished);
+		// The change is read in parts, and the part that follows starts
+		// when this part is over. A part that failed stops the chain:
+		// the change was not read completely.
+		if (finished.status === "completed") {
+			this.startNextPart(context, finished);
+		}
 		this.log(
 			`[review] ${finished.target} ${finished.status} in ${finished.durationMs}ms (${jobId})`,
 		);
 		return finished;
+	}
+
+	/**
+	 * Start the part that follows the part that is over.
+	 *
+	 * The parts of a split change are reviewed one after the other: the
+	 * machine allows one worker of a vendor at a time. The part that
+	 * follows carries the round of the task, so that a split is one round
+	 * and not three.
+	 */
+	private startNextPart(
+		context: ReviewContext | undefined,
+		finished: ReviewRecord,
+	): void {
+		const next = context?.remainingParts?.[0];
+		if (!context || !next) return;
+		const remaining = context.remainingParts?.slice(1) ?? [];
+		const started = this.runPart({
+			request: {
+				target: context.target ?? finished.target,
+				scope: "task-diff",
+				requirements: context.requirements,
+				workspace: context.workspace,
+				sender: context.sender,
+				timeoutMs: context.timeoutMs,
+				...(context.question ? { question: context.question } : {}),
+				...(context.checkpoint ? { checkpoint: context.checkpoint } : {}),
+			},
+			source: context.source,
+			resolved: {
+				scopeId: context.scopeId,
+				files: context.scopeFiles,
+				excluded: context.excludedFiles ?? [],
+			},
+			capture: context.capture as Awaited<ReturnType<typeof captureScope>>,
+			workspace: context.workspace,
+			requirements: context.requirements,
+			part: next,
+			total: context.part?.total ?? remaining.length + 1,
+			remaining,
+			round: finished.round ?? context.round ?? null,
+		});
+		if (started.status !== "running") {
+			this.log(
+				`[review] the next part of the change did not start: ${
+					started.diagnostic ?? "unknown reason"
+				}`,
+			);
+		}
 	}
 
 	/**
@@ -1255,6 +1450,12 @@ export class ReviewRuntime {
 		if (record.status !== "completed") return;
 		if (!record.payload) return;
 		const round = record.round ?? this.roundNumberOf(record);
+		// The parts of a split change share one round: the round of the
+		// task is counted once, and not once per part.
+		const known = this.rounds
+			.read(record.taskId)
+			.rounds.some((entry) => entry.round === round);
+		if (known) return;
 		this.rounds.recordRound(record.taskId, {
 			round,
 			jobId: record.jobId,
@@ -1291,12 +1492,14 @@ export class ReviewRuntime {
 		if (record.status !== "completed") return;
 		if (!record.payload) return;
 		if (record.stale) return;
+		const aggregate = this.aggregateOfRound(record);
+		if (!aggregate) return;
 		const digest = record.contentDigest ?? record.digest;
 		try {
-			this.gate(record.payload.verdict, {
+			this.gate(aggregate.verdict, {
 				jobId: record.jobId,
 				digest,
-				message: record.payload.summary,
+				message: aggregate.message,
 			});
 		} catch (error) {
 			this.log(
@@ -1305,6 +1508,68 @@ export class ReviewRuntime {
 				}`,
 			);
 		}
+	}
+
+	/**
+	 * The verdict of the round of a task.
+	 *
+	 * A change that is too large for one review is split into parts, and
+	 * every part is a review of its own. The gate holds one verdict, and
+	 * it is the verdict of the whole round: a part that asks for changes
+	 * is not overwritten by a later clean part. A round that is not over
+	 * yet is blocked, because the rest of the change is not read.
+	 */
+	private aggregateOfRound(record: ReviewRecord): {
+		verdict: ReviewVerdict;
+		message: string;
+	} | undefined {
+		const payload = record.payload;
+		if (!payload) return undefined;
+		const round = record.round;
+		if (round === undefined) {
+			return { verdict: payload.verdict, message: payload.summary };
+		}
+		const parts = this.store
+			.list()
+			.filter(
+				(other) => other.taskId === record.taskId && other.round === round,
+			);
+		const total = Math.max(
+			...parts.map((other) => other.part?.total ?? 1),
+			1,
+		);
+		const finished = parts.filter(
+			(other) => other.status === "completed" && other.payload && !other.stale,
+		);
+		const failed = parts.filter((other) => other.status !== "completed");
+		const summaries = finished
+			.map((other) => other.payload?.summary ?? "")
+			.filter((summary) => summary.length > 0);
+		const notes: string[] = [];
+		if (failed.length > 0) {
+			notes.push(
+				`${failed.length} part(s) of the change did not finish: the change was not read completely`,
+			);
+		}
+		if (finished.length < total) {
+			notes.push(
+				`${finished.length} of ${total} parts of the change are read; the review is not over yet`,
+			);
+		}
+		const verdict: ReviewVerdict =
+			failed.length > 0
+				? "blocked"
+				: finished.some((other) => other.payload?.verdict === "changes_requested")
+					? "changes_requested"
+					: finished.some((other) => other.payload?.verdict === "blocked")
+						? "blocked"
+						: finished.length < total
+							? "blocked"
+							: "approved";
+		return {
+			verdict,
+			message: [...summaries, ...notes].join("\n").trim() || payload.summary,
+		};
 	}
 
 	/**
@@ -1607,7 +1872,7 @@ export class ReviewRuntime {
 	private resolveScope(
 		source: ReviewScopeSource,
 		selection: ReviewScopeSelection,
-	): { scopeId: string; files: string[] } | { error: string } {
+	): { scopeId: string; files: string[]; excluded: string[] } | { error: string } {
 		if (selection.scope === "chunk") {
 			const chunk = selection.chunkId
 				? source.chunks.find((entry) => entry.id === selection.chunkId)
@@ -1619,7 +1884,8 @@ export class ReviewRuntime {
 						: "the task has no chunk to review",
 				};
 			}
-			return { scopeId: chunk.id, files: [...chunk.files] };
+			const filtered = excludeFromReview(chunk.files);
+			return { scopeId: chunk.id, files: filtered.kept, excluded: filtered.excluded };
 		}
 		const scope = collectScope(
 			selection.workspace,
@@ -1645,7 +1911,16 @@ export class ReviewRuntime {
 		if (files.length === 0) {
 			return { error: "the task has no change to review" };
 		}
-		return { scopeId: "task-diff", files };
+		// The build output and the lock files are not part of a review:
+		// they are left out before the capture, so that the digest, the
+		// patch and the record name the same files.
+		const filtered = excludeFromReview(files);
+		if (filtered.kept.length === 0) {
+			return {
+				error: "the task has no change to review: every file of it is left out of a review",
+			};
+		}
+		return { scopeId: "task-diff", files: filtered.kept, excluded: filtered.excluded };
 	}
 
 	/**
@@ -1842,19 +2117,41 @@ export class ReviewRuntime {
 		round?: string;
 		/** The number of the round, when the task has one. */
 		roundNumber?: number;
+		/**
+		 * The part of the change that the reviewer reads.
+		 *
+		 * A change that is too large for one review is split into parts,
+		 * and the reviewer knows that the part it reads is a part.
+		 */
+		part?: { index: number; total: number };
+		/**
+		 * The files of the scope that a review does not read.
+		 *
+		 * The build output and the lock files are left out of a review.
+		 */
+		excluded?: string[];
 	}): string {
 		const patch = input.patch;
 		const undelivered =
 			input.undelivered && input.undelivered.length > 0
 				? input.undelivered.map((path) => `  - ${path}`)
 				: [];
-		const cut = input.patchTruncated
-			? `\n(the patch was cut at ${this.patchLimit} characters; this review covers a part of the change. The working directory holds the files of the scope, but not every change of them.${
-					undelivered.length > 0
-						? ` The change of these files of the scope was not in the patch and is not reviewed:`
-						: ""
-				}${undelivered.length > 0 ? `\n${undelivered.join("\n")}` : ""})`
-			: "";
+		// A review that reads a part of the change says so, and it names
+		// the files whose change it did not read. A change that is too
+		// large for one review is cut when it does not fit in one part
+		// and split when it fits in several.
+		const cut =
+			input.patchTruncated || undelivered.length > 0
+				? `\n(${
+						input.patchTruncated
+							? `the patch was cut at ${this.patchLimit} characters; this review covers a part of the change.`
+							: `this review reads one part of the change.`
+					} The working directory holds the files of the scope, but not every change of them.${
+						undelivered.length > 0
+							? ` The change of these files of the scope was not in the patch and is not reviewed:`
+							: ""
+					}${undelivered.length > 0 ? `\n${undelivered.join("\n")}` : ""})`
+				: "";
 		const withheld =
 			input.withheld && input.withheld.length > 0
 				? [
@@ -1877,6 +2174,24 @@ export class ReviewRuntime {
 						"",
 						"The change of these files is not shown as text: a file that is not text cannot be shown as a difference of lines, so the change of these files was not reviewed:",
 						...input.notTextFiles.map((path) => `  - ${path}`),
+					]
+				: [];
+		// The part of the change: the reviewer reads one part of a change
+		// that is too large for one review.
+		const partLines = input.part
+			? [
+					"",
+					`This is part ${input.part.index} of ${input.part.total} of the change. The change is too large for one review, so it is read in parts. Answer about the part you read; the other parts are read by other reviews of the same round.`,
+				]
+			: [];
+		// The files that a review does not read: their change was not
+		// reviewed, and the reviewer has to know it.
+		const excluded =
+			input.excluded && input.excluded.length > 0
+				? [
+						"",
+						"The change of these files of the scope was not reviewed: a review does not read the build output and the lock files.",
+						...input.excluded.map((path) => `  - ${path}`),
 					]
 				: [];
 		// The question of the slice: the reviewer answers this question and
@@ -1916,6 +2231,8 @@ export class ReviewRuntime {
 			...withheld,
 			...stagedUncertain,
 			...notText,
+			...excluded,
+			...partLines,
 			"",
 			"The manifest of the change (the path, what the task did, the lines added and removed):",
 			...(input.manifest.length > 0 ? input.manifest : ["(the change is empty)"]),
@@ -1932,6 +2249,44 @@ export class ReviewRuntime {
 				input.roundNumber !== undefined ? { round: input.roundNumber } : {},
 			),
 		].join("\n");
+	}
+
+	/**
+	 * The patch of every file of a scope, in the order of the change.
+	 *
+	 * A file whose change is not text has no patch: it takes no room in
+	 * the text of a part, but it belongs to the change and to the part
+	 * that reads it.
+	 */
+	private patchEntriesOf(
+		capture: Awaited<ReturnType<typeof captureScope>>,
+	): { path: string; text: string }[] {
+		const textByPath = new Map(
+			(capture.patches ?? []).map((entry) => [entry.path, entry.text]),
+		);
+		return capture.files.map((file) => ({
+			path: file.path,
+			text: textByPath.get(file.path) ?? "",
+		}));
+	}
+
+	/**
+	 * The manifest of a part of the change.
+	 *
+	 * The manifest is one line per file, and the line starts with the
+	 * path of the file. The manifest of a part holds the lines of the
+	 * files of that part.
+	 */
+	private manifestOfPart(
+		manifest: readonly string[],
+		files: readonly string[],
+	): string[] {
+		if (files.length === 0) return [];
+		const wanted = new Set(files);
+		return manifest.filter((line) => {
+			const path = line.split(" ", 1)[0] ?? "";
+			return wanted.has(path);
+		});
 	}
 
 	/**
