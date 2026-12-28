@@ -31,7 +31,7 @@ test("the runtime of the decisions is created with the delegations of the worksp
 
 test("repeated or malformed assistant text is rejected before question and decision intake", () => {
 	const source = around(indexSource, "const result = pqController.detectQuestion(", 1100, 1400);
-	const guard = /if\s*\(\s*repetitionGuard\.stoppedByGuard\(\)\s*\|\|\s*detectMalformedFraming\(\{ text: content, hadToolCall: hasToolUsage \}\)\.detected\s*\)\s*\{\s*return;\s*\}/;
+	const guard = /if\s*\(\s*stoppedByOutputGuard\(\)\s*\|\|\s*detectMalformedFraming\(\{ text: content, hadToolCall: hasToolUsage \}\)\.detected\s*\)\s*\{\s*return;\s*\}/;
 	const gate = source.search(guard);
 	assert.ok(gate >= 0, "malformed text and guard aborts must exit intake");
 	assert.ok(gate < source.indexOf("pqController.detectQuestion("));

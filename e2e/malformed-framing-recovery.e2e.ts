@@ -77,6 +77,35 @@ const INVOKE_FRAME = `<invoke name="bash">ls -la</invoke>`;
 
 /** The text of the malformed answer of the provider. */
 const MALFORMED_TEXT = `${MARKER}\n${INVOKE_FRAME}`;
+/**
+ * The tags of the frame of a tool call.
+ *
+ * The provider frames its answer in more than one way, so every tag of
+ * a frame is a sign of a frame, not only the example of the bash call.
+ */
+const FRAME_TAGS = /<\/?(invoke|code|action|tasks)\b/;
+/**
+ * The payloads that the frames of the fixture carry.
+ *
+ * A frame whose tags and whose marker were stripped still leaves its
+ * payload in the text, so the payload is a sign of a frame as well.
+ */
+const FRAME_PAYLOADS = ["check status", "Leaked Todo payload"];
+/**
+ * The attributes of the frames of the fixture.
+ *
+ * A frame whose tags were stripped can still leave the name of its tool
+ * in the text, so the attribute is a sign of a frame as well.
+ */
+const FRAME_ATTRIBUTES = ['name="ctx_execute"', 'name="todo"'];
+/** The task that the run of the acceptance records. */
+const EXPECTED_TASK = "Fix the parser of the intake";
+/** The id of the tool call that the run of the acceptance makes. */
+const TODO_CALL_ID = "toolu_malformed_1";
+/** The reason of the resume that recovers a malformed framing. */
+const MALFORMED_FRAMING_REASON = "malformed-framing";
+/** The answer of the provider when the work of the request is done. */
+const CLEAN_ANSWER = "The parser of the intake is fixed.";
 
 /**
  * The mode of the synthetic provider.
@@ -85,7 +114,7 @@ const MALFORMED_TEXT = `${MARKER}\n${INVOKE_FRAME}`;
  *   message_stop, so the adapter of the installed pi fails the turn with a
  *   real error and the auto-retry of the pi is the recovery that runs.
  * - "completed": the provider would finish normally. The harness should
- *   interrupt the stream before the provider writes the checkpoint body.
+ *   interrupt the stream before the provider writes the Todo payload.
  */
 type ProviderMode = "truncated" | "completed";
 
@@ -105,7 +134,7 @@ class SyntheticModelProvider {
 	readonly todoCalls: Array<Record<string, unknown>> = [];
 	/** The texts of the user messages of the requests. */
 	readonly userTexts: string[] = [];
-	checkpointPayloadSent = false;
+	todoPayloadSent = false;
 	port = 0;
 
 	constructor(private readonly mode: ProviderMode = "truncated") {
@@ -220,15 +249,15 @@ class SyntheticModelProvider {
 		this.answer(
 			res,
 			null,
-			`Let me record the checkpoint. ${MARKER}<invoke\n name="exploration_checkpoint">`,
-			`${MARKER}<findings>Leaked checkpoint payload. Want me to continue?</findings>`,
+			`Let me create the todos. ${MARKER}<invoke\n name="todo">`,
+			`${MARKER}<action>create${MARKER}</action>${MARKER}<tasks>Leaked Todo payload</tasks>`,
 		);
 	}
 
 	/** The answer that records the work of the request in the task list. */
 	private answerToolCall(res: ServerResponse): void {
 		this.answer(res, {
-			id: "toolu_malformed_1",
+			id: TODO_CALL_ID,
 			name: "todo",
 			input: {
 				action: "create",
@@ -240,7 +269,7 @@ class SyntheticModelProvider {
 
 	/** The answer that ends the work of the request. */
 	private answerText(res: ServerResponse): void {
-		this.answer(res, null, "The parser of the intake is fixed.");
+		this.answer(res, null, CLEAN_ANSWER);
 	}
 
 	/** Write one answer of the provider. */
@@ -323,7 +352,7 @@ class SyntheticModelProvider {
 			sendText(text.slice(0, split));
 			sendText(text.slice(split));
 			const timer = setTimeout(() => {
-				this.checkpointPayloadSent = true;
+				this.todoPayloadSent = true;
 				sendText(delayedPayload);
 				events.slice(3).forEach(write);
 				res.end();
@@ -517,35 +546,10 @@ function writeAgentProfile(agentDir: string, provider: SyntheticModelProvider): 
  * The harness writes its marked message into the session, so the transcript
  * is the record of a dispatch of the harness.
  */
-function markedResumesOf(sessionDir: string): number {
-	let count = 0;
-	let files: string[] = [];
-	try {
-		files = readdirSync(sessionDir).filter((name) => name.endsWith(".jsonl"));
-	} catch {
-		return count;
-	}
-	for (const file of files) {
-		let content = "";
-		try {
-			content = readFileSync(join(sessionDir, file), "utf-8");
-		} catch {
-			continue;
-		}
-		for (const line of content.split("\n")) {
-			if (!line.trim()) continue;
-			let entry: any = null;
-			try {
-				entry = JSON.parse(line);
-			} catch {
-				continue;
-			}
-			if (entry?.type !== "custom_message") continue;
-			if (entry?.customType !== "harness:auto-resume") continue;
-			count += 1;
-		}
-	}
-	return count;
+function framingResumesOf(sessionDir: string): number {
+	return recoveryEventsOfSession(sessionDir).filter(
+		(event) => event.kind === "framing-resume",
+	).length;
 }
 
 /**
@@ -600,6 +604,109 @@ function todoCallsCarryFraming(calls: Array<Record<string, unknown>>): boolean {
 }
 
 /**
+ * The index of the last event of the host that carries the given text.
+ *
+ * The events of the host keep the order in which they arrived, so the
+ * index of an event is the place of that event in the run. An empty text
+ * matches every event of that kind.
+ */
+function lastEventIndexWith(
+	events: string[],
+	prefix: string,
+	text: string,
+): number {
+	for (let index = events.length - 1; index >= 0; index -= 1) {
+		const event = events[index] ?? "";
+		if (!event.startsWith(prefix)) continue;
+		if (text.length > 0 && !event.includes(text)) continue;
+		return index;
+	}
+	return -1;
+}
+
+/**
+ * One event of the transcript that the recovery of the framing leaves.
+ */
+type RecoveryEvent =
+	| { kind: "framing-resume" }
+	| { kind: "framing-abort" }
+	| {
+			kind: "tool-result";
+			toolCallId: string;
+			isError: boolean;
+			failed: boolean;
+			tasks: string[];
+	  };
+
+/**
+ * The events of the transcript that the recovery of the framing leaves.
+ *
+ * The order of the events is the order of the transcript: a resume of the
+ * harness and the result of a tool call are written as the run goes on, so
+ * the transcript itself says which of them came first.
+ */
+function recoveryEventsOfSession(sessionDir: string): RecoveryEvent[] {
+	const events: RecoveryEvent[] = [];
+	let files: string[] = [];
+	try {
+		files = readdirSync(sessionDir)
+			.filter((name) => name.endsWith(".jsonl"))
+			.sort((left, right) => left.localeCompare(right));
+	} catch {
+		return events;
+	}
+	for (const file of files) {
+		let content = "";
+		try {
+			content = readFileSync(join(sessionDir, file), "utf-8");
+		} catch {
+			continue;
+		}
+		for (const line of content.split("\n")) {
+			if (!line.trim()) continue;
+			let entry: any = null;
+			try {
+				entry = JSON.parse(line);
+			} catch {
+				continue;
+			}
+			if (entry?.type === "custom_message") {
+				if (entry?.customType !== "harness:auto-resume") continue;
+				if (entry?.details?.reason !== MALFORMED_FRAMING_REASON) continue;
+				events.push({ kind: "framing-resume" });
+				continue;
+			}
+			const message = entry?.message;
+			if (
+				message?.role === "assistant" &&
+				message.stopReason === "aborted" &&
+				message.errorMessage === "MiniMax sent a tool invocation as text. The harness stopped the stream."
+			) {
+				events.push({ kind: "framing-abort" });
+				continue;
+			}
+			if (message?.role !== "toolResult") continue;
+			// A successful result of the todo tool carries the state of the
+			// list in its details. A rejected call carries the error of the
+			// validation instead, and the flag of the error of Pi is not set
+			// for it, so the details decide.
+			const details = message?.details as any;
+			const tasks = Array.isArray(details?.tasks)
+				? details.tasks.map((task: any) => String(task?.subject ?? ""))
+				: [];
+			events.push({
+				kind: "tool-result",
+				toolCallId: String(message?.toolCallId ?? ""),
+				isError: message?.isError === true,
+				failed: message?.isError === true || details?.error !== undefined,
+				tasks,
+			});
+		}
+	}
+	return events;
+}
+
+/**
  * The outcome of one case of the acceptance.
  */
 interface CaseOutcome {
@@ -613,9 +720,18 @@ interface CaseOutcome {
 	answerTexts: string[];
 	/** The number of the settlements of the run. */
 	settled: number;
-	/** The marked resumes of the harness in the transcript. */
-	markedResumes: number;
-	checkpointPayloadSent: boolean;
+	/** The resumes of the harness that recovered a malformed framing. */
+	framingResumes: number;
+	/** Whether the tool call between the two recoveries succeeded. */
+	toolSucceededBetween: boolean;
+	/** Whether the clean answer of the provider arrived. */
+	cleanAnswerArrived: boolean;
+	/** Whether the session settled again after the clean answer. */
+	settledAfterClean: boolean;
+	/** The number of the automatic retries of the installed pi. */
+	autoRetries: number;
+	todoPayloadSent: boolean;
+	abortedBeforeResume: boolean;
 	/** The tool calls of the todo list of the transcript. */
 	todoCalls: Array<Record<string, unknown>>;
 }
@@ -642,6 +758,11 @@ async function waitFor(condition: () => boolean, timeoutMs: number): Promise<boo
  * the cases share no session, no task list and no provider.
  */
 async function runCase(mode: ProviderMode): Promise<CaseOutcome> {
+	// The waits of the case return their result instead of throwing, so the
+	// results are read here and the acceptance can fail on a wait that ran
+	// out of its budget.
+	let cleanAnswerArrived = false;
+	let settledAfterClean = false;
 	const root = mkdtempSync(join(tmpdir(), "pi-malformed-framing-"));
 	const workDir = join(root, "work");
 	const homeDir = join(root, "home");
@@ -682,20 +803,49 @@ async function runCase(mode: ProviderMode): Promise<CaseOutcome> {
 			// malformed answer.
 			await waitFor(() => provider.requests >= 2, RECOVERY_TIMEOUT_MS);
 			await waitFor(() => host.messageEndTexts.length > 0, RECOVERY_TIMEOUT_MS);
+			// The retry of the provider has to answer with the clean answer: a
+			// message end of the failed answer is not a recovery. The wait
+			// returns its result instead of throwing, so the result is read.
+			cleanAnswerArrived = await waitFor(
+				() => (host.messageEndTexts.at(-1) ?? "") === CLEAN_ANSWER,
+				RECOVERY_TIMEOUT_MS,
+			);
 		} else {
 			// Each leak should receive one continuation, with a successful
 			// Todo call between the two.
 			await waitFor(() => host.settled >= 1, RECOVERY_TIMEOUT_MS);
 			await waitFor(
-				() => markedResumesOf(sessionDir) >= 2,
+				() => framingResumesOf(sessionDir) >= 2,
 				RECOVERY_TIMEOUT_MS,
 			);
 			// The second leak is an answer as well: the case is over when an
 			// answer without the framing followed it.
-			await waitFor(
-				() =>
-					host.messageEndTexts.length > 2 &&
-					!(host.messageEndTexts.at(-1) ?? "").includes(MARKER),
+			// The answer that ends the work has to arrive: the message of the
+			// tool call and the leak that was cleaned to an empty text are
+			// ends of a message as well, so a count of them proves nothing.
+			cleanAnswerArrived = await waitFor(
+				() => (host.messageEndTexts.at(-1) ?? "") === CLEAN_ANSWER,
+				RECOVERY_TIMEOUT_MS,
+			);
+			// The session has to become idle again before the count of the
+			// resumes is read: a recovery that the settlement of the run
+			// queues belongs to the count of the run. The settlement that
+			// follows the clean answer is the one that counts, so the order of
+			// the events of the host decides it.
+			settledAfterClean = await waitFor(
+				() => {
+					const clean = lastEventIndexWith(
+						host.events,
+						"message_end:",
+						CLEAN_ANSWER,
+					);
+					const settled = lastEventIndexWith(
+						host.events,
+						"agent_settled:",
+						"",
+					);
+					return clean >= 0 && settled > clean;
+				},
 				RECOVERY_TIMEOUT_MS,
 			);
 		}
@@ -705,14 +855,36 @@ async function runCase(mode: ProviderMode): Promise<CaseOutcome> {
 		await waitFor(() => judge.requests >= 1, INTAKE_TIMEOUT_MS);
 
 		const todoCalls = todoCallsOfSession(sessionDir);
-		const marked = markedResumesOf(sessionDir);
+		const autoRetries = host.events.filter((event) =>
+			event.startsWith("auto_retry_start:"),
+		).length;
+		const marked = framingResumesOf(sessionDir);
+		const recoveryEvents = recoveryEventsOfSession(sessionDir);
+		const firstResume = recoveryEvents.findIndex(
+			(event) => event.kind === "framing-resume",
+		);
+		const secondResume = recoveryEvents.findIndex(
+			(event, index) => index > firstResume && event.kind === "framing-resume",
+		);
+		// The tool call between the two recoveries has to have succeeded: a
+		// failed call is a run that continues without the work of the request.
+		const toolSucceededBetween = recoveryEvents.some((event, index) => {
+			if (event.kind !== "tool-result") return false;
+			if (event.toolCallId !== TODO_CALL_ID) return false;
+			if (event.failed) return false;
+			if (!event.tasks.includes(EXPECTED_TASK)) return false;
+			if (firstResume < 0) return false;
+			if (index <= firstResume) return false;
+			if (secondResume >= 0 && index >= secondResume) return false;
+			return true;
+		});
 		console.log(`the mode of the provider: ${mode}`);
 		console.log(`the requests of the provider: ${provider.requests}`);
 		console.log(`the requests of the judge: ${judge.requests}`);
 		console.log(`the answers of the agent: ${host.messageEndTexts.length}`);
 		console.log(`the settlements of the run: ${host.settled}`);
 		console.log(`the todo calls of the session: ${todoCalls.length}`);
-		console.log(`the marked resumes of the harness: ${marked}`);
+		console.log(`the resumes of the malformed framing: ${marked}`);
 		console.log("--- the last events of the session ---");
 		for (const event of host.events.slice(-30)) console.log(event);
 		for (const note of host.notes.slice(-10)) console.error(note);
@@ -728,8 +900,14 @@ async function runCase(mode: ProviderMode): Promise<CaseOutcome> {
 			answers: host.messageEndTexts.length,
 			answerTexts: host.messageEndTexts,
 			settled: host.settled,
-			markedResumes: marked,
-			checkpointPayloadSent: provider.checkpointPayloadSent,
+			framingResumes: marked,
+			toolSucceededBetween,
+			cleanAnswerArrived,
+			settledAfterClean,
+			autoRetries,
+			todoPayloadSent: provider.todoPayloadSent,
+			abortedBeforeResume: firstResume >= 0 && recoveryEvents
+				.slice(0, firstResume).some((event) => event.kind === "framing-abort"),
 			todoCalls,
 		};
 	} finally {
@@ -751,6 +929,10 @@ async function main(): Promise<void> {
 		"the agent answered after the malformed answer",
 	);
 	checklist.check(
+		truncated.cleanAnswerArrived,
+		"the retry of the provider answered with the clean answer",
+	);
+	checklist.check(
 		!todoCallsCarryFraming(truncated.todoCalls),
 		`no item of the task list carries the framing of the provider (the transcript holds ${truncated.todoCalls.length} todo call(s))`,
 	);
@@ -762,11 +944,13 @@ async function main(): Promise<void> {
 	);
 	console.log(
 		`the recovery that ran: ${
-			truncated.markedResumes > 0
-				? "the marked resume of the harness"
-				: truncated.requests >= 2
+			truncated.framingResumes > 0
+				? "the resume of the harness"
+				: truncated.autoRetries > 0
 					? "the auto-retry of the installed pi"
-					: "none"
+					: truncated.requests >= 2
+						? "a second request of the provider"
+						: "none"
 		}`,
 	);
 
@@ -777,24 +961,48 @@ async function main(): Promise<void> {
 		`the run of the normally completed malformed answer settled (${completed.settled} settlement(s))`,
 	);
 	checklist.check(
-		!completed.checkpointPayloadSent,
-		"Pi recovered before the provider sent the checkpoint payload",
+		!completed.todoPayloadSent,
+		"Pi recovered before the provider sent the Todo payload",
 	);
 	checklist.check(
-		completed.answerTexts[0] === "Let me record the checkpoint.",
+		completed.abortedBeforeResume,
+		"Pi recorded the harness abort before continuing the request",
+	);
+	checklist.check(
+		completed.answerTexts[0] === "Let me create the todos.",
 		"the finalized answer preserves the preamble and removes the leaked frame",
 	);
 	checklist.check(
-		completed.markedResumes === 2,
-		`each leak recovered once, with a successful tool call between them (the harness marked ${completed.markedResumes} resume(s))`,
+		completed.framingResumes === 2,
+		`each leak recovered once, with a successful tool call between them (the harness resumed the framing ${completed.framingResumes} time(s))`,
+	);
+	checklist.check(
+		completed.toolSucceededBetween,
+		"the tool call between the two recoveries of the framing succeeded",
 	);
 	checklist.check(
 		completed.answers > 1,
 		`the agent answered again after the continuation (${completed.answers} answer(s))`,
 	);
 	checklist.check(
-		!(completed.answerTexts.at(-1) ?? "").includes(MARKER),
-		"the answer after the continuation carries no framing",
+		completed.cleanAnswerArrived,
+		"the answer after the continuation is the clean answer of the provider",
+	);
+	checklist.check(
+		completed.settledAfterClean,
+		"the session settled again after the clean answer",
+	);
+	const framedAnswers = completed.answerTexts.filter(
+		(text) =>
+			text.includes(MARKER) ||
+			text.includes(INVOKE_FRAME) ||
+			FRAME_TAGS.test(text) ||
+			FRAME_PAYLOADS.some((payload) => text.includes(payload)) ||
+			FRAME_ATTRIBUTES.some((attribute) => text.includes(attribute)),
+	);
+	checklist.check(
+		framedAnswers.length === 0,
+		`no answer of the run carries the frame of the provider (${framedAnswers.length} of ${completed.answerTexts.length} answer(s) carry it)`,
 	);
 	checklist.check(
 		!todoCallsCarryFraming(completed.todoCalls),
@@ -802,7 +1010,7 @@ async function main(): Promise<void> {
 	);
 	console.log(
 		`the recovery that ran: ${
-			completed.markedResumes > 0
+			completed.framingResumes > 0
 				? "the bounded continuation of the harness"
 				: "none"
 		}`,

@@ -110,8 +110,25 @@ export type ProviderRecoveryDecision =
  * recovery instead of losing it.
  */
 export type ProviderRecoveryDispatchResult =
-	| { dispatched: true }
-	| { dispatched: false; reason: string };
+	| {
+			dispatched: true;
+			/** A dispatch that happened carries no reason and no kind. */
+			reason?: undefined;
+			kind?: undefined;
+	  }
+	| {
+			dispatched: false;
+			reason: string;
+			/**
+			 * Why the dispatch refused.
+			 *
+			 * A suppressed resume and a stale one are not a failure of the
+			 * dispatch: the work was done, or the request was replaced. A
+			 * failure is a fault, and the caller that owns the recovery has
+			 * to report it.
+			 */
+			kind?: "suppressed" | "stale" | "failed";
+	  };
 
 /**
  * The identity of the question that waits for the answer of the user.

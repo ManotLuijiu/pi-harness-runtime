@@ -48,6 +48,52 @@ test("rendering preserves prose before the leak and prose quoting an isolated ma
 	assert.equal(withoutStreamedInvocation(quotation), quotation);
 });
 
+test("the stop of a marked run survives the start of the next run", () => {
+	const guard = new MalformedFramingGuard();
+	guard.mark({
+		sessionId: "session-1",
+		requestGeneration: 3,
+		reason: "the marker of the provider arrived as text",
+	});
+	guard.noteStreamStop();
+	// Pi can start the next loop of the session before the settlement of
+	// the run that leaked.
+	guard.clearStreamStop();
+	assert.equal(guard.stoppedStream(), false);
+	assert.equal(guard.stoppedMarkedRun(), true);
+	const state = guard.takeState();
+	assert.equal(state?.stoppedByStream, true);
+	// The settlement read the cause of the stop, and the run that follows
+	// does not inherit it.
+	assert.equal(guard.stoppedMarkedRun(), false);
+	assert.equal(guard.takeState(), undefined);
+});
+
+test("a continuation that was not sent releases the claim and the budget", () => {
+	const guard = new MalformedFramingGuard();
+	assert.equal(guard.claimRecovery(3), true);
+	assert.equal(guard.recoveryTried(), true);
+	assert.equal(guard.recoveriesOf(3), 1);
+	guard.releaseRecovery(3);
+	assert.equal(guard.recoveryTried(), false);
+	assert.equal(guard.recoveriesOf(3), 0);
+	assert.equal(guard.claimRecovery(3), true);
+	assert.equal(guard.budgetSpent(3), false);
+});
+
+test("rendering removes the whole run of the markers of a leak", () => {
+	const run = `${MALFORMED_FRAMING_MARKER}${MALFORMED_FRAMING_MARKER}<invoke name="bash">ls -la</invoke>`;
+	assert.equal(
+		withoutStreamedInvocation(`Checkpoint next. ${run}`),
+		"Checkpoint next.",
+	);
+	const apart = `The marker is ${MALFORMED_FRAMING_MARKER}. Then the leak: ${MALFORMED_FRAMING_MARKER}<invoke name="bash">ls</invoke>`;
+	assert.equal(
+		withoutStreamedInvocation(apart),
+		`The marker is ${MALFORMED_FRAMING_MARKER}. Then the leak:`,
+	);
+});
+
 /**
  * The facts of a session that may continue.
  */

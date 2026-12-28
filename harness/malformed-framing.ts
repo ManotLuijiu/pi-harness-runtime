@@ -59,7 +59,23 @@ const STREAMED_INVOCATION_TAIL = MALFORMED_FRAMING_MARKER.length + 145;
 
 export function withoutStreamedInvocation(text: string): string {
 	const start = text.search(STREAMED_INVOCATION);
-	return start < 0 ? text : text.slice(0, start).trimEnd();
+	if (start < 0) return text;
+	// The leak of the provider can carry a run of markers. The cleanup
+	// starts at the first marker of that run, so that no marker of the
+	// provider stays in the answer that is rendered. A marker that the prose
+	// mentions apart from the leak is left alone.
+	let from = start;
+	while (from > 0) {
+		const previous = text.lastIndexOf(MALFORMED_FRAMING_MARKER, from - 1);
+		if (previous < 0) break;
+		const between = text.slice(
+			previous + MALFORMED_FRAMING_MARKER.length,
+			from,
+		);
+		if (between.trim().length > 0) break;
+		from = previous;
+	}
+	return text.slice(0, from).trimEnd();
 }
 
 /**
@@ -298,6 +314,8 @@ export interface MalformedFramingState {
 	detectedAt: number;
 	/** The continuation of the run was already sent. */
 	recovered: boolean;
+	/** The guard stopped the run that carried the framing. */
+	stoppedByStream: boolean;
 }
 
 /**
@@ -326,10 +344,27 @@ export class MalformedFramingGuard {
 
 	noteStreamStop(): void {
 		this.stopped = true;
+		// The stop belongs to the run that was marked: the state that the
+		// settlement reads carries the cause of the stop with it, so that a
+		// later mark of a second run does not inherit the stop of the first.
+		if (this.live) this.live.stoppedByStream = true;
 	}
 
 	stoppedStream(): boolean {
 		return this.stopped;
+	}
+
+	/**
+	 * The stop of the run that was marked.
+	 *
+	 * The stop of the stream is the gate of the observation of the run that
+	 * is alive, and it is cleared when the next run of the session begins.
+	 * The stop of a run that was marked has to survive that: Pi can start
+	 * the next loop of the session before the settlement of the run that
+	 * leaked, and the settlement reads the cause of that stop.
+	 */
+	stoppedMarkedRun(): boolean {
+		return this.live?.stoppedByStream === true;
 	}
 
 	clearStreamStop(): void {
@@ -341,6 +376,8 @@ export class MalformedFramingGuard {
 	private live: MalformedFramingState | undefined;
 	/** The continuation of the run was already sent. */
 	private recovered = false;
+	/** The request that the claim of the continuation belongs to. */
+	private claimGeneration: number | undefined;
 	/** The number of the continuations that every request received. */
 	private readonly recoveries = new Map<number, number>();
 
@@ -361,6 +398,9 @@ export class MalformedFramingGuard {
 			// The claim of the continuation belongs to the request: a framing
 			// that comes back after its continuation is not continued again.
 			recovered: this.recovered,
+			// The stop of the run is read at the settlement: the run that was
+			// marked may have been stopped after the mark.
+			stoppedByStream: false,
 		};
 		this.live = state;
 		return state;
@@ -395,6 +435,7 @@ export class MalformedFramingGuard {
 	/** Rearm after tool progress without replenishing the request budget. */
 	noteSuccessfulToolResult(): void {
 		this.recovered = false;
+		this.claimGeneration = undefined;
 	}
 
 	/**
@@ -406,11 +447,32 @@ export class MalformedFramingGuard {
 	claimRecovery(requestGeneration: number): boolean {
 		if (this.recovered || this.budgetSpent(requestGeneration)) return false;
 		this.recovered = true;
+		// The claim belongs to the request that made it: a release of
+		// another request does not touch it.
+		this.claimGeneration = requestGeneration;
 		this.recoveries.set(
 			requestGeneration,
 			(this.recoveries.get(requestGeneration) ?? 0) + 1,
 		);
 		return true;
+	}
+
+	/**
+	 * Release the claim of a continuation that was not sent.
+	 *
+	 * The claim belongs to the run: a continuation that the dispatch refused
+	 * never left, so the run may claim one again. The budget of the request
+	 * counts the continuations that were sent, so one that did not leave
+	 * does not spend it.
+	 */
+	releaseRecovery(requestGeneration: number): void {
+		// The claim of another request is not released: a dispatch that
+		// failed belongs to the request that claimed it.
+		if (this.claimGeneration !== requestGeneration) return;
+		this.recovered = false;
+		this.claimGeneration = undefined;
+		const sent = this.recoveries.get(requestGeneration) ?? 0;
+		if (sent > 0) this.recoveries.set(requestGeneration, sent - 1);
 	}
 
 	/**
@@ -437,6 +499,7 @@ export class MalformedFramingGuard {
 	resetRun(): void {
 		this.live = undefined;
 		this.recovered = false;
+		this.claimGeneration = undefined;
 		this.clearStreamStop();
 	}
 
