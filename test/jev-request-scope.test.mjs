@@ -368,7 +368,7 @@ test("the extension begins a request only for a message of the human", () => {
 	// nothing.
 	assert.match(
 		indexSource,
-		/pi\.on\("input", \(event\) => \{\s*if \(event\.source === "extension"\) return;/,
+		/pi\.on\("input", \(event, ctx\) => \{(?:(?!beginHumanRequest)[\s\S]){0,800}?if \(event\.source === "extension"\) return;/,
 		"the request begins only for a message of the human",
 	);
 	assert.match(

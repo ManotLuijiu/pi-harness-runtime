@@ -369,7 +369,7 @@ test("the predicate of Pi decides whether a retry delay exists", () => {
 test("a manual request cancels the pending attempt of the recovery", () => {
 	assert.match(
 		indexSource,
-		/pi\.on\("input", \(event\) => \{[\s\S]{0,200}?event\.source === "extension"[\s\S]{0,200}?providerRecoveryRuntime\?\.cancelPending\(\)/,
+		/pi\.on\("input", \(event, ctx\) => \{[\s\S]{0,800}?event\.source === "extension"[\s\S]{0,200}?providerRecoveryRuntime\?\.cancelPending\(\)/,
 		"a request of the user cancels the pending attempt, the message of the harness does not",
 	);
 });

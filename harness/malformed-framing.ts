@@ -189,6 +189,10 @@ export interface MalformedFramingRecoveryInput {
 	budgetSpent: boolean;
 	/** The human aborted the run. */
 	abortedByHuman: boolean;
+	/** The guard of the harness stopped the run while it was going. */
+	stoppedByStream?: boolean;
+	/** Who paused the work, when it is paused. */
+	pauseOwner?: "user" | "question" | "refusal" | null;
 }
 
 /**
@@ -199,6 +203,26 @@ export interface MalformedFramingRecoveryDecision {
 	action: MalformedFramingRecoveryAction;
 	/** The reason of the decision, for the log and for the report. */
 	reason: string;
+}
+
+/**
+ * What the harness interrupted, the harness continues.
+ *
+ * A run that was going while a question was open did not wait for the answer.
+ * When the guard stops such a run, the open question is no reason to leave it
+ * stopped: the continuation restores the state that the guard took away, and
+ * the question stays open for the human. A pause of the human and a refusal
+ * hold the work in every case, and so does a pause that nobody classified.
+ */
+function withoutWaitOfInterruptedRun(
+	input: MalformedFramingRecoveryInput,
+): MalformedFramingRecoveryInput {
+	if (!input.stoppedByStream) return input;
+	return {
+		...input,
+		questionOpen: false,
+		paused: input.paused && input.pauseOwner !== "question",
+	};
 }
 
 /**
@@ -227,8 +251,9 @@ function refusalReasonOf(input: MalformedFramingRecoveryInput): string | undefin
  * the continuation goes on.
  */
 export function decideMalformedFramingRecovery(
-	input: MalformedFramingRecoveryInput,
+	facts: MalformedFramingRecoveryInput,
 ): MalformedFramingRecoveryDecision {
+	const input = withoutWaitOfInterruptedRun(facts);
 	if (!input.detected) {
 		return { action: "skip", reason: "no malformed framing was found" };
 	}
@@ -301,6 +326,32 @@ function reasonOfWork(work: MalformedFramingWorkState): string {
 }
 
 /**
+ * The request that carried the framing is the request that is current.
+ *
+ * The mark of a framing carries the session and the generation of the
+ * request that the run answered. The settlement compares them with the
+ * session and the generation of this moment: a framing that belongs to a
+ * request that the human replaced in the meantime is not the work of the
+ * request that is current, and its recovery belongs to a request that is
+ * gone.
+ *
+ * The third pair is the request that the run answers now: a delivery that
+ * followed the framing took the run to another request, and the framing of
+ * the answer before that delivery is not the framing of the answer now.
+ */
+export function framingRequestMatches(
+	marked: { sessionId: string; requestGeneration: number },
+	current: { sessionId: string; requestGeneration: number },
+	answered: { requestGeneration: number },
+): boolean {
+	return (
+		marked.sessionId === current.sessionId &&
+		marked.requestGeneration === current.requestGeneration &&
+		marked.requestGeneration === answered.requestGeneration
+	);
+}
+
+/**
  * The state of a run whose answer carried a malformed framing.
  */
 export interface MalformedFramingState {
@@ -330,6 +381,21 @@ export interface MalformedFramingState {
 export class MalformedFramingGuard {
 	private streamTail = "";
 	private stopped = false;
+	/**
+	 * The generation of the request that the run that is going answers.
+	 *
+	 * The generation is the identity of the request. The mark of a framing
+	 * carries the generation of the request that the run answered when the
+	 * framing was found, so that an answer of a request that the human
+	 * replaced in the meantime cannot continue the request that replaced
+	 * it.
+	 *
+	 * The generation 0 is the generation that the guard does not know: the
+	 * first request of a session has the generation 1, so 0 names no
+	 * request and a mark without a generation is refused by the
+	 * comparison.
+	 */
+	private requestGeneration = 0;
 
 	startMessage(): void {
 		this.streamTail = "";
@@ -382,20 +448,58 @@ export class MalformedFramingGuard {
 	private readonly recoveries = new Map<number, number>();
 
 	/**
+	 * The run that is going belongs to the request that runs now.
+	 *
+	 * The seam of the run records it, because a run that starts answers the
+	 * request that runs at that moment.
+	 */
+	noteRunStart(requestGeneration: number): void {
+		this.requestGeneration = requestGeneration;
+	}
+
+	/**
+	 * Pi delivered a user message inside the run that goes.
+	 *
+	 * A prompt of the human that is queued while an answer arrives is
+	 * drained inside that run: Pi starts no run of its own for it, so the
+	 * seam of the run never sees it and the generation of the request that
+	 * the message started would stay unknown to the guard. The run answers
+	 * that message now, so the generation follows the message: a framing
+	 * that is found from here on belongs to the request that the message
+	 * started, and the recovery of that framing is not refused as the work
+	 * of a request that the human replaced.
+	 */
+	noteDeliveredUserMessage(requestGeneration: number): void {
+		this.requestGeneration = requestGeneration;
+	}
+
+	/**
+	 * The generation of the request that the run answers.
+	 */
+	currentRequestGeneration(): number {
+		return this.requestGeneration;
+	}
+
+	/**
 	 * Mark the run whose answer carried the framing.
 	 */
 	mark(input: {
 		sessionId: string;
-		requestGeneration: number;
+		/**
+		 * The generation of the request that the run answered. It defaults
+		 * to the generation that the guard tracks, because the guard knows
+		 * the request that the run answers.
+		 */
+		requestGeneration?: number;
 		reason: string;
 		now?: () => number;
 	}): MalformedFramingState {
 		const state: MalformedFramingState = {
 			sessionId: input.sessionId,
-			requestGeneration: input.requestGeneration,
+			requestGeneration: input.requestGeneration ?? this.requestGeneration,
 			reason: input.reason,
 			detectedAt: (input.now ?? Date.now)(),
-			// The claim of the continuation belongs to the request: a framing
+			// The claim of the continuation belongs to the run: a framing
 			// that comes back after its continuation is not continued again.
 			recovered: this.recovered,
 			// The stop of the run is read at the settlement: the run that was
@@ -507,10 +611,12 @@ export class MalformedFramingGuard {
 	 * Forget everything.
 	 *
 	 * A new session has a new transcript: the framing of the old session is
-	 * not in it.
+	 * not in it, and the request that the old session answered is not the
+	 * request of the new one.
 	 */
 	reset(): void {
 		this.resetRun();
 		this.recoveries.clear();
+		this.requestGeneration = 0;
 	}
 }

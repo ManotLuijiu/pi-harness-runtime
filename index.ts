@@ -337,7 +337,9 @@ import {
 	decideMalformedFramingRecovery,
 	detectMalformedFraming,
 	withoutStreamedInvocation,
+	framingRequestMatches,
 } from "./harness/malformed-framing.ts";
+import { DeliveredRequestTracker } from "./harness/delivered-request.ts";
 import {
 	buildAutoResumeMessage,
 	autoResumeDetails,
@@ -2350,7 +2352,31 @@ function sendHarnessMessage(
 	options?: { deliverAs?: "steer" | "followUp" },
 ): void | Promise<void> {
 	messageProvenance.noteHarness(harnessMessageText(content));
+	noteQueuedMessage(content, options?.deliverAs);
 	return pi.sendUserMessage(content, options);
+}
+
+/**
+ * Remember the message that the harness queues.
+ *
+ * The harness knows the words of the message before it queues it, so the
+ * request that waits for its message takes them here: the message of a
+ * request that the harness starts is written after the request began, and
+ * this is the place where those words arrive.
+ *
+ * A message that no request waits for carries no request: it is recorded
+ * as it is, so that its delivery names no request and does not take the
+ * message of another request.
+ */
+function noteQueuedMessage(
+	content: unknown,
+	deliverAs?: "steer" | "followUp",
+): void {
+	deliveredRequestTracker.noteQueuedMessage(
+		harnessMessageText(content),
+		deliverAs === "followUp" ? "followUp" : "steer",
+		requestScopeTracker.generation,
+	);
 }
 
 /**
@@ -2368,6 +2394,7 @@ function sendHumanMessage(
 	options?: { deliverAs?: "steer" | "followUp" },
 ): void | Promise<void> {
 	messageProvenance.noteHuman(harnessMessageText(content));
+	noteQueuedMessage(content, options?.deliverAs);
 	return pi.sendUserMessage(content, options);
 }
 
@@ -3141,15 +3168,16 @@ const repetitionGuard = new RepetitionGuardRuntime({
 const malformedFramingGuard = new MalformedFramingGuard();
 
 /**
- * The generation of the request that the run that is going belongs to.
+ * The requests that wait for their message.
  *
- * A prompt of the human that is queued while an answer arrives starts a
- * new request, and the generation of that request is the current one. The
- * mark of the framing carries the generation of the run that carried it,
- * so that an answer of a request that the human replaced in the meantime
- * cannot continue the request that replaced it.
+ * Pi reports the input of the human before the message arrives, and a
+ * message that is queued while a run goes is drained inside that run: the
+ * message of a request arrives later than the request itself. The tracker
+ * holds the requests that wait, so the delivery of a message knows the
+ * request that the message carries and not the request that the human
+ * wrote later.
  */
-let malformedFramingGeneration = requestScopeTracker.generation;
+const deliveredRequestTracker = new DeliveredRequestTracker();
 
 function stoppedByOutputGuard(): boolean {
 	return repetitionGuard.stoppedByGuard() || malformedFramingGuard.stoppedStream();
@@ -3268,6 +3296,11 @@ async function repetitionBudgetSpent(): Promise<boolean> {
  */
 function beginHumanRequest(): void {
 	requestScopeTracker.begin();
+	// The message that carries the request arrives later: the tracker
+	// remembers the request, so the delivery of a message knows the
+	// request that the message carries and not the request that the human
+	// wrote later.
+	deliveredRequestTracker.accept(requestScopeTracker.generation);
 	persistIntakeOwner();
 	// The lifecycle of the request starts with it.
 	requestLifecycle?.beginRequest(requestScopeTracker.generation);
@@ -13613,7 +13646,18 @@ issue is not authorized work of the current request).
 	//
 	// The message of the harness itself carries the source `extension` and
 	// is left alone: a recovery must not cancel its own attempt.
-	pi.on("input", (event) => {
+	pi.on("input", (event, ctx) => {
+		// Pi reports an input before it queues it, and it clears its queues
+		// all at once. An empty queue therefore proves that the messages
+		// that waited in it were returned to the editor. This is read for
+		// every input, because the message of this input can fill the queue
+		// again and hide that the queue was cleared.
+		const queueIsEmpty = !ctx.hasPendingMessages();
+		if (queueIsEmpty) deliveredRequestTracker.withdrawQueued();
+		// The same words of a channel, sent again: the old copy is gone.
+		if (queueIsEmpty && event.source === "extension") {
+			deliveredRequestTracker.withdrawOlderCopies(event.text ?? "");
+		}
 		if (event.source === "extension") return;
 		providerRecoveryRuntime?.cancelPending();
 		// A prompt of the human is on its way. Pi compacts before it sends
@@ -13653,11 +13697,29 @@ issue is not authorized work of the current request).
 			}
 			return;
 		}
+		// An entry that waits for the same words belongs to a message that
+		// never arrived, but only when Pi holds no message: a message that
+		// still waits in the queue of Pi keeps its own request, also when
+		// its words are the same.
+		if (queueIsEmpty) {
+			deliveredRequestTracker.withdrawRewritten(event.text ?? "");
+		}
 		// A request of the human begins a new scope: the todos of the
 		// previous request are history, and the completion of that request
 		// is not the completion of this one. The message of the harness
 		// itself carries the source `extension` and begins nothing.
 		beginHumanRequest();
+		// The words of the human travel with the request: the message that
+		// carries it arrives later, and the delivery of that message is
+		// what tells the request apart from a request that the human wrote
+		// in the meantime. The queue is the queue the message waits in: Pi
+		// drains the steering queue before the follow-up queue, and the
+		// delivery follows that order.
+		deliveredRequestTracker.accept(
+			requestScopeTracker.generation,
+			event.text ?? "",
+			event.streamingBehavior,
+		);
 	});
 
 	// --- The state of the task list of the session -------------------------
@@ -13687,6 +13749,10 @@ issue is not authorized work of the current request).
 		// into the new session.
 		repetitionGuard.reset();
 		malformedFramingGuard.reset();
+		// The requests that wait for their message are history as well: the
+		// messages of the new session belong to the requests of the new
+		// session.
+		deliveredRequestTracker.reset();
 	});
 
 	pi.on("agent_start", async () => {
@@ -13694,7 +13760,7 @@ issue is not authorized work of the current request).
 		// A prompt of the human that is queued while an answer arrives
 		// starts a new request, and the mark of that answer belongs to the
 		// request that it continues.
-		malformedFramingGeneration = requestScopeTracker.generation;
+		malformedFramingGuard.noteRunStart(requestScopeTracker.generation);
 		// A run that ended without an assistant message leaves no boundary
 		// that could take the fact of an internal stop. The next run does
 		// not inherit it.
@@ -13865,9 +13931,9 @@ issue is not authorized work of the current request).
 		malformedFramingGuard.mark({
 			sessionId: activeSessionId,
 			// The generation of the run that carried the framing, not the
-			// generation of this moment: a prompt of the human that is queued
+			// generation of this moment: the guard knows the request that
+			// the run answers, and a prompt of the human that is queued
 			// while the answer arrives advances the current one.
-			requestGeneration: malformedFramingGeneration,
 			reason,
 		});
 		logToFile(
@@ -13972,9 +14038,37 @@ issue is not authorized work of the current request).
 	// The stream of a new message begins: the guard of the repetition starts
 	// with a clean tail and may fire again. The claim of the recovery
 	// survives it.
-	pi.on("message_start", () => {
+	pi.on("message_start", (event) => {
 		repetitionGuard.newMessage();
 		malformedFramingGuard.startMessage();
+		// Pi delivered a message of the human inside the run that goes: a
+		// prompt that was queued while the answer arrived is drained inside
+		// that run and starts no run of its own, so the seam of the run
+		// never sees it. The run answers that message now, so the
+		// generation of the request follows the message: a framing that is
+		// found from here on belongs to the request that the message
+		// started, and its recovery is not refused as the work of a request
+		// that the human replaced.
+		//
+		// The generation is the one of the request that the message
+		// carries, and not the newest one: two prompts can wait in the
+		// queue of Pi at the same time, and the message that arrives first
+		// is the one that Pi delivered first (Pi drains the steering
+		// queue before the follow-up queue). A message that no request
+		// names (a message of the harness that starts no request) leaves
+		// the request that the run answers as it is.
+		if (event.message.role === "user") {
+			// The words of the message name the request that the message
+			// carries. A message without words names no request, but the
+			// request that waits for a message without words takes them:
+			// a prompt that carries no words (a prompt with an image
+			// alone) is a request like every other one.
+			const text = textBlocksOfMessage(event.message) ?? "";
+			const generation = deliveredRequestTracker.generationOf(text);
+			if (generation !== undefined) {
+				malformedFramingGuard.noteDeliveredUserMessage(generation);
+			}
+		}
 	});
 
 	// The run settled: the repetition that the guard stopped is decided
@@ -14085,12 +14179,24 @@ issue is not authorized work of the current request).
 			(!state.stoppedByStream &&
 				(("aborted" in event && event.aborted === true) || lastRunAborted));
 		const work = await currentRequestWorkState();
-		const decision = decideMalformedFramingRecovery({
+		const recoveryFacts = () => ({
 			detected: true,
 			recoveryTried: malformedFramingGuard.recoveryTried(),
-			requestMatches:
-				state.sessionId === activeSessionId &&
-				state.requestGeneration === requestScopeTracker.generation,
+			requestMatches: framingRequestMatches(
+				state,
+				{
+					sessionId: activeSessionId,
+					requestGeneration: requestScopeTracker.generation,
+				},
+				{
+					// The framing belongs to the request that the run answers
+					// now: a delivery that followed the framing took the run
+					// to another request, and the framing of the answer
+					// before it is not the framing of the answer now.
+					requestGeneration:
+						malformedFramingGuard.currentRequestGeneration(),
+				},
+			),
 			work,
 			paused: todoContinuationHandle?.isExplicitlyPaused() === true,
 			questionOpen: isQuestionOpen(
@@ -14100,7 +14206,10 @@ issue is not authorized work of the current request).
 				state.requestGeneration,
 			),
 			abortedByHuman,
+			stoppedByStream: state.stoppedByStream,
+			pauseOwner: todoContinuationHandle?.pauseOwner?.() ?? null,
 		});
+		const decision = decideMalformedFramingRecovery(recoveryFacts());
 		if (decision.action !== "recover") {
 			logToFile(
 				"[malformed-framing]",
@@ -14129,6 +14238,17 @@ issue is not authorized work of the current request).
 				scope: "request",
 				requestGeneration: state.requestGeneration,
 				sessionId: state.sessionId,
+				// The human can decline or stop while the work state is
+				// read. The claim of this recovery is not a reason to
+				// refuse it, so those two facts are left out.
+				refusalBeforeSend: () => {
+					const now = decideMalformedFramingRecovery({
+						...recoveryFacts(),
+						recoveryTried: false,
+						budgetSpent: false,
+					});
+					return now.action === "recover" ? undefined : now.reason;
+				},
 			},
 		);
 		if (dispatched.dispatched) return;
@@ -17008,6 +17128,8 @@ issue is not authorized work of the current request).
 			scope?: "request" | "turn";
 			requestGeneration?: number;
 			sessionId?: string;
+			/** Read right before the message is sent: why it may not go out. */
+			refusalBeforeSend?: () => string | undefined;
 		} = {},
 	): Promise<ProviderRecoveryDispatchResult> {
 		try {
@@ -17043,6 +17165,10 @@ issue is not authorized work of the current request).
 					reason: "the request was replaced before recovery could be sent",
 					kind: "stale",
 				};
+			}
+			const refusal = options.refusalBeforeSend?.();
+			if (refusal !== undefined) {
+				return { dispatched: false, reason: refusal, kind: "suppressed" };
 			}
 			// The resume is a message of the harness, not a message of the
 			// human: it carries a marker, so the guard can recognize it when

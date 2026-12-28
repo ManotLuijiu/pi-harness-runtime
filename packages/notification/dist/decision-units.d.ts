@@ -90,6 +90,22 @@ export interface DecisionUnitOptions {
     limit?: number;
 }
 /**
+ * A question that the agent asks itself and not the human.
+ *
+ * A report carries such questions as asides ("the test files (do they prove
+ * the behaviour?)") and as list items that it answers on the same line ("- Is
+ * it a defect? The guard says so."). Nobody can answer them, so a wait for the
+ * answer would hold the work for nothing.
+ *
+ * The rule is narrow on purpose: a question that speaks to the reader, and a
+ * question in a script that the rule cannot read, always count as real.
+ *
+ * @param text the message
+ * @param start where the sentence of the question starts
+ * @param end the position of its question mark
+ */
+export declare function isRhetoricalQuestion(text: string, start: number, end: number): boolean;
+/**
  * The decision units of a message.
  *
  * The units come back in the order of the message, each one with its own

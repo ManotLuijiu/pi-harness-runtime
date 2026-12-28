@@ -425,6 +425,69 @@ function groundingOf(
 	};
 }
 
+/** The words that ask the reader for something. */
+const ASKS_THE_READER =
+	/\b(?:i|we|you|your|us|me|my|should|shall|may|can|could|would|want|prefer|which|approve|confirm|ok|okay|proceed|continue|go ahead)\b/i;
+
+/** An instruction to the reader that follows a question: "Reply by 3 p.m." */
+const INSTRUCTS_THE_READER =
+	/^(?:please|reply|answer|respond|tell|let|say|choose|pick|select|decide|check|send|type|enter|press|click|tap|give|provide|specify|advise|note|waiting|awaiting|yes\s*(?:\/|or)\s*no)\b/i;
+
+/** The text answers the question itself: "Yes, staging is offline." */
+const ANSWERED_WITH_YES_OR_NO = /^(?:yes|no)\s*[,.;:\u2013\u2014]/i;
+
+/** The text lists the possible answers: "Yes, no, or partially complete." */
+const LISTS_THE_ANSWERS =
+	/^(?:yes|no)\b(?:[^.!?]*\bor\b|\s*[,;:]\s*(?:yes|no)\s*(?:[,;.!?]|$))/i;
+
+/** The line is an item of a list or a heading. */
+const LIST_ITEM_OR_HEADING = /^\s*(?:[-*+\u2022]|#{1,6}|\d+[.)])\s/;
+
+/** A letter of a script whose words the patterns above cannot read. */
+const NON_LATIN_LETTER = /[^\P{L}\p{Script=Latin}]/u;
+
+/**
+ * A question that the agent asks itself and not the human.
+ *
+ * A report carries such questions as asides ("the test files (do they prove
+ * the behaviour?)") and as list items that it answers on the same line ("- Is
+ * it a defect? The guard says so."). Nobody can answer them, so a wait for the
+ * answer would hold the work for nothing.
+ *
+ * The rule is narrow on purpose: a question that speaks to the reader, and a
+ * question in a script that the rule cannot read, always count as real.
+ *
+ * @param text the message
+ * @param start where the sentence of the question starts
+ * @param end the position of its question mark
+ */
+export function isRhetoricalQuestion(
+	text: string,
+	start: number,
+	end: number,
+): boolean {
+	const sentence = text.slice(start, end + 1);
+	if (ASKS_THE_READER.test(sentence) || NON_LATIN_LETTER.test(sentence)) {
+		return false;
+	}
+	const lineStart = text.lastIndexOf("\n", end) + 1;
+	const nextLine = text.indexOf("\n", end);
+	const before = text.slice(lineStart, end);
+	const opened = before.split("(").length - before.split(")").length;
+	if (opened > 0) return true;
+	const after = text
+		.slice(end + 1, nextLine === -1 ? text.length : nextLine)
+		.replace(/^[\s*_`]+/, "");
+	return (
+		(LIST_ITEM_OR_HEADING.test(before) || ANSWERED_WITH_YES_OR_NO.test(after)) &&
+		/^[\p{Lu}\d]/u.test(after) &&
+		!after.includes("?") &&
+		!INSTRUCTS_THE_READER.test(after) &&
+		!LISTS_THE_ANSWERS.test(after) &&
+		!ASKS_THE_READER.test(after)
+	);
+}
+
 /**
  * The decision units of a message.
  *
@@ -452,6 +515,17 @@ export function extractDecisionUnits(
 			// An explicit question is a decision; an implicit ask is one as
 			// well; a sentence without either is a remark.
 			if (!sentence.explicit && !implicit) continue;
+			// A question that the agent asks itself is a remark as well.
+			if (
+				sentence.explicit &&
+				isRhetoricalQuestion(
+					bounded,
+					sentence.offset,
+					bounded.indexOf("?", sentence.offset),
+				)
+			) {
+				continue;
+			}
 
 			const kind = kindOf(sentence.text, alternatives, implicit !== undefined);
 			const action = actionOf(sentence.text, alternatives, implicit);

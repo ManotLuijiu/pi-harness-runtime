@@ -24,6 +24,40 @@ describe("PendingQuestionController", () => {
   });
 
   describe("detectQuestion", () => {
+    it("does not wait for a question that the agent asks itself", () => {
+      // Both texts paused real sessions on 2026-12-27 and 2026-12-28.
+      for (const text of [
+        "- **C** \u2014 the hunks of `index.ts`\n- **D** \u2014 the three test files (do the regressions really prove the behaviour, or only match the source's shape?)\n\nThe commit stays blocked until the verdict.",
+        "- True mechanically: the regex matches.\n- Is it a defect? The guard's design explicitly says the marker is the detection.",
+        "Is the deploy blocked? Yes, staging is offline.",
+      ]) {
+        expect(controller.detectQuestion(text).detected).toBe(false);
+        expect(controller.detectDecisions(text).units).toEqual([]);
+      }
+    });
+
+    it("still waits for a question that the human has to answer", () => {
+      for (const text of [
+        "One question: may the documents stay on the site (marked `TEST`), or shall the proof remove them?",
+        "The database is ready (should I drop the old table?)",
+        "Is the staging server free?",
+        "Is staging free? Reply by 3 p.m.",
+        "- Is staging free? Reply by 3 p.m.",
+        "- Is staging free? The deploy waits for your answer.",
+        "Is staging free? The deploy needs it.",
+        "Is staging free? Yes or no.",
+        "Is staging free? Yes/No",
+        "Is the migration complete? Yes, no, or partially complete.",
+        "- Is the migration complete? Yes, no, or partially complete.",
+        "Is the migration complete? Yes, no.",
+        "Is this correct? (yes/no)",
+        "Do you want the canary first? It takes ten minutes.",
+        "\u0e15\u0e49\u0e2d\u0e07\u0e01\u0e32\u0e23\u0e43\u0e2b\u0e49\u0e17\u0e33\u0e15\u0e48\u0e2d\u0e44\u0e2b\u0e21? Phase 2",
+      ]) {
+        expect(controller.detectQuestion(text).detected).toBe(true);
+      }
+    });
+
     it("preserves implementation alternatives for Jev to select", () => {
       for (const stem of ["Want me to", "Would you like me to", "Should I"]) {
         const result = controller.detectQuestion(`${stem} implement A, or A+B?`);

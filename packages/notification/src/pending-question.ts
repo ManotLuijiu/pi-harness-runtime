@@ -6,7 +6,11 @@
  */
 
 import { extractAlternatives, isSpace } from "./alternatives.js";
-import { extractDecisionUnits, type DecisionUnit } from "./decision-units.js";
+import {
+  extractDecisionUnits,
+  isRhetoricalQuestion,
+  type DecisionUnit,
+} from "./decision-units.js";
 import { logWarn } from "./file-logger.js";
 
 export { extractAlternatives } from "./alternatives.js";
@@ -651,7 +655,10 @@ export class PendingQuestionController {
 			}
 			
 			const sentence = text.substring(sentenceStart, questionIndex + 1).trim();
-			questionPositions.push({ start: sentenceStart, end: questionIndex, sentence });
+			// A question that the agent asks itself waits for nobody.
+			if (!isRhetoricalQuestion(text, sentenceStart, questionIndex)) {
+				questionPositions.push({ start: sentenceStart, end: questionIndex, sentence });
+			}
 			searchFrom = questionIndex + 1;
 		}
 		

@@ -250,7 +250,7 @@ test("a compaction before the prompt of the human queues no resume", () => {
 		false,
 		"Pi sends the prompt of the human itself after the compaction",
 	);
-	const input = handlerBodyOf('pi.on("input", (event) => {');
+	const input = handlerBodyOf('pi.on("input", (event, ctx) => {');
 	assert.match(
 		input,
 		/humanPromptPending = true;/,
@@ -470,7 +470,7 @@ test("a message that is queued into the run starts no run of its own", () => {
 		false,
 		"a steered message is injected into the run that goes and starts no run",
 	);
-	const input = handlerBodyOf('pi.on("input", (event) => {');
+	const input = handlerBodyOf('pi.on("input", (event, ctx) => {');
 	assert.match(
 		input,
 		/humanInputAnnouncesRun\(event\.streamingBehavior\)/,
