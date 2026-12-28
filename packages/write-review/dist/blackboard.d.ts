@@ -4,7 +4,7 @@
  * File-based coordination between writer and reviewer agents.
  * Location: {project}/.write-review/status.json
  */
-import type { WriteReviewStatus, ReviewPhase, Verdict, PingPongDecisionSnapshot } from "./types.js";
+import type { WriteReviewStatus, ReviewPhase, Verdict, VerdictSource, OwnerRelease, PingPongDecisionSnapshot } from "./types.js";
 export declare class WriteReviewBlackboard {
     private readonly projectPath;
     private readonly dir;
@@ -45,8 +45,29 @@ export declare class WriteReviewBlackboard {
     startReview(): void;
     /**
      * Record verdict
+     *
+     * The verdict of the reviewer is copied by the code and never
+     * written by the agent: the source, the job of the review and the
+     * digest of the code say where the verdict comes from.
      */
-    setVerdict(verdict: Verdict, message?: string): void;
+    setVerdict(verdict: Verdict, message?: string, meta?: {
+        source?: VerdictSource;
+        jobId?: string;
+        digest?: string;
+    }): void;
+    /**
+     * Record a release by the rule of the owner.
+     *
+     * The release is not a verdict: the reviewer did not approve the
+     * code, the owner allowed it after the third round. The phase of the
+     * review stays what the reviewer left it at, so that nothing is
+     * approved by this call.
+     */
+    recordOwnerRelease(release: OwnerRelease): void;
+    /**
+     * The release by the rule of the owner, when there was one.
+     */
+    getOwnerRelease(): OwnerRelease | undefined;
     /**
      * Record code files written
      */

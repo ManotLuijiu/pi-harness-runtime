@@ -61,6 +61,23 @@ export interface ValidationRunRecord {
 	datasetSize?: number;
 	/** Exit code of the command, when it produced one. */
 	exitCode?: number;
+	/**
+	 * The digest of the code that the run measured.
+	 *
+	 * A run says that the tests were green, but not on which code. The
+	 * digest names the content of the files of the scope of the run, so a
+	 * later check can tell whether the code changed after the run: the
+	 * same function computes the digest again, and two digests that are
+	 * equal mean that the code did not change.
+	 */
+	codeDigest?: string;
+	/**
+	 * The files the digest was taken over.
+	 *
+	 * The scope is part of the record: a digest without the files it
+	 * covers cannot be compared with anything.
+	 */
+	codeFiles?: string[];
 	/** Free-form note (e.g. "5 of 320 tests failed"). */
 	note?: string;
 }
@@ -123,7 +140,23 @@ function copyOptionalFields(record: Record<string, unknown>, out: ValidationRunR
 	if (typeof record.exitCode === "number" && Number.isFinite(record.exitCode)) {
 		out.exitCode = record.exitCode;
 	}
+	copyCodeFields(record, out);
 	if (typeof record.note === "string") out.note = record.note;
+}
+
+/**
+ * Copy the fields that name the code of a run.
+ *
+ * The digest is only meaningful with the files it was taken over, so the
+ * two are copied together.
+ */
+function copyCodeFields(record: Record<string, unknown>, out: ValidationRunRecord): void {
+	if (typeof record.codeDigest === "string" && record.codeDigest) {
+		out.codeDigest = record.codeDigest;
+	}
+	if (!Array.isArray(record.codeFiles)) return;
+	const files = record.codeFiles.filter((file): file is string => typeof file === "string");
+	if (files.length > 0) out.codeFiles = files;
 }
 
 /**
@@ -204,6 +237,8 @@ export class ValidationLedger {
 		if (input.durationMs !== undefined) record.durationMs = input.durationMs;
 		if (input.datasetSize !== undefined) record.datasetSize = input.datasetSize;
 		if (input.exitCode !== undefined) record.exitCode = input.exitCode;
+		if (input.codeDigest !== undefined) record.codeDigest = input.codeDigest;
+		if (input.codeFiles !== undefined) record.codeFiles = input.codeFiles;
 		if (input.note !== undefined) record.note = input.note;
 
 		try {

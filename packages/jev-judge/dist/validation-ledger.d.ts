@@ -49,6 +49,23 @@ export interface ValidationRunRecord {
     datasetSize?: number;
     /** Exit code of the command, when it produced one. */
     exitCode?: number;
+    /**
+     * The digest of the code that the run measured.
+     *
+     * A run says that the tests were green, but not on which code. The
+     * digest names the content of the files of the scope of the run, so a
+     * later check can tell whether the code changed after the run: the
+     * same function computes the digest again, and two digests that are
+     * equal mean that the code did not change.
+     */
+    codeDigest?: string;
+    /**
+     * The files the digest was taken over.
+     *
+     * The scope is part of the record: a digest without the files it
+     * covers cannot be compared with anything.
+     */
+    codeFiles?: string[];
     /** Free-form note (e.g. "5 of 320 tests failed"). */
     note?: string;
 }

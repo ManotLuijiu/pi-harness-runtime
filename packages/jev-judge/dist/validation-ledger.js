@@ -58,8 +58,25 @@ function copyOptionalFields(record, out) {
     if (typeof record.exitCode === "number" && Number.isFinite(record.exitCode)) {
         out.exitCode = record.exitCode;
     }
+    copyCodeFields(record, out);
     if (typeof record.note === "string")
         out.note = record.note;
+}
+/**
+ * Copy the fields that name the code of a run.
+ *
+ * The digest is only meaningful with the files it was taken over, so the
+ * two are copied together.
+ */
+function copyCodeFields(record, out) {
+    if (typeof record.codeDigest === "string" && record.codeDigest) {
+        out.codeDigest = record.codeDigest;
+    }
+    if (!Array.isArray(record.codeFiles))
+        return;
+    const files = record.codeFiles.filter((file) => typeof file === "string");
+    if (files.length > 0)
+        out.codeFiles = files;
 }
 /**
  * Parse one ledger line. Returns `null` for malformed lines.
@@ -144,6 +161,10 @@ export class ValidationLedger {
             record.datasetSize = input.datasetSize;
         if (input.exitCode !== undefined)
             record.exitCode = input.exitCode;
+        if (input.codeDigest !== undefined)
+            record.codeDigest = input.codeDigest;
+        if (input.codeFiles !== undefined)
+            record.codeFiles = input.codeFiles;
         if (input.note !== undefined)
             record.note = input.note;
         try {

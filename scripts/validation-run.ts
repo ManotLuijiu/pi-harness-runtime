@@ -11,6 +11,12 @@
  * bun scripts/validation-run.ts --item 12 --tier full --status passed --duration 41m -- "bun test tests/full"
  * ```
  *
+ * The run is recorded with the digest of the code it measured, so a later
+ * check can tell whether the code changed after the run. The digest is
+ * taken over the files the repository has changed; `--code-path` names the
+ * scope by hand and `--code-digest` gives a digest that was computed
+ * elsewhere.
+ *
  * The ledger is plain NDJSON under `~/.pi-harness-runtime/logs/`, so it can be
  * inspected with `tail` or `jq`. Every record is also mirrored into the
  * central logging pipeline (R2 / webhook).
@@ -18,6 +24,9 @@
 
 import { ValidationLedger, parseDurationMs } from "../packages/jev-judge/dist/index.js";
 import { centralInfo, initCentralLogging } from "../packages/logging/dist/index.js";
+import { changedPathsOfRepository, codeDigestOfPaths } from "../harness/code-digest.ts";
+import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
 
 interface CliOptions {
 	itemId?: number;
@@ -30,6 +39,8 @@ interface CliOptions {
 	command?: string;
 	label?: string;
 	subject?: string;
+	codeDigest?: string;
+	codePaths?: string[];
 }
 
 const USAGE = `Usage: bun scripts/validation-run.ts --item <id> --tier <fast|full> --status <passed|failed|timeout|error|skipped> [options] [-- <command>]
@@ -45,6 +56,8 @@ Options:
   --command <cmd>    The command that was executed
   --label <text>     Human label of the tier
   --subject <text>   Subject of the todo item
+  --code-path <p>    File of the scope of the code (repeatable)
+  --code-digest <d>  Digest of the code, when it was computed elsewhere
   --help             Show this help
 `;
 
@@ -128,6 +141,16 @@ function parseArgs(argv: string[]): CliOptions | null {
 				if (value !== undefined) options.subject = value;
 				break;
 			}
+			case "--code-path": {
+				const value = readValue(arg);
+				if (value !== undefined) options.codePaths = [...(options.codePaths ?? []), value];
+				break;
+			}
+			case "--code-digest": {
+				const value = readValue(arg);
+				if (value !== undefined) options.codeDigest = value;
+				break;
+			}
 			case "--":
 				positional.push(...argv.slice(index + 1));
 				index = argv.length;
@@ -155,6 +178,12 @@ function main(): void {
 
 	initCentralLogging();
 
+	// The code of the run: the files the repository has changed, unless
+	// the caller named the scope by hand.
+	const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+	const codeFiles = options.codePaths ?? changedPathsOfRepository(root);
+	const codeDigest = options.codeDigest ?? codeDigestOfPaths(root, codeFiles);
+
 	const ledger = new ValidationLedger({
 		onRecord: (record) => {
 			centralInfo("validation", "tier.run", `${record.tier} tier ${record.status}`, {
@@ -178,12 +207,15 @@ function main(): void {
 		durationMs: options.durationMs,
 		datasetSize: options.datasetSize,
 		exitCode: options.exitCode,
+		codeDigest,
+		codeFiles,
 		note: options.note,
 	});
 
 	process.stdout.write(
 		`recorded ${options.tier} run for item ${options.itemId}: ${options.status}` +
-			`${record?.durationMs !== undefined ? ` (${record.durationMs}ms)` : ""}\n` +
+			`${record?.durationMs !== undefined ? ` (${record.durationMs}ms)` : ""}` +
+			`${codeDigest ? ` code ${codeDigest.slice(0, 12)}` : ""}\n` +
 			`ledger: ${ledger.filePath}\n`,
 	);
 }

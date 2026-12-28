@@ -11,6 +11,8 @@ import type {
 	WriteReviewStatus,
 	ReviewPhase,
 	Verdict,
+	VerdictSource,
+	OwnerRelease,
 	PingPongDecisionSnapshot,
 } from "./types.js";
 
@@ -129,11 +131,26 @@ export class WriteReviewBlackboard {
 
 	/**
 	 * Record verdict
+	 *
+	 * The verdict of the reviewer is copied by the code and never
+	 * written by the agent: the source, the job of the review and the
+	 * digest of the code say where the verdict comes from.
 	 */
-	setVerdict(verdict: Verdict, message?: string): void {
+	setVerdict(
+		verdict: Verdict,
+		message?: string,
+		meta?: {
+			source?: VerdictSource;
+			jobId?: string;
+			digest?: string;
+		},
+	): void {
 		if (!this.status) return;
 		this.status.verdict = verdict;
 		this.status.verdictMessage = message;
+		if (meta?.source) this.status.verdictSource = meta.source;
+		if (meta?.jobId) this.status.verdictJobId = meta.jobId;
+		if (meta?.digest) this.status.verdictDigest = meta.digest;
 
 		switch (verdict) {
 			case "approved":
@@ -149,6 +166,27 @@ export class WriteReviewBlackboard {
 				break;
 		}
 		this.save();
+	}
+
+	/**
+	 * Record a release by the rule of the owner.
+	 *
+	 * The release is not a verdict: the reviewer did not approve the
+	 * code, the owner allowed it after the third round. The phase of the
+	 * review stays what the reviewer left it at, so that nothing is
+	 * approved by this call.
+	 */
+	recordOwnerRelease(release: OwnerRelease): void {
+		if (!this.status) this.init();
+		this.status!.release = release;
+		this.save();
+	}
+
+	/**
+	 * The release by the rule of the owner, when there was one.
+	 */
+	getOwnerRelease(): OwnerRelease | undefined {
+		return this.status?.release;
 	}
 
 	/**

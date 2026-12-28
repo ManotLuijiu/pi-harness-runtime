@@ -1,0 +1,160 @@
+/**
+ * The digest of the code of a scope.
+ *
+ * A validation run says that the tests were green, but not on which code.
+ * The digest of the code closes that gap: the same function computes it
+ * again later, and two digests that are equal mean that the code did not
+ * change between the two moments.
+ */
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+	changedPathsOfRepository,
+	codeDigestOfPaths,
+	digestOfScope,
+	hashOfFileContent,
+	isBuildOutputPath,
+} from "../harness/code-digest.ts";
+
+const repoRoot = join(import.meta.dirname, "..");
+
+function tempDir(prefix) {
+	return mkdtempSync(join(tmpdir(), prefix));
+}
+
+function gitRepo() {
+	const root = tempDir("code-digest-repo-");
+	execFileSync("git", ["init", "-q"], { cwd: root });
+	execFileSync("git", ["config", "user.email", "t@example.com"], { cwd: root });
+	execFileSync("git", ["config", "user.name", "test"], { cwd: root });
+	return root;
+}
+
+test("the digest of a scope changes when the content changes", () => {
+	const root = tempDir("code-digest-scope-");
+	writeFileSync(join(root, "a.ts"), "export const a = 1;\n");
+	const before = codeDigestOfPaths(root, ["a.ts"]);
+	writeFileSync(join(root, "a.ts"), "export const a = 2;\n");
+	const after = codeDigestOfPaths(root, ["a.ts"]);
+	assert.notEqual(before, after);
+	rmSync(root, { recursive: true, force: true });
+});
+
+test("the digest of a scope does not depend on the order of the paths", () => {
+	const root = tempDir("code-digest-order-");
+	writeFileSync(join(root, "a.ts"), "a\n");
+	writeFileSync(join(root, "b.ts"), "b\n");
+	assert.equal(
+		codeDigestOfPaths(root, ["a.ts", "b.ts"]),
+		codeDigestOfPaths(root, ["b.ts", "a.ts"]),
+	);
+	rmSync(root, { recursive: true, force: true });
+});
+
+test("the build output is not part of the digest", () => {
+	const root = tempDir("code-digest-dist-");
+	writeFileSync(join(root, "a.ts"), "a\n");
+	const before = codeDigestOfPaths(root, ["a.ts"]);
+	mkdirSync(join(root, "dist"), { recursive: true });
+	writeFileSync(join(root, "dist", "a.js"), "built\n");
+	assert.equal(before, codeDigestOfPaths(root, ["a.ts", "dist/a.js"]));
+	assert.equal(isBuildOutputPath("packages/x/dist/index.js"), true);
+	assert.equal(isBuildOutputPath("packages/x/src/dist.ts"), false);
+	rmSync(root, { recursive: true, force: true });
+});
+
+test("a file that is not there any more is part of the digest", () => {
+	const root = tempDir("code-digest-missing-");
+	const empty = codeDigestOfPaths(root, []);
+	const missing = codeDigestOfPaths(root, ["gone.ts"]);
+	assert.notEqual(empty, missing);
+	assert.equal(hashOfFileContent(join(root, "gone.ts")), "missing");
+	rmSync(root, { recursive: true, force: true });
+});
+
+test("the digest of the same entries is the digest of the scope", () => {
+	assert.equal(
+		digestOfScope([{ path: "b.ts", hash: "2" }, { path: "a.ts", hash: "1" }]),
+		digestOfScope([{ path: "a.ts", hash: "1" }, { path: "b.ts", hash: "2" }]),
+	);
+});
+
+test("the changed paths of a repository name the staged, the changed and the new files", () => {
+	const root = gitRepo();
+	writeFileSync(join(root, "tracked.ts"), "one\n");
+	execFileSync("git", ["add", "tracked.ts"], { cwd: root });
+	execFileSync("git", ["commit", "-qm", "first"], { cwd: root });
+	writeFileSync(join(root, "tracked.ts"), "two\n");
+	writeFileSync(join(root, "new.ts"), "new\n");
+	mkdirSync(join(root, "ignored"), { recursive: true });
+	writeFileSync(join(root, "ignored", "x.js"), "ignored\n");
+	writeFileSync(join(root, ".gitignore"), "ignored/\n");
+	execFileSync("git", ["add", ".gitignore"], { cwd: root });
+	execFileSync("git", ["commit", "-qm", "ignore"], { cwd: root });
+	const paths = changedPathsOfRepository(root);
+	assert.ok(paths.includes("tracked.ts"), `the changed file is missing: ${paths.join(", ")}`);
+	assert.ok(paths.includes("new.ts"), `the new file is missing: ${paths.join(", ")}`);
+	assert.ok(
+		!paths.some((path) => path.startsWith("ignored/")),
+		`an ignored file is in the scope: ${paths.join(", ")}`,
+	);
+	rmSync(root, { recursive: true, force: true });
+});
+
+test("the ledger keeps the digest of the code and the files it was taken over", async () => {
+	const { ValidationLedger, parseRunRecord } = await import(
+		"../packages/jev-judge/dist/index.js"
+	);
+	const root = tempDir("code-digest-ledger-");
+	const ledger = new ValidationLedger({ path: join(root, "runs.jsonl") });
+	ledger.record({
+		tier: "full",
+		status: "passed",
+		itemId: 7,
+		codeDigest: "abc123",
+		codeFiles: ["a.ts", "b.ts"],
+	});
+	const raw = readFileSync(join(root, "runs.jsonl"), "utf-8").trim();
+	const record = parseRunRecord(raw);
+	assert.equal(record?.codeDigest, "abc123");
+	assert.deepEqual(record?.codeFiles, ["a.ts", "b.ts"]);
+	assert.equal(ledger.latestFor(7, "full")?.codeDigest, "abc123");
+	rmSync(root, { recursive: true, force: true });
+});
+
+test("the script records the digest of the code of the run", () => {
+	const root = tempDir("code-digest-script-");
+	const scope = join(root, "scope.ts");
+	writeFileSync(scope, "export const x = 1;\n");
+	const ledgerPath = join(root, "runs.jsonl");
+	execFileSync(
+		"bun",
+		[
+			join(repoRoot, "scripts", "validation-run.ts"),
+			"--item",
+			"9",
+			"--tier",
+			"fast",
+			"--status",
+			"passed",
+			"--code-path",
+			scope,
+		],
+		{
+			cwd: repoRoot,
+			encoding: "utf8",
+			env: { ...process.env, PI_VALIDATION_LEDGER: ledgerPath },
+		},
+	);
+	const raw = readFileSync(ledgerPath, "utf-8").trim();
+	const record = JSON.parse(raw);
+	assert.equal(record.itemId, 9);
+	assert.equal(typeof record.codeDigest, "string");
+	assert.ok(record.codeDigest.length === 64, "the digest is a sha256 of the scope");
+	assert.deepEqual(record.codeFiles, [scope]);
+	rmSync(root, { recursive: true, force: true });
+});
