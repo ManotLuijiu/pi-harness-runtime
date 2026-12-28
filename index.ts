@@ -2936,7 +2936,17 @@ async function handoffChecks(
 	}
 	let state: { pending: boolean; failed: boolean };
 	try {
-		state = await reader([todo]);
+		// The reader of the validation reads the metadata of the item:
+		// a metadata that is null carries no plan, and an absent metadata
+		// carries no plan either.
+		state = await reader([
+			{
+				id: todo.id,
+				subject: todo.subject,
+				status: todo.status,
+				metadata: todo.metadata ?? undefined,
+			},
+		]);
 	} catch {
 		return {
 			passed: false,
@@ -4595,11 +4605,15 @@ function startPlanHandoffLifecycle(pi: ExtensionAPI, ctx: ExtensionContext): voi
 			sessionId,
 			modelLabel: ctx.model?.id,
 		});
+		// The registration of this instance is read once: the receiver
+		// and the row of the session address the same mailbox, and the
+		// stop of the instance does not change that identity.
+		const handoffRegistration = planHandoffAgent.registration;
 		// The receiver reads the mailbox of this instance: a plan
 		// that was routed to this instance is handed to this
 		// session, and to no other session.
 		planReceiver = startPlanReceiver({
-			registration: planHandoffAgent.registration,
+			registration: handoffRegistration,
 			deliver: async (message) => {
 				// The plan is remembered before the session
 				// sees it: the tool of the intake records a
@@ -4661,7 +4675,7 @@ function startPlanHandoffLifecycle(pi: ExtensionAPI, ctx: ExtensionContext): voi
 					mailboxes: deployment.mailboxes,
 					mailboxEnumerationError: deployment.error,
 					workspace:
-						planHandoffAgent.registration.workspace,
+						handoffRegistration.workspace,
 				});
 				rebindRetainedHandoffs({
 					retained: planHandoffRetained(),
@@ -4669,7 +4683,7 @@ function startPlanHandoffLifecycle(pi: ExtensionAPI, ctx: ExtensionContext): voi
 					mailbox: planHandoffMailbox,
 					mailboxes: deployment.mailboxes,
 					mailboxEnumerationError: deployment.error,
-					workspace: planHandoffAgent.registration.workspace,
+					workspace: handoffRegistration.workspace,
 				});
 			},
 			// The result of the handoffs is reported back to the
@@ -4694,7 +4708,7 @@ function startPlanHandoffLifecycle(pi: ExtensionAPI, ctx: ExtensionContext): voi
 				if (todoReadFailure(controller.lastError)) return;
 				await watchHandoffLifecycles({
 					mailbox: planHandoffMailbox(
-						planHandoffAgent.registration.agentId,
+						handoffRegistration.agentId,
 					),
 					replies: planHandoffReplies(),
 					// The board holds what the lifecycle verified,
@@ -4722,10 +4736,10 @@ function startPlanHandoffLifecycle(pi: ExtensionAPI, ctx: ExtensionContext): voi
 			// act on, without a notification of its own.
 			publishStatus: () => {
 				const rows = handoffStatus({
-					mailboxes: [planHandoffMailbox(planHandoffAgent.registration.agentId)],
+					mailboxes: [planHandoffMailbox(handoffRegistration.agentId)],
 					replies: planHandoffReplies(),
 					retained: planHandoffRetained(),
-					workspace: planHandoffAgent.registration.workspace,
+					workspace: handoffRegistration.workspace,
 					held: (candidate) =>
 						process.env.CODEX_MANUAL_MODE === "true" &&
 						candidate.sender.agentId === "codex",
@@ -6286,7 +6300,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			// becomes the question of the judge.
 			const judgeQuestion = judgeQuestionOf(
 				result.questionText,
-				decisionRuntime,
+				decisionRuntime ?? undefined,
 			);
 			// The question that is asked: the question of the message when it
 			// is the question of the judge, and the text of the decision
@@ -6590,6 +6604,11 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					// delegation cannot drift apart.
 					const deadlineAt = Date.now() + MIN_WAIT_MINUTES * 60_000;
 					pendingCountdown.rebase(questionJobId, deadlineAt);
+					// The operation of the delegation is the action of the
+					// question, and the text of the question when it names no
+					// action: the delegation covers a named operation.
+					const delegatedOperationText =
+						questionAction ?? result.questionText ?? "";
 					await sharedState.delegatedApproval?.open(
 						{
 							requestId: questionJobId,
@@ -6598,8 +6617,8 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 							generation: requestScopeTracker.generation,
 							kind: delegatedKind,
 							kinds: delegatedKinds,
-							operation: questionAction ?? result.questionText,
-							blocked: [questionAction ?? result.questionText],
+							operation: delegatedOperationText,
+							blocked: [delegatedOperationText],
 							deadlineAt,
 						},
 						{
@@ -9635,11 +9654,14 @@ async function initTelegram(pi: ExtensionAPI): Promise<void> {
 				const [, sessionId, action] = taskCommandMatch;
 				
 				// Map action string to internal type
-				const actionMap = {
+				const actionMap: Record<
+					string,
+					"code" | "review" | "code_again" | "done" | undefined
+				> = {
 					code: "code",
 					review: "review",
 					done: "done",
-				} satisfies Record<string, "code" | "review" | "code_again" | "done">;
+				};
 				const internalAction = actionMap[action.toLowerCase()];
 				if (!internalAction) {
 					logToFile("[codex-trigger]", `Unknown /task action: ${action}`);
@@ -13292,7 +13314,13 @@ export default async function (pi: ExtensionAPI) {
 					const sessionId = codexSessionState.currentCodexSessionId || "unknown";
 					const projectRoot = codexSessionState.currentProjectRoot || "";
 				
-					notifyCodexStage(msg, hasReviewMarker, sessionId, projectRoot, planPath);
+					notifyCodexStage(
+						msg,
+						hasReviewMarker,
+						sessionId,
+						projectRoot,
+						planPath ?? undefined,
+					);
 					}
 				},
 			});
@@ -17606,7 +17634,7 @@ issue is not authorized work of the current request).
 				logToFile(
 					"[exploration-guard]",
 					"the reminder was not delivered:",
-					result.reason,
+					result.reason ?? "unknown reason",
 				);
 				return;
 			}
