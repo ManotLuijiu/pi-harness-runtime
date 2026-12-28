@@ -195,6 +195,15 @@ export interface ReviewRecord {
 	 */
 	round?: number;
 	/**
+	 * The attempt of the round.
+	 *
+	 * A round may be tried again: a review that failed does not use a
+	 * round, so the next try has the same number. The attempt tells the
+	 * tries of the same round apart, so that the verdict of a round is
+	 * the verdict of its last try and not the verdict of every try.
+	 */
+	attempt?: string;
+	/**
 	 * The part of the change that this review carried.
 	 *
 	 * A change whose patch does not fit the limit is split into parts,

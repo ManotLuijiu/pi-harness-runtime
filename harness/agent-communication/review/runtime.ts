@@ -463,6 +463,15 @@ interface ReviewContext {
 	/** The number of the round of the task. */
 	round?: number;
 	/**
+	 * The attempt of the round.
+	 *
+	 * A round may be tried again: a review that failed does not use a
+	 * round, so the next try has the same number. The attempt tells the
+	 * tries of the same round apart, so that the verdict of a round is
+	 * the verdict of its last try and not the verdict of every try.
+	 */
+	attempt?: string;
+	/**
 	 * The files of the scope that a review does not read.
 	 */
 	excludedFiles?: string[];
@@ -749,7 +758,34 @@ export class ReviewRuntime {
 			total: parts.length,
 			remaining: parts.slice(1),
 			round,
+			attempt: this.attemptOf(source.taskId, round),
 		});
+	}
+
+	/**
+	 * The id of the attempt of a round.
+	 *
+	 * A round may be tried again: a review that failed does not use a
+	 * round, so the next try of the task has the same number. The
+	 * attempt tells the tries apart, so that the verdict of a round is
+	 * the verdict of its last try and not the verdict of every try that
+	 * ever ran.
+	 */
+	private attemptOf(
+		taskId: string,
+		round: number | null | undefined,
+	): string | undefined {
+		if (round === undefined || round === null) return undefined;
+		const attempts = new Set(
+			this.store
+				.list()
+				.filter(
+					(record) => record.taskId === taskId && record.round === round,
+				)
+				.map((record) => record.attempt)
+				.filter((attempt): attempt is string => typeof attempt === "string"),
+		);
+		return `r${round}-a${attempts.size + 1}`;
 	}
 
 	/**
@@ -772,6 +808,12 @@ export class ReviewRuntime {
 		total: number;
 		remaining: PatchPart[];
 		round?: number | null;
+		/**
+		 * The attempt of the round.
+		 *
+		 * The parts of a split change share the attempt of their round.
+		 */
+		attempt?: string;
 	}): ReviewStart {
 		const {
 			request,
@@ -784,6 +826,7 @@ export class ReviewRuntime {
 			total,
 			remaining,
 			round,
+			attempt,
 		} = input;
 		const requirementsDigest = hashText(requirements);
 		const scopeKey = `${source.taskId}::${resolved.scopeId}`;
@@ -881,8 +924,13 @@ export class ReviewRuntime {
 		const partPatches = (capture.patches ?? []).filter((entry) =>
 			part.files.includes(entry.path),
 		);
-		const cut = this.deliveredFiles(partPatches, this.patchLimit);
-		const deliveredFiles = patch.truncated ? cut.delivered : part.files;
+		// The delivery of the part is read from the text that was sent:
+		// the text of a part is the text of its files, joined by a
+		// newline, and the reviewer reads it up to the limit. The file
+		// whose text was cut is a file the reviewer did not read, and
+		// so are the files that follow it.
+		const cut = this.deliveredFilesOfPart(part.files, partPatches, this.patchLimit);
+		const deliveredFiles = cut.delivered;
 		const undelivered = [
 			...new Set([
 				...scopeFilePaths.filter((file) => !part.files.includes(file)),
@@ -1010,6 +1058,7 @@ export class ReviewRuntime {
 			sender: request.sender,
 			target: request.target,
 			...(round !== undefined && round !== null ? { round } : {}),
+			...(attempt ? { attempt } : {}),
 			...(resolved.excluded.length > 0 ? { excludedFiles: resolved.excluded } : {}),
 		};
 		this.contexts.set(started.jobId, context);
@@ -1042,6 +1091,9 @@ export class ReviewRuntime {
 			// The number of the round: it is known now, and the round is
 			// recorded when the review ends.
 			...(round !== undefined && round !== null ? { round } : {}),
+			// The attempt of the round: a try that failed and its retry
+			// have the same round and a different attempt.
+			...(attempt ? { attempt } : {}),
 			baselineRevision: source.startRevision ?? null,
 			baselineFiles: source.baselineFiles ?? {},
 			...(source.baselineIndex ? { baselineIndex: source.baselineIndex } : {}),
@@ -1638,6 +1690,7 @@ export class ReviewRuntime {
 			total: context.part?.total ?? remaining.length + 1,
 			remaining,
 			round: finished.round ?? context.round ?? null,
+			attempt: context.attempt,
 		});
 		if (started.status !== "running") {
 			this.log(
@@ -1667,12 +1720,25 @@ export class ReviewRuntime {
 			.read(record.taskId)
 			.rounds.some((entry) => entry.round === round);
 		if (known) return;
-		this.rounds.recordRound(record.taskId, {
-			round,
-			jobId: record.jobId,
-			digest: record.contentDigest ?? record.digest,
-			verdict: record.payload.verdict,
-			findings: record.payload.findings.map((finding) => ({
+		// The round is recorded when every part of the attempt is over.
+		// A part that failed means that the change was not read
+		// completely: the round is not used yet, and the try that comes
+		// after it asks the same question again.
+		const attempt = this.recordsOfAttempt(record);
+		const total = Math.max(
+			...attempt.map((other) => other.part?.total ?? 1),
+			1,
+		);
+		if (attempt.length < total) return;
+		// The verdict of the round is the verdict of all its parts, and
+		// the findings of the round are the findings of all its parts: a
+		// finding of the second part is as open as a finding of the
+		// first one.
+		const aggregate = this.aggregateOfRound(record);
+		const findings = attempt
+			.filter((other) => other.status === "completed" && other.payload)
+			.flatMap((other) => other.payload?.findings ?? [])
+			.map((finding) => ({
 				id: finding.id,
 				severity: finding.severity,
 				...(finding.impact ? { impact: finding.impact } : {}),
@@ -1680,9 +1746,34 @@ export class ReviewRuntime {
 					? { comparedWithDevelop: finding.comparedWithDevelop }
 					: {}),
 				evidence: finding.evidence,
-			})),
+			}));
+		this.rounds.recordRound(record.taskId, {
+			round,
+			jobId: record.jobId,
+			digest: record.contentDigest ?? record.digest,
+			verdict: aggregate?.verdict ?? record.payload.verdict,
+			findings,
 			at: this.now(),
 		});
+	}
+
+	/**
+	 * The records of the attempt of a round.
+	 *
+	 * The attempt tells the tries of the same round apart: the records
+	 * of an earlier try are not part of the attempt.
+	 */
+	private recordsOfAttempt(record: ReviewRecord): ReviewRecord[] {
+		return this.store
+			.list()
+			.filter(
+				(other) =>
+					other.taskId === record.taskId &&
+					other.round === record.round &&
+					(record.attempt === undefined ||
+						other.attempt === undefined ||
+						other.attempt === record.attempt),
+			);
 	}
 
 	/**
@@ -1743,7 +1834,15 @@ export class ReviewRuntime {
 		const parts = this.store
 			.list()
 			.filter(
-				(other) => other.taskId === record.taskId && other.round === round,
+				(other) =>
+					other.taskId === record.taskId &&
+					other.round === round &&
+					// The records of the last try of the round: a try that
+					// failed is not part of the verdict of the try that
+					// came after it.
+					(record.attempt === undefined ||
+						other.attempt === undefined ||
+						other.attempt === record.attempt),
 			);
 		const total = Math.max(
 			...parts.map((other) => other.part?.total ?? 1),
@@ -1977,32 +2076,46 @@ export class ReviewRuntime {
 	}
 
 	/**
-	 * The files whose patch was in the text that was sent.
+	 * The files of a part whose patch was in the text that was sent.
 	 *
-	 * The patch of the scope is the text of the parts of the files. A
-	 * patch that is cut holds the first parts whole and cuts the last
-	 * one: the files of the parts that are not there were not delivered.
+	 * The text of a part is the text of its files, joined by a newline,
+	 * and the reviewer reads it up to the limit. The accounting is
+	 * therefore the accounting of that text: the file whose text ends
+	 * before the limit was read, and the file whose text the limit cut
+	 * in half was not read at all.
 	 */
-	private deliveredFiles(
+	private deliveredFilesOfPart(
+		files: readonly string[],
 		patches: readonly { path: string; text: string }[],
 		limit: number,
 	): { delivered: string[]; undelivered: string[] } {
+		const textByPath = new Map(patches.map((entry) => [entry.path, entry.text]));
 		const delivered: string[] = [];
 		const undelivered: string[] = [];
-		let used = 0;
-		for (const [index, entry] of patches.entries()) {
-			// The part of a file is its name, the marker and its text,
-			// and the parts are joined with a newline.
-			const size = entry.path.length + entry.text.length + 5 + (index === 0 ? 0 : 1);
-			if (used + size <= limit) {
-				used += size;
+		// The place of every text in the text of the part.
+		let cursor = 0;
+		const placed: { path: string; start: number; end: number }[] = [];
+		for (const path of files) {
+			const text = textByPath.get(path) ?? "";
+			// A file whose change is not text takes no room in the text
+			// of the part: it was named in the manifest, and it was
+			// read.
+			if (text.length === 0) {
+				delivered.push(path);
+				continue;
+			}
+			const start = cursor;
+			const end = cursor + text.length;
+			// The newline that joins this text with the next one.
+			cursor = end + 1;
+			placed.push({ path, start, end });
+		}
+		for (const entry of placed) {
+			if (entry.end <= limit) {
 				delivered.push(entry.path);
 				continue;
 			}
-			// The patch is a prefix: the part of this file does not fit
-			// and the parts after it are not in the text either.
-			undelivered.push(...patches.slice(index).map((part) => part.path));
-			break;
+			undelivered.push(entry.path);
 		}
 		return { delivered, undelivered };
 	}
@@ -2173,12 +2286,18 @@ export class ReviewRuntime {
 	 * repair is a work item of the task.
 	 */
 	openFindingsOf(taskId: string): string[] {
-		const last = this.lastRoundRecord(taskId);
-		if (!last?.payload) return [];
+		const records = this.lastRoundRecords(taskId);
+		if (records.length === 0) return [];
 		const decided = new Map(
-			this.answersOf(last.jobId).map((answer) => [answer.findingId, answer.disposition]),
+			records.flatMap((record) =>
+				this.answersOf(record.jobId).map((answer) => [
+					answer.findingId,
+					answer.disposition,
+				]),
+			),
 		);
-		return last.payload.findings
+		return records
+			.flatMap((record) => record.payload?.findings ?? [])
 			.filter((finding) => {
 				const disposition = decided.get(finding.id);
 				return disposition === undefined || disposition === "needs_check";
@@ -2198,35 +2317,40 @@ export class ReviewRuntime {
 		taskId: string,
 		capture: ScopeCapture,
 	): string {
-		const previous = this.lastRoundRecord(taskId);
-		const changed = this.changedSince(previous, capture);
-		const findings: RoundFinding[] = (previous?.payload?.findings ?? []).map((finding) => ({
-			id: finding.id,
-			severity: finding.severity,
-			path: finding.path,
-			evidence: finding.evidence,
-			fix: finding.fix,
-		}));
+		const previous = this.lastRoundRecords(taskId);
+		const last = previous[0];
+		const changed = this.changedSince(last, capture);
+		const findings: RoundFinding[] = previous.flatMap((record) =>
+			(record.payload?.findings ?? []).map((finding) => ({
+				id: finding.id,
+				severity: finding.severity,
+				path: finding.path,
+				evidence: finding.evidence,
+				fix: finding.fix,
+			})),
+		);
 		return roundInstruction({
 			round,
-			...(previous ? { previousRound: this.roundNumberOf(previous) } : {}),
+			...(last ? { previousRound: this.roundNumberOf(last) } : {}),
 			changedFiles: changed.files,
 			patch: changed.patch,
 			manifest: changed.manifest,
 			findings,
-			answers: previous ? this.answersOf(previous.jobId) : [],
+			answers: previous.flatMap((record) => this.answersOf(record.jobId)),
 		});
 	}
 
 	/**
-	 * The last round of a task.
+	 * The records of the last round of a task.
 	 *
 	 * The last round is the last review of the task that finished and
 	 * carries a review: a review that failed has no findings and no
-	 * answer to them.
+	 * answer to them. A round that was split has several records, and
+	 * every part of it belongs to the round: the findings of the first
+	 * part are as open as the findings of the last one.
 	 */
-	private lastRoundRecord(taskId: string): ReviewRecord | undefined {
-		return this.store
+	private lastRoundRecords(taskId: string): ReviewRecord[] {
+		const records = this.store
 			.list()
 			.filter(
 				(record) =>
@@ -2234,7 +2358,18 @@ export class ReviewRuntime {
 					record.status === "completed" &&
 					record.payload !== undefined,
 			)
-			.sort((a, b) => b.startedAt - a.startedAt)[0];
+			.sort((a, b) => b.startedAt - a.startedAt);
+		const last = records[0];
+		if (!last) return [];
+		const round = last.round;
+		if (round === undefined) return [last];
+		return records.filter(
+			(record) =>
+				record.round === round &&
+				(record.attempt === undefined ||
+					last.attempt === undefined ||
+					record.attempt === last.attempt),
+		);
 	}
 
 	/**
