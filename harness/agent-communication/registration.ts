@@ -28,6 +28,7 @@ import type { AgentCommunicationToolOptions } from "./tools.ts";
 import type { ConsultSender } from "./types.ts";
 import { ReviewAutoStarter } from "./review/auto-starter.ts";
 import { codeDigestOfRepository } from "../code-digest.ts";
+import { AgentEventEmitter } from "../agent-events.ts";
 import type {
 	FinalRun,
 	OpenWorkItem,
@@ -99,6 +100,18 @@ export interface AgentCommunicationRegistrationOptions {
 	 */
 	onJobStart?: (job: ConsultJobEvent) => void;
 	onJobEnd?: (job: ConsultJobEvent) => void;
+	/**
+	 * The channels of the events of the work.
+	 *
+	 * A channel is a function that shows the event. A channel that fails
+	 * does not stop the work: the event waits in the local file of the
+	 * events, and it goes out when the channel is back.
+	 */
+	eventChannels?: readonly ((event: import("../agent-events.ts").AgentEvent) => void | Promise<void>)[];
+	/**
+	 * The project the events belong to.
+	 */
+	project?: string;
 }
 
 /**
@@ -184,6 +197,14 @@ export function registerAgentCommunication(
 		sessionId: options.sessionId() ?? "unknown-session",
 		generation: 1,
 	});
+	// The events of the work: the rounds of the reviews are facts that
+	// the channels of the machine show.
+	const emitter = new AgentEventEmitter({
+		project: options.project ?? "pi-harness-runtime",
+		channels: options.eventChannels ?? [],
+		spoolPath: join(root, "agent-events.ndjson"),
+		log: options.log,
+	});
 	// The reviews are part of the consultation: they reach the same CLIs
 	// of the machine, and the same switch opens them.
 	const review =
@@ -208,6 +229,11 @@ export function registerAgentCommunication(
 			// reads the change only after the writer is satisfied with
 			// its own work.
 			enforceSatisfaction: options.satisfaction !== undefined,
+			// The events of the rounds go to the channels of the
+			// machine. A channel that fails does not stop the work: the
+			// event waits in the local file of the events.
+			events: (event) =>
+				emitter.send(event).then(() => undefined),
 		});
 	// The service that starts the review by itself.
 	const autoStart = options.satisfaction

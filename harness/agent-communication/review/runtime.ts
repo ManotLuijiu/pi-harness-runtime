@@ -63,6 +63,7 @@ import { ReviewStore, type FindingDisposition, type ReviewRecord } from "./store
 import { RoundStore } from "./rounds.ts";
 import { roundInstruction, type RoundAnswer, type RoundFinding } from "./round-request.ts";
 import type { SatisfactionDecision } from "./auto-start.ts";
+import type { AgentEventInput } from "../../agent-events.ts";
 
 /**
  * One chunk of the task that may be reviewed.
@@ -240,6 +241,15 @@ export interface ReviewRuntimeOptions {
 	 * call the reviewer in between.
 	 */
 	enforceSatisfaction?: boolean;
+	/**
+	 * The events of the rounds.
+	 *
+	 * The event is a fact about the work: it goes to the channels of the
+	 * machine, and it never approves, releases or pushes anything. A
+	 * channel that fails does not stop the review: the emitter keeps the
+	 * event for later.
+	 */
+	events?: (event: AgentEventInput) => void | Promise<void>;
 }
 
 /**
@@ -317,8 +327,31 @@ interface ReviewScopeSelection {
  * The order of the files does not matter for the scope of a review: the
  * scope is a set of files.
  */
-function sameFiles(a: readonly string[], b: readonly string[]): boolean {
-	if (a.length !== b.length) return false;
+/**
+ * The words of the end of a round.
+ *
+ * The words are plain, and they say what happened: the verdict of the
+ * reviewer and the number of the findings that are open. A review that
+ * did not finish is not a verdict, and the words say so.
+ */
+function summaryOfRound(record: ReviewRecord): string {
+	if (record.stale) {
+		return "The review of the change of the task is stale: the code changed while the reviewer read it.";
+	}
+	if (record.status !== "completed" || !record.payload) {
+		return `The review of the change of the task did not finish: ${record.diagnostic ?? record.status}.`;
+	}
+	const findings = record.payload.findings.length;
+	if (record.payload.verdict === "approved") {
+		return "The reviewer approved the change of the task.";
+	}
+	if (record.payload.verdict === "blocked") {
+		return "The reviewer could not review the change of the task.";
+	}
+	return `The reviewer asked for a change: ${findings} finding(s) are open.`;
+}
+
+function sameFiles(a: readonly string[], b: readonly string[]): boolean {	if (a.length !== b.length) return false;
 	const left = [...a].sort();
 	const right = [...b].sort();
 	return left.every((file, index) => file === right[index]);
@@ -458,6 +491,13 @@ export class ReviewRuntime {
 	/** The state of the rounds of the tasks. */
 	private readonly rounds?: RoundStore;
 	/**
+	 * The events of the rounds.
+	 *
+	 * The event goes to the channels of the machine, and a channel that
+	 * fails does not stop the review: the emitter keeps the event.
+	 */
+	private readonly events?: (event: AgentEventInput) => void | Promise<void>;
+	/**
 	 * The decision of the satisfaction, per task.
 	 *
 	 * The decision is a fact of the session: the session reads the work
@@ -502,6 +542,7 @@ export class ReviewRuntime {
 		this.gate = options.gate;
 		this.rounds = options.rounds;
 		this.enforceSatisfaction = options.enforceSatisfaction === true;
+		this.events = options.events;
 	}
 
 	/**
@@ -1024,8 +1065,45 @@ export class ReviewRuntime {
 		this.log(
 			`[review] ${request.target} ${resolved.scopeId} started (${started.jobId})`,
 		);
+		// The round is a fact of the work: the channels of the machine
+		// show it, and none of them decides anything.
+		this.emit({
+			kind: "review-round",
+			todo: source.taskId,
+			...(round !== undefined && round !== null ? { round } : {}),
+			summary: `The review of the change of the task started with ${request.target}.`,
+			needsOwner: false,
+		});
 		void this.track(started.jobId, context, capture.files);
 		return { jobId: started.jobId, status: "running", record };
+	}
+
+	/**
+	 * Send an event of the work to the channels.
+	 *
+	 * A channel that fails does not stop the work: the failure is
+	 * logged, and the event is kept by the emitter for later.
+	 */
+	private emit(event: AgentEventInput): void {
+		if (!this.events) return;
+		try {
+			const result = this.events(event);
+			if (result && typeof (result as Promise<void>).catch === "function") {
+				void (result as Promise<void>).catch((error: unknown) => {
+					this.log(
+						`[review] the event of the work failed: ${
+							error instanceof Error ? error.message : String(error)
+						}`,
+					);
+				});
+			}
+		} catch (error) {
+			this.log(
+				`[review] the event of the work failed: ${
+					error instanceof Error ? error.message : String(error)
+				}`,
+			);
+		}
 	}
 
 	/**
@@ -1376,6 +1454,15 @@ export class ReviewRuntime {
 		this.contexts.delete(jobId);
 		this.publishVerdict(finished);
 		this.recordRound(finished);
+		// The end of the round is a fact of the work: the channels show
+		// the verdict of the reviewer and the findings that are open.
+		this.emit({
+			kind: "review-round",
+			todo: finished.taskId,
+			...(finished.round !== undefined ? { round: finished.round } : {}),
+			summary: summaryOfRound(finished),
+			needsOwner: false,
+		});
 		// The change is read in parts, and the part that follows starts
 		// when this part is over. A part that failed stops the chain:
 		// the change was not read completely.
