@@ -16,6 +16,7 @@
 
 import { readFile, writeFile } from "node:fs/promises";
 import { execSync } from "node:child_process";
+import { homedir } from "node:os";
 import { resolve, join } from "node:path";
 import {
 	existsSync,
@@ -30,6 +31,10 @@ import {
 	normalizeReleaseNoteHeadings,
 	withLatestReleaseNotes,
 } from "../harness/release-notes.ts";
+import {
+	UnreviewedPushStore,
+	releaseRefusal,
+} from "../harness/agent-communication/review/unreviewed.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
 
@@ -625,6 +630,21 @@ export function writeLatestReleaseNotes(
 async function main(): Promise<void> {
 	const args = process.argv.slice(2);
 	const isDryRun = args.includes("--dry-run");
+
+	// The rule of the owner (2026-12-28): a release is refused while an
+	// unreviewed push is open. An unreviewed push is a change that no
+	// reviewer saw; it waits for the review of Codex, and the release
+	// of `main` waits with it.
+	const unreviewedRoot =
+		process.env.PI_HARNESS_HOME ?? join(homedir(), ".pi-harness-runtime");
+	const refusal = releaseRefusal(
+		"main",
+		new UnreviewedPushStore(unreviewedRoot).open(),
+	);
+	if (refusal) {
+		console.error(`\n[release] The release is refused: ${refusal}\n`);
+		process.exit(1);
+	}
 
 	// The tag step runs alone. It happens after the merge, and it does
 	// not change anything but the tag.

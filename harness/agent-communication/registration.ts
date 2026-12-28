@@ -31,6 +31,8 @@ import { codeDigestOfRepository } from "../code-digest.ts";
 import { AgentEventEmitter } from "../agent-events.ts";
 import { AvailabilityTracker } from "./review/availability.ts";
 import { ReviewQueue } from "./review/queue.ts";
+import { UnreviewedPushStore } from "./review/unreviewed.ts";
+import { classifyChange, type ChangedFile, type RiskVerdict } from "./review/risk.ts";
 import type {
 	FinalRun,
 	OpenWorkItem,
@@ -139,6 +141,20 @@ export interface AgentCommunicationRegistration {
 	 */
 	autoStart?: ReviewAutoStarter;
 	/**
+	 * The records of the pushes that no reviewer saw.
+	 *
+	 * The records live outside the repository: a restart does not lose
+	 * them, and a release waits while one of them is open.
+	 */
+	unreviewed?: UnreviewedPushStore;
+	/**
+	 * The verdict of the classifier of the risk of a change.
+	 *
+	 * The lists come from `origin/develop`: a change may not write the
+	 * rules that judge it.
+	 */
+	classify?: (files: readonly ChangedFile[]) => RiskVerdict;
+	/**
 	 * Who the session is.
 	 *
 	 * The write lane asks the worker with the same sender as the tools.
@@ -212,6 +228,9 @@ export function registerAgentCommunication(
 	// does not lose them.
 	const availability = new AvailabilityTracker();
 	const queue = new ReviewQueue(root);
+	// The records of the pushes that no reviewer saw: they live outside
+	// the repository, and a release waits while one of them is open.
+	const unreviewed = new UnreviewedPushStore(root);
 	// The reviews are part of the consultation: they reach the same CLIs
 	// of the machine, and the same switch opens them.
 	const review =
@@ -281,6 +300,23 @@ export function registerAgentCommunication(
 		runtime,
 		tools,
 		review,
+		/**
+		 * The records of the pushes that no reviewer saw.
+		 *
+		 * The agent does not write the verdict of a review, and it does
+		 * not decide the risk of a change: the machine does. The records
+		 * of the pushes live outside the repository, so a restart does
+		 * not lose them.
+		 */
+		unreviewed,
+		/**
+		 * The verdict of the classifier of the risk of a change.
+		 *
+		 * The lists come from `origin/develop`: a change may not write
+		 * the rules that judge it.
+		 */
+		classify: (files: readonly ChangedFile[]) =>
+			classifyChange(canonicalWorkspace(options.workspace()), files),
 		/**
 		 * The service that starts the review when the writer is
 		 * satisfied. It is nothing when the session does not read the
