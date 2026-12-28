@@ -12152,8 +12152,138 @@ export default async function (pi: ExtensionAPI) {
 	// The consultation is off by default: a user switches it on with
 	// PI_AGENT_COMMUNICATION=1. The workers are the user's own CLIs, and
 	// the answer of a worker is data that never approves anything.
+	/**
+	 * One item of the todo list of the session.
+	 */
+	type SessionTodo = {
+		id: number;
+		subject?: string;
+		description?: string;
+		status?: string;
+		metadata?: Record<string, unknown>;
+	};
+
+	/**
+	 * The todo list of the session.
+	 *
+	 * The list is the local one of the session, never bd. A list that
+	 * cannot be read is an empty list, and the reason goes to the log.
+	 */
+	const readSessionTodos = async (): Promise<SessionTodo[]> => {
+		try {
+			const jev = await import("./packages/jev-judge/dist/index.js");
+			const provider = jev.createTodoProvider(activeExtensionContext as never);
+			const availability = await provider.availability();
+			if (!availability.available) return [];
+			const snapshot = await provider.getSnapshot();
+			return (snapshot.items ?? []) as SessionTodo[];
+		} catch (error) {
+			logToFile(
+				"[agent-communication]",
+				"the todo list of the session could not be read:",
+				oneLineError(error),
+			);
+			return [];
+		}
+	};
+
+	/**
+	 * The item of the session that carries the validation of the task.
+	 *
+	 * The plan of the task is in the item of the test phase, and the
+	 * newest of them is the one that belongs to the work that runs.
+	 */
+	const taskValidationItem = async (): Promise<SessionTodo | undefined> => {
+		const items = await readSessionTodos();
+		const withPlan = items.filter(
+			(item) => item.metadata?.validationPlan !== undefined,
+		);
+		return withPlan.length > 0 ? withPlan[withPlan.length - 1] : undefined;
+	};
+
+	/**
+	 * The requirements of the task.
+	 *
+	 * They are the subject and the description of the item that carries
+	 * the validation: the plan of the task and its requirements are the
+	 * same request.
+	 */
+	const taskRequirements = async (): Promise<string> => {
+		const item = await taskValidationItem();
+		if (!item) return "";
+		return [item.subject, item.description].filter(Boolean).join("\n\n");
+	};
+
+	// The timer of the automatic start of the review. It is cleared when
+	// the session stops, so that no poll of a dead session is left behind.
+	let autoStartTimer: ReturnType<typeof setInterval> | null = null;
+	// How often the session looks whether the writer is satisfied. A
+	// minute is often enough: the review of a task follows the tests of
+	// the task, and the tests take longer than that.
+	const AUTO_START_REVIEW_INTERVAL_MS = 60 * 100;
+
 	const registration = registerAgentCommunication({
 		workspace: () => activeExtensionContext?.cwd ?? process.cwd(),
+		// The facts of the satisfaction of the writer: the review of a
+		// task starts by itself when the work of the task is done and
+		// the code is validated. The plan of the task is in the item of
+		// the session that declares it, and the ledger holds the run of
+		// the final tier and the digest of the code it measured.
+		satisfaction: {
+			openWorkItems: async () => {
+				const items = await readSessionTodos();
+				return items
+					.filter(
+						(item) => item.status === "pending" || item.status === "in_progress",
+					)
+					.map((item) => ({
+						subject: item.subject ?? "",
+						...(typeof item.metadata?.kind === "string"
+							? { kind: item.metadata.kind }
+							: {}),
+					}));
+			},
+			validation: async () => {
+				const ledger = sharedState.validationLedger as
+					| import("./packages/jev-judge/dist/validation-ledger.js").ValidationLedger
+					| null
+					| undefined;
+				const item = await taskValidationItem();
+				if (!ledger || !item) {
+					return {
+						finalTierRequired: false,
+						finalTierPending: false,
+						full: { status: "not-run" },
+					};
+				}
+				const state = ledger.stateFor(item as never);
+				return {
+					finalTierRequired: state.finalTierRequired,
+					finalTierPending: state.finalTierPending,
+					full: { status: state.full.status },
+				};
+			},
+			finalRun: async () => {
+				const ledger = sharedState.validationLedger as
+					| import("./packages/jev-judge/dist/validation-ledger.js").ValidationLedger
+					| null
+					| undefined;
+				const item = await taskValidationItem();
+				if (!ledger || !item) return undefined;
+				const run = ledger.latestFor(item.id, "full");
+				if (!run) return undefined;
+				return {
+					status: run.status,
+					...(run.codeDigest ? { codeDigest: run.codeDigest } : {}),
+				};
+			},
+			// A test or a subagent of the session that still runs. A
+			// consultation of another vendor is the review itself, and it
+			// must not block the round that follows it.
+			running: () =>
+				pendingActions.list().some((action) => action.kind !== "consult"),
+			requirements: () => taskRequirements(),
+		},
 		sessionId: () =>
 			(
 				activeExtensionContext as {
@@ -12232,6 +12362,34 @@ export default async function (pi: ExtensionAPI) {
 				workspace: registration.tools.workspace,
 			});
 		}
+		// The review starts by itself when the writer is satisfied with
+		// its own work: the work items are done, the final tier passed,
+		// the code did not change since that run, the own reviewer has no
+		// open finding and nothing still runs. The agent does not have to
+		// remember it, and it may not call the reviewer in between: the
+		// runtime refuses a start that the decision does not allow.
+		if (registration.autoStart) {
+			const starter = registration.autoStart;
+			autoStartTimer = setInterval(() => {
+				void starter
+					.startIfSatisfied()
+					.then((outcome) => {
+						if (!outcome.started) return;
+						logToFile(
+							"[agent-communication]",
+							"the review started by itself:",
+							outcome.jobId ?? "",
+						);
+					})
+					.catch((error) => {
+						logToFile(
+							"[agent-communication]",
+							"the automatic start of the review failed:",
+							oneLineError(error),
+						);
+					});
+			}, AUTO_START_REVIEW_INTERVAL_MS);
+		}
 		agentCommunication = {
 			runtime: registration.runtime,
 			sender: registration.sender,
@@ -12242,6 +12400,10 @@ export default async function (pi: ExtensionAPI) {
 	// answers a question nobody asks any more.
 	pi.on("session_shutdown", () => {
 		void registration?.stop();
+		if (autoStartTimer) {
+			clearInterval(autoStartTimer);
+			autoStartTimer = null;
+		}
 	});
 
 	// --- file-copy-helper: Inject cp rule when mimicking files -------------

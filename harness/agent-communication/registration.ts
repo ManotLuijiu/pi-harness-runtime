@@ -26,6 +26,13 @@ import { ReviewStore } from "./review/store.ts";
 import { JobStore } from "./store.ts";
 import type { AgentCommunicationToolOptions } from "./tools.ts";
 import type { ConsultSender } from "./types.ts";
+import { ReviewAutoStarter } from "./review/auto-starter.ts";
+import { codeDigestOfRepository } from "../code-digest.ts";
+import type {
+	FinalRun,
+	OpenWorkItem,
+	SatisfactionValidation,
+} from "./review/auto-start.ts";
 
 /**
  * The switch of the consultation.
@@ -65,6 +72,26 @@ export interface AgentCommunicationRegistrationOptions {
 	/** The runtime of the reviews, for the tests. */
 	review?: ReviewRuntime;
 	/**
+	 * The facts of the satisfaction of the writer.
+	 *
+	 * The review of a task starts by itself when the writer is satisfied
+	 * with its own work. The session reads the facts of that check, and
+	 * the registration turns them into the decision of the check and
+	 * into the service that starts the review.
+	 */
+	satisfaction?: {
+		/** The work items of the task that are still open. */
+		openWorkItems: () => Promise<OpenWorkItem[]>;
+		/** The state of the validation of the task. */
+		validation: (taskId: string) => Promise<SatisfactionValidation>;
+		/** The last run of the final tier of the task. */
+		finalRun: (taskId: string) => Promise<FinalRun | undefined>;
+		/** Whether a test or a subagent still runs. */
+		running: () => boolean;
+		/** The requirements of the task. */
+		requirements: () => string | Promise<string>;
+	};
+	/**
 	 * The owner of the row of a job.
 	 *
 	 * The owner shows the row while the worker answers and removes it when
@@ -89,6 +116,13 @@ export interface AgentCommunicationRegistration {
 	 * reaches a CLI of the machine, and the consultation is the switch.
 	 */
 	review?: ReviewRuntime;
+	/**
+	 * The service that starts the review when the writer is satisfied.
+	 *
+	 * It is nothing when the session does not read the facts of the
+	 * satisfaction.
+	 */
+	autoStart?: ReviewAutoStarter;
 	/**
 	 * Who the session is.
 	 *
@@ -170,7 +204,31 @@ export function registerAgentCommunication(
 			gate: (verdict, meta) => {
 				writeVerdictToGate(options.workspace(), verdict, meta);
 			},
+			// The gate of the satisfaction: a reviewer of another vendor
+			// reads the change only after the writer is satisfied with
+			// its own work.
+			enforceSatisfaction: options.satisfaction !== undefined,
 		});
+	// The service that starts the review by itself.
+	const autoStart = options.satisfaction
+		? new ReviewAutoStarter({
+				review,
+				workspace: () => canonicalWorkspace(options.workspace()),
+				scope: () => {
+					const source = options.scope?.();
+					return source ? { taskId: source.taskId } : undefined;
+				},
+				sender,
+				// The digest of the code now, in the same terms as the
+				// digest that the ledger recorded: the same function over
+				// the same paths.
+				codeDigest: () => codeDigestOfRepository(canonicalWorkspace(options.workspace())),
+				// The findings of the own reviewer of the task that are
+				// still open: the runtime knows the rounds of the task.
+				openFindings: (taskId: string) => review.openFindingsOf(taskId),
+				...options.satisfaction,
+			})
+		: undefined;
 	const tools: AgentCommunicationToolOptions = {
 		runtime,
 		sender,
@@ -185,6 +243,12 @@ export function registerAgentCommunication(
 		runtime,
 		tools,
 		review,
+		/**
+		 * The service that starts the review when the writer is
+		 * satisfied. It is nothing when the session does not read the
+		 * facts of the satisfaction.
+		 */
+		autoStart,
 		sender,
 		stop: async () => {
 			await runtime.stop();

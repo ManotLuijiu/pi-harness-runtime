@@ -59,6 +59,7 @@ import { contentDigest, hashText, scopeDigest } from "./digest.ts";
 import { ReviewStore, type FindingDisposition, type ReviewRecord } from "./store.ts";
 import { RoundStore } from "./rounds.ts";
 import { roundInstruction, type RoundAnswer, type RoundFinding } from "./round-request.ts";
+import type { SatisfactionDecision } from "./auto-start.ts";
 
 /**
  * One chunk of the task that may be reviewed.
@@ -226,6 +227,16 @@ export interface ReviewRuntimeOptions {
 	 * the question of the round from the round before it.
 	 */
 	rounds?: RoundStore;
+	/**
+	 * The gate of the satisfaction.
+	 *
+	 * When the gate is on, a review is only started when the writer is
+	 * satisfied with its own work. The decision is set by the session
+	 * (`setSatisfaction`), and a task whose decision was never read is
+	 * not satisfied: the review starts by itself, and the agent does not
+	 * call the reviewer in between.
+	 */
+	enforceSatisfaction?: boolean;
 }
 
 /**
@@ -412,6 +423,16 @@ export class ReviewRuntime {
 	private readonly gate?: (verdict: ReviewVerdict, meta: ReviewVerdictMeta) => void;
 	/** The state of the rounds of the tasks. */
 	private readonly rounds?: RoundStore;
+	/**
+	 * The decision of the satisfaction, per task.
+	 *
+	 * The decision is a fact of the session: the session reads the work
+	 * items, the validation and the code, and it writes the decision
+	 * here. The runtime reads it before it starts a review.
+	 */
+	private readonly satisfaction = new Map<string, SatisfactionDecision>();
+	/** Whether a review without a decision is refused. */
+	private readonly enforceSatisfaction: boolean;
 	/** The context of the reviews that run right now. */
 	private readonly contexts = new Map<string, ReviewContext>();
 	/**
@@ -446,6 +467,25 @@ export class ReviewRuntime {
 		this.patchLimit = options.patchLimit ?? DEFAULT_PATCH_LIMIT;
 		this.gate = options.gate;
 		this.rounds = options.rounds;
+		this.enforceSatisfaction = options.enforceSatisfaction === true;
+	}
+
+	/**
+	 * The decision of the satisfaction of a task.
+	 *
+	 * The session writes the decision after it read the facts, and the
+	 * runtime asks it before it starts a review. A decision of another
+	 * task says nothing about this one.
+	 */
+	setSatisfaction(taskId: string, decision: SatisfactionDecision): void {
+		this.satisfaction.set(taskId, decision);
+	}
+
+	/**
+	 * The decision of the satisfaction of a task, when there is one.
+	 */
+	satisfactionOf(taskId: string): SatisfactionDecision | undefined {
+		return this.satisfaction.get(taskId);
 	}
 
 	/**
@@ -550,6 +590,22 @@ export class ReviewRuntime {
 		const round = this.rounds?.nextRound(source.taskId);
 		if (this.rounds && round === null) {
 			return this.refuse(request, this.rounds.refuseRound(source.taskId).reason);
+		}
+		// The gate of the satisfaction: the reviewer of another vendor
+		// reads the change only after the writer is satisfied with its own
+		// work. A task whose decision was never read is not satisfied.
+		const satisfaction = this.satisfaction.get(source.taskId);
+		if (!satisfaction && this.enforceSatisfaction) {
+			return this.refuse(
+				request,
+				"the satisfaction of the task was not read yet: the review starts by itself when the work is done",
+			);
+		}
+		if (satisfaction && !satisfaction.satisfied) {
+			return this.refuse(
+				request,
+				`the writer is not satisfied yet: ${satisfaction.reason}`,
+			);
 		}
 		const capture = captureScope(workspace, resolved.files, {
 			baselineFiles: source.baselineFiles,
@@ -1620,6 +1676,28 @@ export class ReviewRuntime {
 		} catch {
 			return null;
 		}
+	}
+
+	/**
+	 * The findings of the own reviewer of a task that are still open.
+	 *
+	 * A finding of the last round of the task is open when the agent did
+	 * not decide about it, or when the decision says that it is not
+	 * checked yet. A confirmed finding is closed by its repair, and the
+	 * repair is a work item of the task.
+	 */
+	openFindingsOf(taskId: string): string[] {
+		const last = this.lastRoundRecord(taskId);
+		if (!last?.payload) return [];
+		const decided = new Map(
+			this.answersOf(last.jobId).map((answer) => [answer.findingId, answer.disposition]),
+		);
+		return last.payload.findings
+			.filter((finding) => {
+				const disposition = decided.get(finding.id);
+				return disposition === undefined || disposition === "needs_check";
+			})
+			.map((finding) => finding.id);
 	}
 
 	/**

@@ -1,0 +1,345 @@
+/**
+ * The review starts on its own when the writer is satisfied.
+ *
+ * The owner decided on 2026-12-28: a reviewer of another vendor reads
+ * the change only after the writer is satisfied with its own work. The
+ * writer runs its tests as often as it wants, and the reviewer is not
+ * called in between. Today the agent has to remember to ask, and a
+ * writer that forgets never gets a review.
+ *
+ * The rules that must hold:
+ *
+ * - The decision is a check of facts: the work items are done, the last
+ *   run of the final tier passed, the code did not change since that
+ *   run, the own reviewer has no open finding and nothing still runs.
+ * - The review starts by itself when the decision allows it.
+ * - A review that is asked by hand before the writer is satisfied is
+ *   refused with the reason, so the reviewer is not called in between.
+ *
+ * The reviewer of these tests is a stand-in: a small program that
+ * behaves like the vendored CLI without a network and without a key.
+ */
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import {
+	chmodSync,
+	mkdirSync,
+	mkdtempSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { AgentCommunicationRuntime } from "../harness/agent-communication/runtime.ts";
+import { JobStore } from "../harness/agent-communication/store.ts";
+import { AuthorshipRegistry } from "../harness/agent-communication/review/authorship.ts";
+import { ReviewRuntime } from "../harness/agent-communication/review/runtime.ts";
+import { ReviewStore } from "../harness/agent-communication/review/store.ts";
+import { RoundStore } from "../harness/agent-communication/review/rounds.ts";
+import { evaluateSatisfaction } from "../harness/agent-communication/review/auto-start.ts";
+import { ReviewAutoStarter } from "../harness/agent-communication/review/auto-starter.ts";
+
+function temporary(prefix) {
+	const dir = mkdtempSync(join(tmpdir(), prefix));
+	return { dir, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+const SENDER = { agentId: "test-agent", sessionId: "test-session", generation: 1 };
+
+function git(root, args) {
+	return execFileSync("git", args, {
+		cwd: root,
+		encoding: "utf8",
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+}
+
+function repository() {
+	const home = temporary("auto-start-repo-");
+	const root = join(home.dir, "workspace");
+	mkdirSync(join(root, "src"), { recursive: true });
+	git(root, ["init", "-q"]);
+	git(root, ["config", "user.email", "review@example.com"]);
+	git(root, ["config", "user.name", "review test"]);
+	writeFileSync(join(root, "src/app.ts"), "export const value = 1;\n");
+	git(root, ["add", "-A"]);
+	git(root, ["commit", "-q", "-m", "the state before the task"]);
+	const revision = git(root, ["rev-parse", "HEAD"]).trim();
+	return { root, revision, cleanup: () => home.cleanup() };
+}
+
+function standIn(dir, name, payload) {
+	const path = join(dir, name);
+	writeFileSync(
+		path,
+		`#!/usr/bin/env node
+const fs = require("node:fs");
+const self = process.argv[1];
+if (process.argv[2] === "sandbox") { process.exit(0); }
+const mcpArgs = process.argv.slice(2);
+const mcpAt = mcpArgs.indexOf("mcp");
+if (mcpAt !== -1 && mcpArgs[mcpAt + 1] === "list") { process.stdout.write("[]"); process.exit(0); }
+let data = "";
+process.stdin.on("data", (chunk) => { data += chunk; });
+process.stdin.on("end", () => {
+	process.stdout.write(fs.readFileSync(self + ".answer", "utf8"));
+});
+`,
+		"utf8",
+	);
+	writeFileSync(
+		`${path}.answer`,
+		JSON.stringify({
+			type: "item.completed",
+			item: { type: "agent_message", text: JSON.stringify(payload) },
+			model: "gpt-5-codex",
+		}),
+		"utf8",
+	);
+	chmodSync(path, 0o755);
+	return path;
+}
+
+function reviewPayload() {
+	return {
+		verdict: "approved",
+		summary: "The change is fine.",
+		coverage: ["src/app.ts"],
+		limitations: ["none"],
+		findings: [],
+	};
+}
+
+/**
+ * The facts of a satisfied writer.
+ */
+function satisfiedFacts(overrides = {}) {
+	return {
+		openWorkItems: [],
+		validation: { finalTierRequired: true, finalTierPending: false, full: { status: "passed" } },
+		finalRun: { status: "passed", codeDigest: "digest-of-the-code" },
+		codeDigest: "digest-of-the-code",
+		openFindings: [],
+		running: false,
+		...overrides,
+	};
+}
+
+test("the decision refuses while a work item of the task is open", () => {
+	const decision = evaluateSatisfaction(
+		satisfiedFacts({
+			openWorkItems: [{ subject: "Fix the parser" }],
+		}),
+	);
+	assert.equal(decision.satisfied, false);
+	assert.match(decision.reason, /"Fix the parser" is still open/);
+});
+
+test("the decision allows the review and the commit to stay open", () => {
+	const decision = evaluateSatisfaction(
+		satisfiedFacts({
+			openWorkItems: [
+				{ subject: "[REVIEW] Review plan 2 diff", kind: "review" },
+				{ subject: "Commit the change", kind: "commit" },
+			],
+		}),
+	);
+	assert.equal(decision.satisfied, true, decision.reason);
+});
+
+test("the decision refuses while the final tier is pending or did not pass", () => {
+	const pending = evaluateSatisfaction(
+		satisfiedFacts({
+			validation: { finalTierRequired: true, finalTierPending: true, full: { status: "not-run" } },
+		}),
+	);
+	assert.equal(pending.satisfied, false);
+	assert.match(pending.reason, /final tier of the validation is still pending/);
+
+	const failed = evaluateSatisfaction(
+		satisfiedFacts({ finalRun: { status: "failed", codeDigest: "digest-of-the-code" } }),
+	);
+	assert.equal(failed.satisfied, false);
+	assert.match(failed.reason, /did not pass/);
+});
+
+test("the decision refuses when the code changed after the run of the final tier", () => {
+	const changed = evaluateSatisfaction(
+		satisfiedFacts({ codeDigest: "another-digest" }),
+	);
+	assert.equal(changed.satisfied, false);
+	assert.match(changed.reason, /code changed after the last run/);
+
+	const unnamed = evaluateSatisfaction(
+		satisfiedFacts({ finalRun: { status: "passed" } }),
+	);
+	assert.equal(unnamed.satisfied, false);
+	assert.match(unnamed.reason, /does not name the code it measured/);
+});
+
+test("the decision refuses while a finding of the own reviewer is open or a test runs", () => {
+	const finding = evaluateSatisfaction(
+		satisfiedFacts({ openFindings: ["F1"] }),
+	);
+	assert.equal(finding.satisfied, false);
+	assert.match(finding.reason, /"F1" of the own reviewer is still open/);
+
+	const running = evaluateSatisfaction(satisfiedFacts({ running: true }));
+	assert.equal(running.satisfied, false);
+	assert.match(running.reason, /a test or a subagent still runs/);
+});
+
+/**
+ * The runtime of a review with a stand-in of Codex.
+ */
+function makeReview(repo, home, options = {}) {
+	const clis = temporary("auto-start-cli-");
+	standIn(clis.dir, "codex", reviewPayload());
+	const env = {
+		...process.env,
+		PATH: `${clis.dir}:${process.env.PATH ?? ""}`,
+	};
+	delete env.CODEX_BIN;
+	delete env.CLAUDE_BIN;
+	const consult = new AgentCommunicationRuntime({
+		store: new JobStore(home.dir),
+		env,
+		stagingRoot: join(home.dir, "staging"),
+		defaultTimeoutMs: 30_000,
+		maxTimeoutMs: 120_000,
+	});
+	const review = new ReviewRuntime({
+		consult,
+		store: new ReviewStore(home.dir),
+		authors: new AuthorshipRegistry(home.dir),
+		rounds: new RoundStore(home.dir),
+		scope: () => ({
+			taskId: "task-under-test",
+			startRevision: repo.revision,
+			baselineFiles: {},
+			chunks: [{ id: "chunk-1", files: ["src/app.ts"] }],
+		}),
+		sessionFamily: () => "minimax",
+		defaultTimeoutMs: 30_000,
+		enforceSatisfaction: options.enforceSatisfaction === true,
+	});
+	return { consult, review, cleanup: () => clis.cleanup() };
+}
+
+/**
+ * The starter of the automatic review.
+ */
+function makeStarter(fixture, repo, facts = {}) {
+	return new ReviewAutoStarter({
+		review: fixture.review,
+		workspace: () => repo.root,
+		scope: () => ({ taskId: "task-under-test" }),
+		openWorkItems: async () => facts.openWorkItems ?? [],
+		validation: async () =>
+			facts.validation ?? {
+				finalTierRequired: true,
+				finalTierPending: false,
+				full: { status: "passed" },
+			},
+		finalRun: async () =>
+			facts.finalRun ?? { status: "passed", codeDigest: "digest-of-the-code" },
+		codeDigest: () => facts.codeDigest ?? "digest-of-the-code",
+		openFindings: () => facts.openFindings ?? [],
+		running: () => facts.running ?? false,
+		sender: () => SENDER,
+		requirements: () => "the change of the task",
+	});
+}
+
+test("the review starts by itself when the writer is satisfied", async () => {
+	const repo = repository();
+	const home = temporary("auto-start-home-");
+	const fixture = makeReview(repo, home, { enforceSatisfaction: true });
+	try {
+		writeFileSync(join(repo.root, "src/app.ts"), "export const value = 2;\n");
+		const starter = makeStarter(fixture, repo);
+		const outcome = await starter.startIfSatisfied();
+		assert.equal(outcome.started, true, outcome.reason);
+		assert.ok(outcome.jobId, "the review has a job");
+		const record = await fixture.review.wait(outcome.jobId, 30_000);
+		assert.equal(record?.status, "completed", record?.diagnostic ?? "");
+		assert.equal(record?.round, 1, "the review that started by itself is round 1");
+	} finally {
+		fixture.cleanup();
+		home.cleanup();
+		repo.cleanup();
+	}
+});
+
+test("the review does not start while the writer is not satisfied", async () => {
+	const repo = repository();
+	const home = temporary("auto-start-home-");
+	const fixture = makeReview(repo, home, { enforceSatisfaction: true });
+	try {
+		writeFileSync(join(repo.root, "src/app.ts"), "export const value = 2;\n");
+		const starter = makeStarter(fixture, repo, {
+			openWorkItems: [{ subject: "Fix the parser" }],
+		});
+		const outcome = await starter.startIfSatisfied();
+		assert.equal(outcome.started, false);
+		assert.match(outcome.reason, /"Fix the parser" is still open/);
+	} finally {
+		fixture.cleanup();
+		home.cleanup();
+		repo.cleanup();
+	}
+});
+
+test("a review that is asked by hand before the writer is satisfied is refused with the reason", async () => {
+	const repo = repository();
+	const home = temporary("auto-start-home-");
+	const fixture = makeReview(repo, home, { enforceSatisfaction: true });
+	try {
+		writeFileSync(join(repo.root, "src/app.ts"), "export const value = 2;\n");
+		const starter = makeStarter(fixture, repo, {
+			openWorkItems: [{ subject: "Fix the parser" }],
+		});
+		await starter.decide("task-under-test");
+
+		const refused = fixture.review.start({
+			target: "codex",
+			scope: "task-diff",
+			requirements: "the change of the task",
+			workspace: repo.root,
+			sender: SENDER,
+		});
+		assert.equal(refused.status, "refused");
+		assert.match(refused.diagnostic ?? "", /the writer is not satisfied yet/);
+	} finally {
+		fixture.cleanup();
+		home.cleanup();
+		repo.cleanup();
+	}
+});
+
+test("a review that is asked by hand is allowed when the decision allows it", async () => {
+	const repo = repository();
+	const home = temporary("auto-start-home-");
+	const fixture = makeReview(repo, home, { enforceSatisfaction: true });
+	try {
+		writeFileSync(join(repo.root, "src/app.ts"), "export const value = 2;\n");
+		const starter = makeStarter(fixture, repo);
+		await starter.decide("task-under-test");
+
+		const started = fixture.review.start({
+			target: "codex",
+			scope: "task-diff",
+			requirements: "the change of the task",
+			workspace: repo.root,
+			sender: SENDER,
+		});
+		assert.equal(started.status, "running");
+	} finally {
+		fixture.cleanup();
+		home.cleanup();
+		repo.cleanup();
+	}
+});
