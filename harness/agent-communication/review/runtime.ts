@@ -40,6 +40,7 @@ import {
 	familyOfProvider,
 } from "./authorship.ts";
 import { captureScope, compareStagedCopy, stagedFiles } from "./capture.ts";
+import type { ScopeCapture } from "./capture.ts";
 import {
 	disposeFinding as disposeFindingOf,
 	type DispositionOutcome,
@@ -56,6 +57,8 @@ import {
 import type { ReviewVerdict } from "./contract.ts";
 import { contentDigest, hashText, scopeDigest } from "./digest.ts";
 import { ReviewStore, type FindingDisposition, type ReviewRecord } from "./store.ts";
+import { RoundStore } from "./rounds.ts";
+import { roundInstruction, type RoundAnswer, type RoundFinding } from "./round-request.ts";
 
 /**
  * One chunk of the task that may be reviewed.
@@ -215,6 +218,14 @@ export interface ReviewRuntimeOptions {
 	 * something that is not there any more.
 	 */
 	gate?: (verdict: ReviewVerdict, meta: ReviewVerdictMeta) => void;
+	/**
+	 * The state of the rounds of the tasks.
+	 *
+	 * The store counts the rounds of a task and refuses a fourth one.
+	 * The runtime asks it for the number of the next round, and it builds
+	 * the question of the round from the round before it.
+	 */
+	rounds?: RoundStore;
 }
 
 /**
@@ -399,6 +410,8 @@ export class ReviewRuntime {
 	private readonly patchLimit: number;
 	/** The gate the verdict of the reviewer reaches. */
 	private readonly gate?: (verdict: ReviewVerdict, meta: ReviewVerdictMeta) => void;
+	/** The state of the rounds of the tasks. */
+	private readonly rounds?: RoundStore;
 	/** The context of the reviews that run right now. */
 	private readonly contexts = new Map<string, ReviewContext>();
 	/**
@@ -432,6 +445,7 @@ export class ReviewRuntime {
 		this.defaultWaitMs = options.defaultWaitMs ?? this.defaultTimeoutMs;
 		this.patchLimit = options.patchLimit ?? DEFAULT_PATCH_LIMIT;
 		this.gate = options.gate;
+		this.rounds = options.rounds;
 	}
 
 	/**
@@ -529,6 +543,13 @@ export class ReviewRuntime {
 		const resolved = this.resolveScope(source, request);
 		if ("error" in resolved) {
 			return this.refuse(request, resolved.error);
+		}
+		// The number of the round of this task. A task may have three
+		// rounds, and a fourth one is refused: the rule of the owner
+		// decides after the third round.
+		const round = this.rounds?.nextRound(source.taskId);
+		if (this.rounds && round === null) {
+			return this.refuse(request, this.rounds.refuseRound(source.taskId).reason);
 		}
 		const capture = captureScope(workspace, resolved.files, {
 			baselineFiles: source.baselineFiles,
@@ -664,6 +685,12 @@ export class ReviewRuntime {
 			undelivered,
 			stagedUncertain: capture.stagedUncertain ?? [],
 			notTextFiles: capture.notTextFiles ?? [],
+			...(round !== undefined && round !== null
+				? {
+						round: this.roundQuestion(round, source.taskId, capture),
+						roundNumber: round,
+					}
+				: {}),
 		});
 		const started = this.consult.start({
 			target: request.target,
@@ -755,6 +782,16 @@ export class ReviewRuntime {
 			workspace,
 			contentDigest: context.contentDigest,
 			requirementsDigest,
+			// The state of the files of the scope: the next round needs
+			// it to know what changed since this round.
+			fileStates: capture.files.map((file) => ({
+				path: file.path,
+				worktree: file.worktree,
+				index: file.index,
+			})),
+			// The number of the round: it is known now, and the round is
+			// recorded when the review ends.
+			...(round !== undefined && round !== null ? { round } : {}),
 			baselineRevision: source.startRevision ?? null,
 			baselineFiles: source.baselineFiles ?? {},
 			...(source.baselineIndex ? { baselineIndex: source.baselineIndex } : {}),
@@ -1142,10 +1179,42 @@ export class ReviewRuntime {
 		this.store.write(finished);
 		this.contexts.delete(jobId);
 		this.publishVerdict(finished);
+		this.recordRound(finished);
 		this.log(
 			`[review] ${finished.target} ${finished.status} in ${finished.durationMs}ms (${jobId})`,
 		);
 		return finished;
+	}
+
+	/**
+	 * The round of the task is recorded when the review ends.
+	 *
+	 * The rounds count the reviews that ran, not the test runs of the
+	 * writer. A review that failed has no verdict and no findings, and
+	 * it is not a round of the task: the next review of the task asks
+	 * the same question again.
+	 */
+	private recordRound(record: ReviewRecord): void {
+		if (!this.rounds) return;
+		if (record.status !== "completed") return;
+		if (!record.payload) return;
+		const round = record.round ?? this.roundNumberOf(record);
+		this.rounds.recordRound(record.taskId, {
+			round,
+			jobId: record.jobId,
+			digest: record.contentDigest ?? record.digest,
+			verdict: record.payload.verdict,
+			findings: record.payload.findings.map((finding) => ({
+				id: finding.id,
+				severity: finding.severity,
+				...(finding.impact ? { impact: finding.impact } : {}),
+				...(finding.comparedWithDevelop
+					? { comparedWithDevelop: finding.comparedWithDevelop }
+					: {}),
+				evidence: finding.evidence,
+			})),
+			at: this.now(),
+		});
 	}
 
 	/**
@@ -1554,6 +1623,127 @@ export class ReviewRuntime {
 	}
 
 	/**
+	 * The question of the round.
+	 *
+	 * The first round asks the whole question. A later round asks about
+	 * the change since the round before it and about the findings of that
+	 * round, with the answer of the agent to each of them.
+	 */
+	private roundQuestion(
+		round: number,
+		taskId: string,
+		capture: ScopeCapture,
+	): string {
+		const previous = this.lastRoundRecord(taskId);
+		const changed = this.changedSince(previous, capture);
+		const findings: RoundFinding[] = (previous?.payload?.findings ?? []).map((finding) => ({
+			id: finding.id,
+			severity: finding.severity,
+			path: finding.path,
+			evidence: finding.evidence,
+			fix: finding.fix,
+		}));
+		return roundInstruction({
+			round,
+			...(previous ? { previousRound: this.roundNumberOf(previous) } : {}),
+			changedFiles: changed.files,
+			patch: changed.patch,
+			manifest: changed.manifest,
+			findings,
+			answers: previous ? this.answersOf(previous.jobId) : [],
+		});
+	}
+
+	/**
+	 * The last round of a task.
+	 *
+	 * The last round is the last review of the task that finished and
+	 * carries a review: a review that failed has no findings and no
+	 * answer to them.
+	 */
+	private lastRoundRecord(taskId: string): ReviewRecord | undefined {
+		return this.store
+			.list()
+			.filter(
+				(record) =>
+					record.taskId === taskId &&
+					record.status === "completed" &&
+					record.payload !== undefined,
+			)
+			.sort((a, b) => b.startedAt - a.startedAt)[0];
+	}
+
+	/**
+	 * The number of the round a record belongs to.
+	 */
+	private roundNumberOf(record: ReviewRecord): number {
+		const rounds = this.rounds?.read(record.taskId).rounds ?? [];
+		return rounds.find((round) => round.jobId === record.jobId)?.round ?? 1;
+	}
+
+	/**
+	 * The change since a round.
+	 *
+	 * The state of the files of the scope is the state of the moment of
+	 * that round, and the capture is the state now: the files whose
+	 * content changed are the change since that round. A round without
+	 * that state has no change since it that can be named, and the whole
+	 * change is the answer.
+	 */
+	private changedSince(
+		record: ReviewRecord | undefined,
+		capture: ScopeCapture,
+	): { files: string[]; patch: string; manifest: string[] } {
+		if (!record?.fileStates) {
+			return {
+				files: capture.files.map((file) => file.path),
+				patch: capture.patch,
+				manifest: capture.manifest,
+			};
+		}
+		const before = new Map(record.fileStates.map((file) => [file.path, file.worktree]));
+		const changed = capture.files.filter((file) => before.get(file.path) !== file.worktree);
+		const paths = changed.map((file) => file.path);
+		const names = new Set(paths);
+		const patch = (capture.patches ?? [])
+			.filter((part) => names.has(part.path))
+			.map((part) => part.text)
+			.join("\n");
+		const manifest = capture.manifest.filter((line) =>
+			paths.some((path) => line === path || line.startsWith(`${path} `)),
+		);
+		return { files: paths, patch, manifest };
+	}
+
+	/**
+	 * The answers of the agent to the findings of a review.
+	 */
+	private answersOf(jobId: string): RoundAnswer[] {
+		return this.store
+			.dispositions()
+			.filter((disposition) => disposition.jobId === jobId)
+			.map((disposition) => ({
+				findingId: disposition.findingId,
+				disposition: disposition.disposition,
+				...(disposition.note ? { note: disposition.note } : {}),
+				...(disposition.check ? { check: this.checkOf(disposition) } : {}),
+			}));
+	}
+
+	/**
+	 * The check of a finding, in the words of the round.
+	 */
+	private checkOf(disposition: FindingDisposition): NonNullable<RoundAnswer["check"]> {
+		const check = disposition.check!;
+		return {
+			path: check.path,
+			...(check.line !== undefined ? { line: check.line } : {}),
+			result: check.result,
+			...(check.note ? { note: check.note } : {}),
+		};
+	}
+
+	/**
 	 * The question of the reviewer.
 	 */
 	private buildPrompt(input: {
@@ -1570,6 +1760,10 @@ export class ReviewRuntime {
 		undelivered?: string[];
 		stagedUncertain?: string[];
 		notTextFiles?: string[];
+		/** The question of the round, when the task has more than one round. */
+		round?: string;
+		/** The number of the round, when the task has one. */
+		roundNumber?: number;
 	}): string {
 		const patch = input.patch;
 		const undelivered =
@@ -1635,6 +1829,7 @@ export class ReviewRuntime {
 			"The requirements of the task:",
 			input.requirements.length > 0 ? input.requirements : "(none were given)",
 			"",
+			...(input.round ? [input.round, ""] : []),
 			...questionLines,
 			...checkpointLines,
 			`The scope of the review: ${input.scopeId}`,
@@ -1654,7 +1849,10 @@ export class ReviewRuntime {
 			"The files of the scope are in the working directory of this process.",
 			"You may read them, and you may not change them.",
 			"",
-			reviewContractInstruction(input.files),
+			reviewContractInstruction(
+				input.files,
+				input.roundNumber !== undefined ? { round: input.roundNumber } : {},
+			),
 		].join("\n");
 	}
 

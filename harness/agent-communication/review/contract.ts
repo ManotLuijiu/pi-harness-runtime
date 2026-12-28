@@ -80,6 +80,20 @@ export interface ReviewFinding {
 	evidence: string;
 	/** The proposed repair. */
 	fix: string;
+	/**
+	 * What the finding can do.
+	 *
+	 * The field belongs to the third round: the reviewer names it, and
+	 * the rule of the owner reads it. A value that is not in the list is
+	 * kept as it was written, and the rule treats it as unknown.
+	 */
+	impact?: string;
+	/**
+	 * How the finding compares with the code of `develop`.
+	 *
+	 * The field belongs to the third round, like the impact.
+	 */
+	comparedWithDevelop?: string;
 }
 
 /**
@@ -519,9 +533,27 @@ function readFindings(
 			fix: fix.trim(),
 		};
 		if (typeof line === "number") finding.line = line;
+		readOwnerRuleFields(record, finding);
 		findings.push(finding);
 	}
 	return findings;
+}
+
+/**
+ * The two fields of the third round.
+ *
+ * The reviewer names them, and a value that is not in the list stays as
+ * it was written: the rule of the owner reads the value, and an unknown
+ * one means that the owner decides.
+ */
+function readOwnerRuleFields(
+	record: Record<string, unknown>,
+	finding: ReviewFinding,
+): void {
+	if (isFilledString(record.impact)) finding.impact = record.impact.trim();
+	if (isFilledString(record.comparedWithDevelop)) {
+		finding.comparedWithDevelop = record.comparedWithDevelop.trim();
+	}
 }
 
 /**
@@ -530,8 +562,11 @@ function readFindings(
  * The instruction is the contract itself: a reviewer that does not know
  * the shape of the payload answers in prose, and prose is not a verdict.
  */
-export function reviewContractInstruction(patchFiles: readonly string[]): string {
-	return [
+export function reviewContractInstruction(
+	patchFiles: readonly string[],
+	options: { round?: number } = {},
+): string {
+	const lines = [
 		"Answer with one JSON object and with nothing else.",
 		"The object has the fields:",
 		'  "verdict": "approved" | "changes_requested" | "blocked"',
@@ -547,10 +582,19 @@ export function reviewContractInstruction(patchFiles: readonly string[]): string
 		'  "line": a number, when the finding has a line',
 		'  "evidence": the concrete evidence, the code or the fact that shows the defect',
 		'  "fix": what has to change',
+	];
+	if (options.round !== undefined && options.round >= 3) {
+		lines.push(
+			'  "impact": "data-loss" | "security" | "crash" | "other"',
+			'  "comparedWithDevelop": "worse" | "not-worse" | "unknown"',
+		);
+	}
+	lines.push(
 		"An approval may not carry a finding of the severity critical, high or medium:",
 		"use the verdict changes_requested when you found one.",
 		"A verdict of changes_requested needs at least one finding.",
 		"The files of the patch are:",
 		...patchFiles.map((file) => `  - ${file}`),
-	].join("\n");
+	);
+	return lines.join("\n");
 }

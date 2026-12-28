@@ -177,6 +177,23 @@ export interface ReviewRecord {
 	workspace?: string;
 	/** The digest of the captured content alone. */
 	contentDigest?: string;
+	/**
+	 * The state of the files of the scope when the review was asked.
+	 *
+	 * The state is a fact and not content: the path of the file and the
+	 * hash of its content in the index and in the working directory. The
+	 * next round needs it: the change since this round is the difference
+	 * between these hashes and the hashes of the working directory now.
+	 */
+	fileStates?: { path: string; worktree: string | null; index: string | null }[];
+	/**
+	 * The number of the round of the task this review belongs to.
+	 *
+	 * The number comes from the state of the rounds when the review was
+	 * asked, and it is kept here so that the round that ran is known
+	 * when it ends.
+	 */
+	round?: number;
 	/** The digest of the requirements of the task. */
 	requirementsDigest?: string;
 	/** The revision the task started at, for the re-check of the input. */

@@ -19,6 +19,7 @@ import { AgentCommunicationRuntime } from "./runtime.ts";
 import type { ConsultJobEvent } from "./runtime.ts";
 import { AuthorshipRegistry } from "./review/authorship.ts";
 import { ReviewRuntime } from "./review/runtime.ts";
+import { RoundStore } from "./review/rounds.ts";
 import type { ReviewScopeReader } from "./review/runtime.ts";
 import { writeVerdictToGate } from "./review/gate.ts";
 import { ReviewStore } from "./review/store.ts";
@@ -157,6 +158,9 @@ export function registerAgentCommunication(
 			consult: runtime,
 			store: new ReviewStore(root),
 			authors: new AuthorshipRegistry(root),
+			// The state of the rounds of the tasks: it counts the rounds
+			// and refuses a fourth one.
+			rounds: new RoundStore(root),
 			scope: options.scope ?? (() => undefined),
 			sessionFamily: options.sessionFamily,
 			log: options.log,
