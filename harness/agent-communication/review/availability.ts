@@ -47,13 +47,28 @@ export interface Availability {
 }
 
 /**
- * The states of a consultation that mean the worker could not run.
+ * What a consultation says about the worker.
+ *
+ * - "answered": the worker was there. An answer is never a missing
+ *   worker, not even an answer that cannot be read.
+ * - "absent": the worker could not run, and the words of the machine
+ *   name a reason the owner knows.
+ * - "unknown": the consultation failed and the words name no such
+ *   reason. The worker may be there: the review failed, the task waits
+ *   for the owner.
  */
-const UNAVAILABLE_STATUSES = new Set([
-	"blocked-auth-or-quota",
-	"timed-out",
-	"failed",
-]);
+export type WorkerOutcome = "answered" | "absent" | "unknown";
+
+/**
+ * The states of a consultation that mean the worker could not run.
+ *
+ * The state of the job is the proof for two of them: a job that was
+ * stopped by the quota or by the sign-in, and a job that ran out of
+ * time. A plain failure is not one of them: its words have to name a
+ * reason the owner knows, because the same state covers an answer that
+ * could not be read, and such an answer says nothing about the worker.
+ */
+const ABSENT_STATUSES = new Set(["blocked-auth-or-quota", "timed-out"]);
 
 /**
  * The reason of the words of the machine.
@@ -162,11 +177,15 @@ export function availabilityOf(
 	diagnostic?: string,
 ): Availability {
 	const detail = (diagnostic ?? "").trim();
-	if (!UNAVAILABLE_STATUSES.has(status)) {
+	if (outcomeOf(status, detail) !== "absent") {
 		return {
 			unavailable: false,
 			reason: "unknown",
-			detail: detail || `the worker answered (${status})`,
+			detail:
+				detail ||
+				(status === "failed"
+					? `the failure names no reason the owner knows (${status})`
+					: `the worker answered (${status})`),
 		};
 	}
 	const backAt = backAtOf(detail);
@@ -176,6 +195,31 @@ export function availabilityOf(
 		...(backAt ? { backAt } : {}),
 		detail: detail || `the worker could not run (${status})`,
 	};
+}
+
+/**
+ * What a consultation says about the worker.
+ *
+ * The state of the job names an absence for the jobs that were stopped
+ * by the quota or by the sign-in, and for the jobs that ran out of
+ * time. A plain failure is an absence only when its words name one of
+ * the reasons the owner knows: the same state covers a crash of the
+ * worker and an answer that could not be read, and only the first of
+ * them is a missing worker.
+ */
+export function outcomeOf(
+	status: string,
+	diagnostic?: string,
+): WorkerOutcome {
+	if (ABSENT_STATUSES.has(status)) return "absent";
+	if (status === "failed") {
+		return reasonOf(status, (diagnostic ?? "").trim()) === "unknown"
+			? "unknown"
+			: "absent";
+	}
+	// A worker that answered, and a job that was stopped on purpose,
+	// are a worker that was there.
+	return "answered";
 }
 
 /**
@@ -195,8 +239,18 @@ export class AvailabilityTracker {
 	 * the worker is not available from the second failure on.
 	 */
 	observe(target: string, status: string, diagnostic?: string): Availability {
+		const outcome = outcomeOf(status, diagnostic);
 		const fact = availabilityOf(status, diagnostic);
-		if (!fact.unavailable) {
+		if (outcome === "unknown") {
+			// The failure names no reason the owner knows: it says
+			// nothing about the worker. The counter of the failures does
+			// not move, so a failure of the review cannot poison a later
+			// try of the same worker, and the last known state of the
+			// worker stays what it was: the worker may be there, and the
+			// owner may know more than this failure says.
+			return this.states.get(target) ?? fact;
+		}
+		if (outcome === "answered") {
 			// A worker that answered is available: the counter of the
 			// failures starts again.
 			this.failures.set(target, 0);

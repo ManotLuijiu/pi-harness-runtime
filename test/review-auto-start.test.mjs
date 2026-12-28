@@ -381,9 +381,11 @@ test("the automatic start does not run while the reviewer is away", async () => 
 	const home = temporary("auto-start-home-");
 	const availability = new AvailabilityTracker();
 	const queue = new ReviewQueue(home.dir);
-	// The reviewer failed twice: it is not available.
-	availability.observe("codex", "failed", "the reviewer did not answer");
-	availability.observe("codex", "failed", "the reviewer did not answer");
+	// The reviewer failed twice with a reason the owner knows: it is
+	// not available. A failure that names no reason is a failed review,
+	// not a missing worker.
+	availability.observe("codex", "blocked-auth-or-quota", "usage limit");
+	availability.observe("codex", "blocked-auth-or-quota", "usage limit");
 	const fixture = makeReview(repo, home, {
 		enforceSatisfaction: true,
 		availability,

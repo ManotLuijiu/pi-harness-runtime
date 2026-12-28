@@ -66,6 +66,7 @@ import { roundInstruction, type RoundAnswer, type RoundFinding } from "./round-r
 import type { SatisfactionDecision } from "./auto-start.ts";
 import type { AgentEventInput } from "../../agent-events.ts";
 import type { AvailabilityTracker } from "./availability.ts";
+import { outcomeOf } from "./availability.ts";
 import type { QueuedReview, ReviewQueue } from "./queue.ts";
 
 /**
@@ -415,6 +416,16 @@ interface ReviewOutcome {
 	diagnostic?: string;
 	/** How long the worker took. */
 	durationMs?: number;
+	/**
+	 * Did the harness fail the review instead of the worker?
+	 *
+	 * A failure of the harness - the input of the review was stale, for
+	 * example - says nothing about the worker: the worker was never
+	 * asked. The availability of the worker is not read from such a
+	 * failure, and the counter of the failures of the worker does not
+	 * move.
+	 */
+	harnessFailure?: boolean;
 }
 
 /**
@@ -1385,6 +1396,10 @@ export class ReviewRuntime {
 				status: "failed",
 				answer: "",
 				diagnostic: `the input of the review is stale: ${mismatch}`,
+				// The input of the review was stale: the worker was
+				// never asked a question about this code, so this
+				// failure says nothing about the worker.
+				harnessFailure: true,
 			});
 			return;
 		}
@@ -1506,7 +1521,7 @@ export class ReviewRuntime {
 		result: ReviewOutcome,
 	): ReviewRecord {
 		const finished = this.finishReview(jobId, context, result);
-		this.readAvailability(finished, context);
+		this.readAvailability(finished, context, result);
 		this.settleQueuedEntry(jobId, finished);
 		return finished;
 	}
@@ -1518,14 +1533,36 @@ export class ReviewRuntime {
 	 * the tracker holds that count. A worker that is not available takes
 	 * the review into the queue, and the review runs when the worker is
 	 * back.
+	 *
+	 * The state of the job of the worker decides, and not the state of
+	 * the record of the review: a review that failed because the answer
+	 * of the worker could not be read is a failed review, and the worker
+	 * was there. Only a failure whose words name a reason the owner
+	 * knows - a usage limit, a missing sign-in, no network, a timeout -
+	 * says that the worker is missing.
 	 */
-	private readAvailability(record: ReviewRecord, context: ReviewContext): void {
+	private readAvailability(
+		record: ReviewRecord,
+		context: ReviewContext,
+		outcome: ReviewOutcome,
+	): void {
 		if (!this.availability) return;
+		if (outcome.harnessFailure) {
+			// The harness failed the review, not the worker: the worker
+			// was never asked, so nothing is known about its availability.
+			return;
+		}
 		const state = this.availability.observe(
 			record.target,
-			record.status,
-			record.diagnostic,
+			outcome.status,
+			outcome.diagnostic,
 		);
+		// Only an absence may send a review into the queue. A failure
+		// whose words name no reason the owner knows is a failed review
+		// that waits for the owner, and it does not wait in the queue of
+		// the reviews: the queue holds the reviews that wait for a
+		// worker that is known to be away.
+		if (outcomeOf(outcome.status, outcome.diagnostic) !== "absent") return;
 		if (!state.unavailable) return;
 		if (record.target !== "codex") {
 			// The harness starts Codex by itself. Another reviewer is

@@ -26,6 +26,7 @@ import {
 	AvailabilityTracker,
 	availabilityOf,
 	backAtOf,
+	outcomeOf,
 } from "../harness/agent-communication/review/availability.ts";
 import { ReviewQueue } from "../harness/agent-communication/review/queue.ts";
 import { AgentCommunicationRuntime } from "../harness/agent-communication/runtime.ts";
@@ -113,6 +114,58 @@ test("the words of the machine name the reason", () => {
 	);
 	assert.equal(availabilityOf("timed-out", "the worker did not answer in time").reason, "timeout");
 	assert.equal(availabilityOf("failed", "something else went wrong").reason, "unknown");
+});
+
+test("the state of the job and the words of the machine name an absence", () => {
+	// The state of the job is the proof for the quota and the sign-in,
+	// and for the time that ran out: the words may be empty.
+	assert.equal(outcomeOf("blocked-auth-or-quota", ""), "absent");
+	assert.equal(outcomeOf("timed-out", ""), "absent");
+	// A plain failure is an absence only when its words name one of the
+	// reasons the owner knows.
+	assert.equal(outcomeOf("failed", "You have hit your usage limit"), "absent");
+	assert.equal(outcomeOf("failed", "codex is not signed in"), "absent");
+	assert.equal(outcomeOf("failed", "getaddrinfo ENOTFOUND api.openai.com"), "absent");
+	assert.equal(outcomeOf("failed", "the worker did not answer in time"), "absent");
+	// A failure that names no reason says nothing about the worker: the
+	// same state covers a crash of the worker and an answer that could
+	// not be read.
+	assert.equal(outcomeOf("failed", "the answer of the reviewer is not a review"), "unknown");
+	assert.equal(outcomeOf("failed", "the answer of the reviewer could not be read"), "unknown");
+	assert.equal(outcomeOf("failed", "the input of the review is stale"), "unknown");
+	assert.equal(outcomeOf("failed", ""), "unknown");
+	// A worker that answered is there, even when its answer is not a
+	// review: an answer is never a missing worker.
+	assert.equal(outcomeOf("completed", ""), "answered");
+	assert.equal(outcomeOf("completed", "the answer of the reviewer is not a review"), "answered");
+});
+
+test("a failure that names no reason does not poison the count of the failures", () => {
+	const tracker = new AvailabilityTracker();
+	// Two failures that say nothing about the worker: the count of the
+	// failures does not move.
+	tracker.observe("codex", "failed", "the answer of the reviewer is not a review");
+	tracker.observe("codex", "failed", "the answer of the reviewer could not be read");
+	assert.equal(
+		tracker.isUnavailable("codex"),
+		false,
+		"the reviewer is not away",
+	);
+	// The first absence is still the first one.
+	const first = tracker.observe("codex", "blocked-auth-or-quota", "usage limit");
+	assert.equal(first.unavailable, false);
+	assert.match(first.detail, /first try/);
+});
+
+test("a failure that names no reason keeps the count of the failures", () => {
+	const tracker = new AvailabilityTracker();
+	tracker.observe("codex", "blocked-auth-or-quota", "usage limit");
+	// A failure that names no reason between the two absences does not
+	// reset the count of the failures.
+	tracker.observe("codex", "failed", "the answer of the reviewer is not a review");
+	const second = tracker.observe("codex", "blocked-auth-or-quota", "usage limit");
+	assert.equal(second.unavailable, true, "the second absence is the second one");
+	assert.match(second.detail, /second try/);
 });
 
 test("the time of the return is read from the words of the machine", () => {
@@ -283,6 +336,91 @@ test("a queued review runs when the reviewer is back", async () => {
 		// The review finished: the entry has nothing left to do and
 		// leaves the queue.
 		assert.equal(queue.list().length, 0, "the entry left the queue");
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+		rmSync(clis, { recursive: true, force: true });
+		rmSync(repo.root, { recursive: true, force: true });
+	}
+});
+
+test("a review that could not be read does not send the reviewer into the queue", async () => {
+	const repo = repository();
+	const home = mkdtempSync(join(tmpdir(), "review-unreadable-home-"));
+	const clis = mkdtempSync(join(tmpdir(), "review-unreadable-cli-"));
+	const codex = standIn(clis, "codex");
+	const env = { ...process.env, PATH: `${clis}:${process.env.PATH ?? ""}` };
+	delete env.CODEX_BIN;
+	delete env.CLAUDE_BIN;
+	const consult = new AgentCommunicationRuntime({
+		store: new JobStore(home),
+		env,
+		stagingRoot: join(home, "staging"),
+		defaultTimeoutMs: 30_000,
+		maxTimeoutMs: 120_000,
+	});
+	const queue = new ReviewQueue(home);
+	const availability = new AvailabilityTracker();
+	const review = new ReviewRuntime({
+		consult,
+		store: new ReviewStore(home),
+		authors: new AuthorshipRegistry(home),
+		scope: () => ({
+			taskId: "task-under-test",
+			startRevision: repo.revision,
+			baselineFiles: {},
+			chunks: [{ id: "chunk-1", files: ["src/app.ts"] }],
+		}),
+		sessionFamily: () => "minimax",
+		defaultTimeoutMs: 30_000,
+		availability,
+		queue,
+	});
+	try {
+		writeFileSync(
+			join(repo.root, "src/app.ts"),
+			"export const value = 1;\nexport const extra = 2;\n",
+		);
+		// The worker answers, but the answer is not a review: the review
+		// failed and the worker was there.
+		writeFileSync(
+			codex + ".answer",
+			JSON.stringify({
+				type: "item.completed",
+				item: {
+					type: "agent_message",
+					text: JSON.stringify({ summary: "it looks fine" }),
+				},
+				model: "gpt-5-codex",
+			}),
+			"utf8",
+		);
+		const request = {
+			target: "codex",
+			scope: "chunk",
+			chunkId: "chunk-1",
+			requirements: "the task adds a value to the module",
+			workspace: repo.root,
+			sender: { agentId: "minimax", sessionId: "s1", generation: 1 },
+		};
+		const first = await review.wait(review.start(request).jobId, 30_000);
+		assert.equal(first.status, "failed", "the review failed");
+		assert.equal(first.payload, undefined);
+		// The failure of the review says nothing about the worker.
+		assert.equal(
+			availability.of("codex")?.unavailable,
+			false,
+			"the reviewer is not away",
+		);
+		// A second failure of the same kind does not send the review
+		// into the queue of the reviews: the queue holds the reviews
+		// that wait for a worker that is known to be away.
+		await review.wait(review.start(request).jobId, 30_000);
+		assert.equal(queue.list().length, 0, "the review waits for the owner");
+		assert.equal(
+			availability.of("codex")?.unavailable,
+			false,
+			"the reviewer is still not away",
+		);
 	} finally {
 		rmSync(home, { recursive: true, force: true });
 		rmSync(clis, { recursive: true, force: true });
