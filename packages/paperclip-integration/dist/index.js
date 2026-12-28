@@ -12,22 +12,50 @@
  *   2. Emit Telegram alerts for all task state changes
  *   3. Update Paperclip issue status on task completion/failure
  *
- * Paperclip API base: https://api.paperclip.inc/api
+ * The address is the root of the Paperclip server, for example
+ * https://paperclip.example.com. The paths of the API begin with /api.
+ * Written against Paperclip 2026.1012.0.
  * Auth: Bearer token (agent API key)
  */
 import { homedir as osHomedir } from "node:os";
 import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
+/**
+ * The mark of an issue that the harness wrote itself.
+ *
+ * The harness shows a stuck review as an issue. Such an issue is a message
+ * to the human, so it must never come back to the agent as new work. The
+ * mark is part of the description and survives a restart.
+ */
+export const HARNESS_ISSUE_MARKER = "<!-- pi-harness:own-issue -->";
 // ---------------------------------------------------------------------------
 // Paperclip Client
 // ---------------------------------------------------------------------------
+/**
+ * The root of the server. Every path begins with /api, so an address that
+ * ends in /api would ask for /api/api.
+ */
+export function normalizePaperclipBaseUrl(baseUrl) {
+    return baseUrl.trim().replace(/\/+$/, "").replace(/\/api$/, "").replace(/\/+$/, "");
+}
+/** Paperclip answered a request with an error. */
+export class PaperclipApiError extends Error {
+    status;
+    constructor(message, status) {
+        super(message);
+        this.name = "PaperclipApiError";
+        this.status = status;
+    }
+}
 export class PaperclipClient {
+    timeoutMs;
     baseUrl;
     apiKey;
     headers;
     constructor(config) {
-        this.baseUrl = config.baseUrl.replace(/\/$/, "");
+        this.baseUrl = normalizePaperclipBaseUrl(config.baseUrl);
         this.apiKey = config.apiKey;
+        this.timeoutMs = config.requestTimeoutMs ?? 15_000;
         this.headers = {
             Authorization: `Bearer ${this.apiKey}`,
             "Content-Type": "application/json",
@@ -41,27 +69,24 @@ export class PaperclipClient {
         return res;
     }
     /**
-     * Get inbox issues assigned to this agent (mine-tab equivalent)
+     * The open tasks that are assigned to this agent.
+     *
+     * The server knows the agent by its key. The list of the company is not
+     * used: it ignores a filter that it does not know, and then it returns
+     * the tasks of everybody.
      */
-    async getInbox(companyId) {
-        const params = new URLSearchParams({
-            status: "todo,in_progress,needs_review",
-            assigneeId: "me",
-        });
-        const res = await this.request("GET", `/api/companies/${companyId}/issues?${params}`);
-        return res.issues ?? [];
+    async getInbox() {
+        const items = await this.request("GET", "/api/agents/me/inbox-lite");
+        if (!Array.isArray(items)) {
+            throw new Error("Paperclip answered the inbox with something that is not a list");
+        }
+        return items;
     }
     /**
      * Get a single issue by ID or human-readable identifier
      */
     async getIssue(issueIdOrIdentifier) {
-        // Try as identifier first (PAP-39), then as UUID
-        try {
-            return await this.request("GET", `/api/issues/${issueIdOrIdentifier}`);
-        }
-        catch {
-            return await this.request("GET", `/api/issues/by-identifier/${issueIdOrIdentifier}`);
-        }
+        return this.request("GET", `/api/issues/${encodeURIComponent(issueIdOrIdentifier)}`);
     }
     /**
      * Update issue status
@@ -83,10 +108,13 @@ export class PaperclipClient {
             method,
             headers: this.headers,
             body: options.body,
+            // The limit covers the body as well: a request that hangs would
+            // hold the inbox forever.
+            signal: AbortSignal.timeout(this.timeoutMs),
         });
         if (!res.ok) {
             const text = await res.text().catch(() => "");
-            throw new Error(`Paperclip API ${method} ${path} failed (${res.status}): ${text}`);
+            throw new PaperclipApiError(`Paperclip API ${method} ${path} failed (${res.status}): ${text}`, res.status);
         }
         return res.json();
     }
@@ -96,7 +124,10 @@ export class PaperclipWatcher {
     options;
     timer = null;
     seenIds = new Set();
-    companyId = null;
+    /** Tasks that this session claimed, or may have claimed, and did not hand over yet. */
+    undelivered = new Set();
+    identified = false;
+    polling = false;
     agentName = "agent";
     constructor(config, options) {
         this.client = new PaperclipClient(config);
@@ -106,24 +137,29 @@ export class PaperclipWatcher {
      * Start polling the Paperclip inbox
      */
     async start() {
-        // Fetch agent identity
-        try {
-            const me = await this.client.getAgentMe();
-            this.companyId = me.companyId;
-            this.agentName = me.name;
-            console.error(`[paperclip] Agent: ${me.name} @ ${me.companyName}`);
-        }
-        catch (err) {
-            console.error(`[paperclip] Failed to get agent identity: ${err instanceof Error ? err.message : String(err)}`);
-            return;
-        }
-        // Initial poll
-        await this.poll();
-        // Schedule polling
-        const interval = this.options.pollIntervalMs ?? 30_000;
+        // The timer starts first: a server that is slow or down now is asked
+        // again later.
         this.timer = setInterval(() => {
             void this.poll();
-        }, interval);
+        }, this.options.pollIntervalMs ?? 30_000);
+        await this.poll();
+    }
+    /**
+     * Ask Paperclip who this agent is. A key that is refused stays refused,
+     * so the watcher stops then.
+     */
+    async identify() {
+        try {
+            const me = await this.client.getAgentMe();
+            this.agentName = me.name;
+            this.identified = true;
+        }
+        catch (err) {
+            if (err instanceof PaperclipApiError && (err.status === 401 || err.status === 403)) {
+                this.stop();
+            }
+            throw err;
+        }
     }
     /**
      * Stop polling
@@ -141,40 +177,118 @@ export class PaperclipWatcher {
         await this.poll();
     }
     async poll() {
-        if (!this.companyId)
+        // A slow poll must not run beside the next one: both would take the
+        // same task.
+        if (this.polling || !this.isFree())
             return;
+        this.polling = true;
         try {
-            const issues = await this.client.getInbox(this.companyId);
-            for (const issue of issues) {
-                // Skip already-seen issues
-                if (this.seenIds.has(issue.id))
+            if (!this.identified)
+                await this.identify();
+            for (const item of await this.client.getInbox()) {
+                if (this.seenIds.has(item.id))
                     continue;
-                this.seenIds.add(issue.id);
-                // Route to Telegram
-                this.options.nc("TaskCompleted", {
-                    requirement: `[Paperclip] ${issue.identifier}: ${issue.title}`,
-                    taskTitle: issue.title,
-                    taskId: issue.id,
-                    error: `New task assigned: ${issue.priority ? `P${issue.priority}` : ""}`,
-                });
-                // Route to pi.dev
-                const body = `[Paperclip task assigned to ${this.agentName}]\n\n` +
-                    `**${issue.identifier}**: ${issue.title}\n` +
-                    `Status: ${issue.status}${issue.priority ? `\nPriority: ${issue.priority}` : ""}\n` +
-                    `\n${issue.description ?? ""}`;
+                // Only a task that waits is new work. A task in progress was
+                // taken already, and a blocked one waits for somebody. The
+                // exception is a task that this session took and did not hand
+                // to the agent.
+                const isWaiting = item.status === "todo" && item.dependencyReady !== false;
+                const isOurs = item.status === "in_progress" && this.undelivered.has(item.id);
+                if (!isWaiting && !isOurs)
+                    continue;
                 try {
-                    this.options.sendUserMessage(body, { deliverAs: "steer" });
+                    // One task at a time: the agent is busy with it now.
+                    if (await this.route(item))
+                        break;
                 }
-                catch {
-                    // pi.dev may not be ready
+                catch (err) {
+                    // The task stays unseen, so the next poll tries it again.
+                    this.report(`Could not take ${item.identifier}`, err);
                 }
-                // Mark as in_progress in Paperclip
-                this.options.onRouted?.(issue);
             }
         }
         catch (err) {
-            console.error(`[paperclip] Poll failed: ${err instanceof Error ? err.message : String(err)}`);
+            this.report("Poll failed", err);
         }
+        finally {
+            this.polling = false;
+        }
+    }
+    /**
+     * Take a task and hand it to the agent.
+     *
+     * The task is claimed first: a task that Paperclip still shows as
+     * waiting would be handed out again by the next session.
+     *
+     * @returns true when the poll has to end: the agent has a task, or it is
+     *   not free any more
+     */
+    async route(item) {
+        const issue = await this.client.getIssue(item.id);
+        if (issue.description?.includes(HARNESS_ISSUE_MARKER)) {
+            this.seenIds.add(item.id);
+            return false;
+        }
+        // The list can be older than the issue.
+        const isOurs = issue.status === "in_progress" && this.undelivered.has(issue.id);
+        if (issue.status !== "todo" && !isOurs)
+            return false;
+        if (!this.isFree())
+            return true;
+        if (!isOurs)
+            await this.claim(issue.id);
+        // The agent can start other work during the claim. The task goes back
+        // to the waiting ones: this session may end before the agent is free.
+        // When that fails, the task stays ours and a later poll hands it over.
+        if (!this.isFree()) {
+            await this.client.updateIssueStatus(issue.id, "todo");
+            this.undelivered.delete(issue.id);
+            return true;
+        }
+        const priority = issue.priority ? `\nPriority: ${issue.priority}` : "";
+        await this.options.sendUserMessage(`[Paperclip task assigned to ${this.agentName}]\n\n` +
+            `**${issue.identifier}**: ${issue.title}${priority}\n` +
+            `\n${issue.description ?? ""}`, { deliverAs: "steer" });
+        this.undelivered.delete(issue.id);
+        this.seenIds.add(issue.id);
+        void this.options
+            .nc("JobStarted", {
+            jobId: issue.identifier,
+            requirement: `[Paperclip] ${issue.identifier}: ${issue.title}`,
+        })
+            .catch((err) => this.report("The notification failed", err));
+        return true;
+    }
+    /**
+     * Set the task to in progress.
+     *
+     * Without an answer nobody knows whether Paperclip changed the task, so
+     * it is remembered: the next poll hands it over when the change arrived.
+     * An answer that refuses the change means that the task is not ours.
+     */
+    async claim(issueId) {
+        this.undelivered.add(issueId);
+        try {
+            await this.client.updateIssueStatus(issueId, "in_progress");
+        }
+        catch (err) {
+            if (err instanceof PaperclipApiError && err.status < 500) {
+                this.undelivered.delete(issueId);
+            }
+            throw err;
+        }
+    }
+    /** Pi throws when its session was replaced. Such an agent takes nothing. */
+    isFree() {
+        try {
+            return this.options.isFree();
+        }
+        catch {
+            return false;
+        }
+    }
+    report(what, err) {
+        console.error(`[paperclip] ${what}: ${err instanceof Error ? err.message : String(err)}`);
     }
 }
 // ---------------------------------------------------------------------------
@@ -230,10 +344,13 @@ export function getPaperclipConfig() {
         const apiKey = readFileSync(apiKeyPath, "utf8").trim();
         if (!apiKey || apiKey.length < 10)
             return null;
-        // Default to self-hosted server URL
+        // Without an address there is no server: a default one would send the
+        // key to a stranger.
         const baseUrl = existsSync(baseUrlPath)
             ? readFileSync(baseUrlPath, "utf8").trim()
-            : "https://paperclip.example.com/api";
+            : "";
+        if (!baseUrl)
+            return null;
         return { apiKey, baseUrl };
     }
     catch {

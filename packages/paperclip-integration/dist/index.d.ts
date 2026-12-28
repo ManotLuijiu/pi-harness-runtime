@@ -12,7 +12,9 @@
  *   2. Emit Telegram alerts for all task state changes
  *   3. Update Paperclip issue status on task completion/failure
  *
- * Paperclip API base: https://api.paperclip.inc/api
+ * The address is the root of the Paperclip server, for example
+ * https://paperclip.example.com. The paths of the API begin with /api.
+ * Written against Paperclip 2026.1012.0.
  * Auth: Bearer token (agent API key)
  */
 export interface PaperclipConfig {
@@ -24,6 +26,8 @@ export interface PaperclipConfig {
     companyId?: string;
     /** Poll interval in ms (default: 30000 = 30s) */
     pollIntervalMs?: number;
+    /** How long one request may take in ms, its body included (default: 15000) */
+    requestTimeoutMs?: number;
     /** Called with a Telegram-friendly summary when a task is detected */
     onTaskDetected?: (task: PaperclipIssue) => void;
     /** Called when task status changes */
@@ -49,7 +53,38 @@ export interface PaperclipAgentMe {
     companyName: string;
     role: string;
 }
+/**
+ * A task of the inbox. The list carries no description.
+ */
+export interface PaperclipInboxItem {
+    id: string;
+    identifier: string;
+    title: string;
+    status: string;
+    priority?: string;
+    /** False while another task blocks this one. */
+    dependencyReady?: boolean;
+}
+/**
+ * The mark of an issue that the harness wrote itself.
+ *
+ * The harness shows a stuck review as an issue. Such an issue is a message
+ * to the human, so it must never come back to the agent as new work. The
+ * mark is part of the description and survives a restart.
+ */
+export declare const HARNESS_ISSUE_MARKER = "<!-- pi-harness:own-issue -->";
+/**
+ * The root of the server. Every path begins with /api, so an address that
+ * ends in /api would ask for /api/api.
+ */
+export declare function normalizePaperclipBaseUrl(baseUrl: string): string;
+/** Paperclip answered a request with an error. */
+export declare class PaperclipApiError extends Error {
+    readonly status: number;
+    constructor(message: string, status: number);
+}
 export declare class PaperclipClient {
+    private readonly timeoutMs;
     private readonly baseUrl;
     private readonly apiKey;
     private readonly headers;
@@ -59,9 +94,13 @@ export declare class PaperclipClient {
      */
     getAgentMe(): Promise<PaperclipAgentMe>;
     /**
-     * Get inbox issues assigned to this agent (mine-tab equivalent)
+     * The open tasks that are assigned to this agent.
+     *
+     * The server knows the agent by its key. The list of the company is not
+     * used: it ignores a filter that it does not know, and then it returns
+     * the tasks of everybody.
      */
-    getInbox(companyId: string): Promise<PaperclipIssue[]>;
+    getInbox(): Promise<PaperclipInboxItem[]>;
     /**
      * Get a single issue by ID or human-readable identifier
      */
@@ -82,9 +121,15 @@ export interface PaperclipWatcherOptions {
     /** pi.dev sendUserMessage function */
     sendUserMessage: (content: string, opts?: {
         deliverAs?: string;
-    }) => void;
-    /** Optional: update Paperclip issue status after routing */
-    onRouted?: (issue: PaperclipIssue) => Promise<void>;
+    }) => void | Promise<void>;
+    /**
+     * Can the agent take a task now?
+     *
+     * Pi refuses a message while it compacts and does not tell the sender,
+     * and a task must not interrupt running work. The task waits in
+     * Paperclip until the agent is free.
+     */
+    isFree: () => boolean;
     /** Poll interval in ms (default: 30s) */
     pollIntervalMs?: number;
 }
@@ -93,13 +138,21 @@ export declare class PaperclipWatcher {
     private options;
     private timer;
     private seenIds;
-    private companyId;
+    /** Tasks that this session claimed, or may have claimed, and did not hand over yet. */
+    private undelivered;
+    private identified;
+    private polling;
     private agentName;
     constructor(config: PaperclipConfig, options: PaperclipWatcherOptions);
     /**
      * Start polling the Paperclip inbox
      */
     start(): Promise<void>;
+    /**
+     * Ask Paperclip who this agent is. A key that is refused stays refused,
+     * so the watcher stops then.
+     */
+    private identify;
     /**
      * Stop polling
      */
@@ -109,6 +162,27 @@ export declare class PaperclipWatcher {
      */
     pollNow(): Promise<void>;
     private poll;
+    /**
+     * Take a task and hand it to the agent.
+     *
+     * The task is claimed first: a task that Paperclip still shows as
+     * waiting would be handed out again by the next session.
+     *
+     * @returns true when the poll has to end: the agent has a task, or it is
+     *   not free any more
+     */
+    private route;
+    /**
+     * Set the task to in progress.
+     *
+     * Without an answer nobody knows whether Paperclip changed the task, so
+     * it is remembered: the next poll hands it over when the change arrived.
+     * An answer that refuses the change means that the task is not ours.
+     */
+    private claim;
+    /** Pi throws when its session was replaced. Such an agent takes nothing. */
+    private isFree;
+    private report;
 }
 /**
  * Check if Paperclip is configured

@@ -13150,29 +13150,11 @@ export default async function (pi: ExtensionAPI) {
 		if (paperclipConfig) {
 			const watcher = new PaperclipWatcher(paperclipConfig, {
 				nc,
-				sendUserMessage: (content, opts) => {
-					try {
-						sendHarnessMessage(pi, content, opts as { deliverAs: "steer" });
-					} catch {
-						// pi.dev may not be ready
-					}
-				},
+				// A failure reaches the watcher, which tries the task again.
+				sendUserMessage: (content, opts) =>
+					sendHarnessMessage(pi, content, opts as { deliverAs: "steer" }),
+				isFree: () => activeExtensionContext?.isIdle?.() === true,
 				pollIntervalMs: 30_000,
-				onRouted: async (issue) => {
-					// Mark task as in_progress in Paperclip
-					try {
-						const config = getPaperclipConfig();
-						if (config) {
-							const { PaperclipClient } = await import(
-								"./packages/paperclip-integration/dist/index.js"
-							);
-							const client = new PaperclipClient(config);
-							await client.updateIssueStatus(issue.id, "in_progress");
-						}
-					} catch {
-						// Non-critical
-					}
-				},
 			});
 			void watcher.start();
 			// pi.on("session_end", () => watcher.stop()); // Removed - type error
