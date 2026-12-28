@@ -11,11 +11,13 @@
 export {
  TrajectoryStore,
  getTrajectoryStore,
+ TRAJECTORY_DIR_ENV,
 } from "./store.js";
 export {
  ApprovedPatternStore,
  getApprovedPatternStore,
  resetApprovedPatternStore,
+ APPROVED_PATTERNS_FILE_ENV,
 } from "./approved-patterns.js";
 export type {
  Trajectory,

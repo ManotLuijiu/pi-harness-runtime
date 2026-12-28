@@ -11,6 +11,16 @@
  * - Load patterns before each review → inject into reviewer prompt
  * - After "approved" verdict → call .approve() to persist new patterns
  */
+/**
+ * The environment that moves the file of the approved patterns.
+ *
+ * The file is derived from the home of the process, and the runtime
+ * answers os.homedir() with the value it saw when it started: a test
+ * that changes the home while it runs still writes into the live home.
+ * The environment names the file instead, so a test run points it at a
+ * temporary file of its own.
+ */
+export declare const APPROVED_PATTERNS_FILE_ENV = "PI_APPROVED_PATTERNS_FILE";
 export interface ApprovedPattern {
     hash: string;
     file?: string;

@@ -156,6 +156,9 @@ export class HerdrEventBus {
                 break;
             try {
                 const parsed = JSON.parse(line);
+                // SAFETY: the line was written by the bus itself, so it carries
+                // the fields of a LogEvent; the cast only tells the compiler
+                // what the JSON cannot prove.
                 events.push(parsed);
             }
             catch {
@@ -197,11 +200,27 @@ export class HerdrEventBus {
 }
 // ─── Factory ────────────────────────────────────────────────────────────────
 const HERDR_WORKSPACE = "/tmp/herdr-workspace";
+/**
+ * The environment that moves the workspace of the bus.
+ *
+ * The workspace is shared: the daemon, the middleware and the bus of the
+ * live session use it. A test that uses it writes into the state of the
+ * live session, so a test run points the workspace at a temporary
+ * directory of its own.
+ */
+export const HERDR_WORKSPACE_ENV = "PI_HERDR_WORKSPACE";
+/**
+ * The workspace the bus uses.
+ *
+ * The environment override wins over the default: the default is the
+ * workspace of the live session, and a test must not write into it.
+ */
 export function getHerdrWorkspace() {
-    if (!existsSync(HERDR_WORKSPACE)) {
-        mkdirSync(HERDR_WORKSPACE, { recursive: true });
+    const workspace = process.env[HERDR_WORKSPACE_ENV]?.trim() || HERDR_WORKSPACE;
+    if (!existsSync(workspace)) {
+        mkdirSync(workspace, { recursive: true });
     }
-    return HERDR_WORKSPACE;
+    return workspace;
 }
 export function createHerdrBus(agentId) {
     return new HerdrEventBus({

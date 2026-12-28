@@ -5,6 +5,15 @@
  *   bun test harness/langchain/widget.test.ts
  */
 
+/**
+ * The isolation of this test file: the paths of the test point at
+ * temporary directories, so a direct run of the file cannot write into
+ * the state of the live session. This import has to be the first one of
+ * the file, so the paths are set before the modules of the test read
+ * them.
+ */
+import "./test-isolation.js";
+
 import { describe, it, beforeEach } from "node:test";
 import assert from "node:assert";
 import { LoopWidget } from "./widget.js";
@@ -195,8 +204,11 @@ describe("T14 — LoopWidget", () => {
 			"/very/long/path/to/a/very/long/file/name/that/exceeds/width.ts",
 		);
 		const lines = widget.renderWidget(40, stubTheme);
+		// The escape of the colours is built at runtime: a control
+		// character has no place in the text of a regular expression.
+		const colours = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
 		for (const line of lines) {
-			const stripped = line.replace(/\x1b\[[0-9;]*m/g, "");
+			const stripped = line.replace(colours, "");
 			assert.ok(stripped.length <= 41, `line too long: ${stripped}`);
 		}
 	});

@@ -19,6 +19,16 @@
 import type { Trajectory, TrajectorySummary, TrajectoryStats, TrajectoryClassification } from "./types.js";
 export type { Trajectory, TrajectorySummary, TrajectoryStats, TrajectoryClassification, TrajectoryLabel, } from "./types.js";
 /**
+ * The environment that moves the directory of the trajectories.
+ *
+ * The directory is derived from the home of the process, and the runtime
+ * answers os.homedir() with the value it saw when it started: a test
+ * that changes the home while it runs still writes into the live home.
+ * The environment names the directory instead, so a test run points it
+ * at a temporary directory of its own.
+ */
+export declare const TRAJECTORY_DIR_ENV = "PI_TRAJECTORY_DIR";
+/**
  * TrajectoryStore — append-only persistence for write-review cycle records.
  *
  * Usage:

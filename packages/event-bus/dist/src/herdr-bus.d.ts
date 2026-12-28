@@ -49,6 +49,21 @@ export declare class HerdrEventBus {
     getSubscribedTopics(): string[];
     getWorkspace(): string;
 }
+/**
+ * The environment that moves the workspace of the bus.
+ *
+ * The workspace is shared: the daemon, the middleware and the bus of the
+ * live session use it. A test that uses it writes into the state of the
+ * live session, so a test run points the workspace at a temporary
+ * directory of its own.
+ */
+export declare const HERDR_WORKSPACE_ENV = "PI_HERDR_WORKSPACE";
+/**
+ * The workspace the bus uses.
+ *
+ * The environment override wins over the default: the default is the
+ * workspace of the live session, and a test must not write into it.
+ */
 export declare function getHerdrWorkspace(): string;
 export declare function createHerdrBus(agentId: string): HerdrEventBus;
 export interface HerdrWorkspace {

@@ -1,3 +1,12 @@
+/**
+ * The isolation of this test file: the paths of the test point at
+ * temporary directories, so a direct run of the file cannot write into
+ * the state of the live session. This import has to be the first one of
+ * the file, so the paths are set before the modules of the test read
+ * them.
+ */
+import "./test-isolation.js";
+
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert";
 import {

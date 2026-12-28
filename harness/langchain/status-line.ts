@@ -22,7 +22,20 @@ import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 
+import { QUOTA_FILE_ENV } from "./runtime-paths.js";
+
 // ─── Quota types ─────────────────────────────────────────────────────────────
+
+/**
+ * The file of the quota, as the environment names it.
+ *
+ * The name of the environment is `QUOTA_FILE_ENV` of the runtime paths.
+ */
+export function resolveQuotaFile(): string {
+	const override = process.env[QUOTA_FILE_ENV]?.trim();
+	if (override) return override;
+	return join(homedir(), ".pi-harness", "quota.json");
+}
 
 export interface QuotaData {
 	/** MiniMax 5-hour window usage percentage (0–100). Undefined = unknown. */
@@ -129,7 +142,7 @@ export class StatusLineManager {
 	constructor(workspace: string) {
 		this.workspace = workspace;
 		// Quota file written by the pi host (which has access to TUI signals)
-		this.quotaFile = join(homedir(), ".pi-harness", "quota.json");
+		this.quotaFile = resolveQuotaFile();
 	}
 
 	// ─── Public API ──────────────────────────────────────────────────────────
@@ -231,8 +244,8 @@ export class StatusLineManager {
  * The daemon reads this file to keep its status line fresh.
  */
 export function writeQuotaFile(data: QuotaData): void {
-	const dir = join(homedir(), ".pi-harness");
-	const file = join(dir, "quota.json");
+	const file = resolveQuotaFile();
+	const dir = dirname(file);
 	try {
 		if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
 		const payload: QuotaFile = {

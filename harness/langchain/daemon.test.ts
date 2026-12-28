@@ -2,23 +2,38 @@
  * Daemon Acceptance Tests (T1–T7)
  *
  * All tests run with dryRun=true — no API keys needed.
- * Tests write inbox files to /tmp/herdr-workspace (the real workspace the daemon watches).
+ *
+ * The tests write inbox files to a temporary workspace of their own. The
+ * workspace of the bus is shared with the live daemon, so a test that used
+ * it would write into the state of the live session.
  *
  * Run:
  *   bun test harness/langchain/daemon.test.ts
  */
 
-import { before, describe, it } from "node:test";
+/**
+ * The isolation of this test file: the paths of the test point at
+ * temporary directories, so a direct run of the file cannot write into
+ * the state of the live session. This import has to be the first one of
+ * the file, so the paths are set before the modules of the test read
+ * them.
+ */
+import "./test-isolation.js";
+import { RUN_ID_ENV } from "./test-isolation.js";
+
+import { after, before, describe, it } from "node:test";
 import assert from "node:assert";
 import {
 	existsSync,
 	mkdirSync,
+	mkdtempSync,
 	readFileSync,
 	readdirSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 
 import { LoopDaemon, writeAck } from "./daemon.js";
@@ -27,7 +42,19 @@ import type { LoopDeps } from "./graph.js";
 
 // ─── Test fixtures ────────────────────────────────────────────────────────────
 
-const WORKSPACE = "/tmp/herdr-workspace";
+/**
+ * The workspace of the tests.
+ *
+ * The daemon reads it through the bus, so the environment names it too.
+ * An environment that already names a workspace wins: the isolation of
+ * the runner owns it, and the test writes into that one. A workspace that
+ * the test made itself is removed when the test ends.
+ */
+const ownWorkspace = process.env.PI_HERDR_WORKSPACE
+	? undefined
+	: mkdtempSync(join(tmpdir(), "herdr-workspace-test-"));
+const WORKSPACE = ownWorkspace ?? process.env.PI_HERDR_WORKSPACE!;
+process.env.PI_HERDR_WORKSPACE = WORKSPACE;
 
 /** Replicate the daemon's stableTaskId() logic so tests can write matching ack files. */
 function daemonTaskId(source: string, raw: string): string {
@@ -42,9 +69,39 @@ function daemonTaskId(source: string, raw: string): string {
 	return `task-${Math.abs(hash).toString(36)}-${Date.now().toString(36).slice(-6)}`;
 }
 
+/**
+ * The id of the run.
+ *
+ * The runner names it, and the tests write it into the names of their
+ * agents: a run can be found in the live state afterwards, so a test that
+ * wrote into the live state is named instead of guessed.
+ */
+const RUN_ID = process.env[RUN_ID_ENV] ?? "local";
+
+/**
+ * The name of an inbox file of this run.
+ *
+ * The id of the run is in the name, so a file of this run is found in
+ * the live state when the isolation fails.
+ */
+function inboxName(label: string): string {
+	return `test-${label}-${RUN_ID}-${randomUUID().slice(0, 6)}.md`;
+}
+
+/**
+ * The request of a task of this run.
+ *
+ * The id of the run is in the request, so the artifacts of the run (the
+ * completion of the loop, the trajectory) carry it and a leak into the
+ * live state can be found.
+ */
+function inboxRequest(label: string): string {
+	return `${label} (run ${RUN_ID})`;
+}
+
 function testConfig(overrides: Partial<DaemonConfig> = {}): DaemonConfig {
 	return {
-		agentId: `test-daemon-${randomUUID().slice(0, 6)}`,
+		agentId: `test-daemon-${RUN_ID}-${randomUUID().slice(0, 6)}`,
 		pollMs: 100,
 		maxIterations: 3,
 		approvalPolicy: "never",
@@ -112,6 +169,12 @@ before(() => {
 	if (!existsSync(WORKSPACE)) mkdirSync(WORKSPACE, { recursive: true });
 });
 
+after(() => {
+	// Only a workspace that the test made itself is removed: a workspace
+	// that the environment names belongs to the isolation of the runner.
+	if (ownWorkspace) rmSync(ownWorkspace, { recursive: true, force: true });
+});
+
 // ─── T1: Inbox file drop ─────────────────────────────────────────────────────
 
 describe("T1 — inbox file drop triggers loop", () => {
@@ -120,10 +183,10 @@ describe("T1 — inbox file drop triggers loop", () => {
 		const daemon = new LoopDaemon(testConfig({ sources: ["inbox"] }));
 		daemon.start();
 		try {
-			const filename = `test-T1-${randomUUID().slice(0, 6)}.md`;
+			const filename = inboxName("test-T1");
 			writeFileSync(
 				join(WORKSPACE, filename),
-				"Implement a greeting function",
+				inboxRequest("Implement a greeting function"),
 				"utf8",
 			);
 			await waitForEvent("loop.finished", 15_000);
@@ -189,8 +252,8 @@ describe("T3 — no-human proof (approvalPolicy=never)", () => {
 		);
 		daemon.start();
 		try {
-			const filename = `test-T3-${randomUUID().slice(0, 6)}.md`;
-			writeFileSync(join(WORKSPACE, filename), "Write a utility", "utf8");
+			const filename = inboxName("test-T3");
+			writeFileSync(join(WORKSPACE, filename), inboxRequest("Write a utility"), "utf8");
 			await waitForEvent("loop.finished", 15_000);
 			const ackFiles = readdirSync(WORKSPACE).filter((f) => f.startsWith("ack-"));
 			assert.strictEqual(
@@ -209,7 +272,7 @@ describe("T3 — no-human proof (approvalPolicy=never)", () => {
 describe("T4 — approval gate", () => {
 	it("parks when approvalPolicy=always and resumes after ack", async () => {
 		cleanEvents();
-		const filename = `test-T4a-${randomUUID().slice(0, 6)}.md`;
+		const filename = inboxName("test-T4a");
 		const daemon = new LoopDaemon(
 			testConfig({
 				sources: ["inbox"],
@@ -219,7 +282,7 @@ describe("T4 — approval gate", () => {
 		);
 		daemon.start();
 		try {
-			writeFileSync(join(WORKSPACE, filename), "Test gate always", "utf8");
+			writeFileSync(join(WORKSPACE, filename), inboxRequest("Test gate always"), "utf8");
 			// Daemon should wait for ack — no loop.started yet
 			await new Promise((r) => setTimeout(r, 500));
 			assert.strictEqual(
@@ -239,7 +302,7 @@ describe("T4 — approval gate", () => {
 
 	it("task is skipped when ack is denied", async () => {
 		cleanEvents();
-		const filename = `test-T4b-${randomUUID().slice(0, 6)}.md`;
+		const filename = inboxName("test-T4b");
 		const daemon = new LoopDaemon(
 			testConfig({
 				sources: ["inbox"],
@@ -249,7 +312,7 @@ describe("T4 — approval gate", () => {
 		);
 		daemon.start();
 		try {
-			writeFileSync(join(WORKSPACE, filename), "Test gate deny", "utf8");
+			writeFileSync(join(WORKSPACE, filename), inboxRequest("Test gate deny"), "utf8");
 			await new Promise((r) => setTimeout(r, 500));
 			const taskId = daemonTaskId("inbox", filename);
 			writeAck(WORKSPACE, taskId, "denied");
@@ -279,8 +342,8 @@ describe("T5 — single-writer (exactly one lease winner)", () => {
 		daemon1.start();
 		daemon2.start();
 		try {
-			const filename = `test-T5-${randomUUID().slice(0, 6)}.md`;
-			writeFileSync(join(WORKSPACE, filename), "Shared task", "utf8");
+			const filename = inboxName("test-T5");
+			writeFileSync(join(WORKSPACE, filename), inboxRequest("Shared task"), "utf8");
 			await waitForEvent("loop.finished", 15_000);
 			// Both daemons will see the file. LeaseManager ensures only one wins.
 			// With two daemons, we expect exactly 1 loop.finished.
@@ -326,8 +389,8 @@ describe("T6 — maxIterations cap", () => {
 		);
 		daemon.start();
 		try {
-			const filename = `test-T6-${randomUUID().slice(0, 6)}.md`;
-			writeFileSync(join(WORKSPACE, filename), "Test iteration cap", "utf8");
+			const filename = inboxName("test-T6");
+			writeFileSync(join(WORKSPACE, filename), inboxRequest("Test iteration cap"), "utf8");
 			await waitForEvent("loop.finished", 15_000);
 			// Mock: writeCount=1 → review(changes, file1.ts) → writeCount=2 → review(changes, file2.ts)
 			// With maxIterations=2, the hard cap kicks in after iteration 2 → loop exits
@@ -368,8 +431,8 @@ describe("T6 — maxIterations cap", () => {
 		);
 		daemon.start();
 		try {
-			const filename = `test-T6b-${randomUUID().slice(0, 6)}.md`;
-			writeFileSync(join(WORKSPACE, filename), "Test smart-stop", "utf8");
+			const filename = inboxName("test-T6b");
+			writeFileSync(join(WORKSPACE, filename), inboxRequest("Test smart-stop"), "utf8");
 			await waitForEvent("loop.finished", 15_000);
 			// Smart-stop: hasOnlyMinor=true (2 minor comments) → stop at iteration 1
 			assert.strictEqual(writeCount, 1, "converged: should stop after 1 write");
@@ -387,8 +450,8 @@ describe("T7 — crash resilience", () => {
 		const daemon1 = new LoopDaemon(testConfig({ sources: ["inbox"] }));
 		daemon1.start();
 		try {
-			const filename = `test-T7-${randomUUID().slice(0, 6)}.md`;
-			writeFileSync(join(WORKSPACE, filename), "Restart test", "utf8");
+			const filename = inboxName("test-T7");
+			writeFileSync(join(WORKSPACE, filename), inboxRequest("Restart test"), "utf8");
 			await new Promise((r) => setTimeout(r, 500));
 		} finally {
 			daemon1.stop();
@@ -420,10 +483,10 @@ describe("T13 — persistent checkpointer (M5)", () => {
 		);
 		daemon1.start();
 
-		const filename = `test-T13-${randomUUID().slice(0, 6)}.md`;
+		const filename = inboxName("test-T13");
 		writeFileSync(
 			join(WORKSPACE, filename),
-			"Persistent checkpoint test",
+			inboxRequest("Persistent checkpoint test"),
 			"utf8",
 		);
 

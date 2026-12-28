@@ -21,12 +21,29 @@ import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
 const DEFAULT_TRAJ_DIR = ".pi-harness/trajectories";
+/**
+ * The environment that moves the directory of the trajectories.
+ *
+ * The directory is derived from the home of the process, and the runtime
+ * answers os.homedir() with the value it saw when it started: a test
+ * that changes the home while it runs still writes into the live home.
+ * The environment names the directory instead, so a test run points it
+ * at a temporary directory of its own.
+ */
+export const TRAJECTORY_DIR_ENV = "PI_TRAJECTORY_DIR";
 function getTrajDir(dir) {
-    const base = dir ?? DEFAULT_TRAJ_DIR;
+    // An explicit directory wins over the environment: the caller knows
+    // where the records belong.
+    if (dir)
+        return dir.startsWith("/") || dir.startsWith("~") ? dir : join(homedir(), dir);
+    const override = process.env[TRAJECTORY_DIR_ENV]?.trim();
+    if (override)
+        return override;
     // Absolute paths (starting with / or ~) are used as-is
-    if (base.startsWith("/") || base.startsWith("~"))
-        return base;
-    return join(homedir(), base);
+    if (DEFAULT_TRAJ_DIR.startsWith("/") || DEFAULT_TRAJ_DIR.startsWith("~")) {
+        return DEFAULT_TRAJ_DIR;
+    }
+    return join(homedir(), DEFAULT_TRAJ_DIR);
 }
 function getDatePath(dir, timestamp = new Date()) {
     const y = timestamp.getFullYear();

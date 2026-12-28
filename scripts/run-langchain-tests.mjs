@@ -20,9 +20,15 @@
  * assertion failing (it crashed, timed out or was killed). If one of them
  * starts failing an assertion, that is a real regression and the run fails.
  */
-import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
+
+import {
+	createLangchainTestIsolation,
+	isolatedChildEnv,
+} from "./langchain-test-isolation.mjs";
 
 /**
  * Files with pre-existing failures (see the module comment).
@@ -85,6 +91,100 @@ const failed = [];
 const stale = [];
 let passedFiles = 0;
 
+/**
+ * The tests must not touch the live state of the machine.
+ *
+ * The write-review loop writes its blackboard into `.write-review/` of the
+ * project, and the daemon writes a loop-completion file that the live
+ * session turns into a "Loop completed" message. Every child therefore
+ * runs with a temporary home and a temporary project directory.
+ */
+const isolationRoot = mkdtempSync(join(tmpdir(), "pi-langchain-tests-"));
+const isolation = createLangchainTestIsolation({ root: isolationRoot });
+const childEnv = isolatedChildEnv(process.env, isolation.env);
+
+/**
+ * The child that runs at the moment, so a signal can reach it.
+ */
+let currentChild = null;
+
+/**
+ * Remove the isolation of the run.
+ */
+function cleanup() {
+	try {
+		rmSync(isolationRoot, { recursive: true, force: true });
+	} catch {
+		// The temporary directory is gone either way; a failure to remove it
+		// must not turn a green run into a red one.
+	}
+}
+
+process.on("exit", cleanup);
+
+// A signal ends the run: the child of the moment receives it, the
+// isolation is removed and the process leaves with the code the signal
+// names. The loop of the files waits for the children, so the handler
+// runs at once. The handler waits for the child, so the child cannot
+// write into the isolation again after it was removed.
+for (const signal of ["SIGINT", "SIGTERM"]) {
+	process.on(signal, () => {
+		const code = signal === "SIGINT" ? 130 : 143;
+		const child = currentChild;
+		if (!child) {
+			cleanup();
+			process.exit(code);
+		}
+		child.kill(signal);
+		const killer = setTimeout(() => child.kill("SIGKILL"), 2000);
+		child.on("close", () => {
+			clearTimeout(killer);
+			cleanup();
+			process.exit(code);
+		});
+	});
+}
+
+/**
+ * Run one test file in a child process and collect its output.
+ *
+ * The child is asynchronous on purpose: a signal that arrives while a
+ * file runs reaches the handler of the runner, which ends the run.
+ */
+function runFile(file, env, timeout) {
+	return new Promise((resolve) => {
+		const child = spawn(bun, ["test", join(suiteDir, file)], {
+			cwd: root,
+			env,
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		currentChild = child;
+		let output = "";
+		let timedOut = false;
+		const timer = setTimeout(() => {
+			timedOut = true;
+			child.kill("SIGKILL");
+		}, timeout);
+		const collect = (chunk) => {
+			output += chunk.toString();
+		};
+		child.stdout.on("data", collect);
+		child.stderr.on("data", collect);
+		child.on("error", (error) => {
+			output += String(error);
+		});
+		child.on("close", (code, signal) => {
+			clearTimeout(timer);
+			currentChild = null;
+			resolve({
+				output,
+				code: code ?? -1,
+				killed: timedOut || signal !== null,
+			});
+		});
+	});
+}
+
 for (const file of files) {
 	const started = Date.now();
 	const knownReason = KNOWN_FAILING.get(file)?.reason;
@@ -92,22 +192,7 @@ for (const file of files) {
 	const timeout = knownReason
 		? KNOWN_FAILING_TIMEOUT_MS
 		: PER_FILE_TIMEOUT_MS;
-	let output = "";
-	let code = 0;
-	let killed = false;
-	try {
-		output = execFileSync(bun, ["test", join(suiteDir, file)], {
-			cwd: root,
-			encoding: "utf8",
-			stdio: ["ignore", "pipe", "pipe"],
-			timeout,
-			maxBuffer: 32 * 1024 * 1024,
-		});
-	} catch (error) {
-		output = `${error.stdout ?? ""}${error.stderr ?? ""}`;
-		code = error.status ?? -1;
-		killed = Boolean(error.killed) || error.signal !== undefined;
-	}
+	const { output, code, killed } = await runFile(file, childEnv, timeout);
 	const seconds = ((Date.now() - started) / 1000).toFixed(1);
 	const summary = output
 		.split("\n")

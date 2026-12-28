@@ -16,7 +16,20 @@ import { join, dirname } from "node:path";
 import { homedir } from "node:os";
 import { createHash } from "node:crypto";
 const APPROVED_PATTERNS_FILE = ".pi-harness/approved-patterns.json";
+/**
+ * The environment that moves the file of the approved patterns.
+ *
+ * The file is derived from the home of the process, and the runtime
+ * answers os.homedir() with the value it saw when it started: a test
+ * that changes the home while it runs still writes into the live home.
+ * The environment names the file instead, so a test run points it at a
+ * temporary file of its own.
+ */
+export const APPROVED_PATTERNS_FILE_ENV = "PI_APPROVED_PATTERNS_FILE";
 function getPatternsPath() {
+    const override = process.env[APPROVED_PATTERNS_FILE_ENV]?.trim();
+    if (override)
+        return override;
     return join(homedir(), APPROVED_PATTERNS_FILE);
 }
 function defaultData() {

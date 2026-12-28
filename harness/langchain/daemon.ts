@@ -30,13 +30,13 @@ import { execSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
 	existsSync,
-	mkdirSync,
 	readdirSync,
 	readFileSync,
 	writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
+
+import { writeLoopCompletion } from "./loop-completion.js";
 
 import { LeaseManager } from "../../packages/autonomous-runtime/dist/lease.js";
 import type { ApprovalClass } from "../../packages/autonomous-runtime/src/types.js";
@@ -1641,25 +1641,12 @@ export class LoopDaemon {
 		verdict: string,
 		iterations: number,
 	): void {
-		const dir = join(homedir(), ".pi-harness-runtime", "loop-completions");
-		try {
-			if (!existsSync(dir)) {
-				mkdirSync(dir, { recursive: true });
-			}
-			const payload = JSON.stringify({
-				taskId: task.taskId,
-				request: task.request,
-				verdict,
-				iterations,
-				finishedAt: new Date().toISOString(),
-			});
-			// Use taskId as filename; .json extension so it reads as JSON
-			const safeId = task.taskId.replace(/[^a-zA-Z0-9_-]/g, "_");
-			writeFileSync(join(dir, `${safeId}.json`), payload, "utf8");
-		} catch (err) {
-			// Best-effort: never fail the loop over a notification write
-			console.warn(`[daemon] Failed to write loop completion: ${err}`);
-		}
+		writeLoopCompletion({
+			taskId: task.taskId,
+			request: task.request,
+			verdict,
+			iterations,
+		});
 	}
 
 	private _buildChannels(cfg: NonNullable<DaemonConfig["notificationConfig"]>) {

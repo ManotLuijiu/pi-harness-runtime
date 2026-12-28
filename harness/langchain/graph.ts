@@ -42,6 +42,7 @@ import { WriteReviewBlackboard } from "../../packages/write-review/dist/blackboa
 import { getApprovedPatternStore } from "../../packages/trajectory/dist/src/index.js";
 import type { Verdict } from "../../packages/write-review/src/types.js";
 import type { LoopWidget } from "./widget.js";
+import { blackboardProjectDir } from "./runtime-paths.js";
 import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 
@@ -380,7 +381,7 @@ export async function buildRealLoopDeps(
 
 	// Create and init the shared blackboard
 	const blackboard = new WriteReviewBlackboard(
-		options.blackboardDir ?? process.cwd(),
+		blackboardProjectDir(options.blackboardDir),
 	);
 	if (blackboard.exists()) {
 		blackboard.load();
@@ -543,7 +544,7 @@ export function buildDryRunDeps(
 
 	// Create and init the shared blackboard (even in dry-run, so widget can read it)
 	const blackboard = new WriteReviewBlackboard(
-		options.blackboardDir ?? process.cwd(),
+		blackboardProjectDir(options.blackboardDir),
 	);
 	if (blackboard.exists()) {
 		blackboard.load();

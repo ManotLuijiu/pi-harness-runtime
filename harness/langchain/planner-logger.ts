@@ -17,6 +17,8 @@ import { homedir } from "node:os";
 // Centralized pipeline (R2 / webhook) - a copy of the local log.
 import { centralInfo } from "../../packages/logging/dist/index.js";
 
+import { PLANNER_LOG_DIR_ENV } from "./runtime-paths.js";
+
 export interface PlannerDecision {
 	timestamp: string;
 	request: string;
@@ -34,8 +36,24 @@ export interface PlannerLogEntry extends PlannerDecision {
 	raw?: string; // Raw planner output for debugging
 }
 
-const LOG_DIR = join(homedir(), ".pi-harness-runtime", "logs");
-const LOG_FILE = join(LOG_DIR, "planner.log");
+/**
+ * The directory of the planner log, as the environment names it.
+ *
+ * The name of the environment is `PLANNER_LOG_DIR_ENV` of the runtime
+ * paths.
+ */
+function resolveLogDir(): string {
+	const override = process.env[PLANNER_LOG_DIR_ENV]?.trim();
+	if (override) return override;
+	return join(homedir(), ".pi-harness-runtime", "logs");
+}
+
+/**
+ * The file of the planner log, as the environment names it.
+ */
+function resolveLogFile(): string {
+	return join(resolveLogDir(), "planner.log");
+}
 
 // Telegram config (loaded from environment)
 let TELEGRAM_BOT_TOKEN: string | undefined;
@@ -49,8 +67,9 @@ export function configureTelegram(botToken?: string, chatId?: string): void {
 }
 
 function ensureLogDir(): void {
-	if (!existsSync(LOG_DIR)) {
-		mkdirSync(LOG_DIR, { recursive: true });
+	const dir = resolveLogDir();
+	if (!existsSync(dir)) {
+		mkdirSync(dir, { recursive: true });
 	}
 }
 
@@ -178,7 +197,7 @@ export async function logPlannerDecision(decision: PlannerLogEntry): Promise<voi
 
 	// Always log to file (sync)
 	const fileLog = formatFileLog(decision);
-	appendFileSync(LOG_FILE, fileLog);
+	appendFileSync(resolveLogFile(), fileLog);
 	console.log(fileLog);
 
 	// Ship a copy to the centralized pipeline. Only the decision itself is
