@@ -166,6 +166,16 @@ export interface ReviewRequest {
 	 * knows, which may be the family of an earlier turn.
 	 */
 	provider?: string;
+	/**
+	 * Is the review started by the harness itself?
+	 *
+	 * A review that the harness starts by itself only reads code that
+	 * nobody read yet: the code of a task that was reviewed already and
+	 * did not change since is not reviewed again, and the rounds of the
+	 * task are not spent on it. A review that the agent asks for by hand
+	 * is the decision of the agent, and the harness does not refuse it.
+	 */
+	automatic?: boolean;
 }
 
 /**
@@ -735,6 +745,46 @@ export class ReviewRuntime {
 			return this.refuse(request, "the scope of the review has no change to review");
 		}
 		const requirements = (request.requirements ?? "").trim();
+		// The review that the harness starts by itself reads code that
+		// nobody read yet: the code of a task that was reviewed already
+		// and did not change since is not reviewed again, and the rounds
+		// of the task are not spent on it. A reviewer that is away takes
+		// the review into the queue, and the review runs when the
+		// reviewer is back.
+		if (request.automatic) {
+			const state = this.availability?.of(request.target);
+			if (state?.unavailable === true) {
+				const reason = `the reviewer ${request.target} is not available`;
+				const queued = this.queue
+					? this.queue.add({
+							taskId: source.taskId,
+							target: request.target,
+							scope: resolved.scopeId === "task-diff" ? "task-diff" : "chunk",
+							...(resolved.scopeId !== "task-diff"
+								? { chunkId: resolved.scopeId }
+								: {}),
+							...(requirements ? { requirements } : {}),
+							workspace,
+							sender: request.sender,
+							reason,
+							...(state.backAt ? { backAt: state.backAt } : {}),
+							queuedAt: new Date(this.now()).toISOString(),
+						})
+					: undefined;
+				return this.refuse(
+					request,
+					queued
+						? `${reason}: the review waits in the queue`
+						: reason,
+				);
+			}
+			if (this.alreadyReviewed(source.taskId, resolved.scopeId, capture)) {
+				return this.refuse(
+					request,
+					"the code of the task was reviewed already and did not change since",
+				);
+			}
+		}
 		// A change whose patch does not fit the limit is split into
 		// parts: a cut patch is a patch that the reviewer did not read,
 		// and a review that reads half a change says nothing about the
@@ -2275,6 +2325,33 @@ export class ReviewRuntime {
 		} catch {
 			return null;
 		}
+	}
+
+	/**
+	 * Was the code of the scope reviewed already?
+	 *
+	 * The answer is the digest of the content of the scope: a review
+	 * that read the same content says the same thing as the review
+	 * before it, and the rounds of the task are not spent on it. The
+	 * comparison is with the completed reviews of the task that have a
+	 * verdict: a review that failed read nothing.
+	 */
+	private alreadyReviewed(
+		taskId: string,
+		scopeId: string,
+		capture: ScopeCapture,
+	): boolean {
+		const digest = contentDigest(capture.files);
+		return this.store
+			.list()
+			.some(
+				(record) =>
+					record.taskId === taskId &&
+					record.scopeId === scopeId &&
+					record.status === "completed" &&
+					record.payload !== undefined &&
+					record.contentDigest === digest,
+			);
 	}
 
 	/**

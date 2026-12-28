@@ -41,6 +41,8 @@ import { ReviewStore } from "../harness/agent-communication/review/store.ts";
 import { RoundStore } from "../harness/agent-communication/review/rounds.ts";
 import { evaluateSatisfaction } from "../harness/agent-communication/review/auto-start.ts";
 import { ReviewAutoStarter } from "../harness/agent-communication/review/auto-starter.ts";
+import { AvailabilityTracker } from "../harness/agent-communication/review/availability.ts";
+import { ReviewQueue } from "../harness/agent-communication/review/queue.ts";
 
 function temporary(prefix) {
 	const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -211,11 +213,12 @@ function makeReview(repo, home, options = {}) {
 		defaultTimeoutMs: 30_000,
 		maxTimeoutMs: 120_000,
 	});
+	const rounds = new RoundStore(home.dir);
 	const review = new ReviewRuntime({
 		consult,
 		store: new ReviewStore(home.dir),
 		authors: new AuthorshipRegistry(home.dir),
-		rounds: new RoundStore(home.dir),
+		rounds,
 		scope: () => ({
 			taskId: "task-under-test",
 			startRevision: repo.revision,
@@ -225,8 +228,10 @@ function makeReview(repo, home, options = {}) {
 		sessionFamily: () => "minimax",
 		defaultTimeoutMs: 30_000,
 		enforceSatisfaction: options.enforceSatisfaction === true,
+		...(options.availability ? { availability: options.availability } : {}),
+		...(options.queue ? { queue: options.queue } : {}),
 	});
-	return { consult, review, cleanup: () => clis.cleanup() };
+	return { consult, review, rounds, cleanup: () => clis.cleanup() };
 }
 
 /**
@@ -337,6 +342,63 @@ test("a review that is asked by hand is allowed when the decision allows it", as
 			sender: SENDER,
 		});
 		assert.equal(started.status, "running");
+	} finally {
+		fixture.cleanup();
+		home.cleanup();
+		repo.cleanup();
+	}
+});
+
+test("the automatic start does not spend a round on code that was reviewed already", async () => {
+	const repo = repository();
+	const home = temporary("auto-start-home-");
+	const fixture = makeReview(repo, home, { enforceSatisfaction: true });
+	try {
+		writeFileSync(join(repo.root, "src/app.ts"), "export const value = 2;\n");
+		const starter = makeStarter(fixture, repo);
+		const first = await starter.startIfSatisfied();
+		assert.equal(first.started, true, first.reason);
+		const record = await fixture.review.wait(first.jobId, 30_000);
+		assert.equal(record?.status, "completed", record?.diagnostic ?? "");
+
+		// The code did not change: the next tick of the timer must not
+		// start a second round of the same code.
+		const second = await starter.startIfSatisfied();
+		assert.equal(second.started, false, "the code was reviewed already");
+		assert.match(second.reason, /reviewed already/);
+		// The task has one round, not two.
+		const state = fixture.rounds.read("task-under-test");
+		assert.equal(state.rounds.length, 1, "the task has one round");
+	} finally {
+		fixture.cleanup();
+		home.cleanup();
+		repo.cleanup();
+	}
+});
+
+test("the automatic start does not run while the reviewer is away", async () => {
+	const repo = repository();
+	const home = temporary("auto-start-home-");
+	const availability = new AvailabilityTracker();
+	const queue = new ReviewQueue(home.dir);
+	// The reviewer failed twice: it is not available.
+	availability.observe("codex", "failed", "the reviewer did not answer");
+	availability.observe("codex", "failed", "the reviewer did not answer");
+	const fixture = makeReview(repo, home, {
+		enforceSatisfaction: true,
+		availability,
+		queue,
+	});
+	try {
+		writeFileSync(join(repo.root, "src/app.ts"), "export const value = 2;\n");
+		const starter = makeStarter(fixture, repo);
+		const outcome = await starter.startIfSatisfied();
+		assert.equal(outcome.started, false);
+		assert.match(outcome.reason, /not available/);
+		// The review waits in the queue of the reviews.
+		const entries = queue.list();
+		assert.equal(entries.length, 1, "the review waits in the queue");
+		assert.equal(entries[0].target, "codex");
 	} finally {
 		fixture.cleanup();
 		home.cleanup();

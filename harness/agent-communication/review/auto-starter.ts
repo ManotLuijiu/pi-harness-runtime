@@ -137,6 +137,11 @@ export class ReviewAutoStarter {
 			requirements: await this.options.requirements(),
 			workspace: this.options.workspace(),
 			sender: this.options.sender(),
+			// The review that the harness starts by itself reads code
+			// that nobody read yet: the runtime refuses it when the code
+			// of the task was reviewed already and did not change since,
+			// and when the reviewer is away.
+			automatic: true,
 		});
 		if (started.status === "refused") {
 			return {

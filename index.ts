@@ -12223,7 +12223,7 @@ export default async function (pi: ExtensionAPI) {
 	// How often the session looks whether the writer is satisfied. A
 	// minute is often enough: the review of a task follows the tests of
 	// the task, and the tests take longer than that.
-	const AUTO_START_REVIEW_INTERVAL_MS = 60 * 100;
+	const AUTO_START_REVIEW_INTERVAL_MS = 60 * 1000;
 
 	const registration = registerAgentCommunication({
 		workspace: () => activeExtensionContext?.cwd ?? process.cwd(),
