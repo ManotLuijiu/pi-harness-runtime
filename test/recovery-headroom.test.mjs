@@ -142,12 +142,12 @@ test("an exhausted retry of pi is reported when the headroom is unknown", () => 
 });
 
 test("a reserve that the user did not set is the default of pi and not zero", () => {
-	assert.equal(resolveReserveTokens(undefined, 16384), 16384);
-	assert.equal(resolveReserveTokens({}, 16384), 16384);
-	assert.equal(resolveReserveTokens({ reserveTokens: 9000 }, 16384), 9000);
-	assert.equal(resolveReserveTokens({ reserveTokens: 0 }, 16384), 0);
+	assert.equal(resolveReserveTokens(undefined, undefined, 16384), 16384);
+	assert.equal(resolveReserveTokens({}, undefined, 16384), 16384);
+	assert.equal(resolveReserveTokens({ reserveTokens: 9000 }, undefined, 16384), 9000);
+	assert.equal(resolveReserveTokens({ reserveTokens: 0 }, undefined, 16384), 0);
 	assert.equal(
-		resolveReserveTokens({ reserveTokens: -1 }, 16384),
+		resolveReserveTokens({ reserveTokens: -1 }, undefined, 16384),
 		16384,
 		"a reserve that is not a number of tokens is no reserve",
 	);
@@ -156,7 +156,7 @@ test("a reserve that the user did not set is the default of pi and not zero", ()
 			measureRecoveryHeadroom({
 				contextWindow: 204800,
 				postCompactionInputTokens: 200000,
-				reserveTokens: resolveReserveTokens(undefined, 16384),
+				reserveTokens: resolveReserveTokens(undefined, undefined, 16384),
 			}),
 		),
 		"insufficient",
@@ -268,19 +268,40 @@ test("the root entry reads the reserve of pi from the files that pi reads", () =
 	const indexSource = readFileSync(new URL("../index.ts", import.meta.url), "utf8");
 	assert.match(
 		indexSource,
-		/resolveCompactionReserveTokens\(\{\s*published,\s*cwd: ctx\.cwd,\s*defaultReserve: DEFAULT_COMPACTION_SETTINGS\.reserveTokens,/,
+		/resolveCompactionReserveTokens\(\{\s*published,\s*cwd: ctx\.cwd,[\s\S]*?defaultReserve: DEFAULT_COMPACTION_SETTINGS\.reserveTokens,/,
 		"the root entry asks the composition of the reserve with the project of the session",
 	);
-	assert.doesNotMatch(
+	assert.match(
 		indexSource,
-		/ctx\.model \? `\$\{ctx\.model\.provider\}/,
-		"the reserve of pi is not resolved per model",
+		/modelKey: ctx\.model\s*\? `\$\{ctx\.model\.provider\}\/\$\{ctx\.model\.id\}`/,
+		"the reserve is resolved for the model that runs",
 	);
-	assert.doesNotMatch(
-		indexSource,
-		/modelOverrides/,
-		"the settings of the compaction of pi carry no reserve per model",
+});
+
+test("the reserve of the model wins over the ordinary reserve, as in pi 1.11", () => {
+	const override = (reserveTokens) => ({
+		modelOverrides: { "minimax/M": { reserveTokens } },
+	});
+	const reserve = (agent, project, modelKey = "minimax/M") =>
+		resolveCompactionReserveTokens({
+			modelKey,
+			cwd: "/proj",
+			agentDir: "/agent",
+			defaultReserve: 16384,
+			readFile: (path) =>
+				JSON.stringify({
+					compaction: path.startsWith("/agent") ? agent : project,
+				}),
+		});
+	assert.equal(reserve({ reserveTokens: 9000, ...override(60000) }), 60000);
+	assert.equal(reserve({ reserveTokens: 9000, ...override(60000) }, {}, "other/M"), 9000);
+	assert.equal(reserve(override(60000), override(30000)), 30000);
+	assert.equal(
+		reserve(override(60000), { reserveTokens: 9000 }),
+		60000,
+		"pi merges the files first and resolves the model afterwards",
 	);
+	assert.equal(resolveReserveTokens(override(0), "minimax/M", 16384), 0);
 });
 
 test("the agent directory of a tilde is the home of the user", () => {

@@ -72,23 +72,33 @@ export interface RecoveryHeadroomMeasurement {
 /**
  * The compaction settings of Pi, as far as the reserve needs them.
  *
- * The compaction settings of Pi carry the reserve of the compaction and
- * nothing else: the reserve is one number for the whole session and not one
- * per model.
+ * Pi 1.11 can name a reserve per model beside the ordinary one. An older Pi
+ * ignores the overrides, and its settings do not carry them.
  */
 export interface CompactionReserveSettings {
 	reserveTokens?: unknown;
+	modelOverrides?: Record<string, { reserveTokens?: unknown } | undefined>;
+}
+
+/** A number of tokens, or nothing when the value is no such number. */
+function tokensOf(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0
+		? value
+		: undefined;
 }
 
 /**
- * The reserve of a setting, when it is a number of tokens.
+ * The reserve of a setting, in the order of Pi: the override of the model,
+ * then the ordinary reserve.
  */
-function reserveOf(settings: CompactionReserveSettings | undefined): number | undefined {
-	const value = settings?.reserveTokens;
-	if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
-		return value;
-	}
-	return undefined;
+function reserveOf(
+	settings: CompactionReserveSettings | undefined,
+	modelKey: string | undefined,
+): number | undefined {
+	const override = modelKey
+		? tokensOf(settings?.modelOverrides?.[modelKey]?.reserveTokens)
+		: undefined;
+	return override ?? tokensOf(settings?.reserveTokens);
 }
 
 /**
@@ -99,10 +109,10 @@ function reserveOf(settings: CompactionReserveSettings | undefined): number | un
  */
 export function resolveReserveTokens(
 	settings: CompactionReserveSettings | undefined,
+	modelKey: string | undefined,
 	defaultReserve: number,
 ): number {
-	const value = reserveOf(settings);
-	return value !== undefined ? value : defaultReserve;
+	return reserveOf(settings, modelKey) ?? defaultReserve;
 }
 
 /**
@@ -125,24 +135,24 @@ function expandTilde(path: string, home: string): string {
  */
 export function resolveCompactionReserveTokens(options: {
 	published?: CompactionReserveSettings;
+	/** The model that runs, as Pi names it: `provider/id`. */
+	modelKey?: string;
 	cwd?: string;
 	agentDir?: string;
 	defaultReserve: number;
 	readFile?: (path: string) => string | undefined;
 }): number {
-	const published = reserveOf(options.published);
+	const published = reserveOf(options.published, options.modelKey);
 	if (published !== undefined) {
 		return published;
 	}
 	const fromFiles = readPiCompactionReserveTokens({
 		cwd: options.cwd,
+		modelKey: options.modelKey,
 		agentDir: options.agentDir,
 		readFile: options.readFile,
 	});
-	return resolveReserveTokens(
-		fromFiles === undefined ? undefined : { reserveTokens: fromFiles },
-		options.defaultReserve,
-	);
+	return fromFiles ?? options.defaultReserve;
 }
 
 /**
@@ -162,6 +172,7 @@ export function resolveCompactionReserveTokens(options: {
  */
 export function readPiCompactionReserveTokens(options?: {
 	cwd?: string;
+	modelKey?: string;
 	agentDir?: string;
 	readFile?: (path: string) => string | undefined;
 }): number | undefined {
@@ -189,21 +200,26 @@ export function readPiCompactionReserveTokens(options?: {
 	const global = readSettings(read(join(agentDir, "settings.json")));
 	const project = readSettings(read(join(cwd, ".pi", "settings.json")));
 
-	const reserve =
-		project?.compaction?.reserveTokens ?? global?.compaction?.reserveTokens;
-	return typeof reserve === "number" && Number.isFinite(reserve) && reserve >= 0
-		? reserve
+	// Pi merges the two files key by key and resolves the model afterwards, so
+	// an override of the agent wins over the ordinary reserve of the project.
+	const key = options?.modelKey;
+	const override = key
+		? (project?.compaction?.modelOverrides?.[key]?.reserveTokens ??
+			global?.compaction?.modelOverrides?.[key]?.reserveTokens)
 		: undefined;
+	const ordinary =
+		project?.compaction?.reserveTokens ?? global?.compaction?.reserveTokens;
+	return tokensOf(override) ?? tokensOf(ordinary);
 }
 
 /** The compaction part of a settings file. A broken file is no file. */
 function readSettings(
 	text: string | undefined,
-): { compaction?: { reserveTokens?: unknown } } | undefined {
+): { compaction?: CompactionReserveSettings } | undefined {
 	if (!text) return undefined;
 	try {
 		const parsed = JSON.parse(text) as {
-			compaction?: { reserveTokens?: unknown };
+			compaction?: CompactionReserveSettings;
 		};
 		return parsed && typeof parsed === "object" ? parsed : undefined;
 	} catch {

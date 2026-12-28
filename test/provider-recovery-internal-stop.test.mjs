@@ -279,7 +279,7 @@ test("the end of the run tells a stop of the harness from the Escape of the huma
 	const settled = indexSource.slice(marker, marker + 2000);
 	assert.match(
 		settled,
-		/readInternalControlTurnStop\(\) \|\| repetitionGuard\.stoppedByGuard\(\)/,
+		/readInternalControlTurnStop\(\) \|\| stoppedByOutputGuard\(\)/,
 		"the end of the run reads the facts of the stops",
 	);
 	assert.match(

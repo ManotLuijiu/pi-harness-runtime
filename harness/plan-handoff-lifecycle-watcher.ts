@@ -20,6 +20,7 @@ import {
 	type HandoffLifecycleEvent,
 	type HandoffLifecycleTodo,
 } from "./plan-handoff-completion.ts";
+import type { HandoffAnswer } from "./plan-handoff-answer.ts";
 import type {
 	BlackboardStore,
 	HandoffReply,
@@ -69,6 +70,15 @@ export interface HandoffLifecycleWatcherOptions {
 		| { passed: boolean; detail?: string }
 		| undefined
 		| Promise<{ passed: boolean; detail?: string } | undefined>;
+	/**
+	 * What the session said about a handoff.
+	 *
+	 * The sender reads these words in the reply. A completion waits until
+	 * the run settled, because the session ticks its item off before it
+	 * writes its answer. A handoff that is unknown here is reported without
+	 * an answer.
+	 */
+	answerOf?: (handoffId: string) => HandoffAnswer | undefined;
 	/** The log of the watcher. */
 	log?: (message: string) => void;
 }
@@ -114,13 +124,28 @@ export async function watchHandoffLifecycles(
 		const message = entry.message;
 		if (written.some((row) => row.handoffId === message.id)) continue;
 		const checks = await options.checksOf?.(message.id);
+		const answer = options.answerOf?.(message.id);
 		const decision = handoffLifecycleReply({
 			handoffId: message.id,
 			correlationId: message.correlationId,
 			todos,
 			...(checks ? { checks } : {}),
 		});
+		if (message.action === "inform" && answer?.settled && answer.text) {
+			// A message for information is no work of the list. The words
+			// of the session are the whole answer to it.
+			decision.event ??= "completed";
+			decision.detail ??= "the message was read";
+		}
 		if (!decision.event || !decision.detail) continue;
+		if (decision.event === "completed" && answer) {
+			if (!answer.settled) continue;
+			if (answer.text && !decision.detail.includes(answer.text)) {
+				// The answer is what the session said, so it stays out of
+				// the board: the board holds verified facts only.
+				decision.detail = `${decision.detail}\n\nAnswer:\n${answer.text}`;
+			}
+		}
 		const replyId = lifecycleReplyId(message.id, decision.event);
 		// The reply of the lifecycle is written once: the store keeps one
 		// reply per handoff and event.

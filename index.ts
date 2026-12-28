@@ -67,6 +67,7 @@ import type { PlanIntakeGate } from "./harness/plan-handoff-intake.ts";
 import { registerPlanHandoffIntakeTool } from "./harness/plan-handoff-intake-tool.ts";
 import type { HandoffLifecycleTodo } from "./harness/plan-handoff-completion.ts";
 import { rebindRetainedHandoffs } from "./harness/plan-handoff-rebind.ts";
+import { HandoffAnswerTracker, spokenText } from "./harness/plan-handoff-answer.ts";
 import { reclaimOrphanedWork } from "./harness/plan-handoff-reclaim.ts";
 import {
 	acknowledgementOf,
@@ -335,6 +336,7 @@ import {
 	MALFORMED_FRAMING_RESUME_PROMPT,
 	decideMalformedFramingRecovery,
 	detectMalformedFraming,
+	withoutStreamedInvocation,
 } from "./harness/malformed-framing.ts";
 import {
 	buildAutoResumeMessage,
@@ -1318,6 +1320,14 @@ const bdHandoffContext = new BdHandoffContext();
  * session is never recorded here.
  */
 const planIntakeRegistry = new PlanIntakeRegistry();
+
+/**
+ * The answers of this session to the handoffs it received.
+ *
+ * The sender of a handoff reads the words of the answer in the reply, and
+ * not only that the work is done.
+ */
+const planHandoffAnswers = new HandoffAnswerTracker();
 
 /**
  * The gate of an assignment, as the state of the handover names it.
@@ -3131,6 +3141,21 @@ const repetitionGuard = new RepetitionGuardRuntime({
 const malformedFramingGuard = new MalformedFramingGuard();
 
 /**
+ * The generation of the request that the run that is going belongs to.
+ *
+ * A prompt of the human that is queued while an answer arrives starts a
+ * new request, and the generation of that request is the current one. The
+ * mark of the framing carries the generation of the run that carried it,
+ * so that an answer of a request that the human replaced in the meantime
+ * cannot continue the request that replaced it.
+ */
+let malformedFramingGeneration = requestScopeTracker.generation;
+
+function stoppedByOutputGuard(): boolean {
+	return repetitionGuard.stoppedByGuard() || malformedFramingGuard.stoppedStream();
+}
+
+/**
  * The identity of the row of the guard of the repetition.
  *
  * The row names the request the repetition belongs to: two requests of one
@@ -3713,7 +3738,7 @@ function recordRunStop(cause: RunStopCause): void {
 function recordSettledRunStop(aborted: boolean): void {
 	const cause = settleRunStop({
 		aborted,
-		stoppedByGuard: repetitionGuard.stoppedByGuard(),
+		stoppedByGuard: stoppedByOutputGuard(),
 		stoppedInternally: readInternalControlTurnStop(),
 	});
 	if (cause) recordRunStop(cause);
@@ -4490,6 +4515,20 @@ function bindPlanHandoffLifecycle(pi: ExtensionAPI): void {
 	pi.on("session_shutdown", () => {
 		stopPlanHandoffLifecycle();
 	});
+	// The words of the session travel back to the sender of a handoff.
+	pi.on("message_end", (event) => {
+		const { role } = event.message;
+		if (role !== "user" && role !== "assistant") return;
+		const text = spokenText(event.message.content);
+		planHandoffAnswers.noteMessage({
+			role,
+			text,
+			fromHarness: role === "user" && messageProvenance.isHarnessText(text),
+		});
+	});
+	pi.on("agent_settled", () => {
+		planHandoffAnswers.noteSettled();
+	});
 }
 
 /**
@@ -4532,9 +4571,14 @@ function startPlanHandoffLifecycle(pi: ExtensionAPI, ctx: ExtensionContext): voi
 				// sees it: the tool of the intake records a
 				// plan only when this session received it.
 				planIntakeRegistry.add(message);
-				await sendHarnessMessage(pi, planDeliveryText(message), {
-					deliverAs: "steer",
-				});
+				const text = planDeliveryText(message);
+				planHandoffAnswers.noteDelivery(message.id, text);
+				try {
+					await sendHarnessMessage(pi, text, { deliverAs: "steer" });
+				} catch (error) {
+					planHandoffAnswers.forgetDelivery(text);
+					throw error;
+				}
 			},
 			// In manual mode the human decides: the plan waits in
 			// the mailbox instead of being handed over.
@@ -4633,6 +4677,7 @@ function startPlanHandoffLifecycle(pi: ExtensionAPI, ctx: ExtensionContext): voi
 							// SAFETY: the items are the todos of the handoff, and they carry the phase that the checks read.
 							items as unknown as TwoPhaseTodoLike[],
 						),
+					answerOf: (handoffId) => planHandoffAnswers.answerOf(handoffId),
 					log: (message) =>
 						logToFile("[plan-handoff]", message),
 				});
@@ -5895,7 +5940,9 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 		endWaitOfSession = endWait;
 
 		// Capture UI context from session_start
+		let settlementSession: object | undefined = {};
 		pi.on("session_start", (_event, ctx) => {
+			settlementSession = {};
 			// The session of the runtime: the countdown of a question belongs
 			// to the session that asked it.
 			const sessionId = sessionIdOf(ctx);
@@ -5960,6 +6007,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 
 			// Clear status and cancel background work on session shutdown
 			pi.on("session_shutdown", () => {
+				settlementSession = undefined;
 				// The lifecycle of the handoff stops with the extension: the
 				// delegation covers the case that the binding did not run.
 				stopPlanHandoffLifecycle();
@@ -6141,7 +6189,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			// Leaked tool framing cannot ask the owner a question. A wait
 			// created from it would block recovery of the same response.
 			if (
-				repetitionGuard.stoppedByGuard() ||
+				stoppedByOutputGuard() ||
 				detectMalformedFraming({ text: content, hadToolCall: hasToolUsage }).detected
 			) {
 				return;
@@ -8709,6 +8757,9 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 
 		// --- agent_settled: Check todos and continue work ---------------
 		pi.on("agent_settled", async (_event, ctx) => {
+			const session = settlementSession;
+			if (!session) return;
+			const sessionEnded = () => session !== settlementSession;
 			// The turn that a previous continuation triggered has now settled:
 			// release the dispatch guard so the next decision can dispatch again.
 			// Keeping it set would block every later dispatch while still
@@ -8738,12 +8789,14 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			// the completion of the request, and the code that discovers it
 			// is stale must run before the open question stops the handler.
 			await reconcileObsoleteQuestion();
+			if (sessionEnded()) return;
 
 			// The work of an authorized group may have finished: the group
 			// is done when every issue of it is closed. The session stops
 			// again with it: the approval of that group does not authorize
 			// the next one.
 			await sharedState.scopeRuntime?.checkGroupFinished();
+			if (sessionEnded()) return;
 
 			// The agent is about to hand control back, so its own open items
 			// have to match the work that is done. The checkpoint asks the
@@ -8751,6 +8804,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 			// the early return below, because a request that waits for a
 			// decision is exactly the request whose bookkeeping matters.
 			await runReconciliationCheckpoint();
+			if (sessionEnded()) return;
 
 			// Don't continue if user is waiting for response, and do not
 			// continue behind a question that is still open: the work waits
@@ -8765,9 +8819,16 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				return;
 			}
 
-			// Don't continue if session is not idle or has pending messages
-			if (!ctx.isIdle?.() || ctx.hasPendingMessages?.()) {
-				return;
+			// The host can invalidate the event context before lifecycle
+			// callbacks reach this extension.
+			try {
+				if (!ctx.isIdle?.() || ctx.hasPendingMessages?.()) return;
+			} catch (error) {
+				if (
+					error instanceof Error &&
+					error.message.startsWith("This extension ctx is stale after session replacement or reload")
+				) return;
+				throw error;
 			}
 
 			// The watcher of the handoffs looks at the store at a safe
@@ -8784,10 +8845,12 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 				}
 
 				const result = await todoContinuationController.decide();
+				if (sessionEnded()) return;
 
 				if (result.action === "continue" && result.nextItemId) {
 					updateAutoContinueStatus("CONTINUING");
 					const steer = await todoContinuationController.steerToContinue(result.nextItemId);
+					if (sessionEnded()) return;
 					if (!steer?.dispatched) {
 						// Surface an explicit stall reason instead of silently doing nothing
 						logToFile(
@@ -8822,6 +8885,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 							// completed by the agent - the ledger is the check that
 							// catches it.
 							const snapshot = await todoContinuationController.getSnapshot();
+							if (sessionEnded()) return;
 							const pendingFinalTier = validationLedger
 								? snapshot.items.filter((item) => validationLedger?.isFinalTierPending(item))
 								: [];
@@ -8881,6 +8945,7 @@ async function initAutoContinue(pi: ExtensionAPI): Promise<void> {
 					}
 					}
 				} catch (err) {
+				if (sessionEnded()) return;
 				logToFile("[auto-continue]", "agent_settled handler error:", String(err));
 				todoContinuationController?.clearQueue();
 			}
@@ -13555,11 +13620,9 @@ issue is not authorized work of the current request).
 		// that prompt, so a compaction which arrives now belongs to the
 		// prompt of the human: Pi sends the prompt itself, and a resume
 		// would start a second run for the same prompt. A message that is
-		// steered into the run that goes starts no run of its own, so
-		// nothing would clear the flag and the recovery of that run would
-		// be lost. A queued follow-up is a prompt of the human that runs
-		// after the run that goes, so it announces a run like a prompt
-		// that is sent right away.
+		// queued while a run goes, steered or as a follow-up, is drained
+		// inside that run and starts no run of its own, so nothing would
+		// clear the flag and the recovery of that run would be lost.
 		if (humanInputAnnouncesRun(event.streamingBehavior)) {
 			humanPromptPending = true;
 		}
@@ -13623,9 +13686,15 @@ issue is not authorized work of the current request).
 		// clean, and the run that repeated itself does not follow the human
 		// into the new session.
 		repetitionGuard.reset();
+		malformedFramingGuard.reset();
 	});
 
 	pi.on("agent_start", async () => {
+		// The run that is going belongs to the request that is running now.
+		// A prompt of the human that is queued while an answer arrives
+		// starts a new request, and the mark of that answer belongs to the
+		// request that it continues.
+		malformedFramingGeneration = requestScopeTracker.generation;
 		// A run that ended without an assistant message leaves no boundary
 		// that could take the fact of an internal stop. The next run does
 		// not inherit it.
@@ -13633,6 +13702,7 @@ issue is not authorized work of the current request).
 		// The stop of the guard of a repetition belongs to the run that is
 		// going as well: the next run does not inherit it.
 		repetitionGuard.clearStoppedByGuard();
+		malformedFramingGuard.clearStreamStop();
 		// The component that stopped the run belongs to the run that is
 		// going: the next run of the model does not inherit the stop of
 		// this one, and it does not inherit its record either.
@@ -13683,13 +13753,15 @@ issue is not authorized work of the current request).
 		if (abortedRun) {
 			// A stop of the harness is not a stop of the human: the harness
 			// stops a turn that carried nothing but an obsolete control
-			// message, and the guard of a repetition stops a run that
-			// repeats itself. The human cancelled nothing in both cases, so
-			// a quota that is exhausted keeps waiting for its reset and the
-			// recovery of that quota stays owed. The Escape of the human
-			// ends every pending resume.
+			// message, the guard of a repetition stops a run that repeats
+			// itself, and the guard of a malformed framing stops a run whose
+			// answer carried the frame of a tool call as text. The human
+			// cancelled nothing in all three cases, so a quota that is
+			// exhausted keeps waiting for its reset and the recovery of that
+			// quota stays owed. The Escape of the human ends every pending
+			// resume.
 			const stoppedByHarness =
-				readInternalControlTurnStop() || repetitionGuard.stoppedByGuard();
+				readInternalControlTurnStop() || stoppedByOutputGuard();
 			if (stoppedByHarness) {
 				providerRecoveryRuntime?.cancelProviderResumes();
 			} else {
@@ -13778,37 +13850,49 @@ issue is not authorized work of the current request).
 	function carriesError(message: unknown): boolean {
 		if (!message || typeof message !== "object") return false;
 		const errorMessage = (message as { errorMessage?: unknown }).errorMessage;
-		return typeof errorMessage === "string" && errorMessage.trim().length > 0;
+		if (typeof errorMessage === "string" && errorMessage.trim().length > 0) {
+			return true;
+		}
+		// A turn that ended with a stop reason that is not a normal end
+		// belongs to the failure path: a length stop truncates the answer,
+		// and the recovery of that path owns the turn. The guard of the
+		// framing does not add a second recovery beside it.
+		const stopReason = (message as { stopReason?: unknown }).stopReason;
+		return stopReason === "length" || stopReason === "error";
 	}
 
-	/**
-	 * Mark an answer that carries a malformed framing of the provider.
-	 *
-	 * The answer is examined when it ends: the text of the answer and the
-	 * tool calls it carried are both known there. The fact is marked, and
-	 * the continuation is decided at the boundary of the run.
-	 */
-	function noteMalformedFramingOfAnswer(message: unknown): void {
-		const text = textBlocksOfMessage(message);
-		if (!text) return;
-		// A turn that failed is recovered by the failure path of the
-		// provider, and the guard of the framing stays out of it.
-		if (carriesError(message)) return;
-		const finding = detectMalformedFraming({
-			text,
-			hadToolCall: carriesToolCall(message),
-		});
-		if (!finding.detected) return;
+	function markMalformedFraming(reason: string): void {
 		malformedFramingGuard.mark({
 			sessionId: activeSessionId,
-			requestGeneration: requestScopeTracker.generation,
-			reason: finding.reason ?? "the answer carries a malformed framing",
+			// The generation of the run that carried the framing, not the
+			// generation of this moment: a prompt of the human that is queued
+			// while the answer arrives advances the current one.
+			requestGeneration: malformedFramingGeneration,
+			reason,
 		});
 		logToFile(
 			"[malformed-framing]",
-			`the answer of the provider carries a malformed framing (${finding.reason})`,
+			reason,
 		);
 	}
+
+	function noteMalformedFramingOfAnswer(message: unknown): void {
+		// A stream stop already marked this run. Other failed turns use
+		// provider recovery.
+		if (malformedFramingGuard.stoppedStream()) return;
+		if (carriesError(message)) return;
+		const finding = detectMalformedFraming({
+			text: textBlocksOfMessage(message),
+			hadToolCall: carriesToolCall(message),
+		});
+		if (finding.detected) {
+			markMalformedFraming(finding.reason ?? "the answer carries malformed framing");
+		}
+	}
+
+	pi.registerMarkdownTransformer?.((markdown, context) =>
+		context.messageType === "assistant" ? withoutStreamedInvocation(markdown) : markdown,
+	);
 
 	/**
 	 * Record the observations of the turn that ended.
@@ -13840,12 +13924,25 @@ issue is not authorized work of the current request).
 	// The mark comes first: the stop of the guard is not the stop of the
 	// human, and only the stop of the guard may be recovered.
 	pi.on("message_update", (event, ctx) => {
+		if (event.assistantMessageEvent?.type === "text_start") {
+			malformedFramingGuard.startMessage();
+		}
 		const delta = textDeltaOf(event.assistantMessageEvent);
 		if (!delta) return;
 		// The delta of the stream is one of the layers of the capture, and it
 		// is the only layer that the harness sees while the answer arrives.
 		if (providerObservationFile()) {
 			rememberProviderObservationDelta(delta);
+		}
+		if (ctx.signal?.aborted || stoppedByOutputGuard()) return;
+		if (
+			!carriesToolCall(event.message) &&
+			malformedFramingGuard.observeTextDelta(delta)
+		) {
+			markMalformedFraming("MiniMax streamed a tool invocation as text");
+			malformedFramingGuard.noteStreamStop();
+			ctx.abort();
+			return;
 		}
 		const state = repetitionGuard.observeDelta(delta, () => {
 			// The runtime marked the guard before it called this: the state
@@ -13877,6 +13974,7 @@ issue is not authorized work of the current request).
 	// survives it.
 	pi.on("message_start", () => {
 		repetitionGuard.newMessage();
+		malformedFramingGuard.startMessage();
 	});
 
 	// The run settled: the repetition that the guard stopped is decided
@@ -13975,26 +14073,25 @@ issue is not authorized work of the current request).
 		);
 	});
 
-	// The run settled: an answer that carried a malformed framing of the
-	// provider is decided here. The turn ended without an error, so nothing
-	// failed and no failure path could recover the run. The continuation
-	// waits for the boundary of the run, so the run that carried the
-	// framing is over before the work starts again.
+	// Recover at settlement, after either an intentional stream stop or
+	// detection in a completed answer.
 	pi.on("agent_settled", async (event) => {
 		const state = malformedFramingGuard.takeState();
 		if (!state) return;
-		// The stop of the human is never overridden: the continuation is not
-		// sent when the human aborted the run. The flag of the event is the
-		// primary fact, and the signal of the run is the fallback.
+		// A stream stop also sets Pi's abort flag. Use its recorded cause
+		// to distinguish it from Escape.
 		const abortedByHuman =
-			("aborted" in event && event.aborted === true) ||
-			activeRunAbortSignal?.aborted === true;
+			readRunStopAttribution() === "human" ||
+			(!state.stoppedByStream &&
+				(("aborted" in event && event.aborted === true) || lastRunAborted));
+		const work = await currentRequestWorkState();
 		const decision = decideMalformedFramingRecovery({
 			detected: true,
 			recoveryTried: malformedFramingGuard.recoveryTried(),
 			requestMatches:
+				state.sessionId === activeSessionId &&
 				state.requestGeneration === requestScopeTracker.generation,
-			work: await currentRequestWorkState(),
+			work,
 			paused: todoContinuationHandle?.isExplicitlyPaused() === true,
 			questionOpen: isQuestionOpen(
 				sharedState.pqController?.getCurrentQuestion?.(),
@@ -14020,7 +14117,7 @@ issue is not authorized work of the current request).
 		// One continuation per run: a framing that survives its continuation
 		// is not continued a second time.
 		if (!malformedFramingGuard.claimRecovery(state.requestGeneration)) return;
-		await queueAutoResume(
+		const dispatched = await queueAutoResume(
 			MALFORMED_FRAMING_REASON,
 			MALFORMED_FRAMING_RESUME_PROMPT,
 			"followUp",
@@ -14030,8 +14127,28 @@ issue is not authorized work of the current request).
 				// neutralizes the continuation when the human replaced the
 				// request in the meantime.
 				scope: "request",
+				requestGeneration: state.requestGeneration,
+				sessionId: state.sessionId,
 			},
 		);
+		if (dispatched.dispatched) return;
+		// The continuation did not leave: the claim of the run is released,
+		// so that a later framing of the same run may claim one again, and
+		// the budget of the request keeps the continuations that were sent.
+		malformedFramingGuard.releaseRecovery(state.requestGeneration);
+		logToFile(
+			"[malformed-framing]",
+			`the continuation was not sent: ${dispatched.reason ?? "the dispatch refused it"}`,
+		);
+		if (dispatched.kind === "failed") {
+			// The continuation could not leave: the request stays without it,
+			// and the human is told, because the framing of that request is
+			// not recovered.
+			void nc("Error", {
+				jobId: "malformed-framing",
+				requirement: `the continuation of the malformed framing could not be sent: ${dispatched.reason ?? "the dispatch failed"}`,
+			});
+		}
 	});
 
 	/**
@@ -14343,7 +14460,7 @@ issue is not authorized work of the current request).
 			// too, because it has to tell a stop of the harness from the
 			// Escape of the human. The start of the next run forgets them,
 			// so the next run of the model does not inherit them.
-			stoppedByGuard: repetitionGuard.stoppedByGuard(),
+			stoppedByGuard: stoppedByOutputGuard(),
 			stoppedInternally: readInternalControlTurnStop(),
 			stopReason: m.stopReason,
 			signalAborted: ctx.signal?.aborted === true,
@@ -14359,13 +14476,27 @@ issue is not authorized work of the current request).
 		if (stop === "guard") {
 			// The guard stopped the run: the provider is not at fault, so
 			// the recovery of the provider does not start. The recovery of
-			// the repetition is decided at the boundary of the run.
+			// the output guards is decided at the boundary of the run.
 			//
 			// The human cancelled nothing, so a quota that is exhausted
 			// keeps waiting for its reset: only the automatic resumes of
 			// the provider die here.
 			providerRecoveryRuntime?.cancelProviderResumes();
 			providerFailureAttemptsInRun = 0;
+			if (malformedFramingGuard.stoppedStream() && event.message.role === "assistant") {
+				const message = event.message;
+				return {
+					message: {
+						...message,
+						content: message.content.map((part) => {
+							if (part.type !== "text") return part;
+							const text = withoutStreamedInvocation(part.text);
+							return text === part.text ? part : { type: "text" as const, text };
+						}),
+						errorMessage: "MiniMax sent a tool invocation as text. The harness stopped the stream.",
+					},
+				};
+			}
 			logToFile(
 				"[repetition-guard]",
 				"the run was stopped by the guard of the repetition",
@@ -14870,6 +15001,9 @@ issue is not authorized work of the current request).
 		return resolveCompactionReserveTokens({
 			published,
 			cwd: ctx.cwd,
+			modelKey: ctx.model
+				? `${ctx.model.provider}/${ctx.model.id}`
+				: undefined,
 			defaultReserve: DEFAULT_COMPACTION_SETTINGS.reserveTokens,
 		});
 	}
@@ -16549,7 +16683,7 @@ issue is not authorized work of the current request).
 		// The compaction of the next run is not the recovery of this one.
 		pendingOutputLimitResumeAfterCompact = false;
 		const stoppedByHarness =
-			readInternalControlTurnStop() || repetitionGuard.stoppedByGuard();
+			readInternalControlTurnStop() || stoppedByOutputGuard();
 		const abortedRun =
 			("aborted" in event && event.aborted === true) || lastRunAborted;
 		// The room that is left for another attempt. A recovery that does
@@ -16872,6 +17006,8 @@ issue is not authorized work of the current request).
 			 * on only while that request has work.
 			 */
 			scope?: "request" | "turn";
+			requestGeneration?: number;
+			sessionId?: string;
 		} = {},
 	): Promise<ProviderRecoveryDispatchResult> {
 		try {
@@ -16890,8 +17026,23 @@ issue is not authorized work of the current request).
 					reportSuppressedResume(decision.report);
 					// The resume did not go out. A caller that owns a
 					// recovery waits for it instead of losing it.
-					return { dispatched: false, reason: decision.reason };
+					return {
+						dispatched: false,
+						reason: decision.reason,
+						kind: "suppressed",
+					};
 				}
+			}
+			if (
+				(options.requestGeneration !== undefined &&
+					options.requestGeneration !== requestScopeTracker.generation) ||
+				(options.sessionId !== undefined && options.sessionId !== activeSessionId)
+			) {
+				return {
+					dispatched: false,
+					reason: "the request was replaced before recovery could be sent",
+					kind: "stale",
+				};
 			}
 			// The resume is a message of the harness, not a message of the
 			// human: it carries a marker, so the guard can recognize it when
@@ -16926,7 +17077,7 @@ issue is not authorized work of the current request).
 			);
 			// The resume did not go out. A caller that owns a recovery waits
 			// for it instead of losing it.
-			return { dispatched: false, reason: message };
+			return { dispatched: false, reason: message, kind: "failed" };
 		}
 	}
 

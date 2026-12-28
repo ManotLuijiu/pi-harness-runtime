@@ -316,7 +316,7 @@ test("the settlement of a run writes the record of the stop", () => {
 	// The helper settles the stop and writes the record.
 	const helper = around(indexSource, "function recordSettledRunStop(");
 	assert.match(helper, /settleRunStop\(\{/);
-	assert.match(helper, /stoppedByGuard: repetitionGuard\.stoppedByGuard\(\)/);
+	assert.match(helper, /stoppedByGuard: stoppedByOutputGuard\(\)/);
 	assert.match(helper, /stoppedInternally: readInternalControlTurnStop\(\)/);
 	assert.match(helper, /if \(cause\) recordRunStop\(cause\)/);
 });

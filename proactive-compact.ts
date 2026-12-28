@@ -226,24 +226,19 @@ export function getProviderOverloadResumeDelayMs(options?: {
 /**
  * Does the input of the human announce a run of its own?
  *
- * A steered message is injected into the run that goes: it starts no run,
- * so nothing would clear the flag of a prompt that is on its way, and the
- * recovery of that run would be lost.
+ * A prompt that is sent right away does: Pi compacts before it sends that
+ * prompt, so a compaction that arrives now belongs to that prompt and a
+ * resume would start a second run for the same prompt.
  *
- * A prompt that is sent right away is sent by Pi itself: Pi compacts
- * before it sends that prompt, so a compaction that arrives now belongs
- * to that prompt and a resume would start a second run for the same
- * prompt.
- *
- * A queued follow-up is a prompt of the human of its own: Pi sends it
- * later, when the run that goes has ended, and it starts a run of its
- * own. It announces a run as well, and it announces one that is not the
- * run that goes.
+ * A message that is queued while a run goes does not, whether it is steered
+ * or a follow-up. Pi drains both queues inside the run that goes and emits no
+ * `before_agent_start` for them, so nothing would clear the flag of a prompt
+ * that is on its way, and the recovery of that run would be lost.
  */
 export function humanInputAnnouncesRun(
 	streamingBehavior: "steer" | "followUp" | undefined,
 ): boolean {
-	return streamingBehavior !== "steer";
+	return streamingBehavior === undefined;
 }
 
 export function shouldQueuePostCompactionResume(

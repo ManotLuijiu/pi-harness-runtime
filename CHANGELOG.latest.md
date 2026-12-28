@@ -1,4 +1,4 @@
-## [1.1.573](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.573) (2026-12-26)
+## [1.1.574](https://github.com/ManotLuijiu/pi-harness-runtime/compare/v1.1.448...v1.1.574) (2026-12-28)
 
 
 ### Features
@@ -27,6 +27,7 @@
 * **diagnostics:** trace the session decisions and read them back ([59c9ec8](https://github.com/ManotLuijiu/pi-harness-runtime/commit/59c9ec8096481a3777f807fcbc614cbe4edc1ac7))
 * **diagnostics:** write the lifecycle of the session and prove it live ([d6b597b](https://github.com/ManotLuijiu/pi-harness-runtime/commit/d6b597be64a1804622148ca023aad335463ea9f0))
 * **guard:** the exploration is bounded, the repeated reads are seen ([f14d51a](https://github.com/ManotLuijiu/pi-harness-runtime/commit/f14d51aa8aa2b664994d78313c13c6fdd7c0ee08))
+* **handoff:** bring the answer of the session back to the sender ([2a63c8d](https://github.com/ManotLuijiu/pi-harness-runtime/commit/2a63c8d941a6fe7a46dcbfc60383236bcacee5d9))
 * **handoff:** carry a plan from Codex into a Pi session and back ([1d564a8](https://github.com/ManotLuijiu/pi-harness-runtime/commit/1d564a82285862640fe9a4d550bb73635c617ff2))
 * **handoff:** prove the last hop in Pi and name the gate that holds a message ([14d20ab](https://github.com/ManotLuijiu/pi-harness-runtime/commit/14d20abb4f9deafc358a8644b8695bfd61b869e4))
 * **harness:** a delegated build may continue, and one item no longer hides the rest ([1860cfd](https://github.com/ManotLuijiu/pi-harness-runtime/commit/1860cfde750b68ac170fe7b26b349cf84fdd11e7))
@@ -73,6 +74,7 @@
 * **status:** the status line names the phase, the progress and the children ([0167bf3](https://github.com/ManotLuijiu/pi-harness-runtime/commit/0167bf396a0b987c1d44f3b869351976a951dd65))
 * **test:** the task waits for the final tier of the validation plan ([fa147db](https://github.com/ManotLuijiu/pi-harness-runtime/commit/fa147dbf7d50d56e6ea48c6d8fbb4fcb190caf8a))
 * updated 01 ([560839e](https://github.com/ManotLuijiu/pi-harness-runtime/commit/560839ecfd520bb34c55a7bf869aaa8e37081313))
+* updated leaked 02 ([645ba47](https://github.com/ManotLuijiu/pi-harness-runtime/commit/645ba47e92dc696c58573c0716e11f170a4499b5))
 * updated Omnigraph status ([d46d56e](https://github.com/ManotLuijiu/pi-harness-runtime/commit/d46d56ef2a2317cbefbe89c5a7b3e1a082af0e9a))
 * updated RULES.md ([460003d](https://github.com/ManotLuijiu/pi-harness-runtime/commit/460003d96a5c6d3fef1cbcd8d02c298f424d4748))
 * **validation:** a large job starts with a measured pilot ([425964b](https://github.com/ManotLuijiu/pi-harness-runtime/commit/425964b04a3d4fa02adfabed47ff62c5ec2b9c28))
@@ -239,8 +241,11 @@
 * **recovery:** a cancelled countdown does not own the next attempt ([7b79f30](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7b79f301389fae48201e696d3086d257ed722fb9))
 * **recovery:** a cancelled retry of Pi is a cancelled decision, a spent budget is not ([7e13f15](https://github.com/ManotLuijiu/pi-harness-runtime/commit/7e13f156a279cded2b2d4b0c99358100b3d5e038))
 * **recovery:** a manual request takes the work back from the countdown ([fa81d8f](https://github.com/ManotLuijiu/pi-harness-runtime/commit/fa81d8fd9d6160166a095e07bdf17049bbafa32d))
+* **recovery:** contain malformed MiniMax streams and stale settlements ([a4225a7](https://github.com/ManotLuijiu/pi-harness-runtime/commit/a4225a711e9639641211f1c01f6735d9ee407df9))
+* **recovery:** keep the recovery of a run with a queued follow-up ([558fce2](https://github.com/ManotLuijiu/pi-harness-runtime/commit/558fce20491aa7668ead9068263c94269ab60546))
 * **recovery:** measure the real room and let a checkpoint retry end ([0496542](https://github.com/ManotLuijiu/pi-harness-runtime/commit/04965427bd0a9b9c34f8a88bfb2b9fe3063394c6))
 * **recovery:** recover each malformed answer that follows real progress ([e2e9591](https://github.com/ManotLuijiu/pi-harness-runtime/commit/e2e95915e912637aac69b89ac10769e80c5ab18c))
+* **recovery:** tell a prompt of the human from a steer and read the reserve of pi from the files it reads ([1808cb7](https://github.com/ManotLuijiu/pi-harness-runtime/commit/1808cb7a609801af76a9cdc60b3b585a683e6341))
 * **recovery:** the predicate of Pi decides the retry, the provider identity is normalized ([6c8c17b](https://github.com/ManotLuijiu/pi-harness-runtime/commit/6c8c17b53302cea1602d192251eacd0ebbd3e8c9))
 * **release:** a manual release keeps the version of its manifest ([122e661](https://github.com/ManotLuijiu/pi-harness-runtime/commit/122e661ea48cb8aff14c71dbd0221a4cf0ba4c8e))
 * **release:** allow the presentation changelog in the published package ([e48c0fd](https://github.com/ManotLuijiu/pi-harness-runtime/commit/e48c0fd36411b3d3754de39c5762e833855856e7))
@@ -276,6 +281,8 @@
 * **test:** give the artifact packaging test the time it needs ([399954a](https://github.com/ManotLuijiu/pi-harness-runtime/commit/399954a830817c8f78c55b90504e8f665d423890))
 * **test:** keep the node suite running the files that node can load ([ee8017d](https://github.com/ManotLuijiu/pi-harness-runtime/commit/ee8017db4450f75751d22ab6f367c639846c66ec))
 * **test:** let the release notes test follow the version of the package ([b8b2684](https://github.com/ManotLuijiu/pi-harness-runtime/commit/b8b2684c2824f851fdd44f769f2f8e3e62983d28))
+* **tests:** give the checks that pack the tarball and the timer of the approval the time they need ([088aeca](https://github.com/ManotLuijiu/pi-harness-runtime/commit/088aeca5c1b29ce6f2168fe16f950cd40a4d887e))
+* **tests:** give the checks that pack the tarball the time they need ([4894c28](https://github.com/ManotLuijiu/pi-harness-runtime/commit/4894c28130b5c0e81da83ceb0cea5b0867c0f056))
 * **test:** skip the host parser test the way the runtime supports it ([ef9f73a](https://github.com/ManotLuijiu/pi-harness-runtime/commit/ef9f73a8543a98233c1d53ca5af5856cfefe390d))
 * **tests:** name the five files that import bun:test ([1e1f141](https://github.com/ManotLuijiu/pi-harness-runtime/commit/1e1f14147c32ccb013ead5ad94bd67cf4f3ee85a))
 * **test:** the host of the API is compared, not a fragment of the URL ([539fb8a](https://github.com/ManotLuijiu/pi-harness-runtime/commit/539fb8a772fe203d6eb8703cc84eba8be475f2a7))

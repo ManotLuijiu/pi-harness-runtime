@@ -111,7 +111,7 @@ test("the dispatch of the resume is acknowledged", () => {
 	);
 	assert.match(
 		region,
-		/return \{ dispatched: false, reason: decision\.reason \};/,
+		/return \{\s*dispatched: false,\s*reason: decision\.reason,\s*kind: "suppressed",\s*\};/,
 		"a suppressed resume is acknowledged as well",
 	);
 	assert.match(

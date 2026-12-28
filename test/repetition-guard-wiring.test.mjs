@@ -145,6 +145,18 @@ test("the recovery of the repetition and the general continuation do not dispatc
 	);
 });
 
+test("the helper of the stops reads both of them", () => {
+	// The call sites name the helper, so the body of the helper has to be
+	// proved on its own: a helper that always answers false would leave
+	// every call site green while the repetition and the leaked framing
+	// of a stream would never stop a run.
+	assert.match(
+		indexSource,
+		/function stoppedByOutputGuard\(\): boolean \{\s*return repetitionGuard\.stoppedByGuard\(\) \|\| malformedFramingGuard\.stoppedStream\(\);\s*\}/,
+		"the helper reads the stop of the repetition and the stop of a leaked stream",
+	);
+});
+
 test("the stop of the guard is never the stop of the human", () => {
 	const body = callbackBody('pi.on("message_end", async (event, ctx) => {');
 	assert.ok(body, "the harness does not look at the end of the message");
@@ -155,7 +167,7 @@ test("the stop of the guard is never the stop of the human", () => {
 	// reads it too, because it has to tell a stop of the harness from the
 	// Escape of the human. The start of the next run forgets it, so the
 	// next run of the model does not inherit the stop of the guard.
-	assert.match(body, /stoppedByGuard: repetitionGuard\.stoppedByGuard\(\)/);
+	assert.match(body, /stoppedByGuard: stoppedByOutputGuard\(\)/);
 	const start = callbackBody('pi.on("agent_start", async () => {');
 	assert.ok(start, "the harness knows the start of a run");
 	assert.match(

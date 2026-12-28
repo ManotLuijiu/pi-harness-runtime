@@ -213,7 +213,7 @@ test("an overload keeps its own executor", () => {
 test("the recovery starts at the settled boundary, not at the failed attempt", () => {
 	assert.match(
 		indexSource,
-		/pi\.on\("agent_settled",[\s\S]{0,1800}?providerRecoveryRuntime\?\.noteSettled\(\)/,
+		/pi\.on\("agent_settled",[\s\S]{0,2600}?providerRecoveryRuntime\?\.noteSettled\(\)/,
 		"the recovery starts when the run settles",
 	);
 	assert.match(
