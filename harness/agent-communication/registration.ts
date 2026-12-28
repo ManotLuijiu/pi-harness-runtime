@@ -20,6 +20,7 @@ import type { ConsultJobEvent } from "./runtime.ts";
 import { AuthorshipRegistry } from "./review/authorship.ts";
 import { ReviewRuntime } from "./review/runtime.ts";
 import type { ReviewScopeReader } from "./review/runtime.ts";
+import { writeVerdictToGate } from "./review/gate.ts";
 import { ReviewStore } from "./review/store.ts";
 import { JobStore } from "./store.ts";
 import type { AgentCommunicationToolOptions } from "./tools.ts";
@@ -159,6 +160,12 @@ export function registerAgentCommunication(
 			scope: options.scope ?? (() => undefined),
 			sessionFamily: options.sessionFamily,
 			log: options.log,
+			// The verdict of the reviewer reaches the gate of the write
+			// review: the code copies it, and the agent has no tool that
+			// writes it.
+			gate: (verdict, meta) => {
+				writeVerdictToGate(options.workspace(), verdict, meta);
+			},
 		});
 	const tools: AgentCommunicationToolOptions = {
 		runtime,

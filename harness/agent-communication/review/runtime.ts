@@ -53,6 +53,7 @@ import {
 	reviewContractInstruction,
 	validateReviewReply,
 } from "./contract.ts";
+import type { ReviewVerdict } from "./contract.ts";
 import { contentDigest, hashText, scopeDigest } from "./digest.ts";
 import { ReviewStore, type FindingDisposition, type ReviewRecord } from "./store.ts";
 
@@ -201,6 +202,31 @@ export interface ReviewRuntimeOptions {
 	 * would report a coverage it does not have.
 	 */
 	patchLimit?: number;
+	/**
+	 * The gate the verdict of the reviewer reaches.
+	 *
+	 * The runtime does not know the blackboard of the write review and
+	 * the blackboard does not know the runtime: the runtime hands the
+	 * verdict over and the caller writes it to the gate.
+	 *
+	 * The verdict is copied, never chosen: it is the verdict of the
+	 * reviewer, and it is only handed over when the review finished,
+	 * carries a payload and is not stale. A stale review is about
+	 * something that is not there any more.
+	 */
+	gate?: (verdict: ReviewVerdict, meta: ReviewVerdictMeta) => void;
+}
+
+/**
+ * What the gate learns about a verdict.
+ */
+export interface ReviewVerdictMeta {
+	/** The job of the review the verdict comes from. */
+	jobId: string;
+	/** The digest of the code the verdict is about. */
+	digest: string;
+	/** The words of the reviewer. */
+	message?: string;
 }
 
 /**
@@ -371,6 +397,8 @@ export class ReviewRuntime {
 	private readonly defaultTimeoutMs: number;
 	private readonly defaultWaitMs: number;
 	private readonly patchLimit: number;
+	/** The gate the verdict of the reviewer reaches. */
+	private readonly gate?: (verdict: ReviewVerdict, meta: ReviewVerdictMeta) => void;
 	/** The context of the reviews that run right now. */
 	private readonly contexts = new Map<string, ReviewContext>();
 	/**
@@ -403,6 +431,7 @@ export class ReviewRuntime {
 		this.defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_REVIEW_TIMEOUT_MS;
 		this.defaultWaitMs = options.defaultWaitMs ?? this.defaultTimeoutMs;
 		this.patchLimit = options.patchLimit ?? DEFAULT_PATCH_LIMIT;
+		this.gate = options.gate;
 	}
 
 	/**
@@ -1112,10 +1141,45 @@ export class ReviewRuntime {
 		finished.stale = this.isStale(jobId, context, finished);
 		this.store.write(finished);
 		this.contexts.delete(jobId);
+		this.publishVerdict(finished);
 		this.log(
 			`[review] ${finished.target} ${finished.status} in ${finished.durationMs}ms (${jobId})`,
 		);
 		return finished;
+	}
+
+	/**
+	 * The verdict of the reviewer reaches the gate.
+	 *
+	 * Only a review that finished, that carries a payload and that is not
+	 * stale has a verdict that may be used: a stale review is about
+	 * something that is not there any more, and a review that failed has
+	 * no verdict at all.
+	 *
+	 * The verdict is copied and never chosen. A gate that cannot be
+	 * written does not lose the review: the record of the review holds
+	 * the verdict, and the gate is written again when the next review
+	 * finishes.
+	 */
+	private publishVerdict(record: ReviewRecord): void {
+		if (!this.gate) return;
+		if (record.status !== "completed") return;
+		if (!record.payload) return;
+		if (record.stale) return;
+		const digest = record.contentDigest ?? record.digest;
+		try {
+			this.gate(record.payload.verdict, {
+				jobId: record.jobId,
+				digest,
+				message: record.payload.summary,
+			});
+		} catch (error) {
+			this.log(
+				`[review] the gate could not be written: ${
+					error instanceof Error ? error.message : String(error)
+				}`,
+			);
+		}
 	}
 
 	/**

@@ -1,0 +1,367 @@
+/**
+ * The verdict of the reviewer reaches the gate.
+ *
+ * The gate of the write review is the file `.write-review/status.json`
+ * of the project. Until now the result of an outside review never
+ * reached it, so the gate waited although the reviewer had answered.
+ *
+ * The rules that must hold:
+ *
+ * - The verdict of the reviewer is copied into the gate, with the job it
+ *   comes from and the digest of the code it is about.
+ * - A stale review does not reach the gate: it is about something that
+ *   is not there any more.
+ * - The agent has no tool that writes a verdict. The disposition of a
+ *   finding is an answer about a finding, and it never changes the
+ *   verdict of the gate.
+ *
+ * The reviewer of these tests is a stand-in: a small program that
+ * behaves like the vendored CLI without a network and without a key.
+ */
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import {
+	chmodSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { AgentCommunicationRuntime } from "../harness/agent-communication/runtime.ts";
+import { JobStore } from "../harness/agent-communication/store.ts";
+import { AuthorshipRegistry } from "../harness/agent-communication/review/authorship.ts";
+import { ReviewRuntime } from "../harness/agent-communication/review/runtime.ts";
+import { ReviewStore } from "../harness/agent-communication/review/store.ts";
+import { writeVerdictToGate } from "../harness/agent-communication/review/gate.ts";
+import {
+	AGENT_CONSULT_TOOL,
+	AGENT_JOB_CANCEL_TOOL,
+	AGENT_JOB_STATUS_TOOL,
+	AGENT_BRIDGE_SETUP_TOOL,
+} from "../harness/agent-communication/tools.ts";
+import {
+	AGENT_REVIEW_TOOL,
+	AGENT_REVIEW_DISPOSITION_TOOL,
+} from "../harness/agent-communication/review/tools.ts";
+import { WriteReviewBlackboard } from "../packages/write-review/dist/index.js";
+
+function temporary(prefix) {
+	const dir = mkdtempSync(join(tmpdir(), prefix));
+	return { dir, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+/**
+ * Who asks for the review.
+ */
+const SENDER = { agentId: "test-agent", sessionId: "test-session", generation: 1 };
+
+function git(root, args) {
+	return execFileSync("git", args, {
+		cwd: root,
+		encoding: "utf8",
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+}
+
+/**
+ * A repository with one commit, so that the capture of a review has a
+ * baseline to measure against.
+ */
+function repository() {
+	const home = temporary("verdict-gate-repo-");
+	const root = join(home.dir, "workspace");
+	mkdirSync(join(root, "src"), { recursive: true });
+	git(root, ["init", "-q"]);
+	git(root, ["config", "user.email", "review@example.com"]);
+	git(root, ["config", "user.name", "review test"]);
+	writeFileSync(join(root, "src/app.ts"), "export const value = 1;\n");
+	git(root, ["add", "-A"]);
+	git(root, ["commit", "-q", "-m", "the state before the task"]);
+	const revision = git(root, ["rev-parse", "HEAD"]).trim();
+	return { root, revision, cleanup: () => home.cleanup() };
+}
+
+/**
+ * A stand-in of the CLI of a vendor.
+ *
+ * It prints the answer of a file next to itself, and it waits for the
+ * file `<cli>.go` when the file `<cli>.gate` is there.
+ */
+function standIn(dir, name, answer) {
+	const path = join(dir, name);
+	writeFileSync(
+		path,
+		`#!/usr/bin/env node
+const fs = require("node:fs");
+const self = process.argv[1];
+if (process.argv[2] === "sandbox") { process.exit(0); }
+const mcpArgs = process.argv.slice(2);
+const mcpAt = mcpArgs.indexOf("mcp");
+if (mcpAt !== -1 && mcpArgs[mcpAt + 1] === "list") { process.stdout.write("[]"); process.exit(0); }
+let data = "";
+process.stdin.on("data", (chunk) => { data += chunk; });
+process.stdin.on("end", () => {
+	if (fs.existsSync(self + ".gate")) {
+		const tick = () => {
+			if (fs.existsSync(self + ".go")) { print(); return; }
+			setTimeout(tick, 20);
+		};
+		tick();
+		return;
+	}
+	print();
+});
+function print() { process.stdout.write(fs.readFileSync(self + ".answer", "utf8")); }
+`,
+		"utf8",
+	);
+	writeFileSync(`${path}.answer`, answer, "utf8");
+	chmodSync(path, 0o755);
+	return path;
+}
+
+function codexAnswer(payload, model = "gpt-5-codex") {
+	return JSON.stringify({
+		type: "item.completed",
+		item: { type: "agent_message", text: JSON.stringify(payload) },
+		model,
+	});
+}
+
+function reviewPayload(overrides = {}) {
+	return {
+		verdict: "changes_requested",
+		summary: "The change of the task has a defect.",
+		coverage: ["src/app.ts"],
+		limitations: ["The reviewer did not run the tests."],
+		findings: [
+			{
+				id: "F1",
+				severity: "high",
+				path: "src/app.ts",
+				line: 1,
+				evidence: "export const value = 1;",
+				fix: "Return the value that the caller asked for.",
+			},
+		],
+		...overrides,
+	};
+}
+
+/**
+ * The runtime of a review with a stand-in of Codex and a gate that
+ * writes into the blackboard of the project.
+ */
+function makeReview(repo, home, options = {}) {
+	const clis = temporary("verdict-gate-cli-");
+	standIn(clis.dir, "codex", codexAnswer(reviewPayload(options.payload ?? {})));
+	const env = {
+		...process.env,
+		PATH: `${clis.dir}:${process.env.PATH ?? ""}`,
+	};
+	delete env.CODEX_BIN;
+	delete env.CLAUDE_BIN;
+	const consult = new AgentCommunicationRuntime({
+		store: new JobStore(home.dir),
+		env,
+		stagingRoot: join(home.dir, "staging"),
+		defaultTimeoutMs: 30_000,
+		maxTimeoutMs: 120_000,
+	});
+	const review = new ReviewRuntime({
+		consult,
+		store: new ReviewStore(home.dir),
+		authors: new AuthorshipRegistry(home.dir),
+		scope: () => ({
+			taskId: "task-under-test",
+			startRevision: repo.revision,
+			baselineFiles: {},
+			chunks: [{ id: "chunk-1", files: ["src/app.ts"] }],
+		}),
+		sessionFamily: () => "minimax",
+		defaultTimeoutMs: 30_000,
+		gate: (verdict, meta) => {
+			writeVerdictToGate(repo.root, verdict, meta);
+		},
+	});
+	return { consult, review, cleanup: () => clis.cleanup() };
+}
+
+function gateStatus(repo) {
+	const blackboard = new WriteReviewBlackboard(repo.root);
+	return blackboard.load();
+}
+
+test("the verdict of the reviewer reaches the gate of the project", async () => {
+	const repo = repository();
+	const home = temporary("verdict-gate-home-");
+	const fixture = makeReview(repo, home);
+	try {
+		writeFileSync(join(repo.root, "src/app.ts"), "export const value = 2;\n");
+		const started = fixture.review.start({
+			target: "codex",
+			scope: "chunk",
+			chunkId: "chunk-1",
+			requirements: "the change of the task",
+			workspace: repo.root,
+			sender: SENDER,
+		});
+		assert.equal(started.status, "running");
+		const record = await fixture.review.wait(started.jobId, 30_000);
+		assert.equal(record?.status, "completed", record?.diagnostic ?? "the review did not finish");
+
+		const status = gateStatus(repo);
+		assert.ok(status, "the gate holds a state");
+		assert.equal(status.verdict, "changes_requested");
+		assert.equal(status.verdictSource, "reviewer");
+		assert.equal(status.verdictJobId, started.jobId);
+		assert.ok(status.verdictDigest, "the gate names the code the verdict is about");
+		assert.equal(status.phase, "changes_requested");
+	} finally {
+		fixture.cleanup();
+		home.cleanup();
+		repo.cleanup();
+	}
+});
+
+test("a stale review does not reach the gate", async () => {
+	const repo = repository();
+	const home = temporary("verdict-gate-home-");
+	const clis = temporary("verdict-gate-cli-");
+	const path = join(clis.dir, "codex");
+	writeFileSync(
+		path,
+		`#!/usr/bin/env node
+const fs = require("node:fs");
+const self = process.argv[1];
+if (process.argv[2] === "sandbox") { process.exit(0); }
+const mcpArgs = process.argv.slice(2);
+const mcpAt = mcpArgs.indexOf("mcp");
+if (mcpAt !== -1 && mcpArgs[mcpAt + 1] === "list") { process.stdout.write("[]"); process.exit(0); }
+let data = "";
+process.stdin.on("data", (chunk) => { data += chunk; });
+process.stdin.on("end", () => {
+	const tick = () => {
+		if (fs.existsSync(self + ".go")) { print(); return; }
+		setTimeout(tick, 20);
+	};
+	tick();
+});
+function print() { process.stdout.write(fs.readFileSync(self + ".answer", "utf8")); }
+`,
+		"utf8",
+	);
+	writeFileSync(
+		`${path}.answer`,
+		codexAnswer(reviewPayload()),
+		"utf8",
+	);
+	chmodSync(path, 0o755);
+	const env = { ...process.env, PATH: `${clis.dir}:${process.env.PATH ?? ""}` };
+	delete env.CODEX_BIN;
+	const consult = new AgentCommunicationRuntime({
+		store: new JobStore(home.dir),
+		env,
+		stagingRoot: join(home.dir, "staging"),
+		defaultTimeoutMs: 30_000,
+		maxTimeoutMs: 120_000,
+	});
+	const review = new ReviewRuntime({
+		consult,
+		store: new ReviewStore(home.dir),
+		authors: new AuthorshipRegistry(home.dir),
+		scope: () => ({
+			taskId: "task-under-test",
+			startRevision: repo.revision,
+			baselineFiles: {},
+			chunks: [{ id: "chunk-1", files: ["src/app.ts"] }],
+		}),
+		sessionFamily: () => "minimax",
+		defaultTimeoutMs: 30_000,
+		gate: (verdict, meta) => {
+			writeVerdictToGate(repo.root, verdict, meta);
+		},
+	});
+	try {
+		writeFileSync(join(repo.root, "src/app.ts"), "export const value = 2;\n");
+		const started = review.start({
+			target: "codex",
+			scope: "chunk",
+			chunkId: "chunk-1",
+			requirements: "the change of the task",
+			workspace: repo.root,
+			sender: SENDER,
+		});
+		// The code changes while the reviewer reads it: the review is
+		// about something that is not there any more.
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		writeFileSync(join(repo.root, "src/app.ts"), "export const value = 3;\n");
+		writeFileSync(`${path}.go`, "go\n");
+		const record = await review.wait(started.jobId, 30_000);
+		assert.equal(record?.status, "completed", record?.diagnostic ?? "the review did not finish");
+		assert.equal(record?.stale, true, "the edit of the scope makes the review stale");
+
+		const status = gateStatus(repo);
+		assert.equal(status?.verdict, undefined, "a stale review does not reach the gate");
+	} finally {
+		clis.cleanup();
+		home.cleanup();
+		repo.cleanup();
+	}
+});
+
+test("the agent has no tool that writes a verdict", () => {
+	const names = [
+		AGENT_CONSULT_TOOL,
+		AGENT_JOB_STATUS_TOOL,
+		AGENT_JOB_CANCEL_TOOL,
+		AGENT_BRIDGE_SETUP_TOOL,
+		AGENT_REVIEW_TOOL,
+		AGENT_REVIEW_DISPOSITION_TOOL,
+	];
+	for (const name of names) {
+		assert.ok(
+			!name.includes("verdict") && !name.includes("blackboard") && !name.includes("gate"),
+			`the tool ${name} writes a verdict`,
+		);
+	}
+});
+
+test("the gate holds the source of the verdict", () => {
+	const repo = repository();
+	try {
+		writeVerdictToGate(repo.root, "approved", {
+			jobId: "job-1",
+			digest: "abc",
+			message: "the change is good",
+		});
+		const status = gateStatus(repo);
+		assert.equal(status?.verdict, "approved");
+		assert.equal(status?.verdictSource, "reviewer");
+		assert.equal(status?.verdictJobId, "job-1");
+		assert.equal(status?.verdictDigest, "abc");
+		assert.equal(status?.phase, "approved");
+	} finally {
+		repo.cleanup();
+	}
+});
+
+test("the status of the gate is readable as a file of the project", () => {
+	const repo = repository();
+	try {
+		writeVerdictToGate(repo.root, "blocked", { jobId: "job-2", digest: "def" });
+		const raw = JSON.parse(
+			readFileSync(join(repo.root, ".write-review", "status.json"), "utf8"),
+		);
+		assert.equal(raw.verdict, "blocked");
+		assert.equal(raw.verdictSource, "reviewer");
+	} finally {
+		repo.cleanup();
+	}
+});
