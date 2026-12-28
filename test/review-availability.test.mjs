@@ -1,0 +1,350 @@
+/**
+ * The availability of a reviewer and the queue of the reviews that could
+ * not run.
+ *
+ * The owner decided on 2026-12-28: "Not available" means a usage limit,
+ * a missing sign-in, no network or a timeout, and a second try that
+ * failed as well. An answer of the reviewer is never "not available". The
+ * time when the reviewer is back is read from the words of the machine
+ * when they name one, and the review waits in a file outside the
+ * repository until then.
+ */
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import {
+	chmodSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+	AvailabilityTracker,
+	availabilityOf,
+	backAtOf,
+} from "../harness/agent-communication/review/availability.ts";
+import { ReviewQueue } from "../harness/agent-communication/review/queue.ts";
+import { AgentCommunicationRuntime } from "../harness/agent-communication/runtime.ts";
+import { JobStore } from "../harness/agent-communication/store.ts";
+import { AuthorshipRegistry } from "../harness/agent-communication/review/authorship.ts";
+import { ReviewRuntime } from "../harness/agent-communication/review/runtime.ts";
+import { ReviewStore } from "../harness/agent-communication/review/store.ts";
+
+/**
+ * A repository with one commit, so that a change can be written into it.
+ */
+function repository() {
+	const root = mkdtempSync(join(tmpdir(), "review-availability-repo-"));
+	const git = (args) =>
+		execFileSync("git", args, { cwd: root, encoding: "utf8" });
+	mkdirSync(join(root, "src"), { recursive: true });
+	git(["init", "-q"]);
+	git(["config", "user.email", "review@example.com"]);
+	git(["config", "user.name", "review test"]);
+	writeFileSync(join(root, "src/app.ts"), "export const value = 1;\n");
+	git(["add", "-A"]);
+	git(["commit", "-q", "-m", "base"]);
+	return { root, revision: git(["rev-parse", "HEAD"]).trim() };
+}
+
+/**
+ * The stand-in of the worker of the review.
+ *
+ * The stand-in answers what the file of its answer says, and it fails
+ * with the words of the file of its failure.
+ */
+function standIn(dir, name) {
+	const path = join(dir, name);
+	writeFileSync(
+		path,
+		`#!/usr/bin/env node
+const fs = require("node:fs");
+const self = process.argv[1];
+if (process.argv[2] === "sandbox") { process.exit(0); }
+const mcpAt = process.argv.indexOf("mcp");
+if (mcpAt !== -1 && process.argv[mcpAt + 1] === "list") {
+	process.stdout.write("[]");
+	process.exit(0);
+}
+let data = "";
+process.stdin.on("data", (chunk) => { data += chunk; });
+process.stdin.on("end", () => {
+	if (fs.existsSync(self + ".failure")) {
+		process.stderr.write(fs.readFileSync(self + ".failure", "utf8"));
+		process.exit(1);
+	}
+	let answer = "";
+	if (fs.existsSync(self + ".answer")) answer = fs.readFileSync(self + ".answer", "utf8");
+	process.stdout.write(answer);
+});
+`,
+		"utf8",
+	);
+	chmodSync(path, 0o755);
+	return path;
+}
+
+test("an answer of the reviewer is never a missing reviewer", () => {
+	const answered = availabilityOf("completed", "the reviewer answered");
+	assert.equal(answered.unavailable, false);
+	const refused = availabilityOf(
+		"completed",
+		"the answer of the reviewer is not a review",
+	);
+	assert.equal(refused.unavailable, false);
+});
+
+test("the words of the machine name the reason", () => {
+	assert.equal(
+		availabilityOf("blocked-auth-or-quota", "You have hit your usage limit").reason,
+		"usage-limit",
+	);
+	assert.equal(
+		availabilityOf("blocked-auth-or-quota", "codex is installed but not signed in").reason,
+		"not-signed-in",
+	);
+	assert.equal(
+		availabilityOf("failed", "getaddrinfo ENOTFOUND api.openai.com").reason,
+		"no-network",
+	);
+	assert.equal(availabilityOf("timed-out", "the worker did not answer in time").reason, "timeout");
+	assert.equal(availabilityOf("failed", "something else went wrong").reason, "unknown");
+});
+
+test("the time of the return is read from the words of the machine", () => {
+	const back = backAtOf(
+		"You've hit your usage limit. Try again at Dec 29th, 2026 2:00 AM",
+	);
+	assert.ok(back, "the time is read");
+	// The time without a zone is the time of the machine: the worker of
+	// the vendor runs here and prints its own local time.
+	assert.equal(
+		Date.parse(back),
+		Date.parse("Dec 29, 2026 2:00 AM"),
+		"the time of the return is the time of the machine",
+	);
+	assert.equal(backAtOf("the usage limit is used up"), undefined);
+	assert.equal(backAtOf(""), undefined);
+});
+
+test("the first failure is not a missing reviewer, the second one is", () => {
+	const tracker = new AvailabilityTracker();
+	const first = tracker.observe("codex", "blocked-auth-or-quota", "usage limit");
+	assert.equal(first.unavailable, false);
+	assert.match(first.detail, /first try/);
+	const second = tracker.observe("codex", "blocked-auth-or-quota", "usage limit");
+	assert.equal(second.unavailable, true);
+	assert.match(second.detail, /second try/);
+	// A worker that answered is available again.
+	const answered = tracker.observe("codex", "completed");
+	assert.equal(answered.unavailable, false);
+	const again = tracker.observe("codex", "blocked-auth-or-quota", "usage limit");
+	assert.equal(again.unavailable, false, "the count starts again");
+});
+
+test("the queue waits outside the repository and runs the oldest first", () => {
+	const root = mkdtempSync(join(tmpdir(), "review-queue-root-"));
+	const queue = new ReviewQueue(root);
+	const entry = {
+		taskId: "task-1",
+		target: "codex",
+		scope: "chunk",
+		chunkId: "chunk-1",
+		requirements: "the task adds a value",
+		workspace: "/tmp/workspace",
+		sender: { agentId: "minimax", sessionId: "s1", generation: 1 },
+		reason: "the usage limit is used up",
+		backAt: "2026-12-29T02:00:00.000Z",
+		queuedAt: "2026-12-28T20:00:00.000Z",
+	};
+	queue.add(entry);
+	// The same review is one entry.
+	queue.add({ ...entry, queuedAt: "2026-12-28T21:00:00.000Z" });
+	assert.equal(queue.list().length, 1);
+	// The file is outside the repository.
+	assert.ok(queue.file.startsWith(root));
+	assert.ok(readFileSync(queue.file, "utf8").includes("task-1"));
+	// The entry is due when the time of the return has passed.
+	assert.equal(queue.due(Date.parse("2026-12-28T22:00:00.000Z")).length, 0);
+	assert.equal(queue.due(Date.parse("2026-12-29T03:00:00.000Z")).length, 1);
+	// An entry without a time waits: the worker is tried again.
+	queue.add({ ...entry, chunkId: "chunk-2", backAt: undefined });
+	assert.equal(queue.due(Date.parse("2030-01-01T00:00:00.000Z")).length, 1);
+	// The oldest entry comes first.
+	const oldest = queue.list()[0];
+	assert.equal(oldest.chunkId, "chunk-1");
+	queue.remove(oldest.id);
+	assert.equal(queue.list().length, 1);
+	rmSync(root, { recursive: true, force: true });
+});
+
+test("a queued review runs when the reviewer is back", async () => {
+	const repo = repository();
+	const home = mkdtempSync(join(tmpdir(), "review-queued-home-"));
+	const clis = mkdtempSync(join(tmpdir(), "review-queued-cli-"));
+	const codex = standIn(clis, "codex");
+	const env = { ...process.env, PATH: `${clis}:${process.env.PATH ?? ""}` };
+	const consult = new AgentCommunicationRuntime({
+		store: new JobStore(home),
+		env,
+		stagingRoot: join(home, "staging"),
+		defaultTimeoutMs: 30_000,
+		maxTimeoutMs: 120_000,
+	});
+	const queue = new ReviewQueue(home);
+	const review = new ReviewRuntime({
+		consult,
+		store: new ReviewStore(home),
+		authors: new AuthorshipRegistry(home),
+		scope: () => ({
+			taskId: "task-under-test",
+			startRevision: repo.revision,
+			baselineFiles: {},
+			chunks: [{ id: "chunk-1", files: ["src/app.ts"] }],
+		}),
+		sessionFamily: () => "minimax",
+		defaultTimeoutMs: 30_000,
+		availability: new AvailabilityTracker(),
+		queue,
+	});
+	try {
+		writeFileSync(
+			join(repo.root, "src/app.ts"),
+			"export const value = 1;\nexport const extra = 2;\n",
+		);
+		writeFileSync(
+			codex + ".failure",
+			"You've hit your usage limit. Try again at Dec 29th, 2026 2:00 AM\n",
+			"utf8",
+		);
+		const request = {
+			target: "codex",
+			scope: "chunk",
+			chunkId: "chunk-1",
+			requirements: "the task adds a value to the module",
+			workspace: repo.root,
+			sender: { agentId: "minimax", sessionId: "s1", generation: 1 },
+		};
+		await review.wait(review.start(request).jobId, 30_000);
+		await review.wait(review.start(request).jobId, 30_000);
+		assert.equal(queue.list().length, 1, "the review waits in the queue");
+		// The reviewer is back: the queued review runs.
+		rmSync(codex + ".failure");
+		writeFileSync(
+			codex + ".answer",
+			JSON.stringify({
+				type: "item.completed",
+				item: {
+					type: "agent_message",
+					text: JSON.stringify({
+						verdict: "approved",
+						summary: "The change is as the task asked for.",
+						coverage: ["src/app.ts"],
+						limitations: ["The reviewer did not run the tests."],
+						findings: [],
+					}),
+				},
+				model: "gpt-5-codex",
+			}),
+			"utf8",
+		);
+		// The entry runs when the time of the return has passed.
+		const started = review.runDueReviews(
+			Date.parse("2027-01-01T00:00:00.000Z"),
+		);
+		assert.equal(started.length, 1, "the queued review started");
+		assert.equal(queue.list().length, 0, "the entry left the queue");
+		const record = await review.wait(started[0].jobId, 30_000);
+		assert.equal(record.status, "completed");
+		assert.equal(record.payload?.verdict, "approved");
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+		rmSync(clis, { recursive: true, force: true });
+		rmSync(repo.root, { recursive: true, force: true });
+	}
+});
+
+test("a review of a reviewer that is not available waits in the queue", async () => {
+	const repo = repository();
+	const home = mkdtempSync(join(tmpdir(), "review-availability-home-"));
+	const clis = mkdtempSync(join(tmpdir(), "review-availability-cli-"));
+	const codex = standIn(clis, "codex");
+	const env = { ...process.env, PATH: `${clis}:${process.env.PATH ?? ""}` };
+	delete env.CODEX_BIN;
+	delete env.CLAUDE_BIN;
+	const consult = new AgentCommunicationRuntime({
+		store: new JobStore(home),
+		env,
+		stagingRoot: join(home, "staging"),
+		defaultTimeoutMs: 30_000,
+		maxTimeoutMs: 120_000,
+	});
+	const queue = new ReviewQueue(home);
+	const review = new ReviewRuntime({
+		consult,
+		store: new ReviewStore(home),
+		authors: new AuthorshipRegistry(home),
+		scope: () => ({
+			taskId: "task-under-test",
+			startRevision: repo.revision,
+			baselineFiles: {},
+			chunks: [{ id: "chunk-1", files: ["src/app.ts"] }],
+		}),
+		sessionFamily: () => "minimax",
+		defaultTimeoutMs: 30_000,
+		availability: new AvailabilityTracker(),
+		queue,
+	});
+	try {
+		writeFileSync(
+			join(repo.root, "src/app.ts"),
+			"export const value = 1;\nexport const extra = 2;\n",
+		);
+		writeFileSync(
+			codex + ".failure",
+			"You've hit your usage limit. Try again at Dec 29th, 2026 2:00 AM\n",
+			"utf8",
+		);
+		const started = review.start({
+			target: "codex",
+			scope: "chunk",
+			chunkId: "chunk-1",
+			requirements: "the task adds a value to the module",
+			workspace: repo.root,
+			sender: { agentId: "minimax", sessionId: "s1", generation: 1 },
+		});
+		assert.equal(started.status, "running");
+		const record = await review.wait(started.jobId, 30_000);
+		assert.notEqual(record.status, "completed");
+		// The first failure is not a missing reviewer: nothing waits.
+		assert.equal(queue.list().length, 0);
+		// The second failure that failed as well: the review waits.
+		const second = review.start({
+			target: "codex",
+			scope: "chunk",
+			chunkId: "chunk-1",
+			requirements: "the task adds a value to the module",
+			workspace: repo.root,
+			sender: { agentId: "minimax", sessionId: "s1", generation: 1 },
+		});
+		assert.equal(second.status, "running");
+		await review.wait(second.jobId, 30_000);
+		const entries = queue.list();
+		assert.equal(entries.length, 1, "the review waits in the queue");
+		assert.equal(entries[0].taskId, "task-under-test");
+		assert.equal(entries[0].chunkId, "chunk-1");
+		assert.ok(entries[0].backAt, "the time of the return is known");
+		assert.equal(
+			Date.parse(entries[0].backAt),
+			Date.parse("Dec 29, 2026 2:00 AM"),
+		);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+		rmSync(clis, { recursive: true, force: true });
+		rmSync(repo.root, { recursive: true, force: true });
+	}
+});

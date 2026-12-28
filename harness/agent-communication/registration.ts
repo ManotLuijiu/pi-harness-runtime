@@ -29,6 +29,8 @@ import type { ConsultSender } from "./types.ts";
 import { ReviewAutoStarter } from "./review/auto-starter.ts";
 import { codeDigestOfRepository } from "../code-digest.ts";
 import { AgentEventEmitter } from "../agent-events.ts";
+import { AvailabilityTracker } from "./review/availability.ts";
+import { ReviewQueue } from "./review/queue.ts";
 import type {
 	FinalRun,
 	OpenWorkItem,
@@ -205,6 +207,11 @@ export function registerAgentCommunication(
 		spoolPath: join(root, "agent-events.ndjson"),
 		log: options.log,
 	});
+	// The availability of the workers and the queue of the reviews that
+	// could not run: both are files outside the repository, so a restart
+	// does not lose them.
+	const availability = new AvailabilityTracker();
+	const queue = new ReviewQueue(root);
 	// The reviews are part of the consultation: they reach the same CLIs
 	// of the machine, and the same switch opens them.
 	const review =
@@ -234,6 +241,11 @@ export function registerAgentCommunication(
 			// event waits in the local file of the events.
 			events: (event) =>
 				emitter.send(event).then(() => undefined),
+			// The availability of the workers: a worker that could not
+			// run twice is not available, and the review waits in the
+			// queue until the worker is back.
+			availability,
+			queue,
 		});
 	// The service that starts the review by itself.
 	const autoStart = options.satisfaction

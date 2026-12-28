@@ -64,6 +64,8 @@ import { RoundStore } from "./rounds.ts";
 import { roundInstruction, type RoundAnswer, type RoundFinding } from "./round-request.ts";
 import type { SatisfactionDecision } from "./auto-start.ts";
 import type { AgentEventInput } from "../../agent-events.ts";
+import type { AvailabilityTracker } from "./availability.ts";
+import type { ReviewQueue } from "./queue.ts";
 
 /**
  * One chunk of the task that may be reviewed.
@@ -250,6 +252,20 @@ export interface ReviewRuntimeOptions {
 	 * event for later.
 	 */
 	events?: (event: AgentEventInput) => void | Promise<void>;
+	/**
+	 * The availability of the workers.
+	 *
+	 * A worker that could not run twice is not available: the review of
+	 * the task waits in the queue, and it runs when the worker is back.
+	 */
+	availability?: AvailabilityTracker;
+	/**
+	 * The queue of the reviews that could not run.
+	 *
+	 * The queue is a file outside the repository: a restart does not
+	 * lose it, and the reviews that wait run oldest first.
+	 */
+	queue?: ReviewQueue;
 }
 
 /**
@@ -498,6 +514,14 @@ export class ReviewRuntime {
 	 */
 	private readonly events?: (event: AgentEventInput) => void | Promise<void>;
 	/**
+	 * The availability of the workers.
+	 */
+	private readonly availability?: AvailabilityTracker;
+	/**
+	 * The queue of the reviews that could not run.
+	 */
+	private readonly queue?: ReviewQueue;
+	/**
 	 * The decision of the satisfaction, per task.
 	 *
 	 * The decision is a fact of the session: the session reads the work
@@ -543,6 +567,8 @@ export class ReviewRuntime {
 		this.rounds = options.rounds;
 		this.enforceSatisfaction = options.enforceSatisfaction === true;
 		this.events = options.events;
+		this.availability = options.availability;
+		this.queue = options.queue;
 	}
 
 	/**
@@ -1237,7 +1263,105 @@ export class ReviewRuntime {
 	/**
 	 * The end of a review.
 	 */
+	/**
+	 * Finish a review.
+	 *
+	 * The availability of the worker is read after every review: a
+	 * worker that could not run twice is not available, and the review
+	 * waits in the queue.
+	 */
 	private finish(
+		jobId: string,
+		context: ReviewContext,
+		result: ReviewOutcome,
+	): ReviewRecord {
+		const finished = this.finishReview(jobId, context, result);
+		this.readAvailability(finished, context);
+		return finished;
+	}
+
+	/**
+	 * The availability of the worker, and the queue of the review.
+	 *
+	 * The plan of the owner asks for a second try that failed as well:
+	 * the tracker holds that count. A worker that is not available takes
+	 * the review into the queue, and the review runs when the worker is
+	 * back.
+	 */
+	private readAvailability(record: ReviewRecord, context: ReviewContext): void {
+		if (!this.availability) return;
+		const state = this.availability.observe(
+			record.target,
+			record.status,
+			record.diagnostic,
+		);
+		if (!state.unavailable || !this.queue) return;
+		const queued = this.queue.add({
+			taskId: record.taskId,
+			target: record.target,
+			scope: context.scopeId === "task-diff" ? "task-diff" : "chunk",
+			...(context.scopeId !== "task-diff" ? { chunkId: context.scopeId } : {}),
+			...(context.requirements ? { requirements: context.requirements } : {}),
+			...(context.question ? { question: context.question } : {}),
+			...(context.checkpoint ? { checkpoint: context.checkpoint } : {}),
+			workspace: context.workspace,
+			sender: context.sender,
+			reason: state.detail,
+			...(state.backAt ? { backAt: state.backAt } : {}),
+			queuedAt: new Date(this.now()).toISOString(),
+		});
+		this.log(
+			`[review] ${record.target} is not available: the review of ${queued.taskId} waits in the queue`,
+		);
+		this.emit({
+			kind: "review-round",
+			todo: record.taskId,
+			...(record.round !== undefined ? { round: record.round } : {}),
+			summary: `The reviewer is not available: the review waits in the queue until ${
+				state.backAt ?? "the reviewer is back"
+			}.`,
+			needsOwner: false,
+		});
+	}
+
+	/**
+	 * The reviews that wait and may run now.
+	 *
+	 * The entries that wait run oldest first: the review that waits the
+	 * longest is the first one that runs.
+	 */
+	runDueReviews(now: number = this.now()): ReviewStart[] {
+		if (!this.queue) return [];
+		const started: ReviewStart[] = [];
+		for (const entry of this.queue.due(now)) {
+			const result = this.start({
+				target: entry.target as ConsultTarget,
+				scope: entry.scope,
+				...(entry.chunkId ? { chunkId: entry.chunkId } : {}),
+				...(entry.requirements ? { requirements: entry.requirements } : {}),
+				...(entry.question ? { question: entry.question } : {}),
+				...(entry.checkpoint ? { checkpoint: entry.checkpoint } : {}),
+				workspace: entry.workspace,
+				sender: entry.sender,
+			});
+			if (result.status === "running") {
+				this.queue.remove(entry.id);
+				started.push(result);
+				continue;
+			}
+			this.log(
+				`[review] the queued review of ${entry.taskId} did not start: ${
+					result.diagnostic ?? "unknown reason"
+				}`,
+			);
+		}
+		return started;
+	}
+
+	/**
+	 * The record of a review that is over.
+	 */
+	private finishReview(
 		jobId: string,
 		context: ReviewContext,
 		result: ReviewOutcome,

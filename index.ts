@@ -12217,6 +12217,9 @@ export default async function (pi: ExtensionAPI) {
 	// The timer of the automatic start of the review. It is cleared when
 	// the session stops, so that no poll of a dead session is left behind.
 	let autoStartTimer: ReturnType<typeof setInterval> | null = null;
+	// The timer of the reviews that wait for a reviewer that was not
+	// available. It is cleared with the other one when the session stops.
+	let queuedReviewTimer: ReturnType<typeof setInterval> | null = null;
 	// How often the session looks whether the writer is satisfied. A
 	// minute is often enough: the review of a task follows the tests of
 	// the task, and the tests take longer than that.
@@ -12389,6 +12392,27 @@ export default async function (pi: ExtensionAPI) {
 						);
 					});
 			}, AUTO_START_REVIEW_INTERVAL_MS);
+			// The reviews that could not run because the reviewer was not
+			// available wait in a file outside the repository. They run
+			// when the reviewer is back: the oldest one first.
+			queuedReviewTimer = setInterval(() => {
+				try {
+					const started = registration.review?.runDueReviews() ?? [];
+					for (const review of started) {
+						logToFile(
+							"[agent-communication]",
+							"the queued review started:",
+							review.jobId,
+						);
+					}
+				} catch (error) {
+					logToFile(
+						"[agent-communication]",
+						"the queued reviews did not start:",
+						oneLineError(error),
+					);
+				}
+			}, AUTO_START_REVIEW_INTERVAL_MS);
 		}
 		agentCommunication = {
 			runtime: registration.runtime,
@@ -12403,6 +12427,10 @@ export default async function (pi: ExtensionAPI) {
 		if (autoStartTimer) {
 			clearInterval(autoStartTimer);
 			autoStartTimer = null;
+		}
+		if (queuedReviewTimer) {
+			clearInterval(queuedReviewTimer);
+			queuedReviewTimer = null;
 		}
 	});
 
