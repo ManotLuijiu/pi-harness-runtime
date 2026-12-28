@@ -24,6 +24,7 @@
  *   the changed input.
  */
 
+import { realpathSync } from "node:fs";
 import { collectScope } from "../../../packages/multi-phase-review/dist/index.js";
 import type { IndexEntry } from "../../../packages/multi-phase-review/dist/scope.js";
 import type { AgentCommunicationRuntime } from "../runtime.ts";
@@ -65,7 +66,7 @@ import { roundInstruction, type RoundAnswer, type RoundFinding } from "./round-r
 import type { SatisfactionDecision } from "./auto-start.ts";
 import type { AgentEventInput } from "../../agent-events.ts";
 import type { AvailabilityTracker } from "./availability.ts";
-import type { ReviewQueue } from "./queue.ts";
+import type { QueuedReview, ReviewQueue } from "./queue.ts";
 
 /**
  * One chunk of the task that may be reviewed.
@@ -176,6 +177,79 @@ export interface ReviewRequest {
 	 * is the decision of the agent, and the harness does not refuse it.
 	 */
 	automatic?: boolean;
+	/**
+	 * Does the request come from the queue of the reviews that wait?
+	 *
+	 * The queue knows when the reviewer is back: an entry with a known
+	 * time of the return runs when that time has passed, and an entry
+	 * without one runs after a bounded wait. The queue has already made
+	 * that decision, so the old fact of the availability does not refuse
+	 * the review again. The other rules of an automatic review still
+	 * hold: only Codex runs by itself, and code that was reviewed
+	 * already is not reviewed again.
+	 */
+	queued?: boolean;
+}
+
+/**
+ * Why a review did not start.
+ *
+ * - `request`: the request itself may not run (an unknown reviewer, a
+ *   workspace that is not a path).
+ * - `scope`: the subject of the request is gone (the task, the chunk or
+ *   the change that was to be reviewed).
+ * - `author`: the reviewer wrote the code of the scope, so it may not
+ *   review it.
+ * - `rounds`: the task had its three rounds, and the rule of the owner
+ *   decides now.
+ * - `capture`: the change of the scope could not be read.
+ * - `satisfaction`: the writer is not satisfied with its own work yet.
+ * - `reviewer`: the reviewer is not available.
+ * - `reviewed`: the code of the scope was reviewed already and did not
+ *   change since, so the review has nothing left to do.
+ */
+export type ReviewRefusalKind =
+	| "request"
+	| "scope"
+	| "author"
+	| "rounds"
+	| "capture"
+	| "satisfaction"
+	| "reviewer"
+	| "reviewed"
+	| "unknown";
+
+/**
+ * The refusals that never pass by themselves.
+ *
+ * A refusal of this group waits for the owner: the request may not run
+ * again, and the entry of the queue keeps the words of the refusal
+ * instead of disappearing.
+ */
+const PERMANENT_REFUSALS: ReadonlySet<ReviewRefusalKind> = new Set([
+	"request",
+	"scope",
+	"author",
+	"rounds",
+]);
+
+/**
+ * Are two workspaces the same directory?
+ *
+ * The path of the session is canonical, and the path of a queued entry
+ * is canonical too. The comparison still resolves a link, so that two
+ * names of one directory are one workspace.
+ */
+function sameWorkspace(left: string, right: string): boolean {
+	const a = (left ?? "").trim();
+	const b = (right ?? "").trim();
+	if (a.length === 0 || b.length === 0) return false;
+	if (a === b) return true;
+	try {
+		return realpathSync(a) === realpathSync(b);
+	} catch {
+		return false;
+	}
 }
 
 /**
@@ -190,6 +264,8 @@ export interface ReviewStart {
 	record?: ReviewRecord;
 	/** Why the review did not start. */
 	diagnostic?: string;
+	/** What kind of refusal it was. */
+	refusal?: ReviewRefusalKind;
 }
 
 /**
@@ -204,6 +280,15 @@ export interface ReviewRuntimeOptions {
 	authors: AuthorshipRegistry;
 	/** Reads the state of the task of the session. */
 	scope: ReviewScopeReader;
+	/**
+	 * The workspace of the session.
+	 *
+	 * The file of the queue is shared by the sessions of the machine: a
+	 * queued review of another task or of another workspace waits for its
+	 * own session. The runtime compares the workspace of the entry with
+	 * the workspace of the session before it runs anything.
+	 */
+	workspace?: () => string | undefined;
 	/** The family of the model of the session, when it is known. */
 	sessionFamily?: () => string | undefined;
 	/** The log of the runtime. */
@@ -515,6 +600,7 @@ export class ReviewRuntime {
 	private readonly store: ReviewStore;
 	private readonly authors: AuthorshipRegistry;
 	private readonly scope: ReviewScopeReader;
+	private readonly workspace?: () => string | undefined;
 	private readonly sessionFamily?: () => string | undefined;
 	private readonly log: (message: string) => void;
 	private readonly now: () => number;
@@ -540,6 +626,16 @@ export class ReviewRuntime {
 	 * The queue of the reviews that could not run.
 	 */
 	private readonly queue?: ReviewQueue;
+	/**
+	 * The entries of the queue that a review of this session runs.
+	 *
+	 * A review that came out of the queue is not forgotten when it
+	 * fails: it goes back into the queue, so that the reviewer that is
+	 * still away does not lose the review of the task. The id of the
+	 * entry is the id of the request, so the entry that comes back is
+	 * the same one and not a copy of it.
+	 */
+	private readonly queuedJobs = new Map<string, string>();
 	/**
 	 * The decision of the satisfaction, per task.
 	 *
@@ -576,6 +672,7 @@ export class ReviewRuntime {
 		this.store = options.store;
 		this.authors = options.authors;
 		this.scope = options.scope;
+		this.workspace = options.workspace;
 		this.sessionFamily = options.sessionFamily;
 		this.log = options.log ?? (() => {});
 		this.now = options.now ?? Date.now;
@@ -690,26 +787,34 @@ export class ReviewRuntime {
 	 */
 	start(request: ReviewRequest): ReviewStart {
 		if (!isConsultTarget(request.target)) {
-			return this.refuse(request, `unknown reviewer "${String(request.target)}"`);
+			return this.refuse(
+				request,
+				`unknown reviewer "${String(request.target)}"`,
+				"request",
+			);
 		}
 		const workspace = (request.workspace ?? "").trim();
 		if (!workspace.startsWith("/")) {
-			return this.refuse(request, "the workspace must be an absolute path");
+			return this.refuse(request, "the workspace must be an absolute path", "request");
 		}
 		const source = this.scope();
 		if (!source) {
-			return this.refuse(request, "the task of the session is not known");
+			return this.refuse(request, "the task of the session is not known", "scope");
 		}
 		const resolved = this.resolveScope(source, request);
 		if ("error" in resolved) {
-			return this.refuse(request, resolved.error);
+			return this.refuse(request, resolved.error, "scope");
 		}
 		// The number of the round of this task. A task may have three
 		// rounds, and a fourth one is refused: the rule of the owner
 		// decides after the third round.
 		const round = this.rounds?.nextRound(source.taskId);
 		if (this.rounds && round === null) {
-			return this.refuse(request, this.rounds.refuseRound(source.taskId).reason);
+			return this.refuse(
+				request,
+				this.rounds.refuseRound(source.taskId).reason,
+				"rounds",
+			);
 		}
 		// The gate of the satisfaction: the reviewer of another vendor
 		// reads the change only after the writer is satisfied with its own
@@ -719,12 +824,14 @@ export class ReviewRuntime {
 			return this.refuse(
 				request,
 				"the satisfaction of the task was not read yet: the review starts by itself when the work is done",
+				"satisfaction",
 			);
 		}
 		if (satisfaction && !satisfaction.satisfied) {
 			return this.refuse(
 				request,
 				`the writer is not satisfied yet: ${satisfaction.reason}`,
+				"satisfaction",
 			);
 		}
 		const capture = captureScope(workspace, resolved.files, {
@@ -739,10 +846,15 @@ export class ReviewRuntime {
 			return this.refuse(
 				request,
 				`the change of the scope could not be read: ${capture.problems.join("; ")}`,
+				"capture",
 			);
 		}
 		if (capture.files.length === 0) {
-			return this.refuse(request, "the scope of the review has no change to review");
+			return this.refuse(
+				request,
+				"the scope of the review has no change to review",
+				"scope",
+			);
 		}
 		const requirements = (request.requirements ?? "").trim();
 		// The review that the harness starts by itself reads code that
@@ -752,8 +864,17 @@ export class ReviewRuntime {
 		// the review into the queue, and the review runs when the
 		// reviewer is back.
 		if (request.automatic) {
+			// The harness starts Codex by itself. Claude is started by the
+			// owner alone, so an automatic request for Claude never runs.
+			if (request.target !== "codex") {
+				return this.refuse(
+					request,
+					`the reviewer ${request.target} is started by the owner and not by the harness`,
+					"request",
+				);
+			}
 			const state = this.availability?.of(request.target);
-			if (state?.unavailable === true) {
+			if (state?.unavailable === true && !request.queued) {
 				const reason = `the reviewer ${request.target} is not available`;
 				const queued = this.queue
 					? this.queue.add({
@@ -776,12 +897,14 @@ export class ReviewRuntime {
 					queued
 						? `${reason}: the review waits in the queue`
 						: reason,
+					"reviewer",
 				);
 			}
 			if (this.alreadyReviewed(source.taskId, resolved.scopeId, capture)) {
 				return this.refuse(
 					request,
 					"the code of the task was reviewed already and did not change since",
+					"reviewed",
 				);
 			}
 		}
@@ -795,7 +918,11 @@ export class ReviewRuntime {
 		);
 		const first = parts[0];
 		if (!first) {
-			return this.refuse(request, "the scope of the review has no change to review");
+			return this.refuse(
+				request,
+				"the scope of the review has no change to review",
+				"scope",
+			);
 		}
 		return this.runPart({
 			request,
@@ -941,7 +1068,7 @@ export class ReviewRuntime {
 			incomplete: !this.authors.isComplete(),
 		});
 		if (!decision.allowed) {
-			return this.refuse(request, decision.reason);
+			return this.refuse(request, decision.reason, "author");
 		}
 		// The families of the session are potential authors of the
 		// change: the session that asks for a review is very likely the
@@ -1047,6 +1174,7 @@ export class ReviewRuntime {
 			return this.refuse(
 				request,
 				started.diagnostic ?? "the reviewer was not started",
+				"reviewer",
 			);
 		}
 		// The requirements of a scope are part of its input. When they
@@ -1379,6 +1507,7 @@ export class ReviewRuntime {
 	): ReviewRecord {
 		const finished = this.finishReview(jobId, context, result);
 		this.readAvailability(finished, context);
+		this.settleQueuedEntry(jobId, finished);
 		return finished;
 	}
 
@@ -1397,7 +1526,23 @@ export class ReviewRuntime {
 			record.status,
 			record.diagnostic,
 		);
-		if (!state.unavailable || !this.queue) return;
+		if (!state.unavailable) return;
+		if (record.target !== "codex") {
+			// The harness starts Codex by itself. Another reviewer is
+			// asked for by the owner, so nothing is queued here: the
+			// owner asks again when the reviewer is back.
+			this.log(
+				`[review] ${record.target} is not available: the review of ${record.taskId} waits for the owner`,
+			);
+			this.emit({
+				kind: "parked",
+				todo: record.taskId,
+				summary: `The reviewer ${record.target} is not available: the review waits for the owner.`,
+				needsOwner: true,
+			});
+			return;
+		}
+		if (!this.queue) return;
 		const queued = this.queue.add({
 			taskId: record.taskId,
 			target: record.target,
@@ -1431,33 +1576,169 @@ export class ReviewRuntime {
 	 *
 	 * The entries that wait run oldest first: the review that waits the
 	 * longest is the first one that runs.
+	 *
+	 * The file of the queue is shared by the sessions of the machine.
+	 * An entry of another task or of another workspace waits for its own
+	 * session: it is neither run nor deleted here, because the verdict
+	 * of a review has to reach the gate of its own task.
+	 *
+	 * Only Codex runs by itself. Another reviewer waits for the owner.
 	 */
 	runDueReviews(now: number = this.now()): ReviewStart[] {
 		if (!this.queue) return [];
 		const started: ReviewStart[] = [];
+		const source = this.scope();
+		const taskId = source?.taskId;
+		const workspace = this.workspace?.();
 		for (const entry of this.queue.due(now)) {
-			const result = this.start({
-				target: entry.target as ConsultTarget,
-				scope: entry.scope,
-				...(entry.chunkId ? { chunkId: entry.chunkId } : {}),
-				...(entry.requirements ? { requirements: entry.requirements } : {}),
-				...(entry.question ? { question: entry.question } : {}),
-				...(entry.checkpoint ? { checkpoint: entry.checkpoint } : {}),
-				workspace: entry.workspace,
-				sender: entry.sender,
-			});
+			if (!this.belongsToSession(entry, taskId, workspace)) continue;
+			// The harness starts Codex by itself. Another reviewer is
+			// asked for by the owner.
+			if (entry.target !== "codex") {
+				this.park(
+					entry,
+					`the harness never starts ${entry.target} by itself: the owner asks for it`,
+				);
+				continue;
+			}
+			// The reviewer may still be away: the entry waits longer,
+			// and the wait grows with every try.
+			const state = this.availability?.of(entry.target);
+			if (state?.unavailable === true) {
+				this.log(
+					`[review] ${entry.target} is still not available: the queued review of ${entry.taskId} waits`,
+				);
+			}
+			this.queue.markAttempt(entry.id, new Date(now).toISOString());
+			const result = this.startQueuedReview(entry);
 			if (result.status === "running") {
-				this.queue.remove(entry.id);
+				// The entry stays in the queue while its review runs: a
+				// review that fails comes back into the queue, and a
+				// review that finishes takes the entry with it.
+				this.queue.markRunning(entry.id);
+				this.queuedJobs.set(result.jobId, entry.id);
 				started.push(result);
 				continue;
 			}
-			this.log(
-				`[review] the queued review of ${entry.taskId} did not start: ${
-					result.diagnostic ?? "unknown reason"
-				}`,
-			);
+			this.handleQueuedRefusal(entry, result);
 		}
 		return started;
+	}
+
+	/**
+	 * Say whether the entry belongs to the task and the workspace of
+	 * this session.
+	 *
+	 * The file of the queue is shared by the sessions of the machine.
+	 * An entry of another task or of another workspace waits for its
+	 * own session: it is neither run nor deleted here, because the
+	 * verdict of a review has to reach the gate of its own task.
+	 */
+	private belongsToSession(
+		entry: QueuedReview,
+		taskId: string | undefined,
+		workspace: string | undefined,
+	): boolean {
+		if (!taskId || entry.taskId !== taskId) return false;
+		if (!workspace) return false;
+		return sameWorkspace(entry.workspace, workspace);
+	}
+
+	/**
+	 * The request of the queued review.
+	 *
+	 * The harness starts this review by itself, so the rules of the
+	 * harness apply. The entry came out of the queue, and the queue
+	 * already decided that the reviewer is back: the old fact of the
+	 * availability does not refuse the review again.
+	 */
+	private startQueuedReview(entry: QueuedReview): ReviewStart {
+		return this.start({
+			target: "codex",
+			scope: entry.scope,
+			...(entry.chunkId ? { chunkId: entry.chunkId } : {}),
+			...(entry.requirements ? { requirements: entry.requirements } : {}),
+			...(entry.question ? { question: entry.question } : {}),
+			...(entry.checkpoint ? { checkpoint: entry.checkpoint } : {}),
+			workspace: entry.workspace,
+			sender: entry.sender,
+			automatic: true,
+			queued: true,
+		});
+	}
+
+	/**
+	 * The entry of the queue that a review that did not start belongs
+	 * to.
+	 *
+	 * A refusal that may pass gives the entry back: it waits and is
+	 * tried again. A refusal that never passes waits for the owner.
+	 */
+	private handleQueuedRefusal(entry: QueuedReview, result: ReviewStart): void {
+		const refusal = result.refusal ?? "unknown";
+		if (refusal === "reviewed") {
+			// The code of the scope was reviewed already: the entry
+			// has nothing left to do.
+			this.queue?.remove(entry.id);
+			return;
+		}
+		if (PERMANENT_REFUSALS.has(refusal)) {
+			this.park(entry, result.diagnostic ?? "the review was refused");
+			return;
+		}
+		// The refusal may pass: the entry waits and is tried again.
+		this.queue?.markWaiting(
+			entry.id,
+			result.diagnostic ?? "the review did not start",
+		);
+		this.log(
+			`[review] the queued review of ${entry.taskId} did not start: ${
+				result.diagnostic ?? "unknown reason"
+			}`,
+		);
+	}
+
+	/**
+	 * The entry of the queue that a finished review belongs to.
+	 *
+	 * A review of the queue that finishes takes the entry with it: the
+	 * review of the task is done, and the entry has nothing left to do.
+	 * A review that did not finish gives the entry back, and the entry
+	 * waits for the next try.
+	 */
+	private settleQueuedEntry(jobId: string, record: ReviewRecord): void {
+		const entryId = this.queuedJobs.get(jobId);
+		if (!entryId) return;
+		this.queuedJobs.delete(jobId);
+		const done = record.status === "completed" && record.payload !== undefined;
+		if (done) {
+			this.queue?.remove(entryId);
+			return;
+		}
+		this.queue?.markWaiting(
+			entryId,
+			record.diagnostic ?? "the review did not finish",
+		);
+	}
+
+	/**
+	 * An entry of the queue that waits for the owner.
+	 *
+	 * The entry stays in the file with the words of the refusal: a
+	 * refusal is not a completion, and the owner decides what happens
+	 * with it.
+	 */
+	private park(entry: QueuedReview, reason: string): void {
+		this.queue?.markOwner(entry.id, reason);
+		this.log(
+			`[review] the queued review of ${entry.taskId} waits for the owner: ${reason}`,
+		);
+		this.emit({
+			kind: "parked",
+			todo: entry.taskId,
+			summary: `A queued review waits for the owner: ${reason}`,
+			needsOwner: true,
+		});
 	}
 
 	/**
@@ -2714,13 +2995,22 @@ export class ReviewRuntime {
 
 	/**
 	 * A refusal: a review that never ran.
+	 *
+	 * The kind of the refusal says whether the request may run later: a
+	 * refusal of the scope waits for the owner, a refusal of the
+	 * reviewer is tried again.
 	 */
-	private refuse(_request: ReviewRequest, diagnostic: string): ReviewStart {
+	private refuse(
+		_request: ReviewRequest,
+		diagnostic: string,
+		refusal: ReviewRefusalKind = "unknown",
+	): ReviewStart {
 		this.log(`[review] refused: ${diagnostic}`);
 		return {
 			jobId: "",
 			status: "refused",
 			diagnostic,
+			refusal,
 		};
 	}
 }

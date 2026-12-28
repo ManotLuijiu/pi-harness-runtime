@@ -171,9 +171,25 @@ test("the queue waits outside the repository and runs the oldest first", () => {
 	// The entry is due when the time of the return has passed.
 	assert.equal(queue.due(Date.parse("2026-12-28T22:00:00.000Z")).length, 0);
 	assert.equal(queue.due(Date.parse("2026-12-29T03:00:00.000Z")).length, 1);
-	// An entry without a time waits: the worker is tried again.
+	// An entry without a time waits a bounded time and is tried again:
+	// the time of the worker is unknown, and the review still has to run
+	// when the worker is back.
 	queue.add({ ...entry, chunkId: "chunk-2", backAt: undefined });
-	assert.equal(queue.due(Date.parse("2030-01-01T00:00:00.000Z")).length, 1);
+	assert.equal(
+		queue.due(Date.parse("2026-12-28T20:00:30.000Z")).length,
+		0,
+		"the entry waits before it is tried again",
+	);
+	assert.equal(
+		queue.due(Date.parse("2026-12-28T20:02:00.000Z")).length,
+		1,
+		"the entry without a time is tried again",
+	);
+	assert.equal(
+		queue.due(Date.parse("2030-01-01T00:00:00.000Z")).length,
+		2,
+		"both entries are due",
+	);
 	// The oldest entry comes first.
 	const oldest = queue.list()[0];
 	assert.equal(oldest.chunkId, "chunk-1");
@@ -210,6 +226,10 @@ test("a queued review runs when the reviewer is back", async () => {
 		defaultTimeoutMs: 30_000,
 		availability: new AvailabilityTracker(),
 		queue,
+		// The workspace of the session: the file of the queue is shared
+		// by the sessions of the machine, so a queued review of another
+		// workspace waits for its own session.
+		workspace: () => repo.root,
 	});
 	try {
 		writeFileSync(
@@ -257,10 +277,12 @@ test("a queued review runs when the reviewer is back", async () => {
 			Date.parse("2027-01-01T00:00:00.000Z"),
 		);
 		assert.equal(started.length, 1, "the queued review started");
-		assert.equal(queue.list().length, 0, "the entry left the queue");
 		const record = await review.wait(started[0].jobId, 30_000);
 		assert.equal(record.status, "completed");
 		assert.equal(record.payload?.verdict, "approved");
+		// The review finished: the entry has nothing left to do and
+		// leaves the queue.
+		assert.equal(queue.list().length, 0, "the entry left the queue");
 	} finally {
 		rmSync(home, { recursive: true, force: true });
 		rmSync(clis, { recursive: true, force: true });

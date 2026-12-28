@@ -243,6 +243,11 @@ export function registerAgentCommunication(
 			// and refuses a fourth one.
 			rounds: new RoundStore(root),
 			scope: options.scope ?? (() => undefined),
+			// The workspace of the session: the file of the queue of the
+			// reviews is shared by the sessions of the machine, so a
+			// queued review of another workspace waits for its own
+			// session.
+			workspace: () => canonicalWorkspace(options.workspace()),
 			sessionFamily: options.sessionFamily,
 			log: options.log,
 			// The verdict of the reviewer reaches the gate of the write
