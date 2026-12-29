@@ -16,7 +16,6 @@
 
 import { readFile, writeFile } from "node:fs/promises";
 import { execSync } from "node:child_process";
-import { homedir } from "node:os";
 import { resolve, join } from "node:path";
 import {
 	existsSync,
@@ -35,6 +34,7 @@ import {
 	UnreviewedPushStore,
 	releaseRefusal,
 } from "../harness/agent-communication/review/unreviewed.ts";
+import { harnessRoot } from "../harness/harness-root.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
 
@@ -635,12 +635,18 @@ async function main(): Promise<void> {
 	// unreviewed push is open. An unreviewed push is a change that no
 	// reviewer saw; it waits for the review of Codex, and the release
 	// of `main` waits with it.
-	const unreviewedRoot =
-		process.env.PI_HARNESS_HOME ?? join(homedir(), ".pi-harness-runtime");
-	const refusal = releaseRefusal(
-		"main",
-		new UnreviewedPushStore(unreviewedRoot).open(),
-	);
+	//
+	// The root of the state is the root of the session as well, so the
+	// release sees the pushes that the session recorded.
+	const unreviewedRoot = harnessRoot();
+	const state = new UnreviewedPushStore(unreviewedRoot).state();
+	if (state.unreadable) {
+		console.error(
+			`\n[release] The release is refused: the records of the unreviewed pushes cannot be read: ${state.unreadable}\n`,
+		);
+		process.exit(1);
+	}
+	const refusal = releaseRefusal("main", state.open);
 	if (refusal) {
 		console.error(`\n[release] The release is refused: ${refusal}\n`);
 		process.exit(1);

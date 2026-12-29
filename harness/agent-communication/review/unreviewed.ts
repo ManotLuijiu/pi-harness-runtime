@@ -11,9 +11,10 @@
  * Codex comes later. `main` belongs to the owner: a release is refused
  * while an unreviewed push is open.
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { createHash } from "node:crypto";
+import { atomicWriteFileSync } from "../../../packages/cookie-sanitizer/dist/index.js";
 import type { RiskVerdict } from "./risk.ts";
 
 /**
@@ -110,6 +111,20 @@ export function decideUnreviewedPush(facts: UnreviewedFacts): UnreviewedDecision
 }
 
 /**
+ * The state of the records of the unreviewed pushes.
+ */
+export interface UnreviewedPushState {
+	/** The records that wait for the review of Codex. */
+	open: UnreviewedPush[];
+	/**
+	 * The reason the records could not be read, when they could not be
+	 * read. The state is unknown then, and an unknown state refuses a
+	 * release.
+	 */
+	unreadable?: string;
+}
+
+/**
  * The record of an unreviewed push.
  */
 export interface UnreviewedPush {
@@ -157,6 +172,11 @@ export class UnreviewedPushStore {
 
 	/**
 	 * The records, oldest first.
+	 *
+	 * A file that exists and cannot be read is an error: the records of
+	 * the pushes that wait are not known, and a caller that treats them
+	 * as absent lets a release through that a release of a known state
+	 * would have refused.
 	 */
 	list(): UnreviewedPush[] {
 		const records = this.read();
@@ -168,6 +188,26 @@ export class UnreviewedPushStore {
 	 */
 	open(): UnreviewedPush[] {
 		return this.list().filter((record) => record.status === "open");
+	}
+
+	/**
+	 * The state of the records.
+	 *
+	 * The state names the records that wait, and it names the reason the
+	 * records could not be read when they could not be read. An unknown
+	 * state is not an empty state: the caller of the state has to fail
+	 * closed on it.
+	 */
+	state(): UnreviewedPushState {
+		try {
+			return { open: this.open() };
+		} catch (error) {
+			return {
+				open: [],
+				unreadable:
+					error instanceof Error ? error.message : String(error),
+			};
+		}
 	}
 
 	/**
@@ -209,23 +249,32 @@ export class UnreviewedPushStore {
 
 	/**
 	 * The records of the file.
+	 *
+	 * A file that does not exist has no records. A file that exists and
+	 * cannot be read is an error: an unknown state is not an empty
+	 * state, and a caller that does not know the difference treats a
+	 * push that waits as a push that never happened.
 	 */
 	private read(): UnreviewedPush[] {
-		try {
-			if (!existsSync(this.path)) return [];
-			const parsed = JSON.parse(readFileSync(this.path, "utf8"));
-			return Array.isArray(parsed) ? (parsed as UnreviewedPush[]) : [];
-		} catch {
-			return [];
+		if (!existsSync(this.path)) return [];
+		const text = readFileSync(this.path, "utf8");
+		const parsed = JSON.parse(text) as unknown;
+		if (!Array.isArray(parsed)) {
+			throw new Error(
+				`the records of the unreviewed pushes are not a list: ${this.path}`,
+			);
 		}
+		return parsed as UnreviewedPush[];
 	}
 
 	/**
 	 * Write the records of the file.
+	 *
+	 * The write is atomic: a reader never reads half a file, and an
+	 * interrupted write leaves the records of the moment before.
 	 */
 	private write(records: UnreviewedPush[]): void {
-		mkdirSync(dirname(this.path), { recursive: true });
-		writeFileSync(this.path, `${JSON.stringify(records, null, 2)}\n`, "utf8");
+		atomicWriteFileSync(this.path, `${JSON.stringify(records, null, 2)}\n`);
 	}
 }
 

@@ -7,7 +7,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -129,6 +129,51 @@ test("the record of an unreviewed push lives outside the repository and is never
 		assert.equal(store.list()[0].status, "reviewed");
 		assert.equal(store.list()[0].result, "approved by Codex");
 		assert.equal(store.list()[0].kind, UNREVIEWED_KIND, "the name never changes");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("a record file that cannot be read is an error and not an empty list", () => {
+	const root = mkdtempSync(join(tmpdir(), "review-unreviewed-corrupt-"));
+	try {
+		const store = new UnreviewedPushStore(root);
+		writeFileSync(store.file, "{ this is not json", "utf8");
+		// The records are not known: a caller that treats them as absent
+		// would let a release through that a known state would refuse.
+		assert.throws(() => store.list(), /JSON|records/i);
+		assert.throws(() => store.open(), /JSON|records/i);
+		// The state names the reason, so the caller can fail closed.
+		const state = store.state();
+		assert.equal(state.unreadable !== undefined, true, "the reason is named");
+		assert.equal(state.open.length, 0);
+		// A file that holds something else than a list is an error too.
+		writeFileSync(store.file, JSON.stringify({ not: "a list" }), "utf8");
+		assert.throws(() => store.list(), /not a list/i);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("the records are written atomically, so a reader never reads half a file", () => {
+	const root = mkdtempSync(join(tmpdir(), "review-unreviewed-atomic-"));
+	try {
+		const store = new UnreviewedPushStore(root);
+		store.add({
+			commit: "abc123",
+			digest: "digest-a",
+			reason: "Codex is not available",
+			time: "2026-12-28T18:00:00.000Z",
+			risk: LOW_RISK,
+			todoId: "todo-7",
+		});
+		// The file holds a complete list, and no file of a temporary
+		// write is left behind.
+		const parsed = JSON.parse(readFileSync(store.file, "utf8"));
+		assert.ok(Array.isArray(parsed));
+		assert.equal(parsed.length, 1);
+		const leftovers = readdirSync(root).filter((name) => name.includes(".tmp"));
+		assert.deepEqual(leftovers, [], "a temporary file is left behind");
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

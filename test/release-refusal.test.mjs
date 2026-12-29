@@ -9,7 +9,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { UnreviewedPushStore } from "../harness/agent-communication/review/unreviewed.ts";
@@ -56,6 +56,22 @@ test("the release is refused while an unreviewed push is open", () => {
 		assert.notEqual(refused.code, 0, "the release does not run");
 		assert.match(refused.output, /release is refused/i);
 		assert.match(refused.output, /unreviewed push/i);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("the release is refused when the records of the unreviewed pushes cannot be read", () => {
+	const home = mkdtempSync(join(tmpdir(), "release-refusal-corrupt-"));
+	try {
+		// The file of the records is corrupt: the pushes that wait are
+		// not known. An unknown state refuses the release, it does not
+		// allow it.
+		writeFileSync(join(home, "unreviewed-pushes.json"), "{ broken", "utf8");
+		const refused = release(home);
+		assert.notEqual(refused.code, 0, "the release does not run");
+		assert.match(refused.output, /release is refused/i);
+		assert.match(refused.output, /cannot be read/i);
 	} finally {
 		rmSync(home, { recursive: true, force: true });
 	}

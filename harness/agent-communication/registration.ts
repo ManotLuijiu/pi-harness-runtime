@@ -13,7 +13,6 @@
 
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { AgentCommunicationRuntime } from "./runtime.ts";
 import type { ConsultJobEvent } from "./runtime.ts";
@@ -32,6 +31,7 @@ import { AgentEventEmitter } from "../agent-events.ts";
 import { AvailabilityTracker } from "./review/availability.ts";
 import { ReviewQueue } from "./review/queue.ts";
 import { UnreviewedPushStore } from "./review/unreviewed.ts";
+import { harnessRoot } from "../harness-root.ts";
 import { classifyChange, type ChangedFile, type RiskVerdict } from "./review/risk.ts";
 import type {
 	FinalRun,
@@ -200,7 +200,7 @@ export function registerAgentCommunication(
 	options: AgentCommunicationRegistrationOptions,
 ): AgentCommunicationRegistration | undefined {
 	if (!agentCommunicationEnabled()) return undefined;
-	const root = options.root ?? join(homedir(), ".pi-harness-runtime");
+	const root = harnessRoot({ root: options.root });
 	const agentId = randomUUID();
 	const runtime =
 		options.runtime ??
