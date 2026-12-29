@@ -44,6 +44,36 @@ test("the digest of a scope changes when the content changes", () => {
 	rmSync(root, { recursive: true, force: true });
 });
 
+test("a relative path of the scope is relative to the root and not to the working directory", () => {
+	const root = tempDir("code-digest-relative-");
+	mkdirSync(join(root, "harness"), { recursive: true });
+	writeFileSync(join(root, "harness", "x.ts"), "export const x = 1;\n");
+	const outside = tempDir("code-digest-outside-");
+	const previous = process.cwd();
+	try {
+		// The working directory is outside the root: the path of the
+		// scope is resolved against the root, so the file is part of the
+		// digest and not dropped.
+		process.chdir(outside);
+		const before = codeDigestOfPaths(root, ["harness/x.ts"]);
+		const absolute = codeDigestOfPaths(root, [join(root, "harness", "x.ts")]);
+		assert.equal(before, absolute, "the relative path names the same file");
+		writeFileSync(join(root, "harness", "x.ts"), "export const x = 2;\n");
+		const after = codeDigestOfPaths(root, ["harness/x.ts"]);
+		assert.notEqual(before, after, "the edit of a nested file is seen");
+
+		// The working directory is a subdirectory of the root: the path
+		// of the scope is still resolved against the root.
+		process.chdir(join(root, "harness"));
+		const nested = codeDigestOfPaths(root, ["harness/x.ts"]);
+		assert.equal(nested, after, "the nested working directory changes nothing");
+	} finally {
+		process.chdir(previous);
+		rmSync(outside, { recursive: true, force: true });
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test("the digest of a scope does not depend on the order of the paths", () => {
 	const root = tempDir("code-digest-order-");
 	writeFileSync(join(root, "a.ts"), "a\n");

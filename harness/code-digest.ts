@@ -27,7 +27,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { join, relative, sep } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 
 /**
  * One file of a scope, with the hash of its content.
@@ -153,10 +153,14 @@ export function codeDigestOfRepository(root: string): string {
 
 /**
  * The path of a file, relative to the root, with POSIX separators.
+ *
+ * A relative path is relative to the root, not to the working
+ * directory: a scope of `harness/x.ts` names the same file whatever
+ * directory the process runs in.
  */
 function toRelativePath(root: string, path: string): string | null {
 	if (!path) return null;
-	const absolute = path.startsWith(sep) || path.includes("/") ? path : join(root, path);
+	const absolute = isAbsolute(path) ? path : join(root, path);
 	const relativePath = relative(root, absolute);
 	if (!relativePath || relativePath.startsWith("..")) return null;
 	return relativePath.split(sep).join("/");
