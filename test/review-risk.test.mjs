@@ -9,13 +9,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
 	classifyChange,
 	classifyRisk,
+	isBuildOutputDir,
+	isLockFile,
 	parseRiskLists,
+	reasonOfFile,
 	riskListsAtRevision,
 } from "../harness/agent-communication/review/risk.ts";
 
@@ -246,4 +249,80 @@ test("the lists of a file that cannot be read have no rules", () => {
 	assert.equal(lists.maxChangedLines, 400);
 	assert.equal(lists.maxFiles, 15);
 	assert.deepEqual(lists.lowRiskPaths, []);
+});
+
+test("a lock file and the build output are dangerous, and they do not count for the size", () => {
+	// The lock file is a dependency of the machine: the plan counts a
+	// change without it, and it is dangerous anyway.
+	const lock = classifyRisk([{ path: "bun.lock", added: 400 }], LISTS);
+	assert.equal(lock.dangerous, true);
+	assert.match(lock.reasons.join(" "), /lock file/);
+	assert.equal(lock.files, 0, "the lock file does not count for the size");
+	assert.equal(lock.lines, 0, "the lock file does not count for the size");
+	// The same for a lock file in a package.
+	const nested = classifyRisk([{ path: "packages/x/bun.lock", added: 5 }], LISTS);
+	assert.equal(nested.dangerous, true);
+	assert.match(nested.reasons.join(" "), /lock file/);
+	// The build output runs in production: it is dangerous as well.
+	const dist = classifyRisk(
+		[{ path: "packages/write-review/dist/index.js", added: 3 }],
+		LISTS,
+	);
+	assert.equal(dist.dangerous, true);
+	assert.match(dist.reasons.join(" "), /build output/);
+	assert.equal(dist.files, 0, "the build output does not count for the size");
+	assert.equal(dist.lines, 0, "the build output does not count for the size");
+});
+
+test("the rules see every file, and not only the counted ones", () => {
+	// The file is on the list of the dangerous paths, and it is build
+	// output as well: the rule of the path is not skipped because the
+	// file does not count for the size.
+	const reason = reasonOfFile(
+		{ path: "packages/write-review/dist/index.js", added: 1 },
+		LISTS,
+	);
+	assert.ok(reason, "the rule of the path runs");
+	// The build output of a package that is not on the list is still
+	// dangerous: the rules of the low risk do not cover it.
+	const other = reasonOfFile({ path: "packages/other/dist/index.js", added: 1 }, LISTS);
+	assert.ok(other, "the build output is dangerous");
+	assert.match(other, /build output/);
+	// A file that is neither low risk nor dangerous is unknown.
+	const unknown = reasonOfFile({ path: "src/app.ts", added: 1 }, LISTS);
+	assert.match(unknown ?? "", /cannot classify/);
+	// A documentation file is low risk.
+	assert.equal(reasonOfFile({ path: "docs/page.md", added: 1 }, LISTS), undefined);
+	assert.equal(isLockFile("bun.lock"), true);
+	assert.equal(isLockFile("packages/x/bun.lock"), true);
+	assert.equal(isLockFile("src/app.ts"), false);
+	assert.equal(isBuildOutputDir("packages/x/dist/index.js"), true);
+	assert.equal(isBuildOutputDir("src/dist.ts"), false);
+});
+
+test("a change without a file is unknown, and an unknown change is dangerous", () => {
+	const verdict = classifyRisk([], LISTS);
+	assert.equal(verdict.dangerous, true);
+	assert.match(verdict.reasons.join(" "), /no file/);
+});
+
+test("the lists of the repository name the dependency manifests and the nested rules files", () => {
+	// The lists of the machine: a dependency manifest and a nested rules
+	// file are dangerous, even though the low risk patterns of the texts
+	// and of the documents would cover them.
+	const text = readFileSync(
+		new URL("../harness/agent-communication/review/risk-lists.json", import.meta.url),
+		"utf8",
+	);
+	const lists = parseRiskLists(text);
+	const requirements = classifyRisk([{ path: "requirements.txt", added: 1 }], lists);
+	assert.equal(requirements.dangerous, true);
+	assert.match(requirements.reasons.join(" "), /rules of the review/);
+	const nested = classifyRisk([{ path: "packages/x/AGENTS.md", added: 1 }], lists);
+	assert.equal(nested.dangerous, true);
+	assert.match(nested.reasons.join(" "), /rules of the review/);
+	const rules = classifyRisk([{ path: "packages/x/RULES.md", added: 1 }], lists);
+	assert.equal(rules.dangerous, true);
+	const textFile = classifyRisk([{ path: "docs/notes.txt", added: 1 }], lists);
+	assert.equal(textFile.dangerous, false, "a text of the documentation is low risk");
 });

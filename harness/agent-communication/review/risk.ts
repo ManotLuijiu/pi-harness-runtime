@@ -180,9 +180,36 @@ export function wordsOf(path: string): string[] {
 
 /**
  * Is the file the build output or a lock file?
+ *
+ * The exclusion holds for the size of a change only: the plan counts a
+ * change without the build output and the lock files. The rules of the
+ * risk see every file.
  */
 export function isBuildOutput(path: string): boolean {
-	if (LOCK_FILES.includes(path)) return true;
+	if (isLockFile(path)) return true;
+	return isBuildOutputDir(path);
+}
+
+/**
+ * Is the file a lock file?
+ *
+ * A lock file is a dependency of the machine: its name tells it, at
+ * every depth of the repository.
+ */
+export function isLockFile(path: string): boolean {
+	const name = path.slice(path.lastIndexOf("/") + 1);
+	return LOCK_FILES.includes(name);
+}
+
+/**
+ * Is the file the build output?
+ *
+ * The name of a directory tells it: a file called `dist.ts` is code,
+ * and a file under `packages/x/dist` is not. The name differs from the
+ * helper of the code digest on purpose: this one knows the
+ * `node_modules` of the machine as well.
+ */
+export function isBuildOutputDir(path: string): boolean {
 	return BUILD_OUTPUT.some((prefix) => path.startsWith(prefix) || path.includes(`/${prefix}`));
 }
 
@@ -235,6 +262,46 @@ export function weakeningOf(file: ChangedFile): string[] {
 }
 
 /**
+ * The reason why one file is dangerous, if it is.
+ *
+ * The rules see every file of the change: the exclusion of the build
+ * output and the lock files holds for the size of the change only.
+ */
+export function reasonOfFile(
+	entry: ChangedFile,
+	lists: RiskLists,
+): string | undefined {
+	if (isLockFile(entry.path)) {
+		// A lock file is a dependency of the machine: the plan counts a
+		// change without it, and it is dangerous anyway.
+		return `the change touches a lock file: ${entry.path}`;
+	}
+	if (isBuildOutputDir(entry.path)) {
+		// The build output is not source: it runs in production, and the
+		// rules of the low risk do not cover it.
+		return `the change touches the build output: ${entry.path}`;
+	}
+	if (matchesAny(entry.path, lists.dangerousPaths)) {
+		return `the change touches the rules of the review: ${entry.path}`;
+	}
+	const words = new Set(wordsOf(entry.path));
+	const dangerous = lists.dangerousWords.find((word) => words.has(word));
+	if (dangerous) {
+		return `the change touches "${dangerous}": ${entry.path}`;
+	}
+	if (isTestFile(entry.path)) {
+		const weakening = weakeningOf(entry);
+		if (weakening.length > 0) {
+			return `the change weakens a test (${weakening[0]}): ${entry.path}`;
+		}
+	}
+	if (!matchesAny(entry.path, lists.lowRiskPaths)) {
+		return `the change touches a file the rules cannot classify: ${entry.path}`;
+	}
+	return undefined;
+}
+
+/**
  * Classify a change.
  *
  * The verdict is the verdict of the rules: one hit is enough, and a file
@@ -246,6 +313,9 @@ export function classifyRisk(
 ): RiskVerdict {
 	const reasons: string[] = [];
 	let file: string | undefined;
+	// The size of the change is counted without the build output and the
+	// lock files. The exclusion is for the count only: the rules see
+	// every file of the change.
 	const counted = files.filter((entry) => !isBuildOutput(entry.path));
 	const lines = counted.reduce(
 		(total, entry) => total + (entry.added ?? 0) + (entry.removed ?? 0),
@@ -257,33 +327,15 @@ export function classifyRisk(
 		if (file === undefined) file = path;
 	};
 
-	for (const entry of counted) {
-		if (matchesAny(entry.path, lists.dangerousPaths)) {
-			hit(`the change touches the rules of the review: ${entry.path}`, entry.path);
-			continue;
-		}
-		const words = new Set(wordsOf(entry.path));
-		const dangerous = lists.dangerousWords.find((word) => words.has(word));
-		if (dangerous) {
-			hit(
-				`the change touches "${dangerous}": ${entry.path}`,
-				entry.path,
-			);
-			continue;
-		}
-		if (isTestFile(entry.path)) {
-			const weakening = weakeningOf(entry);
-			if (weakening.length > 0) {
-				hit(
-					`the change weakens a test (${weakening[0]}): ${entry.path}`,
-					entry.path,
-				);
-				continue;
-			}
-		}
-		if (!matchesAny(entry.path, lists.lowRiskPaths)) {
-			hit(`the change touches a file the rules cannot classify: ${entry.path}`, entry.path);
-		}
+	if (files.length === 0) {
+		// A change without a file is a change the rules cannot read:
+		// it is unknown, and an unknown change is dangerous.
+		reasons.push("the change has no file: the change is unknown");
+	}
+
+	for (const entry of files) {
+		const reason = reasonOfFile(entry, lists);
+		if (reason !== undefined) hit(reason, entry.path);
 	}
 
 	if (counted.length > lists.maxFiles) {
