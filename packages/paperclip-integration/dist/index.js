@@ -128,6 +128,8 @@ export class PaperclipWatcher {
     undelivered = new Set();
     identified = false;
     polling = false;
+    stopped = false;
+    lastPollProblem = "";
     agentName = "agent";
     constructor(config, options) {
         this.client = new PaperclipClient(config);
@@ -144,27 +146,18 @@ export class PaperclipWatcher {
         }, this.options.pollIntervalMs ?? 30_000);
         await this.poll();
     }
-    /**
-     * Ask Paperclip who this agent is. A key that is refused stays refused,
-     * so the watcher stops then.
-     */
+    /** Ask Paperclip who this agent is. */
     async identify() {
-        try {
-            const me = await this.client.getAgentMe();
-            this.agentName = me.name;
-            this.identified = true;
-        }
-        catch (err) {
-            if (err instanceof PaperclipApiError && (err.status === 401 || err.status === 403)) {
-                this.stop();
-            }
-            throw err;
-        }
+        const me = await this.client.getAgentMe();
+        this.agentName = me.name;
+        this.identified = true;
     }
     /**
      * Stop polling
      */
     stop() {
+        // A poll that runs now takes no task any more.
+        this.stopped = true;
         if (this.timer) {
             clearInterval(this.timer);
             this.timer = null;
@@ -183,19 +176,39 @@ export class PaperclipWatcher {
             return;
         this.polling = true;
         try {
+            const projects = this.options.projects();
+            if (projects.length === 0 && this.undelivered.size === 0)
+                return;
             if (!this.identified)
                 await this.identify();
-            for (const item of await this.client.getInbox()) {
+            const inbox = await this.client.getInbox();
+            this.lastPollProblem = "";
+            const reservedByOthers = new Set();
+            for (const item of inbox) {
                 if (this.seenIds.has(item.id))
                     continue;
                 // Only a task that waits is new work. A task in progress was
                 // taken already, and a blocked one waits for somebody. The
                 // exception is a task that this session took and did not hand
-                // to the agent.
+                // to the agent. It stays here also when the owner changed the
+                // folders since: nobody else knows of the claim.
                 const isWaiting = item.status === "todo" && item.dependencyReady !== false;
                 const isOurs = item.status === "in_progress" && this.undelivered.has(item.id);
                 if (!isWaiting && !isOurs)
                     continue;
+                // The task of another project belongs to another session.
+                const project = item.projectId ?? "";
+                if (!isOurs && !projects.includes(project))
+                    continue;
+                if (reservedByOthers.has(project))
+                    continue;
+                // Only for the moment of taking a task: a session that holds a
+                // project longer could keep a healthy one from its tasks.
+                const release = this.options.reserve(project);
+                if (!release) {
+                    reservedByOthers.add(project);
+                    continue;
+                }
                 try {
                     // One task at a time: the agent is busy with it now.
                     if (await this.route(item))
@@ -205,10 +218,13 @@ export class PaperclipWatcher {
                     // The task stays unseen, so the next poll tries it again.
                     this.report(`Could not take ${item.identifier}`, err);
                 }
+                finally {
+                    release();
+                }
             }
         }
         catch (err) {
-            this.report("Poll failed", err);
+            this.reportPoll(err);
         }
         finally {
             this.polling = false;
@@ -229,7 +245,10 @@ export class PaperclipWatcher {
             this.seenIds.add(item.id);
             return false;
         }
-        // The list can be older than the issue.
+        // The list can be older than the issue: the human may have moved it to
+        // another project or changed its status, or another session took it.
+        if ((issue.projectId ?? null) !== (item.projectId ?? null))
+            return false;
         const isOurs = issue.status === "in_progress" && this.undelivered.has(issue.id);
         if (issue.status !== "todo" && !isOurs)
             return false;
@@ -241,8 +260,7 @@ export class PaperclipWatcher {
         // to the waiting ones: this session may end before the agent is free.
         // When that fails, the task stays ours and a later poll hands it over.
         if (!this.isFree()) {
-            await this.client.updateIssueStatus(issue.id, "todo");
-            this.undelivered.delete(issue.id);
+            await this.giveBack(issue.id);
             return true;
         }
         const priority = issue.priority ? `\nPriority: ${issue.priority}` : "";
@@ -278,8 +296,44 @@ export class PaperclipWatcher {
             throw err;
         }
     }
+    /**
+     * Set a claimed task back to waiting.
+     *
+     * The human can cancel or close the task while it is claimed. That
+     * decision stays, so the task is read again first.
+     */
+    async giveBack(issueId) {
+        const status = await this.statusForGiveBack(issueId);
+        // The change is sent once. When its answer is lost it may have
+        // arrived, and a second one could undo the claim of somebody else.
+        if (status === "in_progress") {
+            await this.client.updateIssueStatus(issueId, "todo");
+        }
+        this.undelivered.delete(issueId);
+    }
+    /**
+     * A running watcher tries again at a later poll. One that stopped has no
+     * later poll: it reads up to three times, and without any answer it
+     * takes the task for its own, because it claimed it a moment ago.
+     */
+    async statusForGiveBack(issueId) {
+        for (let attempt = 1;; attempt++) {
+            try {
+                return (await this.client.getIssue(issueId)).status;
+            }
+            catch (err) {
+                if (attempt < 3)
+                    continue;
+                if (this.stopped)
+                    return "in_progress";
+                throw err;
+            }
+        }
+    }
     /** Pi throws when its session was replaced. Such an agent takes nothing. */
     isFree() {
+        if (this.stopped)
+            return false;
         try {
             return this.options.isFree();
         }
@@ -287,8 +341,15 @@ export class PaperclipWatcher {
             return false;
         }
     }
+    /** Every poll would repeat the same line, so only a change is written. */
+    reportPoll(err) {
+        const problem = err instanceof Error ? err.message : String(err);
+        if (problem !== this.lastPollProblem)
+            this.report("Poll failed", err);
+        this.lastPollProblem = problem;
+    }
     report(what, err) {
-        console.error(`[paperclip] ${what}: ${err instanceof Error ? err.message : String(err)}`);
+        this.options.log(`${what}: ${err instanceof Error ? err.message : String(err)}`);
     }
 }
 // ---------------------------------------------------------------------------

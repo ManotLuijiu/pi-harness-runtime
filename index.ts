@@ -432,6 +432,7 @@ import {
 	handoffLeaseKeys,
 	handoffLeaseOwner,
 } from "./harness/handoff-lease.ts";
+import { PaperclipSession } from "./harness/paperclip-session.ts";
 import type { ProviderFailure } from "./harness/provider-failure.ts";
 import {
 	createProviderRecoveryController,
@@ -13148,16 +13149,35 @@ export default async function (pi: ExtensionAPI) {
 	if (hasPaperclipConfig()) {
 		const paperclipConfig = getPaperclipConfig();
 		if (paperclipConfig) {
-			const watcher = new PaperclipWatcher(paperclipConfig, {
-				nc,
-				// A failure reaches the watcher, which tries the task again.
-				sendUserMessage: (content, opts) =>
-					sendHarnessMessage(pi, content, opts as { deliverAs: "steer" }),
-				isFree: () => activeExtensionContext?.isIdle?.() === true,
-				pollIntervalMs: 30_000,
+			// The watcher lives as long as the session.
+			let stopPaperclip: (() => void) | undefined;
+			pi.on("session_start", (_event, ctx) => {
+				stopPaperclip?.();
+				const session = new PaperclipSession({
+					runtimeDir: join(homedir(), ".pi-harness-runtime"),
+					// A resumed session works in its own folder, which can differ
+					// from the folder that Pi was started in.
+					workspace: () => ctx.cwd,
+					log: (message) => logToFile("[paperclip]", message),
+				});
+				const watcher = new PaperclipWatcher(paperclipConfig, {
+					nc,
+					// A failure reaches the watcher, which tries the task again.
+					sendUserMessage: (content, opts) =>
+						sendHarnessMessage(pi, content, opts as { deliverAs: "steer" }),
+					isFree: () => activeExtensionContext?.isIdle?.() === true,
+					projects: () => session.projects(),
+					reserve: (project) => session.reserve(project),
+					log: (message) => logToFile("[paperclip]", message),
+					pollIntervalMs: 30_000,
+				});
+				stopPaperclip = () => watcher.stop();
+				void watcher.start();
 			});
-			void watcher.start();
-			// pi.on("session_end", () => watcher.stop()); // Removed - type error
+			pi.on("session_shutdown", () => {
+				stopPaperclip?.();
+				stopPaperclip = undefined;
+			});
 		}
 	} else {
 		logToFile("[paperclip]", "Not configured. Set PAPERCLIP_API_KEY or write API key to ~/.pi-harness-runtime/keys/paperclip-api-key.txt");

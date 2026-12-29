@@ -13,16 +13,13 @@ import {
 } from "../packages/paperclip-integration/dist/index.js";
 
 const realFetch = globalThis.fetch;
-const realError = console.error;
 afterEach(() => {
 	globalThis.fetch = realFetch;
-	console.error = realError;
 });
 
 /** A server with these issues. It records every request. */
 function fakeServer(issues, { refusePatch = false, losePatchAnswer = false } = {}) {
 	const requests = [];
-	console.error = () => {};
 	globalThis.fetch = async (url, init = {}) => {
 		const { pathname } = new URL(url);
 		const method = init.method ?? "GET";
@@ -50,19 +47,21 @@ function fakeServer(issues, { refusePatch = false, losePatchAnswer = false } = {
 async function run(polls = 1) {
 	const sent = [];
 	const events = [];
+	const lines = [];
 	const watcher = new PaperclipWatcher(
 		{ baseUrl: "https://paperclip.test/api", apiKey: "key" },
 		{
+			log: (line) => void lines.push(line),
 			nc: async (event) => void events.push(event),
 			sendUserMessage: (content) => void sent.push(content),
-			isFree: () => true,
+			isFree: () => true, projects: () => ["p1"], reserve: () => () => {},
 			pollIntervalMs: 3_600_000,
 		},
 	);
 	await watcher.start();
 	for (let i = 1; i < polls; i++) await watcher.pollNow();
 	watcher.stop();
-	return { sent, events };
+	return { sent, events, lines };
 }
 
 const issue = (over) => ({
@@ -71,6 +70,7 @@ const issue = (over) => ({
 	title: "Fix the login",
 	status: "todo",
 	priority: "high",
+	projectId: "p1",
 	description: "The page is white.",
 	...over,
 });
@@ -120,7 +120,9 @@ test("an issue that the harness wrote never comes back as work", async () => {
 
 test("a task that could not be claimed is not started", async () => {
 	const requests = fakeServer([issue()], { refusePatch: true });
-	assert.deepEqual((await run(2)).sent, []);
+	const { sent, lines } = await run(2);
+	assert.deepEqual(sent, []);
+	assert.match(lines[0], /PAP-1.*409/, "the log names the reason");
 	assert.equal(requests.filter((entry) => entry.startsWith("PATCH")).length, 2, "the next poll tries again");
 });
 
@@ -130,7 +132,7 @@ test("two polls at the same time take a task once", async () => {
 	const sent = [];
 	const watcher = new PaperclipWatcher(
 		{ baseUrl: "https://paperclip.test", apiKey: "key" },
-		{ nc: async () => {}, sendUserMessage: (content) => void sent.push(content), isFree: () => true, pollIntervalMs: 3_600_000 },
+		{ log: () => {}, nc: async () => {}, sendUserMessage: (content) => void sent.push(content), isFree: () => true, projects: () => ["p1"], reserve: () => () => {}, pollIntervalMs: 3_600_000 },
 	);
 	await watcher.start();
 	issues.push(issue());
@@ -153,12 +155,12 @@ test("a task that the agent did not accept is handed over again", async () => {
 	const watcher = new PaperclipWatcher(
 		{ baseUrl: "https://paperclip.test", apiKey: "key" },
 		{
-			nc: async () => {},
+			log: () => {}, nc: async () => {},
 			sendUserMessage: (content) => {
 				sent.push(content);
 				if (sent.length === 1) throw new Error("the agent is not ready");
 			},
-			isFree: () => true,
+			isFree: () => true, projects: () => ["p1"], reserve: () => () => {},
 			pollIntervalMs: 3_600_000,
 		},
 	);
@@ -190,7 +192,7 @@ function watcherOf(isFree) {
 	const sent = [];
 	const watcher = new PaperclipWatcher(
 		{ baseUrl: "https://paperclip.test", apiKey: "key" },
-		{ nc: async () => {}, sendUserMessage: (content) => void sent.push(content), isFree, pollIntervalMs: 3_600_000 },
+		{ log: () => {}, nc: async () => {}, sendUserMessage: (content) => void sent.push(content), isFree, projects: () => ["p1"], reserve: () => () => {}, pollIntervalMs: 3_600_000 },
 	);
 	return { watcher, sent };
 }
@@ -232,7 +234,7 @@ test("one task is handed over at a time", async () => {
 	watcher.stop();
 });
 
-test("a server that is down at the start is asked again, a refused key is not", async () => {
+test("a server that is down at the start is asked again", async () => {
 	fakeServer([issue()]);
 	const answer = globalThis.fetch;
 	globalThis.fetch = async () => {
@@ -245,11 +247,6 @@ test("a server that is down at the start is asked again, a refused key is not", 
 	await watcher.pollNow();
 	watcher.stop();
 	assert.equal(sent.length, 1);
-
-	globalThis.fetch = async () => new Response("{}", { status: 401 });
-	const refused = watcherOf(() => true).watcher;
-	await refused.start();
-	assert.equal(refused.timer, null);
 });
 
 test("a session that was replaced does not break the poll", async () => {
@@ -262,5 +259,228 @@ test("a session that was replaced does not break the poll", async () => {
 	await watcher.pollNow();
 	watcher.stop();
 	assert.deepEqual(sent, []);
+	assert.equal(issues[0].status, "todo");
+});
+
+test("the task of another project, or of none, is left alone", async () => {
+	const issues = [issue({ projectId: "p2" }), issue({ id: "i2", projectId: null })];
+	fakeServer(issues);
+	assert.deepEqual((await run(2)).sent, []);
+	assert.deepEqual(issues.map((entry) => entry.status), ["todo", "todo"]);
+});
+
+test("a task that the human cancels during the claim stays cancelled", async () => {
+	const issues = [issue()];
+	fakeServer(issues);
+	const answer = globalThis.fetch;
+	globalThis.fetch = async (url, init) => {
+		const response = await answer(url, init);
+		// The human cancels right after the claim arrived.
+		if (init?.method === "PATCH" && issues[0].status === "in_progress") issues[0].status = "cancelled";
+		return response;
+	};
+	const { watcher, sent } = watcherOf(() => issues[0].status !== "cancelled");
+	await watcher.start();
+	watcher.stop();
+	assert.equal(issues[0].status, "cancelled");
+	assert.deepEqual(sent, []);
+});
+
+test("a watcher that was stopped takes nothing any more", async () => {
+	const issues = [issue()];
+	fakeServer(issues);
+	const { watcher, sent } = watcherOf(() => true);
+	watcher.stop();
+	await watcher.pollNow();
+	assert.deepEqual(sent, []);
+	assert.equal(issues[0].status, "todo");
+});
+
+test("a task that was moved to another project after the list is not taken", async () => {
+	const issues = [issue()];
+	fakeServer(issues);
+	const answer = globalThis.fetch;
+	globalThis.fetch = async (url, init) => {
+		const response = await answer(url, init);
+		if (String(url).endsWith("inbox-lite")) issues[0].projectId = "p2";
+		return response;
+	};
+	assert.deepEqual((await run()).sent, []);
+	assert.equal(issues[0].status, "todo");
+});
+
+test("a task is given back with one change, also when its answer is lost", async () => {
+	const issues = [issue()];
+	const requests = fakeServer(issues);
+	const answer = globalThis.fetch;
+	globalThis.fetch = async (url, init) => {
+		const response = await answer(url, init);
+		if (init?.method === "PATCH" && issues[0].status === "todo") {
+			// Somebody else takes the task at once, and our answer is lost.
+			issues[0].status = "in_progress";
+			throw new TypeError("the connection was closed");
+		}
+		return response;
+	};
+	// The agent becomes busy when the claim arrives.
+	const { watcher } = watcherOf(() => issues[0].status === "todo");
+	await watcher.start();
+	watcher.stop();
+	assert.equal(requests.filter((entry) => entry.startsWith("PATCH")).length, 2, "one claim, one give-back");
+	assert.equal(issues[0].status, "in_progress");
+});
+
+/** Two watchers that share the lock of one project, as two sessions do. */
+function sharedWatchers(count = 2) {
+	let taken = false;
+	const sent = [];
+	const watchers = Array.from({ length: count }, (_, index) => new PaperclipWatcher(
+		{ baseUrl: "https://paperclip.test", apiKey: `key-${index}` },
+		{
+			log: () => {}, nc: async () => {}, isFree: () => true, projects: () => ["p1"], pollIntervalMs: 3_600_000,
+			sendUserMessage: () => void sent.push(index),
+			reserve: () => {
+				if (taken) return undefined;
+				taken = true;
+				return () => void (taken = false);
+			},
+		},
+	));
+	return { watchers, sent, isTaken: () => taken };
+}
+
+test("two sessions that poll at the same time take a task once", async () => {
+	fakeServer([issue()]);
+	const { watchers, sent, isTaken } = sharedWatchers();
+	await Promise.all(watchers.map((watcher) => watcher.start()));
+	await Promise.all(watchers.map((watcher) => watcher.pollNow()));
+	watchers.forEach((watcher) => watcher.stop());
+	assert.equal(sent.length, 1);
+	assert.equal(isTaken(), false);
+});
+
+for (const status of [401, 403, 404, 503]) {
+	test(`a session that gets ${status} keeps no healthy one from the tasks`, async () => {
+		const issues = [];
+		fakeServer(issues);
+		const answer = globalThis.fetch;
+		let broken = false;
+		globalThis.fetch = async (url, init) =>
+			broken && JSON.stringify(init.headers).includes("key-0") ? new Response("{}", { status }) : answer(url, init);
+		const { watchers, sent, isTaken } = sharedWatchers();
+		await Promise.all(watchers.map((watcher) => watcher.start()));
+		broken = true;
+		issues.push(issue());
+		await watchers[0].pollNow();
+		assert.equal(isTaken(), false);
+		await watchers[1].pollNow();
+		assert.deepEqual(sent, [1]);
+		// The problem was short: the first session goes on by itself.
+		broken = false;
+		issues.push(issue({ id: "i2", identifier: "PAP-2" }));
+		await watchers[0].pollNow();
+		watchers.forEach((watcher) => watcher.stop());
+		assert.deepEqual(sent, [1, 0]);
+	});
+}
+
+test("the session that claimed a task delivers it after an outage, whoever polls in between", async () => {
+	const issues = [issue()];
+	fakeServer(issues);
+	const answer = globalThis.fetch;
+	const { watchers, sent, isTaken } = sharedWatchers();
+	globalThis.fetch = async (url, init) => {
+		const response = await answer(url, init);
+		if (init?.method === "PATCH") throw new TypeError("the connection was closed");
+		return response;
+	};
+	await watchers[0].start();
+	assert.equal(issues[0].status, "in_progress");
+	for (const status of [503, 401]) {
+		globalThis.fetch = async () => new Response("{}", { status });
+		await watchers[0].pollNow();
+	}
+	globalThis.fetch = answer;
+	await watchers[1].start();
+	assert.deepEqual(sent, []);
+	await watchers[0].pollNow();
+	watchers.forEach((watcher) => watcher.stop());
+	assert.deepEqual(sent, [0]);
+	assert.equal(isTaken(), false);
+});
+
+test("a session that ends during a claim gives the task back, then the project", async () => {
+	const issues = [issue()];
+	fakeServer(issues);
+	const answer = globalThis.fetch;
+	let lost = 0;
+	const { watchers, sent, isTaken } = sharedWatchers(1);
+	globalThis.fetch = async (url, init) => {
+		if (issues[0].status === "in_progress" && lost++ === 0) throw new TypeError("no connection");
+		const response = await answer(url, init);
+		if (init?.method === "PATCH" && issues[0].status === "in_progress") watchers[0].stop();
+		return response;
+	};
+	await watchers[0].start();
+	assert.equal(issues[0].status, "todo");
+	assert.deepEqual(sent, []);
+	assert.equal(isTaken(), false);
+});
+
+test("a claim whose answer was lost is finished here, also when the owner moved the project", async () => {
+	const issues = [issue()];
+	fakeServer(issues);
+	const answer = globalThis.fetch;
+	let projects = ["p1"];
+	const sent = [];
+	const watcher = new PaperclipWatcher(
+		{ baseUrl: "https://paperclip.test", apiKey: "key" },
+		{ log: () => {}, nc: async () => {}, sendUserMessage: () => void sent.push(1), isFree: () => true, projects: () => projects, reserve: () => () => {}, pollIntervalMs: 3_600_000 },
+	);
+	globalThis.fetch = async (url, init) => {
+		const response = await answer(url, init);
+		if (init?.method === "PATCH") throw new TypeError("the connection was closed");
+		return response;
+	};
+	await watcher.start();
+	assert.equal(issues[0].status, "in_progress");
+	globalThis.fetch = answer;
+	projects = [];
+	issues.push(issue({ id: "i2", identifier: "PAP-2" }));
+	await watcher.pollNow();
+	await watcher.pollNow();
+	watcher.stop();
+	assert.equal(issues[0].status, "in_progress");
+	assert.deepEqual(sent, [1], "the claimed task, and no new one");
+	assert.equal(issues[1].status, "todo");
+});
+
+test("a project that another session reserves does not hold up the next project", async () => {
+	const issues = [issue(), issue({ id: "i2", identifier: "PAP-2", projectId: "p2" })];
+	fakeServer(issues);
+	const sent = [];
+	const watcher = new PaperclipWatcher(
+		{ baseUrl: "https://paperclip.test", apiKey: "key" },
+		{ log: () => {}, nc: async () => {}, sendUserMessage: (content) => void sent.push(content), isFree: () => true, projects: () => ["p1", "p2"], reserve: (project) => (project === "p1" ? undefined : () => {}), pollIntervalMs: 3_600_000 },
+	);
+	await watcher.start();
+	watcher.stop();
+	assert.equal(sent.length, 1);
+	assert.match(sent[0], /PAP-2/);
+	assert.equal(issues[0].status, "todo");
+});
+
+test("a session that ends gives its claim back also when nothing can be read", async () => {
+	const issues = [issue()];
+	fakeServer(issues);
+	const answer = globalThis.fetch;
+	const { watchers } = sharedWatchers(1);
+	globalThis.fetch = async (url, init) => {
+		if (issues[0].status === "in_progress" && init?.method !== "PATCH") return new Response("{}", { status: 503 });
+		const response = await answer(url, init);
+		if (init?.method === "PATCH" && issues[0].status === "in_progress") watchers[0].stop();
+		return response;
+	};
+	await watchers[0].start();
 	assert.equal(issues[0].status, "todo");
 });

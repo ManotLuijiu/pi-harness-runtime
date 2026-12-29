@@ -693,6 +693,49 @@ publication never names a file of another project.
 - It never exposes the credentials of the harness to the worker: the
   environment of the server carries the workspace and nothing else.
 
+## Paperclip: take tasks from a board
+
+A Pi session can take tasks that are assigned to its agent in
+[Paperclip](https://github.com/paperclipai/paperclip). The connection is off until
+all three files below exist.
+
+**1. The address and the key of the agent.** The second command waits for the key:
+paste it, press Enter, then Ctrl+D. The key then stays out of the shell history.
+
+```bash
+echo "https://paperclip.example.com" > ~/.pi-harness-runtime/keys/paperclip-base-url.txt
+install -m 600 /dev/stdin ~/.pi-harness-runtime/keys/paperclip-api-key.txt
+```
+
+Restart Pi after a change of these two files.
+
+**2. Which Paperclip project belongs to which folder.** Write it once into
+`~/.pi-harness-runtime/paperclip-projects.json`:
+
+```json
+{
+  "<Paperclip project ID>": "/home/me/my-app",
+  "<another project ID>": "/home/me/my-blog"
+}
+```
+
+A change of this file needs no restart.
+
+The rules:
+
+- A session takes only the tasks of the project of its own folder. A folder inside
+  that folder counts as well.
+- A task without a project, or of a project that is not in the file, is never taken.
+  Choose a project when you create a task.
+- Two sessions never take the same task. Two open sessions of the same folder can take
+  two different tasks and then work side by side in it, so keep one session open per
+  folder when you do not want that.
+- A task is taken when its status is `todo`, nothing blocks it and the agent is idle.
+  The agent takes one task at a time, and the task becomes `in_progress`.
+- When no task arrives, look for `[paperclip]` in the harness log: it names problems with
+  the connection and the file. A task of a project that is not mapped to the folder is
+  skipped without a line in the log.
+
 ## Example Session
 
 ```

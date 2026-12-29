@@ -42,6 +42,7 @@ export interface PaperclipIssue {
     assigneeId?: string;
     assigneeName?: string;
     description?: string;
+    projectId?: string | null;
     createdAt: string;
     updatedAt: string;
 }
@@ -62,6 +63,7 @@ export interface PaperclipInboxItem {
     title: string;
     status: string;
     priority?: string;
+    projectId?: string | null;
     /** False while another task blocks this one. */
     dependencyReady?: boolean;
 }
@@ -130,6 +132,16 @@ export interface PaperclipWatcherOptions {
      * Paperclip until the agent is free.
      */
     isFree: () => boolean;
+    /** The Paperclip projects whose tasks this session may take. Asked for each poll. */
+    projects: () => string[];
+    /**
+     * Keep the other sessions away from the tasks of a project while this one
+     * takes a task. Returns the function that ends it, or undefined when
+     * another session takes a task of the project now.
+     */
+    reserve: (projectId: string) => (() => void) | undefined;
+    /** Where the reasons are written when no task arrives. */
+    log: (message: string) => void;
     /** Poll interval in ms (default: 30s) */
     pollIntervalMs?: number;
 }
@@ -142,16 +154,15 @@ export declare class PaperclipWatcher {
     private undelivered;
     private identified;
     private polling;
+    private stopped;
+    private lastPollProblem;
     private agentName;
     constructor(config: PaperclipConfig, options: PaperclipWatcherOptions);
     /**
      * Start polling the Paperclip inbox
      */
     start(): Promise<void>;
-    /**
-     * Ask Paperclip who this agent is. A key that is refused stays refused,
-     * so the watcher stops then.
-     */
+    /** Ask Paperclip who this agent is. */
     private identify;
     /**
      * Stop polling
@@ -180,8 +191,23 @@ export declare class PaperclipWatcher {
      * An answer that refuses the change means that the task is not ours.
      */
     private claim;
+    /**
+     * Set a claimed task back to waiting.
+     *
+     * The human can cancel or close the task while it is claimed. That
+     * decision stays, so the task is read again first.
+     */
+    private giveBack;
+    /**
+     * A running watcher tries again at a later poll. One that stopped has no
+     * later poll: it reads up to three times, and without any answer it
+     * takes the task for its own, because it claimed it a moment ago.
+     */
+    private statusForGiveBack;
     /** Pi throws when its session was replaced. Such an agent takes nothing. */
     private isFree;
+    /** Every poll would repeat the same line, so only a change is written. */
+    private reportPoll;
     private report;
 }
 /**
