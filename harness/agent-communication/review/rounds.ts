@@ -167,6 +167,14 @@ export interface RoundRecord {
 	findings: OwnerRuleFinding[];
 	/** When the round was recorded. */
 	at: number;
+	/**
+	 * Was the code of the round changed while the reviewer was reading it?
+	 *
+	 * A round that is stale is about a code that is not there any more.
+	 * The rule of the owner escalates such a round: nobody reviewed the
+	 * code that would be committed, so the owner decides.
+	 */
+	stale?: boolean;
 }
 
 /**

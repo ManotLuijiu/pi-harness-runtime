@@ -17,6 +17,7 @@
 
 import { WriteReviewBlackboard } from "../../../packages/write-review/dist/index.js";
 import type { OwnerRelease, Verdict } from "../../../packages/write-review/dist/index.js";
+import type { ReleaseRecord } from "./rounds.ts";
 
 /**
  * What the gate learns about a verdict.
@@ -61,6 +62,31 @@ export function writeVerdictToGate(
 		jobId: meta.jobId,
 		digest: meta.digest,
 	});
+}
+
+/**
+ * The shape of the gate for a release by the rule of the owner.
+ *
+ * The record of the rounds is the record of the harness: it holds the
+ * fields of the reviewer and the number of the round. The gate holds the
+ * shape of the write review: the round, the reason, the findings that are
+ * open and the time of the release.
+ *
+ * The words of a finding become its summary, and the time of the record
+ * becomes the time of the gate.
+ */
+export function ownerReleaseOf(record: ReleaseRecord): OwnerRelease {
+	return {
+		round: record.round,
+		reason: record.reason,
+		findings: record.findings.map((finding) => ({
+			id: finding.id,
+			severity: finding.severity,
+			...(finding.evidence ? { summary: finding.evidence } : {}),
+		})),
+		at: new Date(record.at).toISOString(),
+		...(record.commit ? { commit: record.commit } : {}),
+	};
 }
 
 /**

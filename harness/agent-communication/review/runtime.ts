@@ -61,7 +61,14 @@ import { excludeFromReview } from "./scope-filter.ts";
 import { splitPatchIntoParts } from "./parts.ts";
 import type { PatchPart } from "./parts.ts";
 import { ReviewStore, type FindingDisposition, type ReviewRecord } from "./store.ts";
-import { RoundStore } from "./rounds.ts";
+import {
+	decideByOwnerRule,
+	MAX_REVIEW_ROUNDS,
+	RoundStore,
+	type OwnerRuleFinding,
+	type ReleaseRecord,
+	type RoundRecord,
+} from "./rounds.ts";
 import { roundInstruction, type RoundAnswer, type RoundFinding } from "./round-request.ts";
 import type { SatisfactionDecision } from "./auto-start.ts";
 import type { AgentEventInput } from "../../agent-events.ts";
@@ -329,6 +336,15 @@ export interface ReviewRuntimeOptions {
 	 * the question of the round from the round before it.
 	 */
 	rounds?: RoundStore;
+	/**
+	 * The gate the release by the rule of the owner reaches.
+	 *
+	 * A release is not an approval: the reviewer did not approve the
+	 * code, the rule of the owner allowed it after the third round. The
+	 * runtime hands the release over and the caller writes it to the
+	 * gate beside the verdict of the reviewer, never as one.
+	 */
+	ownerRelease?: (release: ReleaseRecord) => void;
 	/**
 	 * The gate of the satisfaction.
 	 *
@@ -623,6 +639,13 @@ export class ReviewRuntime {
 	/** The state of the rounds of the tasks. */
 	private readonly rounds?: RoundStore;
 	/**
+	 * The gate the release by the rule of the owner reaches.
+	 *
+	 * The release is a decision of the rule of the owner and not a
+	 * verdict of the reviewer, so it has a gate of its own.
+	 */
+	private readonly ownerRelease?: (release: ReleaseRecord) => void;
+	/**
 	 * The events of the rounds.
 	 *
 	 * The event goes to the channels of the machine, and a channel that
@@ -692,6 +715,7 @@ export class ReviewRuntime {
 		this.patchLimit = options.patchLimit ?? DEFAULT_PATCH_LIMIT;
 		this.gate = options.gate;
 		this.rounds = options.rounds;
+		this.ownerRelease = options.ownerRelease;
 		this.enforceSatisfaction = options.enforceSatisfaction === true;
 		this.events = options.events;
 		this.availability = options.availability;
@@ -821,6 +845,9 @@ export class ReviewRuntime {
 		// decides after the third round.
 		const round = this.rounds?.nextRound(source.taskId);
 		if (this.rounds && round === null) {
+			// The task had its three rounds. The rule of the owner
+			// decides now, and it decides once for the task.
+			this.applyOwnerRule(source.taskId);
 			return this.refuse(
 				request,
 				this.rounds.refuseRound(source.taskId).reason,
@@ -1997,7 +2024,12 @@ export class ReviewRuntime {
 		this.store.write(finished);
 		this.contexts.delete(jobId);
 		this.publishVerdict(finished);
-		this.recordRound(finished);
+		const recorded = this.recordRound(finished);
+		// The rule of the owner decides after the third round, and only
+		// when the reviewer did not approve the code.
+		if (recorded && recorded.round === MAX_REVIEW_ROUNDS) {
+			this.applyOwnerRule(finished.taskId);
+		}
 		// The end of the round is a fact of the work: the channels show
 		// the verdict of the reviewer and the findings that are open.
 		this.emit({
@@ -2076,18 +2108,21 @@ export class ReviewRuntime {
 	 * writer. A review that failed has no verdict and no findings, and
 	 * it is not a round of the task: the next review of the task asks
 	 * the same question again.
+	 *
+	 * The recorded round is returned, so that the caller knows that a
+	 * new round of the task exists and may read what was stored.
 	 */
-	private recordRound(record: ReviewRecord): void {
-		if (!this.rounds) return;
-		if (record.status !== "completed") return;
-		if (!record.payload) return;
+	private recordRound(record: ReviewRecord): RoundRecord | undefined {
+		if (!this.rounds) return undefined;
+		if (record.status !== "completed") return undefined;
+		if (!record.payload) return undefined;
 		const round = record.round ?? this.roundNumberOf(record);
 		// The parts of a split change share one round: the round of the
 		// task is counted once, and not once per part.
 		const known = this.rounds
 			.read(record.taskId)
 			.rounds.some((entry) => entry.round === round);
-		if (known) return;
+		if (known) return undefined;
 		// The round is recorded when every part of the attempt is over.
 		// A part that failed means that the change was not read
 		// completely: the round is not used yet, and the try that comes
@@ -2097,7 +2132,7 @@ export class ReviewRuntime {
 			...attempt.map((other) => other.part?.total ?? 1),
 			1,
 		);
-		if (attempt.length < total) return;
+		if (attempt.length < total) return undefined;
 		// The verdict of the round is the verdict of all its parts, and
 		// the findings of the round are the findings of all its parts: a
 		// finding of the second part is as open as a finding of the
@@ -2115,13 +2150,145 @@ export class ReviewRuntime {
 					: {}),
 				evidence: finding.evidence,
 			}));
-		this.rounds.recordRound(record.taskId, {
+		// The round is stale when one of its parts is stale: the code
+		// that was reviewed is not the code that is there now, and a
+		// later clean part does not hide that.
+		const stale = attempt.some((other) => other.stale === true);
+		const stored: RoundRecord = {
 			round,
 			jobId: record.jobId,
 			digest: record.contentDigest ?? record.digest,
 			verdict: aggregate?.verdict ?? record.payload.verdict,
 			findings,
 			at: this.now(),
+			...(stale ? { stale: true } : {}),
+		};
+		this.rounds.recordRound(record.taskId, stored);
+		return stored;
+	}
+
+	/**
+	 * The rule of the owner decides after the third round.
+	 *
+	 * The rule is read from the fields that the reviewer named: the
+	 * impact of a finding and how it compares with the code of `develop`.
+	 * The runtime never decides them and never fills them in.
+	 *
+	 * The rule runs once for a task: the release or the escalation of
+	 * the task is in the state of its rounds, and a task that has one
+	 * of them does not get a second decision.
+	 *
+	 * A round that the reviewer approved needs no rule, and a round that
+	 * is stale is about a code that is not there any more: the owner
+	 * decides in both cases.
+	 */
+	private applyOwnerRule(taskId: string): void {
+		if (!this.rounds) return;
+		const state = this.rounds.read(taskId);
+		// The rule already decided for this task.
+		if (state.release || state.escalation) return;
+		const round = state.rounds.find((entry) => entry.round === MAX_REVIEW_ROUNDS);
+		if (!round) return;
+		// The reviewer approved the code: there is nothing left to
+		// decide, and an approval is not a release.
+		if (round.verdict === "approved") return;
+		const findings = round.findings;
+		// A stale round is about a code that is not there any more: a
+		// fix that was made after the last review was not reviewed.
+		if (round.stale) {
+			this.escalateToOwner(
+				taskId,
+				round,
+				"the code changed while the reviewer was reading it, so nobody reviewed the code that would be committed",
+				findings,
+			);
+			return;
+		}
+		// A blocked round did not read the change completely, so what is
+		// still open is not known.
+		if (round.verdict === "blocked") {
+			this.escalateToOwner(
+				taskId,
+				round,
+				"the third round did not read the change completely, so the owner decides",
+				findings,
+			);
+			return;
+		}
+		const outcome = decideByOwnerRule(findings);
+		if (outcome.action === "release") {
+			this.releaseByOwnerRule(taskId, round, outcome.reason, outcome.findings);
+			return;
+		}
+		this.escalateToOwner(taskId, round, outcome.reason, outcome.findings);
+	}
+
+	/**
+	 * The owner allowed the code after the third round.
+	 *
+	 * A release is not an approval: the reviewer did not approve the
+	 * code, the rule of the owner allowed it. The release is recorded
+	 * beside the verdict of the reviewer and never as one.
+	 */
+	private releaseByOwnerRule(
+		taskId: string,
+		round: RoundRecord,
+		reason: string,
+		findings: OwnerRuleFinding[],
+	): void {
+		const release: ReleaseRecord = {
+			round: round.round,
+			reason,
+			findings,
+			at: this.now(),
+		};
+		this.rounds?.recordRelease(taskId, release);
+		// The gate is written by the caller: the runtime does not know
+		// the blackboard of the write review. A gate that cannot be
+		// written does not lose the release: the record of the rounds
+		// holds it.
+		try {
+			this.ownerRelease?.(release);
+		} catch (error) {
+			this.log(
+				`[review] the gate of the release could not be written: ${
+					error instanceof Error ? error.message : String(error)
+				}`,
+			);
+		}
+		this.emit({
+			kind: "decided-for-owner",
+			todo: taskId,
+			round: round.round,
+			summary: `The rule of the owner released the change of round ${round.round}: ${reason}. ${findings.length} finding(s) stay open.`,
+			needsOwner: false,
+		});
+	}
+
+	/**
+	 * The owner has to decide about the code.
+	 *
+	 * Nothing is pushed: the todo waits on its own branch, and the
+	 * owner decides with the card of the decision.
+	 */
+	private escalateToOwner(
+		taskId: string,
+		round: RoundRecord,
+		reason: string,
+		findings: OwnerRuleFinding[],
+	): void {
+		this.rounds?.recordEscalation(taskId, {
+			round: round.round,
+			reason,
+			findings,
+			at: this.now(),
+		});
+		this.emit({
+			kind: "owner-question",
+			todo: taskId,
+			round: round.round,
+			summary: `The change of round ${round.round} waits for the owner: ${reason}. ${findings.length} finding(s) stay open.`,
+			needsOwner: true,
 		});
 	}
 

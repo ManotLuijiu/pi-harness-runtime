@@ -20,7 +20,7 @@ import { AuthorshipRegistry } from "./review/authorship.ts";
 import { ReviewRuntime } from "./review/runtime.ts";
 import { RoundStore } from "./review/rounds.ts";
 import type { ReviewScopeReader } from "./review/runtime.ts";
-import { writeVerdictToGate } from "./review/gate.ts";
+import { writeVerdictToGate, ownerReleaseOf, writeOwnerReleaseToGate } from "./review/gate.ts";
 import { ReviewStore } from "./review/store.ts";
 import { JobStore } from "./store.ts";
 import type { AgentCommunicationToolOptions } from "./tools.ts";
@@ -255,6 +255,15 @@ export function registerAgentCommunication(
 			// writes it.
 			gate: (verdict, meta) => {
 				writeVerdictToGate(options.workspace(), verdict, meta);
+			},
+			// A release by the rule of the owner reaches the gate of the
+			// write review beside the verdict of the reviewer: it is
+			// recorded as a release, and never as an approval.
+			ownerRelease: (release) => {
+				writeOwnerReleaseToGate(
+					options.workspace(),
+					ownerReleaseOf(release),
+				);
 			},
 			// The gate of the satisfaction: a reviewer of another vendor
 			// reads the change only after the writer is satisfied with
