@@ -537,6 +537,22 @@ Codex reads its configuration when a session starts. A session that was
 already running when the entry was added loads the bridge for the first time
 after it was reopened once.
 
+The same setup writes one rule for Codex into `AGENTS.md` of the Codex config
+home (`~/.codex/AGENTS.md`): when you ask Codex to review work of MiniMax or
+Pi, it sends the complete review to the mailbox of Pi, and you copy nothing.
+Findings arrive as work to fix, and a review without findings as information.
+Say "only tell me" when a review shall stay in the chat. Codex reads the rule
+when a new session starts.
+
+- Only the block between the two `pi-harness-runtime` marks belongs to the
+  harness. The rest of the file stays as it is.
+- A block that you edited is left alone.
+- Remove the block to switch the rule off: it is not added again.
+  `harness-codex setup` adds it again.
+- A link, or a file with broken marks, is left alone.
+- Codex ignores `AGENTS.md` when `AGENTS.override.md` exists. `harness-codex
+  doctor` tells you when that is the case.
+
 The automatic setup can be skipped:
 
 - The environment variable `PI_HARNESS_CODEX_AUTOSETUP=0` skips a run.

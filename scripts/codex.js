@@ -7,6 +7,7 @@ import { homedir, hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { canonicalizePath, expandHome, matchingRegistrations } from "../packages/plan-handoff/dist/index.js";
+import { applyReviewRule, inspectReviewRule, replaceRuleFile, ruleWrittenMessage } from "./codex-review-rule.js";
 
 export const serverName = "pi-harness";
 export const bridgePath = fileURLToPath(new URL("../packages/agent-bridge/dist/cli.js", import.meta.url));
@@ -589,6 +590,37 @@ function run(action) {
 	return doctor(entry.transport);
 }
 
+/**
+ * Add the rule for reviews to the result of a command.
+ *
+ * The setup writes the rule when the bridge is registered, also after the
+ * user removed it: running the command is asking for it. The doctor only
+ * reads. The rule never changes the status of the command.
+ */
+function withReviewRule(action, result) {
+	const configHome = effectiveConfigHome();
+	if (action === "doctor") {
+		const reviewRule = inspectReviewRule({ configHome });
+		return { ...result, reviewRule, message: `${result.message}\n${reviewRule.message}` };
+	}
+	if (!["configured", "already-configured"].includes(result.status)) return result;
+	const rule = applyReviewRule({
+		configHome,
+		force: true,
+		// The entry is read again right before the write, as in the
+		// automatic setup.
+		write: (path, expected, next) =>
+			replaceRuleFile(path, expected, next, () => {
+				const { entry } = readRegistration();
+				return entry?.enabled === true && isInstalledBridge(entry.transport);
+			}),
+	});
+	const message = rule.status === "written"
+		? ruleWrittenMessage(rule.path)
+		: inspectReviewRule({ configHome }).message;
+	return { ...result, message: `${result.message}\n${message}` };
+}
+
 function main(args) {
 	const [action, flag] = args;
 	if (args.length === 0 || (args.length === 1 && ["--help", "-h"].includes(action))) {
@@ -601,7 +633,7 @@ function main(args) {
 		process.exitCode = 2;
 		return;
 	}
-	const result = run(action);
+	const result = withReviewRule(action, run(action));
 	console.log(json ? JSON.stringify(result) : result.message);
 	if (!["ready", "configured", "already-configured"].includes(result.status)) process.exitCode = 1;
 }

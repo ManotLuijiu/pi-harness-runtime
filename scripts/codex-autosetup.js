@@ -31,6 +31,11 @@
  * config home (`CODEX_HOME` or `~/.codex`), so two config homes never share
  * it.
  *
+ * When the entry is ours, the script also keeps the rule for reviews in
+ * `AGENTS.md` of the config home (see `codex-review-rule.js`). The outcome of
+ * the registration does not depend on it: the rule has a result of its own,
+ * and one line is printed when the rule was written.
+ *
  * The attempts for one config home are serialized with a lock that is
  * created atomically. The configuration is read again under the lock before
  * anything is written, and an interrupted attempt leaves a stale lock that
@@ -86,8 +91,10 @@ const ownPath = fileURLToPath(import.meta.url);
  * module from loading.
  */
 let shared = null;
+let reviewRule = null;
 try {
 	shared = await import("./codex.js");
+	reviewRule = await import("./codex-review-rule.js");
 } catch {
 	shared = null;
 }
@@ -260,6 +267,16 @@ export function releaseLock(lock) {
 	}
 }
 
+/** Append one record to the local log. */
+function appendLog(record, home) {
+	try {
+		mkdirSync(logDirectory(home), { recursive: true });
+		appendFileSync(join(logDirectory(home), "codex-autosetup.jsonl"), `${JSON.stringify(record)}\n`);
+	} catch {
+		// A log that cannot be written never changes the outcome.
+	}
+}
+
 /**
  * The outcome of a run, without anything that the Codex CLI printed.
  *
@@ -270,12 +287,7 @@ function report(outcome, reason, extra = {}, home = homedir()) {
 	// The record names the config home by its key, never by its path: a
 	// local log never carries a path of the user.
 	const record = { at: new Date().toISOString(), source: "codex-autosetup", outcome, reason, ...extra };
-	try {
-		mkdirSync(logDirectory(home), { recursive: true });
-		appendFileSync(join(logDirectory(home), "codex-autosetup.jsonl"), `${JSON.stringify(record)}\n`);
-	} catch {
-		// A log that cannot be written never changes the outcome.
-	}
+	appendLog(record, home);
 	try {
 		mkdirSync(stateDirectory(home), { recursive: true });
 		writeJsonAtomic(join(stateDirectory(home), "last-outcome.json"), record);
@@ -337,12 +349,59 @@ function registerUnderLock(codex, env, configHome, key, home) {
 /**
  * Run the automatic setup.
  *
- * The function never throws: every failure becomes the outcome `failed`.
+ * The rule needs the tools of the bridge, so it is only written when the
+ * entry of the bridge is ours. The function never throws.
  */
 export async function autoSetup(options = {}) {
 	const env = options.env ?? process.env;
 	const home = options.home ?? homedir();
+	const result = await registerBridge(env, home);
+	if (![OUTCOMES.setupComplete, OUTCOMES.alreadyPresent].includes(result.outcome)) return result;
+	return { ...result, reviewRule: writeReviewRule(env, home) };
+}
 
+/** Write the rule for reviews under the lock of the config home. */
+function writeReviewRule(env, home) {
+	let result = { status: "failed" };
+	let key;
+	try {
+		const codex = sharedLogic();
+		const configHome = codex.effectiveConfigHome(env, home);
+		key = configHomeKey(configHome);
+		const lock = acquireLock(configHome, home);
+		if (!lock.acquired) {
+			result = { status: "locked" };
+		} else {
+			try {
+				result = reviewRule.applyReviewRule({
+					configHome,
+					home,
+					// The entry is read again right before a write: the rule
+					// must not name a server that somebody else put there.
+					write: (path, expected, next) =>
+						reviewRule.replaceRuleFile(path, expected, next, () =>
+							classify(codex.readRegistration(env).entry, codex.isInstalledBridge) === "ours"),
+				});
+			} finally {
+				releaseLock(lock);
+			}
+		}
+	} catch {
+		// The rule is optional: its failure never changes the outcome.
+	}
+	if (result.status !== "present") {
+		appendLog({
+			at: new Date().toISOString(),
+			source: "codex-autosetup",
+			reviewRule: result.status,
+			configHomeKey: key,
+		}, home);
+	}
+	return result;
+}
+
+/** Register the bridge. Every failure becomes the outcome `failed`. */
+async function registerBridge(env, home) {
 	try {
 		if (String(env[OPT_OUT_VARIABLE] ?? "").trim() === "0") {
 			return report(OUTCOMES.skippedOptOut, "environment-opt-out", {}, home);
@@ -430,9 +489,9 @@ export async function autoSetup(options = {}) {
 /**
  * Run the script from the command line.
  *
- * The exit code is 0 in every case, and the output is the one line that
- * says that a new Codex session will load the bridge. Nothing else is
- * printed, and nothing is printed when nothing changed.
+ * The exit code is 0 in every case. One line says that a new Codex session
+ * will load the bridge, and one line says that the rule for reviews was
+ * written. Nothing is printed when nothing changed.
  */
 export async function main(argv = []) {
 	const json = argv.includes("--json");
@@ -442,10 +501,14 @@ export async function main(argv = []) {
 	} catch {
 		result = { outcome: OUTCOMES.failed, reason: "unexpected-error" };
 	}
+	const ruleMessage = result.reviewRule?.status === "written"
+		? reviewRule.ruleWrittenMessage(result.reviewRule.path)
+		: undefined;
 	if (json) {
-		console.log(JSON.stringify({ outcome: result.outcome, reason: result.reason }));
-	} else if (result.outcome === OUTCOMES.setupComplete) {
-		console.log(ADDED_MESSAGE);
+		console.log(JSON.stringify({ outcome: result.outcome, reason: result.reason, message: ruleMessage }));
+	} else {
+		if (result.outcome === OUTCOMES.setupComplete) console.log(ADDED_MESSAGE);
+		if (ruleMessage) console.log(ruleMessage);
 	}
 	return 0;
 }

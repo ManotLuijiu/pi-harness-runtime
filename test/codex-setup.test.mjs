@@ -340,7 +340,10 @@ test("the command line of the automatic setup is quiet and never fails", async (
 
 	const first = f.runCli();
 	assert.equal(first.status, 0);
-	assert.deepEqual(first.lines, [autosetup.ADDED_MESSAGE]);
+	// The second line says that the rule for reviews was written.
+	assert.equal(first.lines.length, 2);
+	assert.equal(first.lines[0], autosetup.ADDED_MESSAGE);
+	assert.ok(first.lines[1].includes(join(f.configHome, "AGENTS.md")));
 	assert.equal(f.entries().length, 1);
 
 	const second = f.runCli();

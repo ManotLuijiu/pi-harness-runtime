@@ -18020,4 +18020,5 @@ const codexAutosetup = createCodexAutosetupScheduler({
 	// are slow, and the main thread of Pi must keep serving the session.
 	run: createCodexAutosetupChildRunner(),
 	log: (message) => logToFile("[codex-autosetup]", message),
+	notify: (message) => activeExtensionContext?.ui.notify(message, "info"),
 });

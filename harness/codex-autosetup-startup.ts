@@ -28,6 +28,8 @@ import { fileURLToPath } from "node:url";
 export interface CodexAutosetupOutcome {
 	outcome?: string;
 	reason?: string;
+	/** A line for the user, when the setup changed a file of the user. */
+	message?: string;
 }
 
 /** The part of the automatic setup that the fallback uses. */
@@ -58,6 +60,8 @@ export interface CodexAutosetupSchedulerOptions {
 	load?: () => Promise<unknown>;
 	/** The local log of the outcome. The default writes nothing. */
 	log?: (message: string) => void;
+	/** Shows a line to the user. The default shows nothing. */
+	notify?: (message: string) => void;
 }
 
 export interface CodexAutosetupScheduler {
@@ -123,11 +127,12 @@ function parseOutcome(output: string): CodexAutosetupOutcome {
 		.find((entry) => entry.startsWith("{"));
 	if (!line) return { outcome: "failed", reason: "no-output" };
 	try {
-		const parsed = JSON.parse(line) as { outcome?: unknown; reason?: unknown };
+		const parsed = JSON.parse(line) as { outcome?: unknown; reason?: unknown; message?: unknown };
 		if (typeof parsed?.outcome === "string") {
 			return {
 				outcome: parsed.outcome,
 				reason: typeof parsed.reason === "string" ? parsed.reason : undefined,
+				message: typeof parsed.message === "string" ? parsed.message : undefined,
 			};
 		}
 	} catch {
@@ -225,6 +230,10 @@ export function createCodexAutosetupScheduler(
 		try {
 			const result = await check();
 			if (!result) return;
+			if (result.message) {
+				log(result.message);
+				options.notify?.(result.message);
+			}
 			if (result?.outcome === "setup-complete") {
 				log("the Pi bridge was registered in Codex; a new Codex session will load it");
 				return;
