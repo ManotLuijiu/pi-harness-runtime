@@ -8,7 +8,8 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -38,6 +39,82 @@ test("the rounds of a task are counted and a fourth round is refused", () => {
 	assert.equal(store.nextRound("task-1"), null, "a fourth round is refused");
 	assert.equal(store.refuseRound("task-1").refused, true);
 	assert.match(store.refuseRound("task-1").reason, /3/);
+	rmSync(root, { recursive: true, force: true });
+});
+
+test("a stale round does not use up a round of the task", () => {
+	// A stale round is about a code that is not there any more: the
+	// try that comes after it asks the same question again, under the
+	// same number, and three stale rounds do not exhaust the limit.
+	const root = tempRoot();
+	const store = new RoundStore(root);
+	store.recordRound("task-1", { ...round("job-1"), round: 1, stale: true });
+	assert.equal(
+		store.nextRound("task-1"),
+		1,
+		"the retry asks the same question again",
+	);
+	store.recordRound("task-1", { ...round("job-2"), round: 2, stale: true });
+	store.recordRound("task-1", { ...round("job-3"), round: 3, stale: true });
+	assert.equal(
+		store.nextRound("task-1"),
+		1,
+		"three stale rounds do not exhaust the limit",
+	);
+	assert.equal(
+		store.read("task-1").rounds.length,
+		3,
+		"the stale rounds stay in the history",
+	);
+	rmSync(root, { recursive: true, force: true });
+});
+
+test("one round of a task is one record", () => {
+	// Two sessions that finish a review of the same task at the same
+	// time write the same file: the round that arrived first is the
+	// round, and the second one does not advance the task twice.
+	const root = tempRoot();
+	const store = new RoundStore(root);
+	store.recordRound("task-1", { ...round("job-1"), round: 1 });
+	store.recordRound("task-1", { ...round("job-2"), round: 1 });
+	const state = store.read("task-1");
+	assert.equal(state.rounds.length, 1, "one accepted record per round number");
+	assert.equal(state.rounds[0].jobId, "job-1", "the round that arrived first is the round");
+	assert.equal(store.nextRound("task-1"), 2, "the task advances once");
+	rmSync(root, { recursive: true, force: true });
+});
+
+test("a state of the rounds that cannot be read stops the task", () => {
+	// A file that exists and cannot be read is not a new state: the
+	// rounds that are there are not known, and a round that is written
+	// now would write over them.
+	const root = tempRoot();
+	const store = new RoundStore(root);
+	const name = createHash("sha256").update("task-1").digest("hex").slice(0, 32);
+	const path = join(root, "review-rounds", `${name}.json`);
+	const broken = "{ this is not a state";
+	mkdirSync(join(root, "review-rounds"), { recursive: true });
+	writeFileSync(path, broken);
+	assert.equal(
+		store.nextRound("task-1"),
+		null,
+		"the advancement of the task stops",
+	);
+	assert.match(
+		store.refuseRound("task-1").reason,
+		/could not be read/,
+		"the refusal names the state",
+	);
+	assert.throws(
+		() => store.recordRound("task-1", { ...round("job-1"), round: 1 }),
+		/could not be read/,
+		"the round is not written over a state that is not known",
+	);
+	assert.equal(
+		readFileSync(path, "utf8"),
+		broken,
+		"the state that could not be read is preserved",
+	);
 	rmSync(root, { recursive: true, force: true });
 });
 

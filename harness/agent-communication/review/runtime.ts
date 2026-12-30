@@ -2491,7 +2491,7 @@ export class ReviewRuntime {
 		// task is counted once, and not once per part.
 		const known = this.rounds
 			.read(record.taskId)
-			.rounds.some((entry) => entry.round === round);
+			.rounds.some((entry) => entry.round === round && entry.stale !== true);
 		if (known) return undefined;
 		// The round is recorded when every part of the attempt is over.
 		// A part that failed means that the change was not read
@@ -2539,7 +2539,18 @@ export class ReviewRuntime {
 			at: this.now(),
 			...(stale ? { stale: true } : {}),
 		};
-		this.rounds.recordRound(record.taskId, stored);
+		try {
+			this.rounds.recordRound(record.taskId, stored);
+		} catch (error) {
+			// The state of the rounds could not be read or written: the
+			// round is not recorded, and the task waits for the owner. The
+			// rounds that are there are not known, and writing over them
+			// would lose them.
+			this.log(
+				`[review] the round ${round} of ${record.taskId} is not recorded: ${error instanceof Error ? error.message : String(error)}`,
+			);
+			return undefined;
+		}
 		return stored;
 	}
 
@@ -2626,7 +2637,13 @@ export class ReviewRuntime {
 			// The rule of round 3 is for `develop` only.
 			branch: OWNER_RULE_BRANCH,
 		};
-		this.rounds?.recordRelease(taskId, release);
+		try {
+			this.rounds?.recordRelease(taskId, release);
+		} catch (error) {
+			this.log(
+				`[review] the release of ${taskId} is not recorded: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
 		// The gate is written by the caller: the runtime does not know
 		// the blackboard of the write review. A gate that cannot be
 		// written does not lose the release: the record of the rounds
@@ -2661,12 +2678,18 @@ export class ReviewRuntime {
 		reason: string,
 		findings: OwnerRuleFinding[],
 	): void {
-		this.rounds?.recordEscalation(taskId, {
-			round: round.round,
-			reason,
-			findings,
-			at: this.now(),
-		});
+		try {
+			this.rounds?.recordEscalation(taskId, {
+				round: round.round,
+				reason,
+				findings,
+				at: this.now(),
+			});
+		} catch (error) {
+			this.log(
+				`[review] the escalation of ${taskId} is not recorded: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
 		this.emit({
 			kind: "owner-question",
 			todo: taskId,
@@ -3612,6 +3635,7 @@ export class ReviewRuntime {
 					record.status === "completed" &&
 					record.payload !== undefined &&
 					record.round !== undefined &&
+					record.stale !== true &&
 					record.round < round,
 			)
 			.sort((a, b) => b.startedAt - a.startedAt);

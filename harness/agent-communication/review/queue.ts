@@ -18,18 +18,16 @@
  * and it is not deleted here.
  */
 import {
-	closeSync,
 	existsSync,
 	mkdirSync,
-	openSync,
 	readFileSync,
 	renameSync,
-	statSync,
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { createHash } from "node:crypto";
+import { withFileLock } from "./file-lock.ts";
 
 /**
  * The state of an entry of the queue.
@@ -97,96 +95,6 @@ export const QUEUE_RETRY_MAX_MS = 30 * 60_000;
 export function queueRetryDelayMs(attempts: number): number {
 	const growth = Math.max(0, attempts);
 	return Math.min(QUEUE_RETRY_BASE_MS * 2 ** growth, QUEUE_RETRY_MAX_MS);
-}
-
-/**
- * The wait between two tries of the lock.
- */
-const LOCK_RETRY_MS = 10;
-
-/**
- * The longest wait for the lock of the queue.
- */
-const LOCK_TIMEOUT_MS = 5_000;
-
-/**
- * The age after which a lock is the lock of a process that died.
- */
-const LOCK_STALE_MS = 30_000;
-
-/**
- * The wait, without a timer.
- */
-function sleepMs(ms: number): void {
-	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
-/**
- * Is the lock the lock of a process that died?
- *
- * A session that is killed while it holds the lock leaves it behind, and
- * the queue would wait for it forever.
- */
-function lockIsStale(path: string): boolean {
-	try {
-		return Date.now() - statSync(path).mtimeMs > LOCK_STALE_MS;
-	} catch {
-		return false;
-	}
-}
-
-/**
- * Run the body while the lock of the file is held.
- *
- * The file of the queue is shared by the sessions of the machine, and
- * every session reads it and writes it back. Without a lock, two
- * sessions that write at the same time lose the entry of the other one:
- * the second write carries the entries of the first read, and the entry
- * that the first session added is gone.
- *
- * The lock is a file that only one process can create: the sessions take
- * turns, and the wait for the lock is bounded.
- */
-function withLock<T>(path: string, body: () => T): T {
-	mkdirSync(dirname(path), { recursive: true });
-	const deadline = Date.now() + LOCK_TIMEOUT_MS;
-	for (;;) {
-		try {
-			const handle = openSync(path, "wx");
-			try {
-				writeFileSync(handle, `${process.pid}\n`);
-			} finally {
-				closeSync(handle);
-			}
-			break;
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-			// The lock of a process that died is not a lock forever.
-			if (lockIsStale(path)) {
-				try {
-					unlinkSync(path);
-				} catch {
-					// Another session took the lock in the meantime.
-				}
-				continue;
-			}
-			if (Date.now() >= deadline) {
-				throw new Error(
-					`the queue of the reviews is locked by another session: ${path}`,
-				);
-			}
-			sleepMs(LOCK_RETRY_MS);
-		}
-	}
-	try {
-		return body();
-	} finally {
-		try {
-			unlinkSync(path);
-		} catch {
-			// The lock is gone already.
-		}
-	}
 }
 
 /**
@@ -488,7 +396,7 @@ export class ReviewQueue {
 			result: T;
 		},
 	): T {
-		return withLock(this.lockFile, () => {
+		return withFileLock(this.lockFile, () => {
 			const { entries, intact } = this.read();
 			if (!intact) {
 				throw new Error(

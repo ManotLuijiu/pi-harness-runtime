@@ -30,6 +30,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { atomicWriteFileSync } from "../../../packages/cookie-sanitizer/dist/index.js";
+import { withFileLock } from "./file-lock.ts";
 
 /**
  * The number of rounds a task may have.
@@ -255,6 +256,44 @@ export interface TaskRoundState {
 	release?: ReleaseRecord;
 	/** The escalation to the owner, when there was one. */
 	escalation?: EscalationRecord;
+	/**
+	 * Why the state could not be read, when it could not.
+	 *
+	 * A state that exists and cannot be read is not a new state: the
+	 * rounds that are there are not known, and a round that is written
+	 * now would write over them. The state names the reason, and the
+	 * rounds of the task wait until it can be read again.
+	 */
+	unreadable?: string;
+}
+
+/**
+ * The error of a state of the rounds that cannot be read.
+ *
+ * The error is thrown by the writes of the state: a session that cannot
+ * read the state does not write over it.
+ */
+export class RoundStateUnreadableError extends Error {
+	/** The task whose state could not be read. */
+	readonly taskId: string;
+	/** Why the state could not be read. */
+	readonly reason: string;
+
+	constructor(taskId: string, reason: string) {
+		super(
+			`the state of the rounds of the task "${taskId}" could not be read: ${reason}`,
+		);
+		this.name = "RoundStateUnreadableError";
+		this.taskId = taskId;
+		this.reason = reason;
+	}
+}
+
+/**
+ * The words of an error.
+ */
+function messageOf(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
 }
 
 /**
@@ -295,15 +334,26 @@ export class RoundStore {
 	 */
 	read(taskId: string): TaskRoundState {
 		const path = this.statePath(taskId);
+		// Only a file that is not there is a new state.
 		if (!existsSync(path)) return { taskId, rounds: [] };
+		let text: string;
 		try {
-			const parsed = JSON.parse(readFileSync(path, "utf8")) as TaskRoundState;
+			text = readFileSync(path, "utf8");
+		} catch (error) {
+			return { taskId, rounds: [], unreadable: messageOf(error) };
+		}
+		try {
+			const parsed = JSON.parse(text) as TaskRoundState;
 			if (!parsed || typeof parsed.taskId !== "string" || !Array.isArray(parsed.rounds)) {
-				return { taskId, rounds: [] };
+				return {
+					taskId,
+					rounds: [],
+					unreadable: `the state of the rounds is not a state of rounds: ${path}`,
+				};
 			}
 			return parsed;
-		} catch {
-			return { taskId, rounds: [] };
+		} catch (error) {
+			return { taskId, rounds: [], unreadable: messageOf(error) };
 		}
 	}
 
@@ -316,15 +366,58 @@ export class RoundStore {
 	}
 
 	/**
+	 * The lock of the state of one task.
+	 *
+	 * The file of the state is shared by the sessions of the machine:
+	 * two sessions that finish a review of the same task at the same
+	 * time write the same file. The lock takes the turns.
+	 */
+	private lockPath(taskId: string): string {
+		const name = createHash("sha256").update(taskId).digest("hex").slice(0, 32);
+		return join(this.roundsDir(), `${name}.lock`);
+	}
+
+	/**
+	 * Read the state of a task, change it and write it back, while the
+	 * lock of the task is held.
+	 *
+	 * A state that cannot be read is not changed: the rounds that are
+	 * there are not known, and writing now would write over them.
+	 */
+	private update(
+		taskId: string,
+		mutate: (state: TaskRoundState) => TaskRoundState,
+	): TaskRoundState {
+		return withFileLock(this.lockPath(taskId), () => {
+			const state = this.read(taskId);
+			if (state.unreadable) {
+				throw new RoundStateUnreadableError(taskId, state.unreadable);
+			}
+			const next = mutate(state);
+			this.write(next);
+			return next;
+		});
+	}
+
+	/**
 	 * The number of the next round of a task.
 	 *
 	 * `null` means that the task has had its three rounds and that a
 	 * fourth one is refused.
 	 */
 	nextRound(taskId: string): number | null {
-		const rounds = this.read(taskId).rounds;
+		const state = this.read(taskId);
+		// A state that cannot be read stops the advancement: the rounds
+		// that are there are not known, and a new round would write over
+		// them.
+		if (state.unreadable) return null;
+		// A stale round does not count: the code that it read is not the
+		// code that is there now, so the try that comes after it asks the
+		// same question again, under the same number.
+		const rounds = state.rounds.filter((round) => round.stale !== true);
 		if (rounds.length >= MAX_REVIEW_ROUNDS) return null;
-		return rounds.length + 1;
+		const last = rounds.reduce((highest, round) => Math.max(highest, round.round), 0);
+		return last + 1;
 	}
 
 	/**
@@ -335,10 +428,19 @@ export class RoundStore {
 	 */
 	refuseRound(taskId: string): { refused: true; reason: string } {
 		const state = this.read(taskId);
+		if (state.unreadable) {
+			return {
+				refused: true,
+				reason:
+					`the state of the rounds of the task could not be read (${state.unreadable}), ` +
+					`so the rounds of the task are not known`,
+			};
+		}
+		const rounds = state.rounds.filter((round) => round.stale !== true);
 		return {
 			refused: true,
 			reason:
-				`the task had ${state.rounds.length} rounds and a task may have ` +
+				`the task had ${rounds.length} rounds and a task may have ` +
 				`${MAX_REVIEW_ROUNDS}; the rule of the owner decides now`,
 		};
 	}
@@ -350,13 +452,20 @@ export class RoundStore {
 	 * review is one round.
 	 */
 	recordRound(taskId: string, record: RoundRecord): TaskRoundState {
-		const state = this.read(taskId);
-		const rounds = state.rounds.filter((round) => round.jobId !== record.jobId);
-		rounds.push(record);
-		rounds.sort((a, b) => a.round - b.round);
-		const next: TaskRoundState = { ...state, taskId, rounds };
-		this.write(next);
-		return next;
+		return this.update(taskId, (state) => {
+			const rounds = state.rounds.filter((round) => round.jobId !== record.jobId);
+			// One accepted record per round number: the round that
+			// arrived first is the round, and a second session does not
+			// write a second round under the same number.
+			const taken = rounds.some(
+				(round) => round.round === record.round && round.stale !== true,
+			);
+			if (!taken) {
+				rounds.push(record);
+				rounds.sort((a, b) => a.round - b.round);
+			}
+			return { ...state, taskId, rounds };
+		});
 	}
 
 	/**
@@ -366,19 +475,13 @@ export class RoundStore {
 	 * code, the owner allowed it.
 	 */
 	recordRelease(taskId: string, release: ReleaseRecord): TaskRoundState {
-		const state = this.read(taskId);
-		const next: TaskRoundState = { ...state, taskId, release };
-		this.write(next);
-		return next;
+		return this.update(taskId, (state) => ({ ...state, taskId, release }));
 	}
 
 	/**
 	 * Record that the owner has to decide.
 	 */
 	recordEscalation(taskId: string, escalation: EscalationRecord): TaskRoundState {
-		const state = this.read(taskId);
-		const next: TaskRoundState = { ...state, taskId, escalation };
-		this.write(next);
-		return next;
+		return this.update(taskId, (state) => ({ ...state, taskId, escalation }));
 	}
 }
