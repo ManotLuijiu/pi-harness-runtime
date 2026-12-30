@@ -163,6 +163,25 @@ test("the script records the digest of the code of the run", () => {
 	const scope = join(root, "scope.ts");
 	writeFileSync(scope, "export const x = 1;\n");
 	const ledgerPath = join(root, "runs.jsonl");
+	const candidatePath = join(root, "candidate.json");
+	execFileSync(
+		"bun",
+		[
+			join(repoRoot, "scripts", "validation-run.ts"),
+			"--capture",
+			"--workspace",
+			root,
+			"--code-path",
+			scope,
+			"--out",
+			candidatePath,
+		],
+		{
+			cwd: repoRoot,
+			encoding: "utf8",
+			env: { ...process.env, PI_VALIDATION_LEDGER: ledgerPath },
+		},
+	);
 	execFileSync(
 		"bun",
 		[
@@ -173,8 +192,10 @@ test("the script records the digest of the code of the run", () => {
 			"fast",
 			"--status",
 			"passed",
-			"--code-path",
-			scope,
+			"--workspace",
+			root,
+			"--candidate",
+			candidatePath,
 		],
 		{
 			cwd: repoRoot,
@@ -187,7 +208,7 @@ test("the script records the digest of the code of the run", () => {
 	assert.equal(record.itemId, 9);
 	assert.equal(typeof record.codeDigest, "string");
 	assert.ok(record.codeDigest.length === 64, "the digest is a sha256 of the scope");
-	assert.deepEqual(record.codeFiles, [scope]);
+	assert.deepEqual(record.codeFiles, ["scope.ts"], "the scope is named against the workspace");
 	rmSync(root, { recursive: true, force: true });
 });
 

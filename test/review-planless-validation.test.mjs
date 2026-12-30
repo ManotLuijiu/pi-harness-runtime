@@ -40,6 +40,18 @@ test("the run of the test suite of the script measures the code of the repositor
 	const home = mkdtempSync(join(tmpdir(), "planless-ledger-"));
 	try {
 		const ledgerFile = join(home, "validation-runs.jsonl");
+		const candidateFile = join(home, "candidate.json");
+		// The candidate of the code is captured before the test runs, and the
+		// run of the suite is bound to that candidate.
+		execFileSync(
+			"bun",
+			["scripts/validation-run.ts", "--capture", "--workspace", repoRoot, "--out", candidateFile],
+			{
+				cwd: repoRoot,
+				encoding: "utf8",
+				env: { ...process.env, PI_VALIDATION_LEDGER: ledgerFile },
+			},
+		);
 		execFileSync(
 			"bun",
 			[
@@ -50,6 +62,10 @@ test("the run of the test suite of the script measures the code of the repositor
 				"full",
 				"--status",
 				"passed",
+				"--workspace",
+				repoRoot,
+				"--candidate",
+				candidateFile,
 			],
 			{
 				cwd: repoRoot,

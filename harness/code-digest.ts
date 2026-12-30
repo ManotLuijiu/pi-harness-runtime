@@ -119,19 +119,70 @@ export function digestOfScope(entries: readonly CodeScopeEntry[]): string {
 }
 
 /**
+ * A path of a scope that the digest does not cover.
+ *
+ * The reason names why the path is left out, so a caller that named the
+ * path by hand can be told that its scope is smaller than it asked for.
+ */
+export interface DroppedCodePath {
+	/** The path as the caller named it. */
+	path: string;
+	/** Why the path is not part of the digest. */
+	reason: "outside-root" | "build-output";
+}
+
+/**
+ * The digest of a scope, with the paths it does not cover.
+ *
+ * A scope that loses a path without saying so looks like a complete scope,
+ * so the paths that are left out are part of the result: the caller can
+ * refuse a scope that is smaller than it asked for.
+ */
+export interface CodeScope {
+	/** The digest of the files of the scope. */
+	digest: string;
+	/** The files of the scope, relative to the root, with POSIX separators. */
+	files: string[];
+	/** The paths the digest does not cover. */
+	dropped: DroppedCodePath[];
+}
+
+/**
+ * The digest of the files of a scope, read from the workspace, with the
+ * paths that the digest does not cover.
+ *
+ * The paths may be absolute or relative to the root; both are taken
+ * relative to the root. A path of build output and a path outside of the
+ * root are left out, and both are reported.
+ */
+export function codeScopeOfPaths(root: string, paths: readonly string[]): CodeScope {
+	const entries: CodeScopeEntry[] = [];
+	const files: string[] = [];
+	const dropped: DroppedCodePath[] = [];
+	for (const path of paths) {
+		const relativePath = toRelativePath(root, path);
+		if (!relativePath) {
+			dropped.push({ path, reason: "outside-root" });
+			continue;
+		}
+		if (isBuildOutputPath(relativePath)) {
+			dropped.push({ path, reason: "build-output" });
+			continue;
+		}
+		files.push(relativePath);
+		entries.push(entryOfWorktreeFile(root, relativePath));
+	}
+	return { digest: digestOfScope(entries), files, dropped };
+}
+
+/**
  * The digest of the files of a scope, read from the workspace.
  *
  * The paths may be absolute or relative to the root; both are taken
  * relative to the root. A path of build output is left out.
  */
 export function codeDigestOfPaths(root: string, paths: readonly string[]): string {
-	const entries: CodeScopeEntry[] = [];
-	for (const path of paths) {
-		const relativePath = toRelativePath(root, path);
-		if (!relativePath || isBuildOutputPath(relativePath)) continue;
-		entries.push(entryOfWorktreeFile(root, relativePath));
-	}
-	return digestOfScope(entries);
+	return codeScopeOfPaths(root, paths).digest;
 }
 
 /**

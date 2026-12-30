@@ -90,12 +90,22 @@ A task with a cheap tier and an expensive tier MUST use the cheap tier while the
 
 10. **The size of a job is a fact, not a phrase.** The harness assesses the workload of a job from the facts that exist (`packages/jev-judge/src/workload.ts`): a record count that the request declares, the scope that was measured in the repository, the dataset size and the expected duration of a declared tier, and a measured cost per record. A request that says "large refactor" is not a large job, and a request that says "10,000 records" is a large job even when the phrase is missing. A job without any fact is **unknown**, never small. A plan that requires the final tier for a large job but declares no pilot is an incomplete plan: the status says `pilot missing (1)`, the todo stays open, and the reason names the repair (a fast tier with `"representative": true` and a final tier with `"scaleUpFrom": "fast"`). The batches of a job run one at a time unless the caller proves that they write to disjoint destinations.
 
-11. **Record every tier run in the ledger.** The harness never runs the tests, so the run is recorded by whoever knows the result:
+11. **Record every tier run in the ledger.** The harness never runs the tests, so the run is recorded by whoever knows the result. A run is bound to the code that ran, so the code is captured **before** the test and the record names that capture:
 
    ```bash
-   bun scripts/validation-run.ts --item 12 --tier fast --status passed --duration 18s --dataset 100
-   bun scripts/validation-run.ts --item 12 --tier full --status passed --duration 41m -- "bun test tests/full"
+   # 1. capture the candidate of the workspace before the test runs
+   bun scripts/validation-run.ts --capture --workspace . --out /tmp/candidate.json
+
+   # 2. run the tests
+
+   # 3. record the run with the candidate that ran
+   bun scripts/validation-run.ts --item 12 --tier fast --status passed --duration 18s --dataset 100 \
+     --candidate /tmp/candidate.json
+   bun scripts/validation-run.ts --item 12 --tier full --status passed --duration 41m \
+     --candidate /tmp/candidate.json -- "bun test tests/full"
    ```
+
+   The digest of the candidate names the content of the files of the scope, and the same digest is computed again later: two equal digests mean that the code did not change between the test and the comparison. A run that passed and names no candidate is **refused**: a green result without the code it measured says nothing about the code. The scope resolves against the workspace under test (`--workspace`, else `PI_VALIDATION_WORKSPACE`, else the current directory), and a path that the scope cannot cover is refused and named, so a scope that lost a file never becomes a digest that looks complete.
 
    The ledger is plain NDJSON under `~/.pi-harness-runtime/logs/validation-runs.jsonl` (inspectable with `tail` or `jq`) and every record is mirrored into the central logging pipeline. The harness reads it to know which tier already passed, so an unreported run looks like a run that never happened.
 
