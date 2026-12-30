@@ -250,7 +250,9 @@ test("a try that failed does not keep the verdict of the round blocked", async (
 
 test("the findings of every part of a split round stay open", async () => {
 	const repo = repository();
-	const fixture = makeReview(repo, { patchLimit: 200 });
+	// The limit is above the patch of every file and below the patch of
+	// the two files together: the change is read in two parts.
+	const fixture = makeReview(repo, { patchLimit: 700 });
 	try {
 		// Two files, and a small limit, so that the change is split.
 		writeFileSync(join(repo.root, "src/app.ts"), "export const value = 1;\n");
@@ -287,7 +289,22 @@ test("the findings of every part of a split round stay open", async () => {
 		);
 		writeFileSync(
 			`${fixture.codex}.answer.2`,
-			codexAnswer(reviewPayload()),
+			codexAnswer(
+				reviewPayload({
+					verdict: "changes_requested",
+					coverage: ["src/other.ts"],
+					findings: [
+						{
+							id: "F2",
+							severity: "medium",
+							path: "src/other.ts",
+							line: 1,
+							evidence: "export const other = 1;",
+							fix: "Return the other that the caller asked for.",
+						},
+					],
+				}),
+			),
 			"utf8",
 		);
 		const started = fixture.review.start({
@@ -312,7 +329,7 @@ test("the findings of every part of a split round stay open", async () => {
 		// The finding of the first part is open: the second part does
 		// not close it.
 		const open = fixture.review.openFindingsOf("task-under-test");
-		assert.deepEqual(open, ["F1"]);
+		assert.deepEqual(open, ["F1", "F2"]);
 		// The round is recorded once, and it carries the finding of the
 		// first part.
 		const state = fixture.rounds.read("task-under-test");
@@ -320,7 +337,7 @@ test("the findings of every part of a split round stay open", async () => {
 		assert.equal(state.rounds[0].verdict, "changes_requested");
 		assert.deepEqual(
 			state.rounds[0].findings.map((finding) => finding.id),
-			["F1"],
+			["F1", "F2"],
 		);
 	} finally {
 		fixture.cleanup();

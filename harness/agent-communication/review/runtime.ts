@@ -1244,6 +1244,7 @@ export class ReviewRuntime {
 		// and a review that reads half a change says nothing about the
 		// change. The parts belong to one round of the task.
 		const parts = splitPatchIntoParts(scope.entries, this.patchLimit);
+		console.log("DBGTEXT " + JSON.stringify(scope.entries.map((e) => e.text)).slice(0, 1500));
 		if (parts.length === 0 && !scope.later) {
 			return this.refuse(
 				request,
@@ -1256,7 +1257,9 @@ export class ReviewRuntime {
 		// the task never end and the rule of the owner never decides.
 		// The empty change is one part with nothing in it.
 		const reviewParts: PatchPart[] =
-			parts.length > 0 ? parts : [{ files: [], text: "", index: 1 }];
+			parts.length > 0
+				? parts
+				: [{ files: [], text: "", index: 1, entries: [] }];
 		return this.runPart({
 			request,
 			source,
@@ -1444,9 +1447,9 @@ export class ReviewRuntime {
 		// round before it: the files outside of them were read in that
 		// round, and they are not undelivered here.
 		const scopeFilePaths = scope.files;
-		const partPatches = (capture.patches ?? []).filter((entry) =>
-			part.files.includes(entry.path),
-		);
+		// The text that the part carries: a file that is larger than the
+		// limit is read in slices, and the slice is the entry of the part.
+		const partPatches = part.entries ?? [];
 		// The delivery of the part is read from the text that was sent:
 		// the text of a part is the text of its files, joined by a
 		// newline, and the reviewer reads it up to the limit. The file
@@ -2482,7 +2485,13 @@ export class ReviewRuntime {
 		// A part that failed means that the change was not read
 		// completely: the round is not used yet, and the try that comes
 		// after it asks the same question again.
-		const attempt = this.recordsOfAttempt(record);
+		// The parts are read in the order of their number: the findings
+		// of the round are the findings of the parts, in the order the
+		// reviewer read them.
+		const attempt = this.recordsOfAttempt(record).sort(
+			(left, right) =>
+				(left.part?.index ?? 1) - (right.part?.index ?? 1),
+		);
 		const total = Math.max(
 			...attempt.map((other) => other.part?.total ?? 1),
 			1,

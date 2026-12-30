@@ -365,14 +365,14 @@ test("the tool of the outside review returns the whole attempt", async () => {
 	}
 });
 
-test("a change whose file was cut is not approved", async () => {
+test("a change whose slice was not read is not approved", async () => {
 	const repo = repository();
 	const fixture = makeReview({
 		scope: () => taskScope(repo.revision, ["src/app.ts"]),
 	});
 	try {
 		// The change of the file is bigger than the limit of a patch: the
-		// reviewer never reads the whole of it.
+		// change is read in slices, and only the first slice is answered.
 		writeFileSync(
 			join(repo.root, "src/app.ts"),
 			`${Array.from(
@@ -380,12 +380,15 @@ test("a change whose file was cut is not approved", async () => {
 				(_, line) => `export const value_${line} = ${line};`,
 			).join("\n")}\n`,
 		);
+		// Only the first slice is answered: the other slices of the change
+		// are never read.
 		writeFileSync(
-			fixture.codex + ".answer",
+			fixture.codex + ".answer.1",
 			codexAnswer(
 				reviewPayload({
 					verdict: "approved",
 					coverage: ["src/app.ts"],
+					findings: [],
 				}),
 			),
 		);
@@ -403,12 +406,12 @@ test("a change whose file was cut is not approved", async () => {
 		assert.equal(
 			result.details.verdict,
 			"blocked",
-			"a change that was not read completely is not approved",
+			"a change whose slice was not read is not approved",
 		);
 		assert.match(
 			result.content[0].text,
-			/not read completely/,
-			"the tool says that the change was not read completely",
+			/Part 2 of \d+ job=\S+ failed/,
+			"the tool names the slice that did not finish",
 		);
 	} finally {
 		fixture.cleanup();

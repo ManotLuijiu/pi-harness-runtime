@@ -293,12 +293,80 @@ test("a review leaves the build output and the lock files out", async () => {
 	}
 });
 
+test("a file that is larger than the limit is read in slices", async () => {
+	const repo = repository();
+	const gate = [];
+	const fixture = makeReview({
+		scope: () => taskScope(repo.revision, ["src/other.ts"]),
+		patchLimit: 700,
+		rounds: true,
+		gate: (verdict, meta) => gate.push({ verdict, meta }),
+	});
+	try {
+		// The change of one file is larger than the limit: the file is
+		// read in slices, because a file that is cut is a file that the
+		// reviewer never read.
+		writeFileSync(
+			join(repo.root, "src/other.ts"),
+			"export const other = 1;\n" +
+				Array.from(
+					{ length: 40 },
+					(_, index) => `export const line${index} = ${index};`,
+				).join("\n") +
+				"\n",
+		);
+		for (const run of [1, 2, 3, 4, 5, 6]) {
+			writeFileSync(
+				fixture.codex + `.answer.${run}`,
+				codexAnswer(
+					reviewPayload({
+						verdict: "approved",
+						coverage: ["src/other.ts"],
+						findings: [],
+					}),
+				),
+				"utf8",
+			);
+		}
+		const started = fixture.review.start({
+			target: "codex",
+			scope: "chunk",
+			chunkId: "chunk-1",
+			requirements: "the task adds lines to the module",
+			workspace: repo.root,
+			sender: { agentId: "minimax", sessionId: "s1", generation: 1 },
+		});
+		const first = await fixture.review.wait(started.jobId, 30_000);
+		assert.equal(first.status, "completed", first.diagnostic ?? "");
+		const total = first.part?.total ?? 0;
+		assert.ok(total >= 2, `the file is read in slices, not in one part: ${total}`);
+		// Every slice is read, and every part is over.
+		for (let index = 2; index <= total; index += 1) {
+			const part = await waitForRecord(
+				fixture,
+				(record) => record.part?.index === index,
+			);
+			assert.equal(part.status, "completed", part.diagnostic ?? "");
+			assert.ok(part.coveredFiles.includes("src/other.ts"));
+		}
+		assert.ok(first.coveredFiles.includes("src/other.ts"));
+		const attempt = await fixture.review.waitForAttempt(started.jobId, 30_000);
+		assert.equal(attempt.verdict, "approved");
+		assert.deepEqual(attempt.undeliveredFiles, []);
+	} finally {
+		fixture.cleanup();
+		rmSync(repo.root, { recursive: true, force: true });
+	}
+});
+
 test("a change that is too large is read in parts that share one round", async () => {
 	const repo = repository();
 	const gate = [];
 	const fixture = makeReview({
 		scope: () => taskScope(repo.revision, ["src/app.ts", "src/other.ts"]),
-		patchLimit: 700,
+		// The limit is above the patch of every file and below the patch
+		// of the two files together: the change is split into parts.
+		patchLimit: 1300,
 		rounds: true,
 		gate: (verdict, meta) => gate.push({ verdict, meta }),
 	});
