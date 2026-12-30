@@ -118,7 +118,7 @@ export function finalRunOf(
 export function validationSelectionOf(
 	items: readonly ValidationPlanItem[],
 	runs: readonly ValidationRunFact[],
-	codeDigest: string,
+	codeDigest: string | undefined,
 ): ValidationSelection {
 	const plans = items.filter(carriesValidationPlan);
 	const open = plans.filter(isOpenItem);

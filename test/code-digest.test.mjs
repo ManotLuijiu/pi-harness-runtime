@@ -9,13 +9,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	changedPathsOfRepository,
 	codeDigestOfCommit,
 	codeDigestOfPaths,
+	codeDigestOfRepository,
 	digestOfScope,
 	hashOfFileContent,
 	isBuildOutputPath,
@@ -213,6 +214,145 @@ test("the digest of a commit is the digest of the code that the commit carries",
 			codeDigestOfPaths(root, ["a.ts"]),
 			committed,
 			"the worktree holds another code",
+		);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("a deletion compares equal on both sides of the comparison", () => {
+	const root = gitRepo();
+	try {
+		writeFileSync(join(root, "a.ts"), "export const a = 1;\n");
+		execFileSync("git", ["add", "-A"], { cwd: root });
+		execFileSync("git", ["commit", "-q", "-m", "first"], { cwd: root });
+		// The file is deleted and the deletion is committed: the code that
+		// the validation measured is the code without the file.
+		rmSync(join(root, "a.ts"));
+		execFileSync("git", ["add", "-A"], { cwd: root });
+		execFileSync("git", ["commit", "-q", "-m", "delete"], { cwd: root });
+		const commit = execFileSync("git", ["rev-parse", "HEAD"], {
+			cwd: root,
+			encoding: "utf8",
+		}).trim();
+		assert.equal(
+			codeDigestOfPaths(root, ["a.ts"]),
+			codeDigestOfCommit(root, commit, ["a.ts"]),
+			"the absence of a file is the same fact on both sides",
+		);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("a revision that is not a commit has no digest", () => {
+	const root = gitRepo();
+	try {
+		writeFileSync(join(root, "a.ts"), "export const a = 1;\n");
+		execFileSync("git", ["add", "-A"], { cwd: root });
+		execFileSync("git", ["commit", "-q", "-m", "first"], { cwd: root });
+		const unknown = codeDigestOfCommit(root, "no-such-revision", ["a.ts"]);
+		assert.equal(unknown, undefined, "the digest of a revision that is not there is unknown");
+		assert.notEqual(
+			unknown,
+			codeDigestOfPaths(root, []),
+			"an unknown digest is not the digest of an empty scope",
+		);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("a file that is not text has the same digest in the worktree and in the commit", () => {
+	const root = gitRepo();
+	try {
+		writeFileSync(join(root, "bin.dat"), Buffer.from([0xff, 0xfe, 0x00, 0x80, 0x41]));
+		execFileSync("git", ["add", "-A"], { cwd: root });
+		execFileSync("git", ["commit", "-q", "-m", "binary"], { cwd: root });
+		const commit = execFileSync("git", ["rev-parse", "HEAD"], {
+			cwd: root,
+			encoding: "utf8",
+		}).trim();
+		assert.equal(
+			codeDigestOfPaths(root, ["bin.dat"]),
+			codeDigestOfCommit(root, commit, ["bin.dat"]),
+			"the bytes of a file are read the same way on both sides",
+		);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("the kind of the file is part of the digest", () => {
+	const root = gitRepo();
+	try {
+		writeFileSync(join(root, "a.ts"), "export const a = 1;\n");
+		execFileSync("git", ["add", "-A"], { cwd: root });
+		execFileSync("git", ["commit", "-q", "-m", "first"], { cwd: root });
+		const commit = execFileSync("git", ["rev-parse", "HEAD"], {
+			cwd: root,
+			encoding: "utf8",
+		}).trim();
+		chmodSync(join(root, "a.ts"), 0o755);
+		assert.notEqual(
+			codeDigestOfPaths(root, ["a.ts"]),
+			codeDigestOfCommit(root, commit, ["a.ts"]),
+			"a file that became executable carries another code",
+		);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("the changed paths keep the name of the file as git names it", () => {
+	const root = gitRepo();
+	try {
+		writeFileSync(join(root, " a file with a space.ts"), "x\n");
+		writeFileSync(join(root, "a file with a trailing space.ts "), "x\n");
+		writeFileSync(join(root, "..weird.ts"), "x\n");
+		const paths = changedPathsOfRepository(root);
+		assert.ok(
+			paths.includes(" a file with a space.ts"),
+			`the name of the file is not the name of git: ${paths.join(", ")}`,
+		);
+		assert.ok(
+			paths.includes("a file with a trailing space.ts "),
+			`the name of the file is not the name of git: ${paths.join(", ")}`,
+		);
+		assert.ok(
+			paths.includes("..weird.ts"),
+			`a file whose name begins with two dots is missing: ${paths.join(", ")}`,
+		);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("a file whose name begins with two dots is part of the scope", () => {
+	const root = tempDir("code-digest-dots-");
+	try {
+		writeFileSync(join(root, "..weird.ts"), "x\n");
+		assert.notEqual(
+			codeDigestOfPaths(root, ["..weird.ts"]),
+			codeDigestOfPaths(root, []),
+			"the file is part of the scope",
+		);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("a root that is not a repository has no changed paths", () => {
+	const root = tempDir("code-digest-norepo-");
+	try {
+		assert.throws(
+			() => changedPathsOfRepository(root),
+			"the scope of a change that cannot be read is not an empty scope",
+		);
+		assert.equal(
+			codeDigestOfRepository(root),
+			undefined,
+			"the digest of a change that cannot be read is unknown",
 		);
 	} finally {
 		rmSync(root, { recursive: true, force: true });

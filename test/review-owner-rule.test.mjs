@@ -644,3 +644,33 @@ test("the push of the rule of the owner carries the code it cleared", async () =
 		repo.cleanup();
 	}
 });
+
+test("a release whose digest of the code is unknown releases nothing", () => {
+	const home = temporary("owner-rule-unknown-home-");
+	const service = new OwnerReleaseService({
+		store: new OwnerReleaseStore(home.dir),
+		world: {
+			release: () => ({
+				taskId: "todo-1",
+				round: 3,
+				digest: "digest-a",
+				branch: "develop",
+				reason: "the owner cleared the task",
+				findings: [],
+				time: new Date().toISOString(),
+			}),
+			pushDigestOfCommit: () => undefined,
+		},
+	});
+	const decision = service.decide({
+		taskId: "todo-1",
+		commit: "abc1234",
+		target: "develop",
+		files: [{ path: "docs/readme.md" }],
+	});
+	assert.equal(decision.allowed, false);
+	assert.ok(
+		decision.reasons.some((reason) => reason.includes("digest")),
+		`the reason names the digest: ${decision.reasons.join("; ")}`,
+	);
+});

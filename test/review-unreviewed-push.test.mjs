@@ -411,3 +411,19 @@ test("the record of the same commit and digest is written once", () => {
 		cleanup(root);
 	}
 });
+
+test("a push whose digest of the code is unknown does not go", () => {
+	const { root, service: instance } = service({
+		world: world({ pushDigestOfCommit: () => undefined }),
+	});
+	try {
+		const outcome = instance.decide(request());
+		assert.equal(outcome.allowed, false);
+		assert.ok(
+			outcome.reasons.some((reason) => reason.includes("digest")),
+			`the reason names the digest: ${outcome.reasons.join("; ")}`,
+		);
+	} finally {
+		cleanup(root);
+	}
+});

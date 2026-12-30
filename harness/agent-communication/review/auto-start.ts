@@ -123,8 +123,13 @@ export interface SatisfactionFacts {
 	validation: SatisfactionValidation;
 	/** The last run of the final tier, when there was one. */
 	finalRun?: FinalRun;
-	/** The digest of the code now. */
-	codeDigest: string;
+	/**
+	 * The digest of the code now.
+	 *
+	 * The digest is unknown when the code cannot be read, and an unknown
+	 * digest is never the digest of the code that was validated.
+	 */
+	codeDigest: string | undefined;
 	/** The findings of the own reviewer that are still open. */
 	openFindings: readonly string[];
 	/** Whether a test or a subagent still runs. */
@@ -295,6 +300,13 @@ function plannedRefusal(
 			...validation,
 		};
 	}
+	if (!facts.codeDigest) {
+		return {
+			satisfied: false,
+			reason: "the digest of the code is unknown: the validation of the task is not known",
+			...validation,
+		};
+	}
 	if (facts.finalRun.codeDigest !== facts.codeDigest) {
 		return {
 			satisfied: false,
@@ -346,6 +358,13 @@ function planlessRefusal(
 		return {
 			satisfied: false,
 			reason: "the run of the test suite does not name the code it measured",
+			...validation,
+		};
+	}
+	if (!facts.codeDigest) {
+		return {
+			satisfied: false,
+			reason: "the digest of the code is unknown: the validation of the task is not known",
 			...validation,
 		};
 	}

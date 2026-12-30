@@ -51,7 +51,13 @@ export interface AutoStartOptions {
 	/** The last run of the final tier of the task. */
 	finalRun: (taskId: string) => Promise<FinalRun | undefined>;
 	/** The digest of the code now. */
-	codeDigest: () => string;
+	/**
+	 * The digest of the code of the workspace now.
+	 *
+	 * The digest is unknown when the code cannot be read, and an unknown
+	 * digest is never the digest of the code that was validated.
+	 */
+	codeDigest: () => string | undefined;
 	/** The findings of the own reviewer that are still open. */
 	openFindings: (taskId: string) => string[];
 	/** Whether a test or a subagent still runs. */

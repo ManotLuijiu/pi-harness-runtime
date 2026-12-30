@@ -68,8 +68,11 @@ export interface UnreviewedPushWorld {
 	 * It is the digest of the worktree, and it is a preview: the code
 	 * of a commit is the code of its tree, and the tree is not the
 	 * worktree.
+	 *
+	 * The digest is unknown when the code cannot be read, and an
+	 * unknown digest is never the digest of the code that was validated.
 	 */
-	pushDigest(): string;
+	pushDigest(): string | undefined;
 	/**
 	 * The digest of the code that a commit carries, over the paths of
 	 * the change.
@@ -78,7 +81,7 @@ export interface UnreviewedPushWorld {
 	 * made of the code that is pushed and not of the code that the
 	 * worktree happens to hold.
 	 */
-	pushDigestOfCommit(commit: string, paths: readonly string[]): string;
+	pushDigestOfCommit(commit: string, paths: readonly string[]): string | undefined;
 	/**
 	 * The open findings of the own reviewer of the writer.
 	 *
@@ -403,6 +406,17 @@ export class UnreviewedPushService {
 		const decision: UnreviewedDecision = decideUnreviewedPush(facts);
 		if (!decision.allowed) {
 			return { kind: "refused", reasons: decision.reasons };
+		}
+		if (facts.pushDigest === undefined) {
+			// The digest of the code that would be pushed is unknown:
+			// the code that was validated is not the code that would go,
+			// and the push does not go.
+			return {
+				kind: "refused",
+				reasons: [
+					"the digest of the code that would be pushed is unknown: the push does not go without a reviewer",
+				],
+			};
 		}
 		// The room of the machine and the record of the push are one
 		// transaction: two sessions that authorize at the same time do

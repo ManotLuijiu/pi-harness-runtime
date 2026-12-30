@@ -305,7 +305,13 @@ export interface ReviewRuntimeOptions {
 	 * made of. The runtime reads the digest of the code now and refuses
 	 * a review of a code that the decision does not know.
 	 */
-	codeDigest?: () => string;
+	/**
+	 * The digest of the code of the workspace, when the caller reads it.
+	 *
+	 * The digest is unknown when the code cannot be read, and an unknown
+	 * digest is never the digest of the code that was validated.
+	 */
+	codeDigest?: () => string | undefined;
 	/**
 	 * The workspace of the session.
 	 *
@@ -759,7 +765,7 @@ export class ReviewRuntime {
 	private readonly authors: AuthorshipRegistry;
 	private readonly scope: ReviewScopeReader;
 	/** The digest of the code of the workspace, when the caller reads it. */
-	private readonly codeDigest?: () => string;
+	private readonly codeDigest?: () => string | undefined;
 	private readonly workspace?: () => string | undefined;
 	private readonly sessionFamily?: () => string | undefined;
 	private readonly log: (message: string) => void;

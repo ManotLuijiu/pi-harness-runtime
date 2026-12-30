@@ -31,8 +31,13 @@ export interface UnreviewedFacts {
 	validationDigest: string;
 	/** Whether the suites and the type checks passed. */
 	validationPassed: boolean;
-	/** The digest of the code that would be pushed. */
-	pushDigest: string;
+	/**
+	 * The digest of the code that would be pushed.
+	 *
+	 * The digest is unknown when the code cannot be read, and an unknown
+	 * digest is never the digest of the code that was validated.
+	 */
+	pushDigest: string | undefined;
 	/** The open findings of the own reviewer of the writer. */
 	ownOpenFindings: number;
 	/** Whether Codex already asked for changes on this todo. */
@@ -83,6 +88,7 @@ export function decideUnreviewedPush(facts: UnreviewedFacts): UnreviewedDecision
 	if (!facts.validationPassed) {
 		reasons.push("the suites or the type checks did not pass on this code");
 	} else if (
+		facts.pushDigest === undefined ||
 		facts.validationDigest !== facts.pushDigest ||
 		facts.validationDigest === ""
 	) {

@@ -212,8 +212,14 @@ export interface OwnerReleaseCandidate {
 	taskId: string;
 	/** The branch the push goes to. */
 	target: string;
-	/** The digest of the code that the commit carries. */
-	digest: string;
+	/**
+	 * The digest of the code that the commit carries.
+	 *
+	 * The digest is unknown when the commit cannot be resolved or when a
+	 * file of it cannot be read, and an unknown digest is never the
+	 * digest of the code that the rule of the owner cleared.
+	 */
+	digest: string | undefined;
 }
 
 /**
@@ -261,7 +267,11 @@ export function decideOwnerRelease(
 			`the rule of the owner releases "${release.branch}" and not "${candidate.target}"`,
 		);
 	}
-	if (release.digest !== candidate.digest) {
+	if (candidate.digest === undefined) {
+		reasons.push(
+			"the digest of the code that the commit carries is unknown, so the release covers no code",
+		);
+	} else if (release.digest !== candidate.digest) {
 		reasons.push(
 			"the code changed after the rule of the owner cleared it, so the release covers another code",
 		);
@@ -281,7 +291,7 @@ export interface OwnerReleaseWorld {
 	 * The digest of the code that a commit carries, over the paths of
 	 * the change.
 	 */
-	pushDigestOfCommit(commit: string, paths: readonly string[]): string;
+	pushDigestOfCommit(commit: string, paths: readonly string[]): string | undefined;
 }
 
 /**
@@ -353,11 +363,21 @@ export class OwnerReleaseService {
 		return decideOwnerRelease(release, {
 			taskId: request.taskId,
 			target: request.target,
-			digest: this.world.pushDigestOfCommit(
-				request.commit,
-				request.files.map((file) => file.path),
-			),
+			digest: this.digestOf(request),
 		});
+	}
+
+	/**
+	 * The digest of the code that the commit of the request carries.
+	 *
+	 * The digest is read once: the decision and the record that belongs
+	 * to it are made of the same reading of the world.
+	 */
+	private digestOf(request: OwnerReleaseRequest): string | undefined {
+		return this.world.pushDigestOfCommit(
+			request.commit,
+			request.files.map((file) => file.path),
+		);
 	}
 
 	/**
@@ -369,23 +389,18 @@ export class OwnerReleaseService {
 	 */
 	authorize(request: OwnerReleaseRequest): OwnerReleaseOutcome {
 		const release = this.world.release(request.taskId);
+		const digest = this.digestOf(request);
 		const decision = decideOwnerRelease(release, {
 			taskId: request.taskId,
 			target: request.target,
-			digest: this.world.pushDigestOfCommit(
-				request.commit,
-				request.files.map((file) => file.path),
-			),
+			digest,
 		});
-		if (!decision.allowed || !release) {
+		if (!decision.allowed || !release || digest === undefined) {
 			return { kind: "refused", reasons: decision.reasons };
 		}
 		const record = this.store.add({
 			commit: request.commit,
-			digest: this.world.pushDigestOfCommit(
-				request.commit,
-				request.files.map((file) => file.path),
-			),
+			digest,
 			taskId: request.taskId,
 			branch: request.target,
 			round: release.round,
