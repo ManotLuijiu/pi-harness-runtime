@@ -17,9 +17,12 @@ import {
 	classifyRisk,
 	isBuildOutputDir,
 	isLockFile,
+	linesOfPatch,
+	numstatOf,
 	parseRiskLists,
 	reasonOfFile,
 	riskListsAtRevision,
+	TRUSTED_REF,
 } from "../harness/agent-communication/review/risk.ts";
 
 /**
@@ -57,9 +60,12 @@ function repository() {
 	write("README.md", "# the project\n");
 	git(["add", "-A"]);
 	git(["commit", "-q", "-m", "base"]);
-	// The branch of the trusted lists.
-	git(["branch", "origin/develop"]);
-	return { root, git, write };
+	// The branch of the trusted lists: the remote-tracking branch is the
+	// trusted one, and a local branch of the same name may not supply
+	// the rules.
+	const base = git(["rev-parse", "HEAD"]).trim();
+	git(["update-ref", "refs/remotes/origin/develop", base]);
+	return { root, git, write, base };
 }
 
 test("a documentation change is low risk", () => {
@@ -83,28 +89,28 @@ test("a file that is on neither list is dangerous", () => {
 
 test("the rules of the review and the words of a path are dangerous", () => {
 	const gate = classifyRisk(
-		[{ path: "harness/agent-communication/review/gate.ts", added: 1 }],
+		[{ path: "harness/agent-communication/review/gate.ts", added: 1, removed: 0 }],
 		LISTS,
 	);
 	assert.equal(gate.dangerous, true);
 	assert.match(gate.reasons[0], /rules of the review/);
-	const auth = classifyRisk([{ path: "src/auth/login.ts", added: 1 }], LISTS);
+	const auth = classifyRisk([{ path: "src/auth/login.ts", added: 1, removed: 0 }], LISTS);
 	assert.equal(auth.dangerous, true);
 	assert.match(auth.reasons[0], /"auth"/);
-	const payment = classifyRisk([{ path: "src/payment.ts", added: 1 }], LISTS);
+	const payment = classifyRisk([{ path: "src/payment.ts", added: 1, removed: 0 }], LISTS);
 	assert.equal(payment.dangerous, true);
 });
 
 test("a large change is dangerous, without the build output and the lock files", () => {
 	const files = [];
 	for (let index = 0; index < 16; index += 1) {
-		files.push({ path: `docs/page-${index}.md`, added: 1 });
+		files.push({ path: `docs/page-${index}.md`, added: 1, removed: 0 });
 	}
 	const many = classifyRisk(files, LISTS);
 	assert.equal(many.dangerous, true);
 	assert.match(many.reasons.join(" "), /large/);
 	const lines = classifyRisk(
-		[{ path: "docs/page.md", added: 401 }],
+		[{ path: "docs/page.md", added: 401, removed: 0 }],
 		LISTS,
 	);
 	assert.equal(lines.dangerous, true);
@@ -113,8 +119,8 @@ test("a large change is dangerous, without the build output and the lock files",
 	const withBuild = classifyRisk(
 		[
 			...files,
-			{ path: "dist/app.js", added: 5000 },
-			{ path: "bun.lock", added: 5000 },
+			{ path: "dist/app.js", added: 5000, removed: 0 },
+			{ path: "bun.lock", added: 5000, removed: 0 },
 		],
 		LISTS,
 	);
@@ -125,7 +131,7 @@ test("a large change is dangerous, without the build output and the lock files",
 
 test("a test that is removed, skipped or weakened is dangerous", () => {
 	const removed = classifyRisk(
-		[{ path: "test/app.test.ts", status: "deleted", removed: 20 }],
+		[{ path: "test/app.test.ts", status: "deleted", removed: 20, added: 0 }],
 		LISTS,
 	);
 	assert.equal(removed.dangerous, true);
@@ -135,6 +141,8 @@ test("a test that is removed, skipped or weakened is dangerous", () => {
 			{
 				path: "test/app.test.ts",
 				added: 2,
+				removed: 0,
+				linesKnown: true,
 				addedLines: ["test.skip('the value', () => {});"],
 			},
 		],
@@ -146,6 +154,8 @@ test("a test that is removed, skipped or weakened is dangerous", () => {
 			{
 				path: "test/app.test.ts",
 				removed: 1,
+				added: 0,
+				linesKnown: true,
 				removedLines: ["\texpect(value).toBe(1);"],
 			},
 		],
@@ -153,7 +163,15 @@ test("a test that is removed, skipped or weakened is dangerous", () => {
 	);
 	assert.equal(weakened.dangerous, true);
 	const untouched = classifyRisk(
-		[{ path: "test/app.test.ts", added: 3, addedLines: ["test('the value', () => {});"] }],
+		[
+			{
+				path: "test/app.test.ts",
+				added: 3,
+				removed: 0,
+				linesKnown: true,
+				addedLines: ["test('the value', () => {});"],
+			},
+		],
 		LISTS,
 	);
 	assert.equal(untouched.dangerous, false, "a test that is added is not a weakening");
@@ -169,7 +187,7 @@ test("the lists are read from origin/develop and not from the change", () => {
 		);
 		repo.write("src/app.ts", "export const value = 1;\n");
 		// The lists of origin/develop are the trusted ones.
-		const lists = riskListsAtRevision(repo.root, "origin/develop");
+		const lists = riskListsAtRevision(repo.root, TRUSTED_REF);
 		assert.ok(lists);
 		assert.deepEqual(lists.lowRiskPaths, LISTS.lowRiskPaths);
 		// The change is classified with the trusted lists: its own file
@@ -185,11 +203,12 @@ test("the lists are read from origin/develop and not from the change", () => {
 		// and an unknown change is dangerous.
 		const verdict = classifyChange(
 			repo.root,
-			[{ path: "src/app.ts", added: 1 }],
-			"origin/develop",
+			[{ path: "src/app.ts", added: 1, removed: 0 }],
+			TRUSTED_REF,
+			{ runningClassifier: join(repo.root, "harness/agent-communication/review/risk.ts") },
 		);
 		assert.equal(verdict.dangerous, true);
-		assert.match(verdict.reasons.join(" "), /differs from origin\/develop/);
+		assert.match(verdict.reasons.join(" "), /differs from/);
 		// The change of the lists itself is dangerous: the rules of the
 		// review are a dangerous path.
 		const listsChange = classifyRisk(
@@ -217,11 +236,12 @@ test("a classifier that differs from origin/develop makes the change unknown", (
 		);
 		const verdict = classifyChange(
 			repo.root,
-			[{ path: "README.md", added: 1 }],
-			"origin/develop",
+			[{ path: "README.md", added: 1, removed: 0 }],
+			TRUSTED_REF,
+			{ runningClassifier: join(repo.root, "harness/agent-communication/review/risk.ts") },
 		);
 		assert.equal(verdict.dangerous, true);
-		assert.match(verdict.reasons.join(" "), /differs from origin\/develop/);
+		assert.match(verdict.reasons.join(" "), /differs from/);
 	} finally {
 		rmSync(repo.root, { recursive: true, force: true });
 	}
@@ -230,11 +250,12 @@ test("a classifier that differs from origin/develop makes the change unknown", (
 test("lists that cannot be read make the change unknown and dangerous", () => {
 	const repo = repository();
 	try {
-		repo.git(["branch", "-D", "origin/develop"]);
+		repo.git(["update-ref", "-d", "refs/remotes/origin/develop"]);
 		const verdict = classifyChange(
 			repo.root,
-			[{ path: "README.md", added: 1 }],
-			"origin/develop",
+			[{ path: "README.md", added: 1, removed: 0 }],
+			TRUSTED_REF,
+			{ runningClassifier: join(repo.root, "harness/agent-communication/review/risk.ts") },
 		);
 		assert.equal(verdict.dangerous, true);
 		assert.match(verdict.reasons.join(" "), /cannot be read/);
@@ -323,6 +344,133 @@ test("the lists of the repository name the dependency manifests and the nested r
 	assert.match(nested.reasons.join(" "), /rules of the review/);
 	const rules = classifyRisk([{ path: "packages/x/RULES.md", added: 1 }], lists);
 	assert.equal(rules.dangerous, true);
-	const textFile = classifyRisk([{ path: "docs/notes.txt", added: 1 }], lists);
+	const textFile = classifyRisk([{ path: "docs/notes.txt", added: 1, removed: 0 }], lists);
 	assert.equal(textFile.dangerous, false, "a text of the documentation is low risk");
+});
+
+test("a test whose lines nobody read is dangerous", () => {
+	// The change touches a test and the evidence of the change is not
+	// known: the change may weaken the test without a word of it.
+	const verdict = classifyRisk(
+		[{ path: "test/app.test.ts", added: 1, removed: 0 }],
+		LISTS,
+	);
+	assert.equal(verdict.dangerous, true);
+	assert.match(verdict.reasons.join(" "), /lines of the change are not known/);
+});
+
+test("the ways of skipping a test of the repository are dangerous", () => {
+	// The runner of the repository knows several ways of skipping a
+	// test: the alias `t`, the option of node:test, and the disabled
+	// name of the test.
+	for (const line of [
+		"t.skip('the value', () => {});",
+		"test('the value', { skip: true }, () => {});",
+		"xit('the value', () => {});",
+		"describe.only('the value', () => {});",
+	]) {
+		const verdict = classifyRisk(
+			[
+				{
+					path: "test/app.test.ts",
+					added: 1,
+					removed: 0,
+					linesKnown: true,
+					addedLines: [line],
+				},
+			],
+			LISTS,
+		);
+		assert.equal(verdict.dangerous, true, `${line} is a weakening`);
+		assert.match(verdict.reasons.join(" "), /weakens a test/);
+	}
+});
+
+test("the size of a change that nobody read is unknown", () => {
+	// The counts of the lines are the facts of the change: a file
+	// without them is a file whose size nobody read.
+	const verdict = classifyRisk([{ path: "README.md", added: 1 }], LISTS);
+	assert.equal(verdict.dangerous, true);
+	assert.match(verdict.reasons.join(" "), /size of the change is not known/);
+});
+
+test("a local branch named origin/develop does not supply the lists", () => {
+	const repo = repository();
+	try {
+		// The machine writes a local branch whose lists cover every
+		// file: a branch of the machine may not supply the rules.
+		repo.write(
+			"harness/agent-communication/review/risk-lists.json",
+			JSON.stringify({ ...LISTS, lowRiskPaths: ["**/*"] }, null, 2),
+		);
+		repo.git(["add", "-A"]);
+		repo.git(["commit", "-q", "-m", "the lists of the machine"]);
+		repo.git(["branch", "origin/develop"]);
+		// The trusted lists are the ones of the remote-tracking branch.
+		const trusted = riskListsAtRevision(repo.root, TRUSTED_REF);
+		assert.ok(trusted);
+		assert.deepEqual(trusted.lowRiskPaths, LISTS.lowRiskPaths);
+		// The local branch does supply other lists: the name alone is
+		// not enough, and the trusted ref names the remote-tracking
+		// branch.
+		const local = riskListsAtRevision(repo.root, "origin/develop");
+		assert.ok(local);
+		assert.deepEqual(local.lowRiskPaths, ["**/*"]);
+	} finally {
+		rmSync(repo.root, { recursive: true, force: true });
+	}
+});
+
+test("a classifier that runs from another copy makes the change unknown", () => {
+	const repo = repository();
+	try {
+		// The classifier that runs is not the file of the workspace: a
+		// harness that runs another copy executes rules that nobody
+		// checked.
+		const verdict = classifyChange(
+			repo.root,
+			[{ path: "README.md", added: 1, removed: 0 }],
+			TRUSTED_REF,
+			{ runningClassifier: "/somewhere/else/harness/risk.ts" },
+		);
+		assert.equal(verdict.dangerous, true);
+		assert.match(verdict.reasons.join(" "), /differs from/);
+	} finally {
+		rmSync(repo.root, { recursive: true, force: true });
+	}
+});
+
+test("the lines of a patch are the lines of the change", () => {
+	const patch = [
+		"diff --git a/test/app.test.ts b/test/app.test.ts",
+		"--- a/test/app.test.ts",
+		"+++ b/test/app.test.ts",
+		"@@ -1,2 +1,2 @@",
+		"-\ttest('the old value', () => {});",
+		"+\ttest('the new value', () => {});",
+		"+\t// a line that starts with a plus",
+		"",
+	].join("\n");
+	const lines = linesOfPatch(patch);
+	assert.deepEqual(lines.removed, ["\ttest('the old value', () => {});"]);
+	assert.deepEqual(lines.added, [
+		"\ttest('the new value', () => {});",
+		"\t// a line that starts with a plus",
+	]);
+});
+
+test("the counts of a change are read from the candidate diff", () => {
+	const repo = repository();
+	try {
+		repo.write("README.md", "# the project\n\nA second line.\n");
+		repo.git(["add", "-A"]);
+		repo.git(["commit", "-q", "-m", "the change"]);
+		const counts = numstatOf(repo.root, repo.base, ["README.md"]);
+		assert.equal(counts.get("README.md")?.added, 2);
+		assert.equal(counts.get("README.md")?.removed, 0);
+		// A file that is not in the diff has no counts.
+		assert.equal(counts.get("docs/page.md"), undefined);
+	} finally {
+		rmSync(repo.root, { recursive: true, force: true });
+	}
 });

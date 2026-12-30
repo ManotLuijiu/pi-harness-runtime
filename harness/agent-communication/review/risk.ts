@@ -25,6 +25,9 @@
  * A test that is removed, skipped or weakened is dangerous too.
  */
 import { execFileSync } from "node:child_process";
+import { realpathSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 /**
  * The lists of the classifier.
@@ -58,6 +61,15 @@ export interface ChangedFile {
 	removedLines?: string[];
 	/** The lines that were added, when the file is a test. */
 	addedLines?: string[];
+	/**
+	 * Are the lines of the change known?
+	 *
+	 * The rules of the risk read the lines of a test to see whether the
+	 * change weakened it. A test whose lines are not known cannot be
+	 * shown to be safe, and a change that cannot be shown to be safe is
+	 * dangerous.
+	 */
+	linesKnown?: boolean;
 }
 
 /**
@@ -88,6 +100,15 @@ export const RISK_CLASSIFIER_FILES = [
 	RISK_LISTS_PATH,
 	"harness/agent-communication/review/risk.ts",
 ] as const;
+
+/**
+ * The ref that holds the trusted lists and the trusted classifier.
+ *
+ * The ref is the remote-tracking branch and not the name of a branch: a
+ * local branch named `origin/develop` is a branch of the machine, and
+ * it may not supply the rules that judge a change.
+ */
+export const TRUSTED_REF = "refs/remotes/origin/develop";
 
 /**
  * The paths of the build output and of the lock files.
@@ -249,16 +270,77 @@ export function weakeningOf(file: ChangedFile): string[] {
 	}
 	const added = file.addedLines ?? [];
 	for (const line of added) {
-		if (/\b(?:it|test|describe)\s*\.\s*(?:skip|only)\b/.test(line)) {
+		// The runner of the repository knows several ways of skipping a
+		// test: `test.skip(...)`, the alias `t.skip(...)`, the option
+		// `{ skip: true }` of node:test, and the disabled `xit(...)`.
+		if (
+			/\b(?:it|test|describe|t)\s*\.\s*(?:skip|only|todo)\b/.test(line) ||
+			/\b(?:skip|only|todo)\s*:\s*(?:true|false|["'`])/.test(line)
+		) {
 			reasons.push("a test was skipped or focused");
 			break;
 		}
-		if (/^\s*(?:xit|xdescribe)\s*\(/.test(line)) {
+		if (/^\s*(?:xit|xdescribe|xtest)\s*\(/.test(line)) {
 			reasons.push("a test was disabled");
 			break;
 		}
 	}
 	return reasons;
+}
+
+/**
+ * The lines of a patch of a file.
+ *
+ * The added lines and the removed lines are what the change did to the
+ * file: the rules of the risk read them to see whether a test was
+ * weakened.
+ */
+export function linesOfPatch(text: string): { added: string[]; removed: string[] } {
+	const added: string[] = [];
+	const removed: string[] = [];
+	for (const line of text.split("\n")) {
+		if (line.startsWith("+++") || line.startsWith("---")) continue;
+		if (line.startsWith("+")) added.push(line.slice(1));
+		else if (line.startsWith("-")) removed.push(line.slice(1));
+	}
+	return { added, removed };
+}
+
+/**
+ * The counts of the lines of a change, read from Git.
+ *
+ * The counts are a fact of the change and not of a caller: a caller
+ * that cannot name them leaves the size of the change unknown, and an
+ * unknown change is dangerous.
+ */
+export function numstatOf(
+	repoRoot: string,
+	revision: string | null,
+	paths: readonly string[],
+): Map<string, { added: number; removed: number }> {
+	const counts = new Map<string, { added: number; removed: number }>();
+	if (paths.length === 0) return counts;
+	try {
+		const text = execFileSync(
+			"git",
+			["diff", "--numstat", revision ?? "HEAD", "--", ...paths],
+			{ cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+		);
+		for (const line of text.split("\n")) {
+			const parts = line.split("\t");
+			if (parts.length < 3) continue;
+			const [added, removed, ...rest] = parts;
+			const path = rest.join("\t");
+			if (added === "-" || removed === "-") continue;
+			const addedCount = Number(added);
+			const removedCount = Number(removed);
+			if (!Number.isFinite(addedCount) || !Number.isFinite(removedCount)) continue;
+			counts.set(path, { added: addedCount, removed: removedCount });
+		}
+	} catch {
+		// The counts cannot be read: the size of the change is unknown.
+	}
+	return counts;
 }
 
 /**
@@ -290,6 +372,12 @@ export function reasonOfFile(
 		return `the change touches "${dangerous}": ${entry.path}`;
 	}
 	if (isTestFile(entry.path)) {
+		if (entry.status !== "deleted" && entry.linesKnown !== true) {
+			// The change touches a test and nobody read the lines of the
+			// change: the change may weaken a test without a word of it.
+			// A removed test is known to be removed: that is its evidence.
+			return `the change touches a test and the lines of the change are not known: ${entry.path}`;
+		}
 		const weakening = weakeningOf(entry);
 		if (weakening.length > 0) {
 			return `the change weakens a test (${weakening[0]}): ${entry.path}`;
@@ -317,6 +405,12 @@ export function classifyRisk(
 	// lock files. The exclusion is for the count only: the rules see
 	// every file of the change.
 	const counted = files.filter((entry) => !isBuildOutput(entry.path));
+	// The size of a file is known when both counts are known. A file
+	// without counts is a file whose size nobody read: the change is
+	// then unknown, and an unknown change is dangerous.
+	const unknownSize = counted.filter(
+		(entry) => typeof entry.added !== "number" || typeof entry.removed !== "number",
+	);
 	const lines = counted.reduce(
 		(total, entry) => total + (entry.added ?? 0) + (entry.removed ?? 0),
 		0,
@@ -336,6 +430,12 @@ export function classifyRisk(
 	for (const entry of files) {
 		const reason = reasonOfFile(entry, lists);
 		if (reason !== undefined) hit(reason, entry.path);
+	}
+
+	if (unknownSize.length > 0) {
+		reasons.push(
+			`the size of the change is not known: ${unknownSize[0].path}`,
+		);
 	}
 
 	if (counted.length > lists.maxFiles) {
@@ -385,7 +485,7 @@ export function fileAtRevision(
  */
 export function riskListsAtRevision(
 	repoRoot: string,
-	ref = "origin/develop",
+	ref = TRUSTED_REF,
 ): RiskLists | undefined {
 	const text = fileAtRevision(repoRoot, ref, RISK_LISTS_PATH);
 	if (text === undefined) return undefined;
@@ -397,17 +497,64 @@ export function riskListsAtRevision(
 }
 
 /**
+ * The file of the classifier that runs.
+ *
+ * The path is the file of this module: it is the classifier that the
+ * machine executes, and not the one of a file that somebody names.
+ */
+export function runningClassifierPath(): string {
+	try {
+		return fileURLToPath(import.meta.url);
+	} catch {
+		return "";
+	}
+}
+
+/**
+ * Are the two paths the same file?
+ *
+ * The paths are resolved, and the real path decides: a link to the
+ * file of the workspace is the file of the workspace.
+ */
+function sameFile(left: string, right: string): boolean {
+	if (!left || !right) return false;
+	const first = resolve(left);
+	const second = resolve(right);
+	if (first === second) return true;
+	try {
+		return realpathSync(first) === realpathSync(second);
+	} catch {
+		return false;
+	}
+}
+
+/**
  * Is the classifier of the machine the one of the revision?
  *
- * When the code of the classifier differs from `origin/develop`, the
- * rules that judge the change may have been changed by the change
- * itself: the classification is then unknown, and an unknown change is
- * dangerous.
+ * Two things have to hold. The classifier that runs has to be the file
+ * of the workspace: a harness that runs another copy of it (an
+ * installed extension, a long-running process of an older revision)
+ * executes rules that nobody checked. And the file of the workspace has
+ * to be the file of the revision, so that the change may not write the
+ * rules that judge it.
+ *
+ * When the code of the classifier differs from the revision, the rules
+ * that judge the change may have been changed by the change itself: the
+ * classification is then unknown, and an unknown change is dangerous.
  */
 export function classifierIsTrusted(
 	repoRoot: string,
-	ref = "origin/develop",
+	ref = TRUSTED_REF,
+	runningClassifier: string = runningClassifierPath(),
 ): boolean {
+	if (
+		!sameFile(
+			runningClassifier,
+			join(repoRoot, "harness/agent-communication/review/risk.ts"),
+		)
+	) {
+		return false;
+	}
 	try {
 		execFileSync(
 			"git",
@@ -421,16 +568,31 @@ export function classifierIsTrusted(
 }
 
 /**
+ * The options of the verdict of the machine about a change.
+ */
+export interface ClassifyOptions {
+	/**
+	 * The file of the classifier that runs.
+	 *
+	 * The file is the one the machine executes. A caller that checks
+	 * another copy of the classifier names that copy here, so that the
+	 * check knows which code judges the change.
+	 */
+	runningClassifier?: string;
+}
+
+/**
  * The verdict of the machine about a change.
  *
- * The lists come from `origin/develop` and the classifier has to be the
- * one of `origin/develop` as well. Anything that cannot be read is
- * dangerous: the change waits for the owner.
+ * The lists come from the trusted revision and the classifier has to be
+ * the one of the trusted revision as well. Anything that cannot be read
+ * is dangerous: the change waits for the owner.
  */
 export function classifyChange(
 	repoRoot: string,
 	files: readonly ChangedFile[],
-	ref = "origin/develop",
+	ref = TRUSTED_REF,
+	options: ClassifyOptions = {},
 ): RiskVerdict {
 	const lists = riskListsAtRevision(repoRoot, ref);
 	if (!lists) {
@@ -443,7 +605,13 @@ export function classifyChange(
 			lines: 0,
 		};
 	}
-	if (!classifierIsTrusted(repoRoot, ref)) {
+	if (
+		!classifierIsTrusted(
+			repoRoot,
+			ref,
+			options.runningClassifier ?? runningClassifierPath(),
+		)
+	) {
 		return {
 			dangerous: true,
 			reasons: [

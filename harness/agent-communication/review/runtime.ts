@@ -56,7 +56,7 @@ import {
 	validateReviewReply,
 } from "./contract.ts";
 import type { ReviewFinding, ReviewVerdict } from "./contract.ts";
-import type { ChangedFile } from "./risk.ts";
+import { isTestFile, linesOfPatch, numstatOf, type ChangedFile } from "./risk.ts";
 import type {
 	UnreviewedPushService,
 	UnreviewedPushVerdict,
@@ -897,18 +897,37 @@ export class ReviewRuntime {
 	 * machine, and the rules of the risk see every file of the change.
 	 * The files that were left out are named with their path alone: they
 	 * do not count for the size of the change.
+	 *
+	 * A test file carries the lines of the change: the rules of the risk
+	 * read them to see whether the change weakened the test, and a test
+	 * without its lines cannot be shown to be safe.
 	 */
 	private changedFilesOf(
-		capture: { files: ScopedFileState[] },
+		capture: {
+			files: ScopedFileState[];
+			patches?: { path: string; text: string }[];
+		},
 		excluded: readonly string[] = [],
 	): ChangedFile[] {
+		const textByPath = new Map(
+			(capture.patches ?? []).map((entry) => [entry.path, entry.text]),
+		);
 		return [
-			...capture.files.map((file) => ({
-				path: file.path,
-				status: file.kind,
-				added: file.additions,
-				removed: file.deletions,
-			})),
+			...capture.files.map((file) => {
+				const entry: ChangedFile = {
+					path: file.path,
+					status: file.kind,
+					added: file.additions,
+					removed: file.deletions,
+				};
+				if (isTestFile(file.path)) {
+					const lines = linesOfPatch(textByPath.get(file.path) ?? "");
+					entry.addedLines = lines.added;
+					entry.removedLines = lines.removed;
+					entry.linesKnown = true;
+				}
+				return entry;
+			}),
 			...excluded.map((path) => ({ path })),
 		];
 	}
@@ -919,10 +938,24 @@ export class ReviewRuntime {
 	 * The files of the scope are the files of the change the review was
 	 * about, and the files that the scope left out are part of it too:
 	 * the rules of the risk see every file of them.
+	 *
+	 * The counts of the lines are read from the candidate diff: a file
+	 * whose size nobody read leaves the size of the change unknown, and
+	 * an unknown change is dangerous.
 	 */
 	private changedFilesOfRecord(record: ReviewRecord): ChangedFile[] {
+		const scope = record.scopeFiles ?? [];
+		const counts = record.workspace
+			? numstatOf(record.workspace, record.baselineRevision ?? null, scope)
+			: new Map<string, { added: number; removed: number }>();
 		return [
-			...(record.scopeFiles ?? []).map((path) => ({ path })),
+			...scope.map((path) => {
+				const count = counts.get(path);
+				return {
+					path,
+					...(count ? { added: count.added, removed: count.removed } : {}),
+				};
+			}),
 			...(record.excludedFiles ?? []).map((path) => ({ path })),
 		];
 	}
