@@ -184,6 +184,39 @@ test("the time of the return is read from the words of the machine", () => {
 	assert.equal(backAtOf(""), undefined);
 });
 
+test("a crash that reads a connection is not a missing network", () => {
+	// The word "connection" alone says nothing: a crash of the worker
+	// is not a missing network, and a wrong reason opens the path of the
+	// unreviewed push.
+	assert.equal(
+		availabilityOf("failed", "TypeError: Cannot read properties of undefined (reading 'connection')").reason,
+		"unknown",
+	);
+	assert.equal(
+		availabilityOf("failed", "ECONNREFUSED 127.0.0.1:443").reason,
+		"no-network",
+		"the error of the socket names the network",
+	);
+	assert.equal(
+		availabilityOf("failed", "getaddrinfo ENOTFOUND api.openai.com").reason,
+		"no-network",
+	);
+});
+
+test("the zone of the time of the return is kept", () => {
+	// The fraction of a second and the zone belong to the time: a time
+	// whose zone is dropped is read in the zone of the machine.
+	assert.equal(
+		backAtOf("You've hit your usage limit. Try again at 2026-12-29T02:00:00.123Z"),
+		"2026-12-29T02:00:00.123Z",
+	);
+	assert.equal(
+		backAtOf("You've hit your usage limit. Try again at 2026-12-29T02:00:00+07:00"),
+		"2026-12-28T19:00:00.000Z",
+		"the zone of the time is read",
+	);
+});
+
 test("the first failure is not a missing reviewer, the second one is", () => {
 	const tracker = new AvailabilityTracker();
 	const first = tracker.observe("codex", "blocked-auth-or-quota", "usage limit");

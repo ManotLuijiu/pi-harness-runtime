@@ -83,7 +83,16 @@ function reasonOf(status: string, diagnostic: string): UnavailabilityReason {
 	if (/not signed in|sign in|sign-in|login|logged in|unauthorized|401/i.test(diagnostic)) {
 		return "not-signed-in";
 	}
-	if (/network|enotfound|econnrefused|econnreset|offline|dns|connection/i.test(diagnostic)) {
+	// The words of a network failure name the error of the socket or
+	// say that the machine is offline. The word "connection" alone says
+	// nothing: a crash that reads a property of a connection is a crash
+	// of the worker and not a missing network, and a wrong reason sends
+	// the change to the path of the unreviewed push.
+	if (
+		/network|offline|dns|enotfound|econnrefused|econnreset|eai_again|connection (?:refused|reset|failed|error|timed out)/i.test(
+			diagnostic,
+		)
+	) {
 		return "no-network";
 	}
 	if (/timed out|timeout|timed-out|did not answer|no answer/i.test(diagnostic)) {
@@ -102,8 +111,12 @@ const MONTHS =
  * The shapes of a time that the words of the machine may name.
  */
 const TIME_PATTERNS: readonly RegExp[] = [
-	// 2026-12-29T02:00:00Z and 2026-12-29 02:00
-	/\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?(?:Z|[+-]\d{2}:?\d{2})?/,
+	// 2026-12-29T02:00:00Z, 2026-12-29T02:00:00.123Z and 2026-12-29 02:00.
+	// The fraction of a second and the zone are part of the time: a
+	// time whose zone is dropped is read in the zone of the machine,
+	// and the reader of the availability may not move the boundary of
+	// the six hours by the offset of the machine.
+	/\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?)?(?:Z|[+-]\d{2}:?\d{2})?/,
 	// Dec 29th, 2026 2:00 AM and December 29 2026
 	new RegExp(
 		`\\b(?:${MONTHS})\\.?\\s+\\d{1,2}(?:st|nd|rd|th)?,?\\s+\\d{4}(?:,?\\s+\\d{1,2}:\\d{2}(?::\\d{2})?\\s*(?:AM|PM)?)?`,
