@@ -16,8 +16,11 @@
 
 import {
 	closeSync,
+	linkSync,
 	mkdirSync,
 	openSync,
+	readFileSync,
+	renameSync,
 	statSync,
 	unlinkSync,
 	writeFileSync,
@@ -42,13 +45,97 @@ function sleepMs(ms: number): void {
 }
 
 /**
+ * The pid of the session that holds a lock.
+ *
+ * The lock file holds the pid of its owner: the pid tells whether the
+ * session that holds the lock is still there.
+ */
+function pidOf(path: string): number | undefined {
+	try {
+		const text = readFileSync(path, "utf8").trim();
+		const pid = Number(text.split("\n")[0]);
+		return Number.isInteger(pid) && pid > 0 ? pid : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Is the process of a pid still there?
+ *
+ * A process of another user exists and cannot be signalled: the answer
+ * is that it is alive.
+ */
+export function processIsAlive(pid: number): boolean {
+	if (!Number.isInteger(pid) || pid <= 0) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "EPERM";
+	}
+}
+
+/**
  * Whether the lock of a path is the lock of a session that is gone.
+ *
+ * The lock is stale when it is old and the session that holds it is
+ * gone. The lock of a session that still runs is never the lock of a
+ * dead one, however old the file is: a session that works for a long
+ * time keeps its lock.
  */
 export function lockIsStale(path: string, staleMs = STALE_MS): boolean {
+	let mtimeMs: number;
 	try {
-		return Date.now() - statSync(path).mtimeMs > staleMs;
+		mtimeMs = statSync(path).mtimeMs;
 	} catch {
 		return false;
+	}
+	if (Date.now() - mtimeMs <= staleMs) return false;
+	const pid = pidOf(path);
+	if (pid === undefined) {
+		// The lock names no session: nobody can prove that it is held.
+		return true;
+	}
+	return !processIsAlive(pid);
+}
+
+/**
+ * Take the lock of a session that is gone away.
+ *
+ * The lock is taken away with a rename: the rename is atomic, so that
+ * only one session takes a given lock away, and the other one waits.
+ * The lock that is taken away is looked at again: a lock that is not
+ * old any more is put back, and it is put back with a link, because a
+ * link fails when another session holds the lock. A live lock is never
+ * overwritten and never removed.
+ */
+function takeOverStaleLock(path: string, staleMs: number): void {
+	const tombstone = `${path}.${process.pid}.${Date.now()}`;
+	try {
+		renameSync(path, tombstone);
+	} catch {
+		// Another session took the lock away already.
+		return;
+	}
+	try {
+		const mtimeMs = statSync(tombstone).mtimeMs;
+		if (Date.now() - mtimeMs <= staleMs) {
+			// The lock is not old any more: it is not stale after all.
+			try {
+				linkSync(tombstone, path);
+			} catch {
+				// Another session holds the lock now.
+			}
+		}
+	} catch {
+		// The lock that was taken away cannot be read: it is gone.
+	} finally {
+		try {
+			unlinkSync(tombstone);
+		} catch {
+			// The lock is gone already.
+		}
 	}
 }
 
@@ -81,11 +168,7 @@ export function withFileLock<T>(
 			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
 			// The lock of a process that died is not a lock forever.
 			if (lockIsStale(path, staleMs)) {
-				try {
-					unlinkSync(path);
-				} catch {
-					// Another session took the lock in the meantime.
-				}
+				takeOverStaleLock(path, staleMs);
 				continue;
 			}
 			if (Date.now() >= deadline) {
@@ -99,10 +182,14 @@ export function withFileLock<T>(
 	try {
 		return body();
 	} finally {
-		try {
-			unlinkSync(path);
-		} catch {
-			// The lock is gone already.
+		// The lock is released only when it is still the lock of this
+		// session: the lock of another session is not removed.
+		if (pidOf(path) === process.pid) {
+			try {
+				unlinkSync(path);
+			} catch {
+				// The lock is gone already.
+			}
 		}
 	}
 }

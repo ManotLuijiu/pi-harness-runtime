@@ -2161,20 +2161,33 @@ export class ReviewRuntime {
 	 * review of the task is done, and the entry has nothing left to do.
 	 * A review that did not finish gives the entry back, and the entry
 	 * waits for the next try.
+	 *
+	 * A change that is read in parts keeps its entry until the last part
+	 * is over: the entry is the request of the whole change, and it may
+	 * not be lost when a part of the change failed.
 	 */
 	private settleQueuedEntry(jobId: string, record: ReviewRecord): void {
 		const entryId = this.queuedJobs.get(jobId);
 		if (!entryId) return;
 		this.queuedJobs.delete(jobId);
 		const done = record.status === "completed" && record.payload !== undefined;
-		if (done) {
-			this.queue?.remove(entryId);
+		if (!done) {
+			// The review did not finish: the change was not read, and the
+			// entry waits for the next try.
+			this.queue?.markWaiting(
+				entryId,
+				record.diagnostic ?? "the review did not finish",
+			);
 			return;
 		}
-		this.queue?.markWaiting(
-			entryId,
-			record.diagnostic ?? "the review did not finish",
-		);
+		const part = record.part;
+		if (part && part.total > 1 && part.index < part.total) {
+			// The change is read in parts: the entry stays until the last
+			// part is over, so that a part that fails leaves the request
+			// in the queue.
+			return;
+		}
+		this.queue?.remove(entryId);
 	}
 
 	/**
@@ -2465,6 +2478,10 @@ export class ReviewRuntime {
 		const next = context?.remainingParts?.[0];
 		if (!context || !next) return;
 		const remaining = context.remainingParts?.slice(1) ?? [];
+		// The entry of the queue of this change: the part that follows
+		// belongs to the same request, and the request is removed from
+		// the queue when the last part is over.
+		const entryId = this.queuedJobs.get(finished.jobId);
 		const started = this.runPart({
 			request: {
 				target: context.target ?? finished.target,
@@ -2501,6 +2518,10 @@ export class ReviewRuntime {
 					started.diagnostic ?? "unknown reason"
 				}`,
 			);
+			return;
+		}
+		if (entryId) {
+			this.queuedJobs.set(started.jobId, entryId);
 		}
 	}
 

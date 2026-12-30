@@ -83,6 +83,18 @@ if (mcpAt !== -1 && process.argv[mcpAt + 1] === "list") {
 let data = "";
 process.stdin.on("data", (chunk) => { data += chunk; });
 process.stdin.on("end", () => {
+	const callsFile = self + ".calls";
+	let calls = 0;
+	try { calls = Number(fs.readFileSync(callsFile, "utf8")) || 0; } catch {}
+	calls += 1;
+	try { fs.writeFileSync(callsFile, String(calls)); } catch {}
+	if (fs.existsSync(self + ".failAfter")) {
+		const after = Number(fs.readFileSync(self + ".failAfter", "utf8")) || 0;
+		if (calls > after) {
+			process.stderr.write("the reviewer failed\\n");
+			process.exit(1);
+		}
+	}
 	if (fs.existsSync(self + ".failure")) {
 		process.stderr.write(fs.readFileSync(self + ".failure", "utf8"));
 		process.exit(1);
@@ -162,6 +174,7 @@ function world(options = {}) {
 		defaultTimeoutMs: 30_000,
 		availability,
 		queue,
+		patchLimit: options.patchLimit,
 		events: (event) => {
 			events.push(event);
 		},
@@ -561,6 +574,89 @@ test("a time of return that is learned later replaces the old one", () => {
 			"2026-12-30T02:00:00.000Z",
 			"the time that is known now is the truth now",
 		);
+	} finally {
+		w.cleanup();
+	}
+});
+
+/**
+ * Wait for a fact of the world.
+ *
+ * The parts of a split change run one after the other, and the entry of
+ * the queue leaves the file when the last part is over: the test waits
+ * for that fact instead of guessing its time.
+ */
+async function until(predicate, timeoutMs) {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (predicate()) return true;
+		await new Promise((resolve) => setTimeout(resolve, 50));
+	}
+	return predicate();
+}
+
+/**
+ * A change that is too large for one review.
+ */
+function largeChange(root) {
+	writeFileSync(
+		join(root, "src/app.ts"),
+		`${Array.from(
+			{ length: 20 },
+			(_, index) => `export const value${index} = ${index};`,
+		).join("\n")}\n`,
+		"utf8",
+	);
+}
+
+test("the entry of a split change stays until the last part is over", async () => {
+	const w = world({ patchLimit: 300 });
+	try {
+		writeFileSync(`${w.codex}.answer`, approval(), "utf8");
+		largeChange(w.repo.root);
+		w.queue.add(entry({ workspace: w.repo.root }));
+		const started = w.review.runDueReviews(LATER);
+		assert.equal(started.length, 1, "the queued review starts");
+		const first = await w.review.wait(started[0].jobId, 30_000);
+		assert.equal(first.status, "completed");
+		assert.ok(
+			(first.part?.total ?? 1) > 1,
+			"the change was too large for one review",
+		);
+		assert.equal(
+			w.queue.list().length,
+			1,
+			"the entry of the change stays while a part is left",
+		);
+		// The parts run one after the other: the entry leaves the queue
+		// when the last part is over.
+		const gone = await until(() => w.queue.list().length === 0, 30_000);
+		assert.equal(gone, true, "the entry left the queue after the last part");
+	} finally {
+		w.cleanup();
+	}
+});
+
+test("a part of a split change that fails keeps the entry in the queue", async () => {
+	const w = world({ patchLimit: 300 });
+	try {
+		writeFileSync(`${w.codex}.answer`, approval(), "utf8");
+		// The second part of the change fails.
+		writeFileSync(`${w.codex}.failAfter`, "1\n", "utf8");
+		largeChange(w.repo.root);
+		w.queue.add(entry({ workspace: w.repo.root }));
+		const started = w.review.runDueReviews(LATER);
+		assert.equal(started.length, 1, "the queued review starts");
+		const first = await w.review.wait(started[0].jobId, 30_000);
+		assert.equal(first.status, "completed");
+		// The change was not read completely: the entry waits for the next
+		// try, and it is not lost.
+		const waiting = await until(
+			() => w.queue.list()[0]?.state === "waiting",
+			30_000,
+		);
+		assert.equal(waiting, true, "the entry waits for the next try");
+		assert.equal(w.queue.list().length, 1, "the entry is not lost");
 	} finally {
 		w.cleanup();
 	}
