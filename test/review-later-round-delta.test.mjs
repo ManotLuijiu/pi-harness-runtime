@@ -481,6 +481,77 @@ test("a finding about a file outside the change of the round is refused", async 
 	}
 });
 
+test("a finding of an earlier round that the reviewer judges again is kept", async () => {
+	const repo = repository();
+	const home = temporary("later-round-home-");
+	const fixture = makeReview(repo, home, reviewPayload());
+	try {
+		writeFileSync(join(repo.root, "src/app.ts"), "export const value = 2;\n");
+		writeFileSync(join(repo.root, "src/other.ts"), "export const other = 1;\n");
+		// The first round finds something in a file.
+		fixture.answer(
+			reviewPayload({
+				findings: [
+					{
+						id: "F1",
+						severity: "high",
+						path: "src/other.ts",
+						line: 1,
+						evidence: "export const other = 1;",
+						fix: "Repair the other file.",
+					},
+				],
+			}),
+		);
+		const first = startReview(fixture, repo);
+		const firstRecord = await fixture.review.wait(first.jobId, 30_000);
+		assert.equal(firstRecord?.status, "completed", firstRecord?.diagnostic ?? "");
+		assert.equal(firstRecord?.round, 1);
+
+		// The agent repairs another file, so the change of the second round
+		// does not hold the file of the finding.
+		writeFileSync(
+			join(repo.root, "src/app.ts"),
+			"export const value = 2;\nexport const fixed = true;\n",
+		);
+		// The reviewer of the second round judges the finding of the first
+		// round again: the finding is carried forward, and it keeps its
+		// impact and its comparison.
+		fixture.answer(
+			reviewPayload({
+				findings: [
+					{
+						id: "F1",
+						severity: "high",
+						path: "src/other.ts",
+						line: 1,
+						evidence: "export const other = 1;",
+						fix: "Repair the other file.",
+						impact: "the module crashes",
+						comparedWithDevelop: "develop does not have the crash",
+					},
+				],
+			}),
+		);
+		const second = startReview(fixture, repo);
+		const secondRecord = await fixture.review.wait(second.jobId, 30_000);
+		assert.equal(secondRecord?.status, "completed", secondRecord?.diagnostic ?? "");
+		assert.equal(secondRecord?.round, 2);
+		assert.deepEqual(secondRecord?.refusedFindings ?? [], []);
+		assert.equal(secondRecord?.payload?.findings.length, 1);
+		assert.equal(secondRecord?.payload?.findings[0].id, "F1");
+		assert.equal(secondRecord?.payload?.findings[0].impact, "the module crashes");
+		assert.equal(
+			secondRecord?.payload?.findings[0].comparedWithDevelop,
+			"develop does not have the crash",
+		);
+	} finally {
+		fixture.cleanup();
+		home.cleanup();
+		repo.cleanup();
+	}
+});
+
 test("a round whose change since the round before it is empty still runs, and it refuses every finding", async () => {
 	const repo = repository();
 	const home = temporary("later-round-home-");

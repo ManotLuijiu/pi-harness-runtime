@@ -543,6 +543,15 @@ interface ReviewRoundScope {
 	instruction: string;
 	/** Whether the round reads a change since the round before it. */
 	later: boolean;
+	/**
+	 * The ids of the findings of the earlier rounds.
+	 *
+	 * A later round carries those findings forward and judges them
+	 * again, and the file of such a finding is often not in the change
+	 * of the later round. The id says that the reviewer judged a
+	 * finding that an earlier round read.
+	 */
+	priorFindingIds: string[];
 }
 
 /**
@@ -2189,6 +2198,11 @@ export class ReviewRuntime {
 					// change since the round before it, and the files of that
 					// change are the files of the round.
 					patchFiles: context.roundScope.files,
+					// The findings of the earlier rounds: the reviewer
+					// carries them forward and judges them again, and
+					// their files are often not in the change of this
+					// round.
+					priorFindingIds: context.roundScope.priorFindingIds,
 				});
 			} catch (error) {
 				// A validation that throws is a failure of the review: the
@@ -3466,6 +3480,7 @@ export class ReviewRuntime {
 				manifest: capture.manifest,
 				instruction: "",
 				later: false,
+				priorFindingIds: [],
 			};
 		}
 		if (round <= 1) {
@@ -3481,6 +3496,7 @@ export class ReviewRuntime {
 				answers: [],
 			}),
 				later: false,
+				priorFindingIds: [],
 			};
 		}
 		const previous = this.previousRoundRecords(taskId, round);
@@ -3512,6 +3528,7 @@ export class ReviewRuntime {
 			answers: previous.flatMap((record) => this.answersOf(record.jobId)),
 			}),
 			later: true,
+			priorFindingIds: findings.map((finding) => finding.id),
 		};
 	}
 

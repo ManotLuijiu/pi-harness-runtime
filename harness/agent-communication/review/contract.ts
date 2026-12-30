@@ -362,7 +362,7 @@ function isStringList(value: unknown): value is string[] {
  */
 export function validateReviewReply(
 	text: string,
-	options: { patchFiles: readonly string[] },
+	options: { patchFiles: readonly string[]; priorFindingIds?: readonly string[] },
 ): ReviewValidation {
 	const problems: string[] = [];
 	const parsed = extractJsonObject(text);
@@ -406,7 +406,13 @@ export function validateReviewReply(
 		problems.push("the reason of the review is not a text");
 	}
 	const refused: { id: string; path: string }[] = [];
-	const findings = readFindings(object.findings, options.patchFiles, problems, refused);
+	const findings = readFindings(
+		object.findings,
+		options.patchFiles,
+		problems,
+		refused,
+		options.priorFindingIds ?? [],
+	);
 	// The verdict has to agree with the findings it carries. A finding
 	// that was refused is a finding the reviewer made: the verdict may
 	// ask for the change of it, even though the finding is not part of
@@ -457,6 +463,7 @@ function readFindings(
 	patchFiles: readonly string[],
 	problems: string[],
 	refused: { id: string; path: string }[],
+	priorFindingIds: readonly string[] = [],
 ): ReviewFinding[] {
 	if (value === undefined) {
 		problems.push("the review has no findings: it must be a list, empty when there are none");
@@ -467,6 +474,12 @@ function readFindings(
 		return [];
 	}
 	const scope = new Set(patchFiles);
+	// The findings of the earlier rounds: a later round carries them
+	// forward and judges them again, and the file of such a finding is
+	// often not in the change of the later round. The id of the finding
+	// says that the reviewer judged a finding that an earlier round
+	// read, so it is a finding of this review.
+	const prior = new Set(priorFindingIds);
 	const findings: ReviewFinding[] = [];
 	const seen = new Set<string>();
 	for (const [index, entry] of value.entries()) {
@@ -519,7 +532,7 @@ function readFindings(
 			problems.push(`finding ${findingId} has no proposed fix`);
 			continue;
 		}
-		if (!scope.has(findingPath)) {
+		if (!scope.has(findingPath) && !prior.has(findingId)) {
 			// The reviewer named a file it did not read: the finding
 			// cannot be checked and is kept out of the review. It is
 			// named, so that the reader knows that it was there.
