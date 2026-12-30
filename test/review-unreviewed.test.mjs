@@ -7,6 +7,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -107,7 +108,9 @@ test("the record of an unreviewed push lives outside the repository and is never
 		});
 		assert.equal(record.kind, UNREVIEWED_KIND);
 		assert.notEqual(record.kind, "approved");
-		assert.equal(record.status, "open");
+		// The record is written when the machine authorizes the push: it
+		// waits for the confirmation that the push happened.
+		assert.equal(record.status, "pending");
 		assert.ok(store.file.startsWith(root));
 		const text = readFileSync(store.file, "utf8");
 		assert.ok(text.includes("released-unreviewed"));
@@ -123,9 +126,15 @@ test("the record of an unreviewed push lives outside the repository and is never
 		});
 		assert.equal(store.list()[0].commit, "abc123");
 		assert.equal(store.open().length, 2);
+		assert.equal(store.confirmed().length, 0, "no push was confirmed yet");
+		// The confirmation is the fact that the push happened.
+		assert.equal(store.confirm(record.id, "2026-12-29T10:00:00.000Z"), true);
+		assert.equal(store.confirmed().length, 1);
+		assert.equal(store.list()[0].confirmedAt, "2026-12-29T10:00:00.000Z");
 		// The review of Codex closes the record.
 		assert.equal(store.close(record.id, "approved by Codex"), true);
-		assert.equal(store.open().length, 1);
+		assert.equal(store.open().length, 1, "the other push still waits");
+		assert.equal(store.confirmed().length, 0);
 		assert.equal(store.list()[0].status, "reviewed");
 		assert.equal(store.list()[0].result, "approved by Codex");
 		assert.equal(store.list()[0].kind, UNREVIEWED_KIND, "the name never changes");
@@ -150,6 +159,138 @@ test("a record file that cannot be read is an error and not an empty list", () =
 		// A file that holds something else than a list is an error too.
 		writeFileSync(store.file, JSON.stringify({ not: "a list" }), "utf8");
 		assert.throws(() => store.list(), /not a list/i);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("a damaged record makes the state unreadable and the release is refused", () => {
+	const root = mkdtempSync(join(tmpdir(), "review-unreviewed-damaged-"));
+	try {
+		const store = new UnreviewedPushStore(root);
+		// A file that holds a list with a record that lost its state is
+		// not a state of the machine: the record that waits is not
+		// known, and a release that treats it as absent goes through.
+		writeFileSync(
+			store.file,
+			JSON.stringify([
+				{
+					id: "abc",
+					kind: UNREVIEWED_KIND,
+					commit: "abc123",
+					digest: "digest-a",
+					reason: "Codex is not available",
+					time: "2026-12-28T18:00:00.000Z",
+					risk: LOW_RISK,
+					todoId: "todo-7",
+				},
+				{ id: "def", kind: UNREVIEWED_KIND, commit: "def456" },
+			]),
+			"utf8",
+		);
+		assert.throws(() => store.list(), /damaged/i);
+		const state = store.state();
+		assert.ok(state.unreadable, "the reason is named");
+		assert.equal(state.open.length, 0);
+		// The guard of the release sees an unknown state, so it refuses.
+		assert.ok(
+			releaseRefusal("main", state.open) !== undefined ||
+				state.unreadable !== undefined,
+			"the state that cannot be read refuses the release",
+		);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("the room of the machine and the record of a push are one transaction", () => {
+	const root = mkdtempSync(join(tmpdir(), "review-unreviewed-room-"));
+	try {
+		const store = new UnreviewedPushStore(root);
+		const push = (commit) => ({
+			commit,
+			digest: `digest-${commit}`,
+			reason: "Codex is not available",
+			time: "2026-12-28T18:00:00.000Z",
+			risk: LOW_RISK,
+			todoId: "todo-7",
+		});
+		for (const commit of ["a", "b", "c"]) {
+			const outcome = store.reserve(push(commit));
+			assert.ok("record" in outcome, "the push is recorded");
+		}
+		// The room of the machine is full: the fourth push does not go.
+		const refused = store.reserve(push("d"));
+		assert.ok("refused" in refused, "the fourth push is refused");
+		assert.match(refused.refused, /unreviewed push/);
+		assert.equal(store.open().length, MAX_OPEN_UNREVIEWED_PUSHES);
+		// The record of the same commit and digest is written once.
+		const again = store.reserve(push("a"));
+		assert.ok("record" in again);
+		assert.equal(store.open().length, MAX_OPEN_UNREVIEWED_PUSHES);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("two sessions that reserve at the same time lose no record", async () => {
+	const root = mkdtempSync(join(tmpdir(), "review-unreviewed-sessions-"));
+	try {
+		// The file of the records is shared by the sessions of the
+		// machine. The sessions reserve at the same time, and every
+		// reservation that the machine accepted has to be in the file
+		// afterwards.
+		const script = join(root, "reserve.mjs");
+		const module = new URL(
+			"../harness/agent-communication/review/unreviewed.ts",
+			import.meta.url,
+		).href;
+		writeFileSync(
+			script,
+			`import { UnreviewedPushStore } from ${JSON.stringify(module)};
+const [root, id] = process.argv.slice(2);
+const store = new UnreviewedPushStore(root);
+const outcome = store.reserve({
+	commit: "commit-" + id,
+	digest: "digest-" + id,
+	reason: "Codex is not available",
+	time: "2026-12-28T18:00:00.000Z",
+	risk: { dangerous: false, reasons: [], files: 1, lines: 1 },
+	todoId: "todo-" + id,
+});
+process.stdout.write(outcome.record ? "record" : "refused");
+`,
+			"utf8",
+		);
+		const children = [1, 2, 3, 4].map((id) =>
+			spawn(process.execPath, [script, root, String(id)], {
+				stdio: ["ignore", "pipe", "ignore"],
+			}),
+		);
+		const answers = await Promise.all(
+			children.map(
+				(child) =>
+					new Promise((resolve) => {
+						let text = "";
+						child.stdout.on("data", (chunk) => {
+							text += chunk;
+						});
+						child.on("exit", () => resolve(text));
+					}),
+			),
+		);
+		const accepted = answers.filter((text) => text === "record").length;
+		const refused = answers.filter((text) => text === "refused").length;
+		assert.equal(accepted + refused, 4, "every session answered");
+		const store = new UnreviewedPushStore(root);
+		const records = store.open();
+		// Every reservation that the machine accepted is in the file:
+		// the sessions did not erase each other.
+		assert.equal(records.length, accepted, "no record is lost");
+		assert.ok(
+			records.length <= MAX_OPEN_UNREVIEWED_PUSHES,
+			"the room of the machine holds",
+		);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

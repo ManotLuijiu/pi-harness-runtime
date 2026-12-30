@@ -344,6 +344,136 @@ export function numstatOf(
 }
 
 /**
+ * The files of a candidate commit, as the classifier of the risk reads
+ * them.
+ *
+ * The change comes from Git, relative to the destination: the change
+ * that goes is the change of the commit against the branch it goes to,
+ * and the description of a caller is not a fact of the repository.
+ *
+ * A commit that cannot be read gives no file, and a change without a
+ * file is a change the rules cannot read: the classifier calls it
+ * dangerous.
+ */
+export function changedFilesOfCommit(
+	repoRoot: string,
+	commit: string,
+	target: string,
+): ChangedFile[] {
+	const names = nameStatusBetween(repoRoot, target, commit);
+	const counts = numstatBetween(repoRoot, target, commit);
+	const files: ChangedFile[] = [];
+	for (const { path, status } of names) {
+		const count = counts.get(path);
+		const entry: ChangedFile = {
+			path,
+			status,
+			...(count ? { added: count.added, removed: count.removed } : {}),
+		};
+		if (isTestFile(path)) {
+			const lines = linesOfPatch(patchBetween(repoRoot, target, commit, path));
+			entry.addedLines = lines.added;
+			entry.removedLines = lines.removed;
+			entry.linesKnown = true;
+		}
+		files.push(entry);
+	}
+	return files;
+}
+
+/**
+ * The names and the states of the files between two revisions.
+ */
+function nameStatusBetween(
+	repoRoot: string,
+	from: string,
+	to: string,
+): { path: string; status: ChangedFile["status"] }[] {
+	const names: { path: string; status: ChangedFile["status"] }[] = [];
+	try {
+		const text = execFileSync(
+			"git",
+			["diff", "--name-status", `${from}...${to}`],
+			{ cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+		);
+		for (const line of text.split("\n")) {
+			if (!line.trim()) continue;
+			const parts = line.split("\t");
+			const raw = parts[0] ?? "";
+			const path = parts[parts.length - 1] ?? "";
+			if (!path) continue;
+			names.push({ path, status: statusOf(raw) });
+		}
+	} catch {
+		// The revisions cannot be read: the change is unknown.
+	}
+	return names;
+}
+
+/**
+ * The state of a file in a change, as Git names it.
+ */
+function statusOf(raw: string): ChangedFile["status"] {
+	const letter = raw.charAt(0);
+	if (letter === "A") return "added";
+	if (letter === "D") return "deleted";
+	if (letter === "R") return "renamed";
+	return "modified";
+}
+
+/**
+ * The counts of the lines between two revisions.
+ */
+function numstatBetween(
+	repoRoot: string,
+	from: string,
+	to: string,
+): Map<string, { added: number; removed: number }> {
+	const counts = new Map<string, { added: number; removed: number }>();
+	try {
+		const text = execFileSync(
+			"git",
+			["diff", "--numstat", `${from}...${to}`],
+			{ cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+		);
+		for (const line of text.split("\n")) {
+			const parts = line.split("\t");
+			if (parts.length < 3) continue;
+			const [added, removed, ...rest] = parts;
+			const path = rest.join("\t");
+			if (added === "-" || removed === "-") continue;
+			const addedCount = Number(added);
+			const removedCount = Number(removed);
+			if (!Number.isFinite(addedCount) || !Number.isFinite(removedCount)) continue;
+			counts.set(path, { added: addedCount, removed: removedCount });
+		}
+	} catch {
+		// The counts cannot be read: the size of the change is unknown.
+	}
+	return counts;
+}
+
+/**
+ * The difference of one file between two revisions.
+ */
+function patchBetween(
+	repoRoot: string,
+	from: string,
+	to: string,
+	path: string,
+): string {
+	try {
+		return execFileSync(
+			"git",
+			["diff", `${from}...${to}`, "--", path],
+			{ cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+		);
+	} catch {
+		return "";
+	}
+}
+
+/**
  * The reason why one file is dangerous, if it is.
  *
  * The rules see every file of the change: the exclusion of the build

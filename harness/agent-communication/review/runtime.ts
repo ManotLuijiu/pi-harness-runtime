@@ -59,6 +59,7 @@ import type { ReviewFinding, ReviewVerdict } from "./contract.ts";
 import { isTestFile, linesOfPatch, numstatOf, type ChangedFile } from "./risk.ts";
 import type {
 	UnreviewedPushService,
+	UnreviewedPushOutcome,
 	UnreviewedPushVerdict,
 } from "./unreviewed-push.ts";
 import { contentDigest, hashText, scopeDigest } from "./digest.ts";
@@ -958,6 +959,71 @@ export class ReviewRuntime {
 			}),
 			...(record.excludedFiles ?? []).map((path) => ({ path })),
 		];
+	}
+
+	/**
+	 * Authorize a push of a commit without a reviewer.
+	 *
+	 * The runtime never pushes: the caller that owns the commit pushes
+	 * it, and it confirms that the push happened. The service decides
+	 * and records, so the record of the push is made of the same reading
+	 * of the world as the decision.
+	 */
+	authorizeUnreviewedPush(request: {
+		/** The todo the change belongs to. */
+		todoId: string;
+		/** The commit the caller pushes. */
+		commit: string;
+		/** The branch the push goes to. */
+		target?: string;
+		/** Why the reviewer was not available. */
+		reason: string;
+		/** The changed files, when the caller knows them. */
+		files?: readonly ChangedFile[];
+		/** The time the reviewer is back, when the machine named one. */
+		backAt?: string;
+	}): UnreviewedPushOutcome {
+		const service = this.unreviewedPush;
+		if (!service) {
+			return {
+				kind: "refused",
+				reasons: [
+					"the service of an unreviewed push is not registered: the push does not go without a reviewer",
+				],
+			};
+		}
+		const outcome = service.authorize({
+			todoId: request.todoId,
+			target: request.target ?? "develop",
+			reason: request.reason,
+			commit: request.commit,
+			files: request.files ?? [],
+			...(request.backAt ? { backAt: request.backAt } : {}),
+		});
+		if (outcome.kind === "authorized") {
+			this.log(
+				`[review] the push ${outcome.record.commit} of ${request.todoId} is authorized without a reviewer`,
+			);
+		}
+		return outcome;
+	}
+
+	/**
+	 * Confirm that the push of a commit happened.
+	 *
+	 * The confirmation is the fact that the push happened: a push that
+	 * failed leaves a pending record, and a pending record is never a
+	 * release.
+	 */
+	confirmUnreviewedPush(commit: string): boolean {
+		const service = this.unreviewedPush;
+		if (!service) return false;
+		const state = service.records();
+		for (const record of state) {
+			if (record.commit !== commit) continue;
+			if (service.confirm(record)) return true;
+		}
+		return false;
 	}
 
 	/**
@@ -2436,6 +2502,20 @@ export class ReviewRuntime {
 		this.store.write(finished);
 		this.contexts.delete(jobId);
 		this.publishVerdict(finished);
+		// The record of a push that no reviewer saw waits for the review
+		// that came later: the verdict of the review of the change
+		// closes the record of the push of that change.
+		if (finished.status === "completed" && finished.payload) {
+			const closed = this.unreviewedPush?.closeRecordsOf(
+				finished.taskId,
+				finished.payload.verdict,
+			);
+			if (closed && closed > 0) {
+				this.log(
+					`[review] the review of ${finished.taskId} closed ${closed} record(s) of an unreviewed push`,
+				);
+			}
+		}
 		const recorded = this.recordRound(finished);
 		// The rule of the owner decides after the third round, and only
 		// when the reviewer did not approve the code.

@@ -43,6 +43,10 @@ function world(overrides = {}) {
 		codexRequestedChanges: () => false,
 		openUnreviewedPushes: () => 0,
 		risk: () => LOW_RISK,
+		// The reviewer is away: the machine tracked two failures.
+		reviewerAvailability: () => ({ unavailable: true }),
+		// The candidate commit carries one file.
+		candidateFiles: () => [{ path: "docs/readme.md" }],
 		...overrides,
 	};
 }
@@ -257,13 +261,117 @@ test("the record of the push is released-unreviewed and never approved", () => {
 		const record = store.open()[0];
 		assert.equal(record.kind, UNREVIEWED_KIND);
 		assert.notEqual(record.kind, "approved");
-		assert.equal(record.status, "open");
+		assert.equal(record.status, "pending");
 		assert.equal(record.commit, "abc1234");
 		assert.equal(record.digest, "digest-a");
 		assert.equal(record.todoId, "todo-1");
 		assert.equal(record.reason, "the reviewer is not available: usage limit");
 		assert.equal(record.risk.dangerous, false);
 		assert.ok(Date.parse(record.time) > 0);
+	} finally {
+		cleanup(root);
+	}
+});
+
+test("the risk of the change is read before the wait of the reviewer", () => {
+	// A dangerous change never waits for the reviewer and never goes
+	// without one: the owner decides about it, whatever the machine
+	// knows about the time of the return.
+	const { root, store, service: instance } = service({
+		world: { risk: () => DANGEROUS },
+	});
+	try {
+		const outcome = instance.authorize(
+			request({ backAt: new Date(NOW + 3 * 60 * 60 * 1000).toISOString() }),
+		);
+		assert.equal(outcome.kind, "refused");
+		assert.match(outcome.reasons.join(" "), /dangerous/);
+		assert.deepEqual(store.open(), []);
+	} finally {
+		cleanup(root);
+	}
+});
+
+test("the decision reads the risk before the wait of the reviewer", () => {
+	// The decision of the machine is a reading of the world, and it
+	// reads the risk before the wait: a dangerous change does not wait
+	// for the reviewer, the owner decides about it.
+	const { root, service: instance } = service({
+		world: { risk: () => DANGEROUS },
+	});
+	try {
+		const verdict = instance.decide(
+			request({ backAt: new Date(NOW + 3 * 60 * 60 * 1000).toISOString() }),
+		);
+		assert.equal(verdict.allowed, false);
+		assert.equal(verdict.queued, false, "a dangerous change does not wait");
+		assert.equal(verdict.dangerous, true);
+		assert.match(verdict.reasons.join(" "), /dangerous/);
+	} finally {
+		cleanup(root);
+	}
+});
+
+test("the authorization refuses while the reviewer is there", () => {
+	// The caller does not decide that the reviewer is away: the machine
+	// tracks it, and a healthy reviewer refuses the push.
+	const { root, store, service: instance } = service({
+		world: { reviewerAvailability: () => ({ unavailable: false }) },
+	});
+	try {
+		const outcome = instance.authorize(request());
+		assert.equal(outcome.kind, "refused");
+		assert.match(outcome.reasons.join(" "), /available/);
+		assert.deepEqual(store.open(), []);
+	} finally {
+		cleanup(root);
+	}
+});
+
+test("the wait of the reviewer is the time the machine tracked", () => {
+	// The machine knows when the reviewer is back, and the path stays
+	// closed while the wait lasts.
+	const backAt = new Date(NOW + 3 * 60 * 60 * 1000).toISOString();
+	const { root, store, service: instance } = service({
+		world: { reviewerAvailability: () => ({ unavailable: true, backAt }) },
+	});
+	try {
+		const outcome = instance.authorize(request());
+		assert.equal(outcome.kind, "queued");
+		assert.match(outcome.reason, /waits in the queue/);
+		assert.deepEqual(store.open(), []);
+	} finally {
+		cleanup(root);
+	}
+});
+
+test("the facts of the push come from the candidate commit", () => {
+	// The files of a push that names its commit come from Git: the
+	// description of the caller is not a fact of the repository.
+	const seen = [];
+	const { root, service: instance } = service({
+		world: {
+			candidateFiles: (commit, target) => {
+				seen.push([commit, target]);
+				return [{ path: "harness/agent-communication/review/runtime.ts" }];
+			},
+			pushDigestOfCommit: (commit, paths) => {
+				seen.push(["digest", commit, paths.join(",")]);
+				return "digest-a";
+			},
+		},
+	});
+	try {
+		const outcome = instance.authorize(
+			request({ files: [{ path: "docs/readme.md" }] }),
+		);
+		assert.equal(outcome.kind, "authorized");
+		assert.deepEqual(seen[0], ["abc1234", "develop"]);
+		assert.deepEqual(seen[1], [
+			"digest",
+			"abc1234",
+			"harness/agent-communication/review/runtime.ts",
+		]);
 	} finally {
 		cleanup(root);
 	}

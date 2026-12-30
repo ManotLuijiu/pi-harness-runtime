@@ -85,6 +85,43 @@ function repository() {
 }
 
 /**
+ * A worker that answers a review.
+ *
+ * The worker reads the request of the review and answers with the
+ * verdict that the test wrote.
+ */
+function standIn(dir) {
+	const path = join(dir, "codex");
+	writeFileSync(
+		path,
+		`#!/usr/bin/env node
+const fs = require("node:fs");
+const self = process.argv[1];
+if (process.argv[2] === "sandbox") { process.exit(0); }
+const mcpAt = process.argv.indexOf("mcp");
+if (mcpAt !== -1 && process.argv[mcpAt + 1] === "list") {
+	process.stdout.write("[]");
+	process.exit(0);
+}
+let data = "";
+process.stdin.on("data", (chunk) => { data += chunk; });
+process.stdin.on("end", () => {
+	let answer = "";
+	try { answer = fs.readFileSync(self + ".answer", "utf8"); } catch (error) { answer = ""; }
+	process.stdout.write(JSON.stringify({
+		type: "item.completed",
+		item: { type: "agent_message", text: answer },
+		model: "gpt-5-codex",
+	}));
+});
+`,
+		"utf8",
+	);
+	execFileSync("chmod", ["+x", path]);
+	return path;
+}
+
+/**
  * The world of the service.
  */
 function world(overrides = {}) {
@@ -96,6 +133,10 @@ function world(overrides = {}) {
 		codexRequestedChanges: () => false,
 		openUnreviewedPushes: () => 0,
 		risk: () => LOW_RISK,
+		// The reviewer is away: the machine tracked two failures.
+		reviewerAvailability: () => ({ unavailable: true }),
+		// The candidate commit carries the file of the task.
+		candidateFiles: () => [{ path: "src/app.ts" }],
 		...overrides,
 	};
 }
@@ -121,7 +162,10 @@ function runtime(options = {}) {
 	const review = new ReviewRuntime({
 		consult: new AgentCommunicationRuntime({
 			store: new JobStore(join(home.dir, "jobs")),
-			env: { ...process.env },
+			env: {
+				...process.env,
+				...(options.clis ? { PATH: `${options.clis}:${process.env.PATH}` } : {}),
+			},
 			stagingRoot: join(home.dir, "staging"),
 			defaultTimeoutMs: 30_000,
 			maxTimeoutMs: 120_000,
@@ -341,6 +385,94 @@ test("the runtime never emits a push event", () => {
 	}
 });
 
+test("the runtime authorizes a push and the record waits for the confirmation", () => {
+	const ctx = runtime();
+	try {
+		const outcome = ctx.review.authorizeUnreviewedPush({
+			todoId: "todos:1",
+			commit: "abc1234",
+			reason: "the reviewer is not available: usage limit",
+		});
+		assert.equal(outcome.kind, "authorized");
+		assert.equal(ctx.store.open().length, 1);
+		assert.equal(ctx.store.confirmed().length, 0, "the push did not happen yet");
+		// The caller owns the push and confirms that it happened.
+		assert.equal(ctx.review.confirmUnreviewedPush("abc1234"), true);
+		assert.equal(ctx.store.confirmed().length, 1);
+	} finally {
+		ctx.cleanup();
+	}
+});
+
+test("the runtime refuses the push when the service is not registered", () => {
+	const ctx = runtime();
+	try {
+		// A runtime without the service of an unreviewed push fails
+		// closed: the push does not go without a reviewer.
+		const bare = new ReviewRuntime({
+			consult: new AgentCommunicationRuntime({
+				store: new JobStore(join(ctx.home.dir, "jobs-bare")),
+				env: { ...process.env },
+				stagingRoot: join(ctx.home.dir, "staging-bare"),
+			}),
+			store: new ReviewStore(join(ctx.home.dir, "reviews-bare")),
+			authors: new AuthorshipRegistry(join(ctx.home.dir, "authors-bare")),
+			scope: () => undefined,
+		});
+		const outcome = bare.authorizeUnreviewedPush({
+			todoId: "todos:1",
+			commit: "abc1234",
+			reason: "the reviewer is not available",
+		});
+		assert.equal(outcome.kind, "refused");
+		assert.match(outcome.reasons.join(" "), /not registered/);
+	} finally {
+		ctx.cleanup();
+	}
+});
+
+test("the review of the change closes the record of the push", async () => {
+	const clis = temporary("unreviewed-runtime-cli-");
+	const codex = standIn(clis.dir);
+	writeFileSync(
+		`${codex}.answer`,
+		JSON.stringify({
+			verdict: "approved",
+			summary: "the change is read",
+			coverage: ["src/app.ts"],
+			limitations: ["none"],
+			findings: [],
+		}),
+		"utf8",
+	);
+	const ctx = runtime({ clis: clis.dir });
+	try {
+		const outcome = ctx.review.authorizeUnreviewedPush({
+			todoId: "todos:1",
+			commit: "abc1234",
+			reason: "the reviewer is not available: usage limit",
+		});
+		assert.equal(outcome.kind, "authorized");
+		assert.equal(ctx.store.open().length, 1);
+		// The reviewer came back, and the review of the change came
+		// later: its verdict closes the record of the push.
+		ctx.availability.observe("codex", "completed", "the reviewer is back");
+		const started = ctx.review.start({
+			...request(ctx.repo),
+			automatic: false,
+		});
+		const record = await ctx.review.wait(started.jobId, 30_000);
+		assert.equal(record.status, "completed");
+		assert.equal(record.payload?.verdict, "approved");
+		assert.equal(ctx.store.open().length, 0, "the record is closed");
+		assert.equal(ctx.store.list()[0].status, "reviewed");
+		assert.equal(ctx.store.list()[0].result, "approved");
+	} finally {
+		ctx.cleanup();
+		clis.cleanup();
+	}
+});
+
 test("the service authorizes a push without pushing it", () => {
 	const repo = repository();
 	const home = temporary("unreviewed-push-remote-");
@@ -380,7 +512,7 @@ test("the service authorizes a push without pushing it", () => {
 		const records = store.open();
 		assert.equal(records.length, 1);
 		assert.equal(records[0].kind, UNREVIEWED_KIND);
-		assert.equal(records[0].status, "open");
+		assert.equal(records[0].status, "pending");
 		assert.equal(records[0].commit, commit);
 		assert.notEqual(records[0].kind, "approved");
 		// The record lives outside the repository.

@@ -98,6 +98,31 @@ export interface UnreviewedPushWorld {
 	 * The verdict of the classifier of the risk of the changed files.
 	 */
 	risk(files: readonly ChangedFile[]): RiskVerdict;
+	/**
+	 * The availability of the reviewer, as the machine tracks it.
+	 *
+	 * The authorization reads it when it decides: a change does not go
+	 * without a reviewer while the reviewer is healthy, and a caller
+	 * cannot open the path by itself.
+	 */
+	reviewerAvailability(): {
+		/** Whether the reviewer is away. */
+		unavailable: boolean;
+		/** Why the reviewer is away. */
+		detail?: string;
+		/** When the reviewer is back, when the machine knows it. */
+		backAt?: string;
+	};
+	/**
+	 * The files of the candidate commit, as the classifier of the risk
+	 * reads them.
+	 *
+	 * The facts come from Git relative to the destination: the change
+	 * that goes is the change of the commit, and not the change that the
+	 * caller says it is. The digest, the risk and the validation cover
+	 * these files and nothing else.
+	 */
+	candidateFiles(commit: string, target: string): ChangedFile[];
 }
 
 /**
@@ -255,6 +280,20 @@ export class UnreviewedPushService {
 	 * for it before the change is committed, and nothing is written.
 	 */
 	decide(request: UnreviewedPushDecisionRequest): UnreviewedPushVerdict {
+		const facts = this.factsOf(request);
+		// The risk of the change is read before the wait of the
+		// reviewer: a dangerous change never waits for the reviewer, the
+		// owner decides about it.
+		if (facts.risk.dangerous) {
+			return {
+				allowed: false,
+				queued: false,
+				reasons: [
+					`the change is dangerous: ${facts.risk.reasons.join("; ")}`,
+				],
+				dangerous: true,
+			};
+		}
 		if (backWithinSixHours(request.backAt, this.now())) {
 			return {
 				allowed: false,
@@ -264,7 +303,6 @@ export class UnreviewedPushService {
 				],
 			};
 		}
-		const facts = this.factsOf(request);
 		const decision: UnreviewedDecision = decideUnreviewedPush(facts);
 		return {
 			allowed: decision.allowed,
@@ -290,6 +328,14 @@ export class UnreviewedPushService {
 		// the push, and the authorization reads the commit itself.
 		const named = request as UnreviewedPushDecisionRequest & { commit?: string };
 		const commit = typeof named.commit === "string" ? named.commit : undefined;
+		// The files of a push that names its commit come from Git: the
+		// change that goes is the change of the commit against the
+		// destination, and the description of the caller is not a fact
+		// of the repository.
+		const files =
+			commit === undefined
+				? request.files
+				: this.world.candidateFiles(commit, request.target);
 		return {
 			validationDigest: validation.digest,
 			validationPassed: validation.passed,
@@ -298,13 +344,13 @@ export class UnreviewedPushService {
 					? this.world.pushDigest()
 					: this.world.pushDigestOfCommit(
 							commit,
-							request.files.map((file) => file.path),
+							files.map((file) => file.path),
 						),
 			ownOpenFindings: this.world.ownOpenFindings(request.todoId),
 			codexRequestedChanges: this.world.codexRequestedChanges(request.todoId),
 			openUnreviewedPushes: this.world.openUnreviewedPushes(),
 			target: request.target,
-			risk: this.world.risk(request.files),
+			risk: this.world.risk(files),
 		};
 	}
 
@@ -316,22 +362,52 @@ export class UnreviewedPushService {
 	 * the store owns its kind and its state.
 	 */
 	authorize(request: UnreviewedPushRequest): UnreviewedPushOutcome {
-		if (backWithinSixHours(request.backAt, this.now())) {
+		// The availability of the reviewer is read at the moment of the
+		// authorization: the caller does not decide that the reviewer is
+		// away. A reviewer that is there refuses the push, whatever the
+		// caller says about the time of its return.
+		const availability = this.world.reviewerAvailability();
+		if (!availability.unavailable) {
 			return {
-				kind: "queued",
-				reason: `the reviewer is back at ${request.backAt}: the review waits in the queue`,
+				kind: "refused",
+				reasons: [
+					"the reviewer codex is available: the change does not go without a review",
+				],
 			};
 		}
+		// The wait of the reviewer is the time the machine tracked. A
+		// caller that names no time does not open the path: the path is
+		// open only after an outage that the machine knows.
+		const backAt = request.backAt ?? availability.backAt;
 		// The world is read once: the decision and the record that
 		// belongs to it are made of the same reading, and the digest
 		// and the risk of the record are the ones the decision was made
 		// of.
 		const facts = this.factsOf(request);
+		// A dangerous change never waits for the reviewer and never goes
+		// without one: the owner decides about it.
+		if (facts.risk.dangerous) {
+			return {
+				kind: "refused",
+				reasons: [
+					`the change is dangerous: ${facts.risk.reasons.join("; ")}`,
+				],
+			};
+		}
+		if (backWithinSixHours(backAt, this.now())) {
+			return {
+				kind: "queued",
+				reason: `the reviewer is back at ${backAt}: the review waits in the queue`,
+			};
+		}
 		const decision: UnreviewedDecision = decideUnreviewedPush(facts);
 		if (!decision.allowed) {
 			return { kind: "refused", reasons: decision.reasons };
 		}
-		const record = this.store.add({
+		// The room of the machine and the record of the push are one
+		// transaction: two sessions that authorize at the same time do
+		// not both fit in the room.
+		const reservation = this.store.reserve({
 			commit: request.commit,
 			digest: facts.pushDigest,
 			reason: request.reason,
@@ -339,9 +415,56 @@ export class UnreviewedPushService {
 			risk: facts.risk,
 			todoId: request.todoId,
 		});
+		if ("refused" in reservation) {
+			return { kind: "refused", reasons: [reservation.refused] };
+		}
+		const record = reservation.record;
 		this.log(
 			`[review] the push ${record.commit} of ${record.todoId} goes to ${request.target} without a reviewer (${UNREVIEWED_KIND})`,
 		);
 		return { kind: "authorized", reasons: decision.reasons, record };
+	}
+
+	/**
+	 * Confirm that the push of a commit happened.
+	 *
+	 * The record of an authorized push waits for the confirmation: a
+	 * push that failed leaves a pending record, and a pending record is
+	 * never a release.
+	 */
+	confirm(record: UnreviewedPush, time?: string): boolean {
+		return this.store.confirm(record.id, time);
+	}
+
+	/**
+	 * The records of the pushes, oldest first.
+	 *
+	 * A state that cannot be read is an empty list here: the caller of
+	 * the records confirms a push, and a record that cannot be read
+	 * cannot be confirmed.
+	 */
+	records(): UnreviewedPush[] {
+		const state = this.store.state();
+		if (state.unreadable) return [];
+		return state.open;
+	}
+
+	/**
+	 * Close the records of a task with the verdict of the review of
+	 * Codex.
+	 *
+	 * The verdict that closes a record is the verdict of the review of
+	 * the change of that task: the record of a push that no reviewer saw
+	 * waits for the review that came later.
+	 */
+	closeRecordsOf(todoId: string, result: string): number {
+		const state = this.store.state();
+		if (state.unreadable) return 0;
+		let closed = 0;
+		for (const record of state.open) {
+			if (record.todoId !== todoId) continue;
+			if (this.store.close(record.id, result)) closed += 1;
+		}
+		return closed;
 	}
 }

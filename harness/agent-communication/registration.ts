@@ -40,7 +40,12 @@ import {
 	OwnerReleaseStore,
 } from "./review/owner-release.ts";
 import { harnessRoot } from "../harness-root.ts";
-import { classifyChange, type ChangedFile, type RiskVerdict } from "./review/risk.ts";
+import {
+	changedFilesOfCommit,
+	classifyChange,
+	type ChangedFile,
+	type RiskVerdict,
+} from "./review/risk.ts";
 import type {
 	FinalRun,
 	OpenWorkItem,
@@ -341,6 +346,26 @@ export function registerAgentCommunication(
 			// `origin/develop`.
 			risk: (files: readonly ChangedFile[]) =>
 				classifyChange(canonicalWorkspace(options.workspace()), files),
+			// The availability of the reviewer, as the machine tracks
+			// it: the authorization reads it when it decides, so a
+			// caller cannot open the path while the reviewer is there.
+			reviewerAvailability: () => {
+				const state = availability.of("codex");
+				return {
+					unavailable: state?.unavailable === true,
+					...(state?.detail ? { detail: state.detail } : {}),
+					...(state?.backAt ? { backAt: state.backAt } : {}),
+				};
+			},
+			// The files of the candidate commit, from Git relative to the
+			// destination: the change that goes is the change of the
+			// commit, and not the description of the caller.
+			candidateFiles: (commit: string, target: string) =>
+				changedFilesOfCommit(
+					canonicalWorkspace(options.workspace()),
+					commit,
+					target,
+				),
 		},
 	});
 	// The service of a push that the rule of the owner released. It

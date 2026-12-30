@@ -15,6 +15,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { atomicWriteFileSync } from "../../../packages/cookie-sanitizer/dist/index.js";
+import { withFileLock } from "./file-lock.ts";
 import type { RiskVerdict } from "./risk.ts";
 
 /**
@@ -144,11 +145,32 @@ export interface UnreviewedPush {
 	risk: RiskVerdict;
 	/** The todo the push belongs to. */
 	todoId: string;
-	/** Whether the review of Codex came. */
-	status: "open" | "reviewed";
+	/**
+	 * Where the record stands.
+	 *
+	 * - "pending": the machine authorized the push, and the push of the
+	 *   commit did not come yet.
+	 * - "open": the push happened, and the review of Codex waits for it.
+	 * - "reviewed": the review of Codex came.
+	 */
+	status: UnreviewedPushStatus;
 	/** The result of the review of Codex, when it came. */
 	result?: string;
+	/**
+	 * When the push of the commit was confirmed.
+	 *
+	 * The record is written when the machine authorizes the push. The
+	 * confirmation is the fact that the push happened: a push that
+	 * failed leaves a pending record, and a pending record is not a
+	 * release.
+	 */
+	confirmedAt?: string;
 }
+
+/**
+ * Where the record of an unreviewed push stands.
+ */
+export type UnreviewedPushStatus = "pending" | "open" | "reviewed";
 
 /**
  * The record of a push that no reviewer saw.
@@ -171,6 +193,16 @@ export class UnreviewedPushStore {
 	}
 
 	/**
+	 * The path of the lock of the records.
+	 *
+	 * The records of the pushes are shared by the sessions of the
+	 * machine, so every change of the file holds this lock.
+	 */
+	get lockFile(): string {
+		return `${this.path}.lock`;
+	}
+
+	/**
 	 * The records, oldest first.
 	 *
 	 * A file that exists and cannot be read is an error: the records of
@@ -184,9 +216,21 @@ export class UnreviewedPushStore {
 	}
 
 	/**
-	 * The records that wait for the review of Codex.
+	 * The records that wait: the pushes that were authorized and the
+	 * pushes that happened.
+	 *
+	 * A pending record waits too: the push of its commit did not come,
+	 * and the state of the pushes that wait is not known.
 	 */
 	open(): UnreviewedPush[] {
+		return this.list().filter((record) => record.status !== "reviewed");
+	}
+
+	/**
+	 * The records of the pushes that happened and wait for the review of
+	 * Codex.
+	 */
+	confirmed(): UnreviewedPush[] {
 		return this.list().filter((record) => record.status === "open");
 	}
 
@@ -212,39 +256,93 @@ export class UnreviewedPushStore {
 
 	/**
 	 * Record a push.
+	 *
+	 * The record is written when the machine authorizes the push, so a
+	 * record is pending until the caller confirms that the push
+	 * happened.
 	 */
 	add(
 		push: Omit<UnreviewedPush, "id" | "kind" | "status">,
 	): UnreviewedPush {
-		const records = this.read();
-		const id = createHash("sha256")
-			.update(`${push.commit} ${push.digest}`)
-			.digest("hex")
-			.slice(0, 32);
-		const existing = records.find((record) => record.id === id);
-		if (existing) return existing;
-		const record: UnreviewedPush = {
-			...push,
-			id,
-			kind: UNREVIEWED_KIND,
-			status: "open",
-		};
-		records.push(record);
-		this.write(records);
-		return record;
+		const outcome = this.reserve(push);
+		if ("refused" in outcome) {
+			throw new Error(outcome.refused);
+		}
+		return outcome.record;
+	}
+
+	/**
+	 * Reserve a push, when the machine has room for it.
+	 *
+	 * The room and the record are one transaction under the lock of the
+	 * file: two sessions that reserve at the same time do not both see
+	 * the same room, and the record that the last one writes holds every
+	 * record of the other one.
+	 */
+	reserve(
+		push: Omit<UnreviewedPush, "id" | "kind" | "status">,
+	): { record: UnreviewedPush } | { refused: string } {
+		return withFileLock(this.lockFile, () => {
+			const records = this.read();
+			const id = createHash("sha256")
+				.update(`${push.commit} ${push.digest}`)
+				.digest("hex")
+				.slice(0, 32);
+			const existing = records.find((record) => record.id === id);
+			if (existing) return { record: existing };
+			const unresolved = records.filter(
+				(record) => record.status !== "reviewed",
+			).length;
+			if (unresolved >= MAX_OPEN_UNREVIEWED_PUSHES) {
+				return {
+					refused: `${unresolved} unreviewed push(es) are open: at ${MAX_OPEN_UNREVIEWED_PUSHES} everything waits for Codex or the owner`,
+				};
+			}
+			const record: UnreviewedPush = {
+				...push,
+				id,
+				kind: UNREVIEWED_KIND,
+				status: "pending",
+			};
+			records.push(record);
+			this.write(records);
+			return { record };
+		});
+	}
+
+	/**
+	 * Confirm that the push of a commit happened.
+	 *
+	 * The record of an authorized push waits for the confirmation: a
+	 * push that failed leaves a pending record, and a pending record is
+	 * never a release.
+	 */
+	confirm(id: string, time: string = new Date().toISOString()): boolean {
+		return withFileLock(this.lockFile, () => {
+			const records = this.read();
+			const record = records.find((entry) => entry.id === id);
+			if (!record) return false;
+			if (record.status !== "pending") return true;
+			record.status = "open";
+			record.confirmedAt = time;
+			this.write(records);
+			return true;
+		});
 	}
 
 	/**
 	 * Close a record with the result of the review of Codex.
 	 */
 	close(id: string, result: string): boolean {
-		const records = this.read();
-		const record = records.find((entry) => entry.id === id);
-		if (!record) return false;
-		record.status = "reviewed";
-		record.result = result;
-		this.write(records);
-		return true;
+		return withFileLock(this.lockFile, () => {
+			const records = this.read();
+			const record = records.find((entry) => entry.id === id);
+			if (!record) return false;
+			record.status = "reviewed";
+			record.result = result;
+			this.write(records);
+			return true;
+		});
 	}
 
 	/**
@@ -264,7 +362,7 @@ export class UnreviewedPushStore {
 				`the records of the unreviewed pushes are not a list: ${this.path}`,
 			);
 		}
-		return parsed as UnreviewedPush[];
+		return parsed.map((entry, index) => validateRecord(entry, index, this.path));
 	}
 
 	/**
@@ -276,6 +374,67 @@ export class UnreviewedPushStore {
 	private write(records: UnreviewedPush[]): void {
 		atomicWriteFileSync(this.path, `${JSON.stringify(records, null, 2)}\n`);
 	}
+}
+
+/**
+ * Is the record of an unreviewed push whole?
+ *
+ * A record that is damaged is not a record that waits: it is a state
+ * the machine does not know, and a state that is not known refuses a
+ * release. The reader never leaves a damaged record out of the list and
+ * calls the rest the state of the machine.
+ */
+function validateRecord(
+	entry: unknown,
+	index: number,
+	path: string,
+): UnreviewedPush {
+	const damaged = (what: string): never => {
+		throw new Error(
+			`the record ${index} of the unreviewed pushes is damaged (${what}): ${path}`,
+		);
+	};
+	if (!entry || typeof entry !== "object") damaged("it is not an object");
+	const record = entry as Partial<UnreviewedPush>;
+	if (typeof record.id !== "string" || record.id === "") {
+		damaged("the id is missing");
+	}
+	if (record.kind !== UNREVIEWED_KIND) {
+		damaged(`the kind is ${String(record.kind)}`);
+	}
+	if (typeof record.commit !== "string" || record.commit === "") {
+		damaged("the commit is missing");
+	}
+	if (typeof record.digest !== "string" || record.digest === "") {
+		damaged("the digest is missing");
+	}
+	if (typeof record.reason !== "string") {
+		damaged("the reason is missing");
+	}
+	if (typeof record.time !== "string" || record.time === "") {
+		damaged("the time is missing");
+	}
+	if (typeof record.todoId !== "string" || record.todoId === "") {
+		damaged("the todo is missing");
+	}
+	const risk = record.risk as Partial<RiskVerdict> | undefined;
+	if (!risk || typeof risk !== "object") {
+		damaged("the risk is missing");
+	}
+	if (typeof risk?.dangerous !== "boolean") {
+		damaged("the risk has no verdict");
+	}
+	if (!Array.isArray(risk?.reasons)) {
+		damaged("the risk has no reasons");
+	}
+	if (
+		record.status !== "pending" &&
+		record.status !== "open" &&
+		record.status !== "reviewed"
+	) {
+		damaged(`the status is ${String(record.status)}`);
+	}
+	return record as UnreviewedPush;
 }
 
 /**
