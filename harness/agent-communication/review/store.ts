@@ -185,7 +185,28 @@ export interface ReviewRecord {
 	 * next round needs it: the change since this round is the difference
 	 * between these hashes and the hashes of the working directory now.
 	 */
-	fileStates?: { path: string; worktree: string | null; index: string | null }[];
+	fileStates?: {
+		path: string;
+		worktree: string | null;
+		index: string | null;
+		/**
+		 * The Git object of the exact bytes of the file in the working
+		 * directory: the round after this one reads the change since
+		 * this one from that object. A hash names the content, the
+		 * object holds the bytes that can be read again.
+		 */
+		worktreeBlob?: string | null;
+	}[];
+	/**
+	 * The files of the change of a later round.
+	 *
+	 * A later round reads the change since the round before it, and the
+	 * files of the scope that it did not read were read in the round
+	 * before it: they are not files the change was not read of. The
+	 * files of the change of the round are the files the round has to
+	 * read, and the files it did not read block it.
+	 */
+	roundFiles?: string[];
 	/**
 	 * The number of the round of the task this review belongs to.
 	 *

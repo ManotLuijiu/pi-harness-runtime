@@ -285,6 +285,39 @@ function blobOfBytes(
 }
 
 /**
+ * The Git object of the exact bytes of a file.
+ *
+ * The bytes of the working directory are stored as they are: a clean
+ * filter of the repository would turn them into another content, and the
+ * round after this one reads the change since this one from the bytes of
+ * this one. The filter is therefore not applied, and the object is
+ * written into the repository, so that it can be read again later: an
+ * object that is only a hash names a content nobody can read.
+ *
+ * The object is null when the repository takes no new object: the round
+ * after this one has no bytes of this one to read, and the change since
+ * this one cannot be shown for the file.
+ */
+function storeBlobOfBytes(root: string, bytes: Buffer): string | null {
+	try {
+		const out = execFileSync(
+			"git",
+			["hash-object", "--stdin", "--no-filters", "-w"],
+			{
+				cwd: root,
+				input: bytes,
+				encoding: "utf8",
+				maxBuffer: 1024 * 1024,
+				stdio: ["pipe", "pipe", "pipe"],
+			},
+		).trim();
+		return out.length > 0 ? out : null;
+	} catch {
+		return null;
+	}
+}
+
+/**
  * The content of a blob of the repository.
  *
  * The snapshot of a task is stored as a blob of the repository, so the
@@ -789,6 +822,14 @@ function captureFile(
 	// not a change that did not happen.
 	const snapshotProblem = snapshotProblemOf(path, worktreeFile, snapshot);
 	if (snapshotProblem) return { problem: snapshotProblem };
+	// The exact bytes of the working directory are stored as a Git object
+	// of the repository: the round after this one reads the change since
+	// this one from the bytes of this one. A hash alone names a content
+	// that nobody can read again, and the object is stored without a
+	// clean filter, so that the bytes are the bytes that were read.
+	const worktreeBlob = worktreeFile.bytes
+		? storeBlobOfBytes(root, worktreeFile.bytes)
+		: null;
 	try {
 		const counts = lineCounts(root, path, {
 			baseline: hasBaseline ? baseline : undefined,
@@ -821,6 +862,11 @@ function captureFile(
 			...(modeNow !== null ? { worktreeMode: modeNow } : {}),
 			index: index.blob,
 			worktree,
+			// The Git object of the exact bytes of the working directory:
+			// the round after this one reads the change since this one
+			// from those bytes. The hash above names the content, this
+			// names the content that can be read.
+			...(worktreeBlob ? { worktreeBlob } : {}),
 			// The state the task started from: two baselines that hold the
 			// same number of lines are two different inputs.
 			...(hasBaseline ? { baseline } : {}),
@@ -1220,6 +1266,56 @@ function patchOf(
 		// by the generation of the difference and not by the text of it.
 		notText: staged.notText || worktree.notText || isNotTextPatch(text),
 	};
+}
+
+/**
+ * The change of a file since a state of it that is known.
+ *
+ * The base and the current side of the difference are blobs of the
+ * repository, and the difference is the change since the base. The
+ * change of the task would carry the repair of the round before it
+ * again, and a reviewer that reads it twice reads nothing new.
+ *
+ * The difference is null when it cannot be built: a file whose content
+ * nobody can read is not a file without a change.
+ */
+export function deltaPatchOf(
+	root: string,
+	path: string,
+	base: string | null,
+	current: string | null,
+	mode?: string | null,
+): string | null {
+	// A side that is not there is the empty file: a file that was not
+	// there yet and a file that is not there any more are differences of
+	// the empty file. A side that is there and whose object cannot be
+	// read has no difference that can be shown.
+	const before = base === null ? null : snapshotFile(root, base, mode ?? null);
+	const after = current === null ? null : snapshotFile(root, current, mode ?? null);
+	if ((base !== null && !before) || (current !== null && !after)) return null;
+	try {
+		const diff = gitOut(
+			root,
+			["diff", "--no-index", "--", before ?? "/dev/null", after ?? "/dev/null"],
+			{ allowExit: [0, 1] },
+		);
+		if (diff.trim().length === 0) return "";
+		return nameInHead(diff, path).replace(/\n+$/, "");
+	} catch {
+		return null;
+	} finally {
+		// The snapshots are the property of this call: they are removed
+		// when the difference is rendered.
+		for (const snapshot of [before, after]) {
+			if (!snapshot) continue;
+			try {
+				rmSync(snapshot, { force: true });
+			} catch {
+				// A snapshot that cannot be removed is a file in the
+				// temporary directory: it does not change the difference.
+			}
+		}
+	}
 }
 
 /**

@@ -35,6 +35,21 @@ export interface ScopedFileState {
 	/** The hash of the content of the file in the worktree. */
 	worktree: string | null;
 	/**
+	 * The Git object of the content of the file in the worktree.
+	 *
+	 * The hash of the content names the content, and the object of the
+	 * repository holds the bytes of it: the round after this one reads
+	 * the change since this one, and it reads the bytes of this one from
+	 * the object. The object is written into the repository when the
+	 * file is captured, and a file whose object could not be written
+	 * has no object.
+	 *
+	 * The object is not part of the digest of the scope: the digest
+	 * names the content of the file, and the object is where the
+	 * content of the file is stored.
+	 */
+	worktreeBlob?: string | null;
+	/**
 	 * The target of a link, when the file is a link.
 	 *
 	 * The copy of the workspace leaves the links out, so a link is

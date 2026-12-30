@@ -40,7 +40,12 @@ import {
 	REVIEWER_FAMILIES,
 	familyOfProvider,
 } from "./authorship.ts";
-import { captureScope, compareStagedCopy, stagedFiles } from "./capture.ts";
+import {
+	captureScope,
+	compareStagedCopy,
+	deltaPatchOf,
+	stagedFiles,
+} from "./capture.ts";
 import type { ScopeCapture } from "./capture.ts";
 import {
 	disposeFinding as disposeFindingOf,
@@ -1360,13 +1365,12 @@ export class ReviewRuntime {
 		// The scope is resolved once per round: the parts of a split
 		// change read the same scope, and the baseline of the round is
 		// the round before it and never a part of the round that runs.
-		const scope = this.roundScopeOf(source.taskId, round, capture);
+		const scope = this.roundScopeOf(source.taskId, round, capture, workspace);
 		// A change whose patch does not fit the limit is split into
 		// parts: a cut patch is a patch that the reviewer did not read,
 		// and a review that reads half a change says nothing about the
 		// change. The parts belong to one round of the task.
 		const parts = splitPatchIntoParts(scope.entries, this.patchLimit);
-		console.log("DBGTEXT " + JSON.stringify(scope.entries.map((e) => e.text)).slice(0, 1500));
 		if (parts.length === 0 && !scope.later) {
 			return this.refuse(
 				request,
@@ -1724,6 +1728,11 @@ export class ReviewRuntime {
 			taskId: source.taskId,
 			scopeId: resolved.scopeId,
 			scopeFiles: resolved.files,
+			// The files of the change of a later round: the round reads
+			// the change since the round before it, and the files of the
+			// scope that it did not read were read in the round before
+			// it.
+			...(scope.later ? { roundFiles: scope.files } : {}),
 			digest,
 			independence,
 			authors: decision.authors,
@@ -1742,6 +1751,9 @@ export class ReviewRuntime {
 				path: file.path,
 				worktree: file.worktree,
 				index: file.index,
+				// The Git object of the bytes of the file: the round after
+				// this one reads the change since this one from it.
+				...(file.worktreeBlob ? { worktreeBlob: file.worktreeBlob } : {}),
 			})),
 			// The number of the round: it is known now, and the round is
 			// recorded when the review ends.
@@ -3037,7 +3049,11 @@ export class ReviewRuntime {
 		const notText = new Set<string>();
 		const withheld = new Set<string>();
 		for (const other of records) {
-			for (const file of other.scopeFiles ?? []) scope.add(file);
+			// The files the round has to read: the files of the change of
+			// a later round, and the files of the scope otherwise. The
+			// files of the scope that a later round did not read were
+			// read in the round before it.
+			for (const file of other.roundFiles ?? other.scopeFiles ?? []) scope.add(file);
 			for (const file of other.coveredFiles ?? []) covered.add(file);
 			for (const file of other.notTextFiles ?? []) notText.add(file);
 			for (const file of other.withheld ?? []) withheld.add(file);
@@ -3719,6 +3735,7 @@ export class ReviewRuntime {
 		taskId: string,
 		round: number | null | undefined,
 		capture: ScopeCapture,
+		workspace: string,
 	): ReviewRoundScope {
 		const files = capture.files.map((file) => file.path);
 		const entries = this.patchEntriesOf(capture);
@@ -3750,7 +3767,7 @@ export class ReviewRuntime {
 		}
 		const previous = this.previousRoundRecords(taskId, round);
 		const baseline = previous[0];
-		const delta = this.deltaSince(baseline, capture);
+		const delta = this.deltaSince(baseline, capture, workspace);
 		// The answer of the agent belongs to the finding of the job that
 		// delivered it: two parts of a split change may name their
 		// findings with the same id, and the answer of one of them is not
@@ -3849,6 +3866,7 @@ export class ReviewRuntime {
 	private deltaSince(
 		record: ReviewRecord | undefined,
 		capture: ScopeCapture,
+		workspace: string,
 	): { files: string[]; entries: { path: string; text: string }[]; manifest: string[] } {
 		const entries = this.patchEntriesOf(capture);
 		if (!record?.fileStates) {
@@ -3858,18 +3876,114 @@ export class ReviewRuntime {
 				manifest: capture.manifest,
 			};
 		}
-		const before = new Map(record.fileStates.map((file) => [file.path, file.worktree]));
-		const changed = capture.files.filter((file) => before.get(file.path) !== file.worktree);
-		const paths = changed.map((file) => file.path);
-		const names = new Set(paths);
+		const before = new Map(record.fileStates.map((file) => [file.path, file]));
+		// The files the round before it read: a file of that scope that
+		// the round before it did not change held the content the task
+		// started from.
+		const examined = new Set(record.scopeFiles ?? []);
+		// The files of the change of the round, and the patch of those
+		// files. A file whose difference cannot be shown belongs to the
+		// change of the round and has no patch: the part that reads the
+		// round names it as undelivered, so that the round does not
+		// approve a change it did not read.
+		const changed: string[] = [];
+		const deltaEntries: { path: string; text: string }[] = [];
+		for (const file of capture.files) {
+			const prior = before.get(file.path);
+			// The content of the file at the end of the round before it:
+			// the object the round before it stored, or the object of the
+			// state the task started from when the round before it read
+			// the file and found it unchanged.
+			const base = this.deltaBaseOf(prior, file, examined);
+			if (base === undefined) {
+				// The content of the round before it cannot be read: the
+				// difference of the file cannot be shown.
+				changed.push(file.path);
+				continue;
+			}
+			// The content of the file did not change since the round
+			// before it: the file is not part of the change.
+			if (prior && prior.worktree === file.worktree) continue;
+			// The file is gone: the difference shows the deletion. A file
+			// that is there and whose bytes are not stored has no
+			// difference that can be shown.
+			const current = file.worktree === null ? null : (file.worktreeBlob ?? null);
+			if (file.worktree !== null && current === null) {
+				changed.push(file.path);
+				continue;
+			}
+			const text = deltaPatchOf(
+				workspace,
+				file.path,
+				base,
+				current,
+				file.worktreeMode ?? null,
+			);
+			if (text === null) {
+				// The difference cannot be shown: the file belongs to the
+				// change of the round, and the round does not read it.
+				changed.push(file.path);
+				continue;
+			}
+			// The difference of a file whose content did not change is
+			// empty: the file is not part of the change of the round.
+			if (text.length === 0) continue;
+			changed.push(file.path);
+			deltaEntries.push({ path: file.path, text });
+		}
 		const manifest = capture.manifest.filter((line) =>
-			paths.some((path) => line === path || line.startsWith(`${path} `)),
+			changed.some((path) => line === path || line.startsWith(`${path} `)),
 		);
+		// The body of a later round is the change since the round before
+		// it. The patch of the task would carry the repair of the round
+		// before it again, and a reviewer that reads it twice finds
+		// nothing new the second time.
 		return {
-			files: paths,
-			entries: entries.filter((entry) => names.has(entry.path)),
+			files: changed,
+			entries: deltaEntries,
 			manifest,
 		};
+	}
+
+	/**
+	 * The content of a file at the end of the round before the given one.
+	 *
+	 * The value is the Git object of the content of the file at that
+	 * moment, null when the file was not there then, and undefined when
+	 * the content of that moment cannot be read.
+	 */
+	private deltaBaseOf(
+		prior:
+			| { path: string; worktree: string | null; index: string | null; worktreeBlob?: string | null }
+			| undefined,
+		file: ScopedFileState,
+		examined: ReadonlySet<string>,
+	): string | null | undefined {
+		// The round before it read the file and stored the object of its
+		// content: that content is the base of the difference.
+		if (prior) {
+			// The file was gone at the end of the round before it: it was
+			// added since.
+			if (prior.worktree === null) return null;
+			// The object of the content of that moment is the base of the
+			// difference. Without it the content of that moment cannot be
+			// read.
+			return prior.worktreeBlob ?? undefined;
+		}
+		// The round before it did not read the file: its content then is
+		// known only when the round before it read the file and found it
+		// unchanged, which means that the content was the content the
+		// task started from.
+		if (!examined.has(file.path)) return undefined;
+		// The state the task started from could not be read: the content
+		// of that moment cannot be named.
+		if (file.baselineUnknown === true) return undefined;
+		// The file was there when the task started: the object of that
+		// content is the base.
+		if (file.baseline) return file.baseline;
+		// The file was not there when the task started: it was not there
+		// at the end of the round before it either.
+		return null;
 	}
 
 	/**

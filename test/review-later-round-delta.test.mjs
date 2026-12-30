@@ -187,6 +187,11 @@ function makeReview(repo, home, payload) {
 		defaultTimeoutMs: 30_000,
 		maxTimeoutMs: 120_000,
 	});
+	// The scope of the round: a test can change the files the round
+	// reads between the rounds.
+	const scopeState = {
+		chunks: [{ id: "chunk-1", files: ["src/app.ts", "src/other.ts"] }],
+	};
 	const review = new ReviewRuntime({
 		consult,
 		store: new ReviewStore(home.dir),
@@ -196,7 +201,7 @@ function makeReview(repo, home, payload) {
 			taskId: TASK,
 			startRevision: repo.revision,
 			baselineFiles: {},
-			chunks: [{ id: "chunk-1", files: ["src/app.ts", "src/other.ts"] }],
+			chunks: scopeState.chunks,
 		}),
 		sessionFamily: () => "minimax",
 		defaultTimeoutMs: 30_000,
@@ -205,6 +210,7 @@ function makeReview(repo, home, payload) {
 		consult,
 		review,
 		cli,
+		scopeState,
 		prompt: (index) => readFileSync(`${cli}.prompt${index}`, "utf8"),
 		answer: (next) => writeFileSync(`${cli}.answer`, codexAnswer(next), "utf8"),
 		cleanup: () => clis.cleanup(),
@@ -317,7 +323,15 @@ test("the round 2 reads the change since round 1 and not the whole change of the
 		const delta = patchOf(prompt);
 		assert.match(delta, /^\+export const fixed = true;$/m);
 		assert.match(delta, /^\+export const value = 3;$/m);
-		assert.match(delta, /^-export const value = 1;$/m);
+		// The difference is measured against the content of the file at
+		// the end of round 1: the line of round 1 is the line that is
+		// taken away.
+		assert.match(delta, /^-export const value = 2;$/m);
+		// The change of the task is not carried again: the line that the
+		// task added in round 1 is not in the delta, and the line that
+		// the task removed is not in it either.
+		assert.doesNotMatch(delta, /^\+export const value = 2;$/m);
+		assert.doesNotMatch(delta, /^-export const value = 1;$/m);
 		// One patch only: the instruction of the round carries none.
 		assert.doesNotMatch(prompt, /The patch of the change since the last round:/);
 		assert.equal(countOf(prompt, "The patch of the change:"), 1);
@@ -378,6 +392,11 @@ test("the round 3 reads the change since round 2", async () => {
 		// The repair of round 3 is in the patch that was delivered.
 		const delta = patchOf(prompt);
 		assert.match(delta, /^\+export const repaired = true;$/m);
+		// The content of the file at the end of round 2 is the state the
+		// difference is measured against, so the line of round 2 is not
+		// carried again as an addition.
+		assert.doesNotMatch(delta, /^\+export const other = 1;$/m);
+		assert.doesNotMatch(delta, /^-export const other = 0;$/m);
 		assert.match(prompt, /F1 \(high, src\/app\.ts\)/);
 		assert.equal(countOf(prompt, "The patch of the change:"), 1);
 		assert.ok(patchOf(prompt).length <= DEFAULT_PATCH_LIMIT + 2000);
@@ -426,6 +445,13 @@ test("a change that is too large is split into parts of one round, and every par
 		assert.doesNotMatch(patchOf(firstPart), /export const beta0 = 0;/);
 		assert.match(patchOf(secondPart), /export const beta0 = 0;/);
 		assert.doesNotMatch(patchOf(secondPart), /export const alpha0 = 0;/);
+		// The part of the first file reads the change since round 1: the
+		// content of the file at the end of round 1 is the state the
+		// difference is measured against, and the change of the task is
+		// not carried again.
+		assert.match(patchOf(firstPart), /^-export const value = 2;$/m);
+		assert.doesNotMatch(patchOf(firstPart), /^-export const value = 1;$/m);
+		assert.doesNotMatch(patchOf(firstPart), /^\+export const value = 2;$/m);
 		// Every patch obeys the limit of a patch.
 		for (const prompt of [firstPart, secondPart]) {
 			assert.equal(countOf(prompt, "The patch of the change:"), 1);
@@ -749,6 +775,107 @@ test("a round whose change since the round before it is empty still runs, and it
 			{ id: "F3", path: "src/app.ts" },
 		]);
 		assert.equal(secondRecord?.payload?.findings.length, 0);
+	} finally {
+		fixture.cleanup();
+		home.cleanup();
+		repo.cleanup();
+	}
+});
+
+test("a later round that finds nothing approves the round", async () => {
+	const repo = repository();
+	const home = temporary("later-round-home-");
+	const fixture = makeReview(repo, home, reviewPayload());
+	try {
+		// The change of the task is read in round 1.
+		writeFileSync(join(repo.root, "src/app.ts"), "export const value = 2;\n");
+		writeFileSync(join(repo.root, "src/other.ts"), "export const other = 1;\n");
+		const first = startReview(fixture, repo);
+		const firstRecord = await fixture.review.wait(first.jobId, 30_000);
+		assert.equal(firstRecord?.status, "completed", firstRecord?.diagnostic ?? "");
+		assert.equal(firstRecord?.round, 1);
+
+		// The reviewer of round 2 finds nothing.
+		fixture.answer(
+			reviewPayload({
+				verdict: "approved",
+				summary: "The change since round 1 is fine.",
+				findings: [],
+			}),
+		);
+
+		// The repair: one file of the scope changes.
+		writeFileSync(
+			join(repo.root, "src/app.ts"),
+			"export const value = 3;\nexport const fixed = true;\n",
+		);
+		const second = startReview(fixture, repo);
+		const secondRecord = await fixture.review.wait(second.jobId, 30_000);
+		assert.equal(secondRecord?.status, "completed", secondRecord?.diagnostic ?? "");
+		assert.equal(secondRecord?.round, 2);
+
+		// The round is approved: the file that did not change since round
+		// 1 was read in round 1, and a file the round did not read is not
+		// a file the change was not read of.
+		const attempt = await fixture.review.waitForAttempt(second.jobId, 5_000);
+		assert.equal(attempt?.verdict, "approved");
+		assert.deepEqual(attempt?.undeliveredFiles, []);
+		assert.deepEqual(attempt?.coveredFiles, ["src/app.ts"]);
+	} finally {
+		fixture.cleanup();
+		home.cleanup();
+		repo.cleanup();
+	}
+});
+
+test("a change whose base cannot be read is not delivered, and the round is blocked", async () => {
+	const repo = repository();
+	const home = temporary("later-round-home-");
+	const fixture = makeReview(repo, home, reviewPayload());
+	try {
+		// The first round reads one file of the scope: the content of the
+		// other file at the end of that round is not known.
+		fixture.scopeState.chunks = [{ id: "chunk-1", files: ["src/app.ts"] }];
+		writeFileSync(join(repo.root, "src/app.ts"), "export const value = 2;\n");
+		const first = startReview(fixture, repo);
+		const firstRecord = await fixture.review.wait(first.jobId, 30_000);
+		assert.equal(firstRecord?.status, "completed", firstRecord?.diagnostic ?? "");
+		assert.equal(firstRecord?.round, 1);
+
+		// The reviewer of round 2 finds nothing.
+		fixture.answer(
+			reviewPayload({
+				verdict: "approved",
+				summary: "The change since round 1 is fine.",
+				findings: [],
+			}),
+		);
+
+		// The second round reads the other file as well, and that file
+		// changed: the content of the file at the end of round 1 is not
+		// known, because the round before it did not read it, and the
+		// change since that round cannot be shown for it.
+		fixture.scopeState.chunks = [
+			{ id: "chunk-1", files: ["src/app.ts", "src/other.ts"] },
+		];
+		writeFileSync(join(repo.root, "src/other.ts"), "export const other = 1;\n");
+		const second = startReview(fixture, repo);
+		const secondRecord = await fixture.review.wait(second.jobId, 30_000);
+		assert.equal(secondRecord?.status, "completed", secondRecord?.diagnostic ?? "");
+		assert.equal(secondRecord?.round, 2);
+
+		// The file is named as undelivered: the round did not read it.
+		assert.deepEqual(secondRecord?.undeliveredFiles, ["src/other.ts"]);
+		// The reviewer is told that the file was not delivered.
+		const prompt = fixture.prompt(1);
+		assert.match(prompt, /src\/other\.ts/);
+		assert.doesNotMatch(patchOf(prompt), /export const other = 1;/);
+
+		// A round that did not read the whole change of the round is
+		// blocked: it may not approve a change it did not read.
+		const attempt = await fixture.review.waitForAttempt(second.jobId, 5_000);
+		assert.equal(attempt?.verdict, "blocked");
+		assert.deepEqual(attempt?.undeliveredFiles, ["src/other.ts"]);
 	} finally {
 		fixture.cleanup();
 		home.cleanup();
