@@ -35,6 +35,10 @@ import {
 	UnreviewedPushStore,
 } from "./review/unreviewed.ts";
 import { UnreviewedPushService } from "./review/unreviewed-push.ts";
+import {
+	OwnerReleaseService,
+	OwnerReleaseStore,
+} from "./review/owner-release.ts";
 import { harnessRoot } from "../harness-root.ts";
 import { classifyChange, type ChangedFile, type RiskVerdict } from "./review/risk.ts";
 import type {
@@ -166,6 +170,17 @@ export interface AgentCommunicationRegistration {
 	 */
 	unreviewedPush?: UnreviewedPushService;
 	/**
+	 * The service of the pushes that the rule of the owner released.
+	 *
+	 * The service decides and records. It never pushes: the caller that
+	 * owns the commit pushes it and names the commit here.
+	 */
+	ownerRelease?: OwnerReleaseService;
+	/**
+	 * The records of the pushes that the rule of the owner released.
+	 */
+	ownerReleases?: OwnerReleaseStore;
+	/**
 	 * Who the session is.
 	 *
 	 * The write lane asks the worker with the same sender as the tools.
@@ -261,6 +276,10 @@ export function registerAgentCommunication(
 	// The records of the pushes that no reviewer saw: they live outside
 	// the repository, and a release waits while one of them is open.
 	const unreviewed = new UnreviewedPushStore(root);
+	// The records of the pushes that the rule of the owner released:
+	// they live outside the repository too, and they carry their own
+	// kind, so that a push of the rule is never an approval.
+	const ownerReleases = new OwnerReleaseStore(root);
 	// The state of the rounds of the tasks: the runtime counts the
 	// rounds of a task and the service of an unreviewed push reads the
 	// verdict of Codex of the same task. One store, one state.
@@ -322,6 +341,28 @@ export function registerAgentCommunication(
 			// `origin/develop`.
 			risk: (files: readonly ChangedFile[]) =>
 				classifyChange(canonicalWorkspace(options.workspace()), files),
+		},
+	});
+	// The service of a push that the rule of the owner released. It
+	// reads the release of the task and the digest of the code that the
+	// commit carries, and it records the push with its own kind.
+	const ownerRelease = new OwnerReleaseService({
+		store: ownerReleases,
+		log: options.log,
+		world: {
+			// The release of the task: the rule of the owner released it
+			// after the third round, and the record of the rounds holds
+			// it.
+			release: (taskId: string) => rounds.read(taskId).release,
+			// The digest of the code that a commit carries: the push
+			// carries the tree of the commit, and the tree is not the
+			// worktree.
+			pushDigestOfCommit: (commit: string, paths: readonly string[]) =>
+				codeDigestOfCommit(
+					canonicalWorkspace(options.workspace()),
+					commit,
+					paths,
+				),
 		},
 	});
 	// The reviews are part of the consultation: they reach the same CLIs
@@ -439,6 +480,19 @@ export function registerAgentCommunication(
 		 * caller that owns the commit pushes it and names the commit.
 		 */
 		unreviewedPush,
+		/**
+		 * The records of the pushes that the rule of the owner
+		 * released.
+		 */
+		ownerReleases,
+		/**
+		 * The service of the pushes that the rule of the owner
+		 * released.
+		 *
+		 * The service decides and records, and it never pushes: the
+		 * caller that owns the commit pushes it and names the commit.
+		 */
+		ownerRelease,
 		/**
 		 * The verdict of the classifier of the risk of a change.
 		 *

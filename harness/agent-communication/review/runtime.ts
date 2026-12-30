@@ -71,6 +71,7 @@ import { ReviewStore, type FindingDisposition, type ReviewRecord } from "./store
 import {
 	decideByOwnerRule,
 	MAX_REVIEW_ROUNDS,
+	OWNER_RULE_BRANCH,
 	RoundStore,
 	type OwnerRuleFinding,
 	type ReleaseRecord,
@@ -2616,6 +2617,14 @@ export class ReviewRuntime {
 			reason,
 			findings,
 			at: this.now(),
+			taskId,
+			// The digest of the code the rule cleared: the digest of the
+			// code, and not the fingerprint of the review input, so that
+			// the reader of the release can compare it with the digest of
+			// the code that a commit carries.
+			digest: this.codeDigest?.() ?? round.digest,
+			// The rule of round 3 is for `develop` only.
+			branch: OWNER_RULE_BRANCH,
 		};
 		this.rounds?.recordRelease(taskId, release);
 		// The gate is written by the caller: the runtime does not know

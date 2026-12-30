@@ -83,6 +83,13 @@ export interface OwnerRelease {
     digest?: string;
     /** The task the release belongs to. */
     taskId?: string;
+    /**
+     * The branch the release authorizes.
+     *
+     * The rule of round 3 is for `develop` only, and the release names
+     * the branch it allows.
+     */
+    branch?: string;
 }
 export interface PingPongDecisionSnapshot {
     decision: "run_ping_pong" | "suggest_ping_pong" | "handle_inline";

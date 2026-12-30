@@ -195,7 +195,39 @@ export interface ReleaseRecord {
 	at: number;
 	/** The commit that carries the release, when it is known. */
 	commit?: string;
+	/**
+	 * The task the release belongs to.
+	 *
+	 * A release is about the code of one task, and the task names the
+	 * code: a release of another task is not a release of this one.
+	 */
+	taskId: string;
+	/**
+	 * The digest of the code that was reviewed and tested.
+	 *
+	 * The digest is the digest of the code, and not the fingerprint of
+	 * the review input: the reader of the release compares it with the
+	 * digest of the code that a commit carries, and a change that was
+	 * made after the rule cleared the code is not covered by the
+	 * release.
+	 */
+	digest: string;
+	/**
+	 * The branch the release authorizes.
+	 *
+	 * The rule of round 3 is for `develop` only: `main` belongs to the
+	 * owner.
+	 */
+	branch: string;
 }
+
+/**
+ * The branch the rule of the owner of round 3 is for.
+ *
+ * `main` belongs to the owner: a release of the rule never authorizes
+ * a push to it.
+ */
+export const OWNER_RULE_BRANCH = "develop";
 
 /**
  * A task that waits for the decision of the owner.

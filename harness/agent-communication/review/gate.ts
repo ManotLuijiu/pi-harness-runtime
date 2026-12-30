@@ -121,6 +121,12 @@ export function ownerReleaseOf(record: ReleaseRecord): OwnerRelease {
 		})),
 		at: new Date(record.at).toISOString(),
 		...(record.commit ? { commit: record.commit } : {}),
+		// The release names the task, the code and the branch, so that a
+		// reader of the gate knows which code it covers and where it may
+		// go.
+		taskId: record.taskId,
+		digest: record.digest,
+		branch: record.branch,
 	};
 }
 
@@ -131,6 +137,7 @@ export function ownerReleaseOf(record: ReleaseRecord): OwnerRelease {
  * reviewer left it at.
  */
 export function writeOwnerReleaseToGate(projectPath: string, release: OwnerRelease): void {
-	const blackboard = blackboardOf(projectPath);
+	const root = resolveProjectRoot(projectPath);
+	const blackboard = blackboardOf(root);
 	blackboard.recordOwnerRelease(release);
 }

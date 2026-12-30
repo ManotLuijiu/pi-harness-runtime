@@ -49,6 +49,10 @@ import {
 	writeOwnerReleaseToGate,
 	writeVerdictToGate,
 } from "../harness/agent-communication/review/gate.ts";
+import {
+	OwnerReleaseService,
+	OwnerReleaseStore,
+} from "../harness/agent-communication/review/owner-release.ts";
 import { WriteReviewBlackboard } from "../packages/write-review/dist/index.js";
 
 /** The task of the tests. */
@@ -520,6 +524,120 @@ test("the rule of the owner runs once for a task", async () => {
 			(event) => event.kind === "decided-for-owner",
 		);
 		assert.equal(decided.length, 1, "the rule of the owner decided once");
+	} finally {
+		fixture.cleanup();
+		home.cleanup();
+		repo.cleanup();
+	}
+});
+
+test("the release of the rule of the owner names the task, the code and the branch", async () => {
+	const repo = repository();
+	const home = temporary("owner-rule-home-");
+	const fixture = makeReview(repo, home);
+	try {
+		await runThirdRound(fixture, repo);
+
+		const state = new RoundStore(home.dir).read(TASK);
+		const release = state.release;
+		assert.ok(release, "the rule of the owner released the code");
+		assert.equal(release.taskId, TASK, "the release names the task");
+		assert.ok(release.digest.length > 0, "the release names the code it cleared");
+		assert.equal(release.branch, "develop", "the rule is for develop");
+
+		// The gate holds the same facts: a reader of the gate knows
+		// which code the release covers and where it may go.
+		const status = gateStatus(repo);
+		assert.equal(status.release.taskId, TASK, "the gate names the task");
+		assert.equal(status.release.digest, release.digest, "the gate names the code");
+		assert.equal(status.release.branch, "develop", "the gate names the branch");
+	} finally {
+		fixture.cleanup();
+		home.cleanup();
+		repo.cleanup();
+	}
+});
+
+test("the push of the rule of the owner carries the code it cleared", async () => {
+	const repo = repository();
+	const home = temporary("owner-rule-home-");
+	const fixture = makeReview(repo, home);
+	try {
+		await runThirdRound(fixture, repo);
+
+		const rounds = new RoundStore(home.dir);
+		const release = rounds.read(TASK).release;
+		assert.ok(release, "the rule of the owner released the code");
+		const files = [{ path: "src/app.ts", status: "modified" }];
+
+		const service = (digest) =>
+			new OwnerReleaseService({
+				store: new OwnerReleaseStore(home.dir),
+				world: {
+					release: (taskId) => rounds.read(taskId).release,
+					pushDigestOfCommit: () => digest,
+				},
+				now: () => 1_700_000_000_000,
+			});
+
+		// The code the rule cleared goes to develop, and the record says
+		// what it is: a release of the rule, never an approval.
+		const authorized = service(release.digest).authorize({
+			taskId: TASK,
+			commit: "commit-1",
+			target: "develop",
+			files,
+		});
+		assert.equal(authorized.kind, "authorized");
+		assert.equal(authorized.record.kind, "released-by-owner-rule");
+		assert.notEqual(authorized.record.kind, "approved");
+		assert.equal(authorized.record.commit, "commit-1");
+		assert.equal(authorized.record.digest, release.digest);
+		assert.equal(authorized.record.taskId, TASK);
+		assert.equal(authorized.record.branch, "develop");
+		assert.equal(authorized.record.findings.length, 1, "the record names the open finding");
+
+		// The same commit and the same code is recorded once.
+		const again = service(release.digest).authorize({
+			taskId: TASK,
+			commit: "commit-1",
+			target: "develop",
+			files,
+		});
+		assert.equal(again.kind, "authorized");
+		assert.equal(again.record.id, authorized.record.id, "the record is written once");
+
+		// Another code is not covered by the release.
+		const other = service("the-digest-of-another-code").authorize({
+			taskId: TASK,
+			commit: "commit-2",
+			target: "develop",
+			files,
+		});
+		assert.equal(other.kind, "refused", "the rule releases the code it cleared");
+		assert.ok(
+			other.reasons.some((reason) => reason.includes("the code changed")),
+			`the refusal names the code: ${other.reasons.join("; ")}`,
+		);
+
+		// Another branch is not covered by the release: main belongs to
+		// the owner.
+		const main = service(release.digest).authorize({
+			taskId: TASK,
+			commit: "commit-3",
+			target: "main",
+			files,
+		});
+		assert.equal(main.kind, "refused", "the rule releases develop only");
+
+		// Another task is not covered by the release.
+		const otherTask = service(release.digest).authorize({
+			taskId: "another-task",
+			commit: "commit-4",
+			target: "develop",
+			files,
+		});
+		assert.equal(otherTask.kind, "refused", "the rule releases the task it cleared");
 	} finally {
 		fixture.cleanup();
 		home.cleanup();
