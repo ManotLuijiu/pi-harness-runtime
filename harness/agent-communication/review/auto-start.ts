@@ -116,6 +116,14 @@ export interface SatisfactionDecision {
 	 * unsatisfied for another reason and its validation still passed.
 	 */
 	validationPassed?: boolean;
+	/**
+	 * The digest of the code at the moment of the decision.
+	 *
+	 * The decision is a fact of a moment: a code that changed after it
+	 * is a code the decision was not made of, and the reader of the
+	 * decision refuses the review of it.
+	 */
+	codeDigest?: string;
 }
 
 /**
@@ -227,11 +235,15 @@ export function evaluateSatisfaction(
 function validationFactsOf(facts: SatisfactionFacts): {
 	validatedDigest?: string;
 	validationPassed?: boolean;
+	codeDigest?: string;
 } {
 	const run = facts.finalRun;
-	if (!run) return { validationPassed: false };
 	return {
-		...(run.codeDigest ? { validatedDigest: run.codeDigest } : {}),
-		validationPassed: run.status === "passed",
+		...(run?.codeDigest ? { validatedDigest: run.codeDigest } : {}),
+		validationPassed: run?.status === "passed",
+		// The digest of the code now is a fact of every decision, also
+		// of a decision that refuses: the reader of the decision knows
+		// which code the decision was made of.
+		codeDigest: facts.codeDigest,
 	};
 }

@@ -336,6 +336,11 @@ export function registerAgentCommunication(
 			// and refuses a fourth one.
 			rounds,
 			scope: options.scope ?? (() => undefined),
+			// The digest of the code of the workspace: the decision of the
+			// satisfaction is a fact of a moment, and the runtime refuses
+			// a review of a code that changed after the decision.
+			codeDigest: () =>
+				codeDigestOfRepository(canonicalWorkspace(options.workspace())),
 			// The workspace of the session: the file of the queue of the
 			// reviews is shared by the sessions of the machine, so a
 			// queued review of another workspace waits for its own

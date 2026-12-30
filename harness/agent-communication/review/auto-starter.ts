@@ -127,6 +127,10 @@ export class ReviewAutoStarter {
 		if (!scope) {
 			return { started: false, reason: "the scope of the task is not known" };
 		}
+		// The requirements are awaited before the decision: a decision
+		// that is made before the await is a decision about a code that
+		// the writer may have changed while the session waited.
+		const requirements = await this.options.requirements();
 		const decision = await this.decide(scope.taskId);
 		if (!decision.satisfied) {
 			return { started: false, reason: decision.reason };
@@ -134,7 +138,7 @@ export class ReviewAutoStarter {
 		const started = this.options.review.start({
 			target: this.options.target ?? "codex",
 			scope: "task-diff",
-			requirements: await this.options.requirements(),
+			requirements,
 			workspace: this.options.workspace(),
 			sender: this.options.sender(),
 			// The review that the harness starts by itself reads code

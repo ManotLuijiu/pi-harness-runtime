@@ -243,6 +243,9 @@ function makeReview(repo, home, options = {}) {
 		}),
 		sessionFamily: () => "minimax",
 		defaultTimeoutMs: 30_000,
+		// The digest of the code is read by the runtime and by the
+		// starter, and both have to read the same code.
+		codeDigest: () => "digest-of-the-code",
 		enforceSatisfaction: options.enforceSatisfaction === true,
 		...(options.availability ? { availability: options.availability } : {}),
 		...(options.queue ? { queue: options.queue } : {}),
@@ -271,7 +274,7 @@ function makeStarter(fixture, repo, facts = {}) {
 		openFindings: () => facts.openFindings ?? [],
 		running: () => facts.running ?? false,
 		sender: () => SENDER,
-		requirements: () => "the change of the task",
+		requirements: () => facts.requirements ?? "the change of the task",
 	});
 }
 
@@ -288,6 +291,86 @@ test("the review starts by itself when the writer is satisfied", async () => {
 		const record = await fixture.review.wait(outcome.jobId, 30_000);
 		assert.equal(record?.status, "completed", record?.diagnostic ?? "");
 		assert.equal(record?.round, 1, "the review that started by itself is round 1");
+	} finally {
+		fixture.cleanup();
+		home.cleanup();
+		repo.cleanup();
+	}
+});
+
+test("a review of a code that changed after the decision of the satisfaction is refused", () => {
+	const repo = repository();
+	const home = temporary("auto-start-home-");
+	const fixture = makeReview(repo, home, { enforceSatisfaction: true });
+	try {
+		writeFileSync(join(repo.root, "src/app.ts"), "export const value = 2;\n");
+		// The writer was satisfied with the code of the moment.
+		fixture.review.setSatisfaction("task-under-test", {
+			satisfied: true,
+			reason: "",
+			codeDigest: "digest-of-the-code",
+		});
+		// The code changed after the decision, so the decision is a fact of
+		// a code that is not the code of the review any more.
+		fixture.review.setSatisfaction("task-under-test", {
+			satisfied: true,
+			reason: "",
+			codeDigest: "digest-of-another-code",
+		});
+		const started = fixture.review.start({
+			target: "codex",
+			scope: "task-diff",
+			workspace: repo.root,
+		});
+		assert.equal(started.status, "refused");
+		assert.equal(started.refusal, "satisfaction");
+		assert.match(
+			started.diagnostic ?? "",
+			/the code changed after the decision of the satisfaction/,
+		);
+	} finally {
+		fixture.cleanup();
+		home.cleanup();
+		repo.cleanup();
+	}
+});
+
+test("the decision of the satisfaction is made after the requirements are read", async () => {
+	const repo = repository();
+	const home = temporary("auto-start-home-");
+	const fixture = makeReview(repo, home, { enforceSatisfaction: true });
+	try {
+		writeFileSync(join(repo.root, "src/app.ts"), "export const value = 2;\n");
+		let requirementsRead = false;
+		const starter = new ReviewAutoStarter({
+			review: fixture.review,
+			workspace: () => repo.root,
+			scope: () => ({ taskId: "task-under-test" }),
+			openWorkItems: async () => [],
+			validation: async () => ({
+				finalTierRequired: true,
+				finalTierPending: false,
+				full: { status: "passed" },
+			}),
+			finalRun: async () => ({
+				status: "passed",
+				codeDigest: "digest-of-the-code",
+			}),
+			codeDigest: () => "digest-of-the-code",
+			openFindings: () => [],
+			running: () => false,
+			sender: () => SENDER,
+			requirements: () => {
+				requirementsRead = true;
+				return "the change of the task";
+			},
+		});
+		const decision = await starter.decide("task-under-test");
+		assert.equal(decision.satisfied, true);
+		// The decision was made after the requirements were read.
+		const outcome = await starter.startIfSatisfied();
+		assert.equal(outcome.started, true, outcome.reason);
+		assert.ok(requirementsRead, "the requirements were read");
 	} finally {
 		fixture.cleanup();
 		home.cleanup();

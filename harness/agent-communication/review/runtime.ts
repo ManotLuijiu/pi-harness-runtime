@@ -64,6 +64,7 @@ import type {
 import { contentDigest, hashText, scopeDigest } from "./digest.ts";
 import type { ScopedFileState } from "./digest.ts";
 import { excludeFromReview } from "./scope-filter.ts";
+import { codeDigestOfRepository } from "../../code-digest.ts";
 import { splitPatchIntoParts } from "./parts.ts";
 import type { PatchPart } from "./parts.ts";
 import { ReviewStore, type FindingDisposition, type ReviewRecord } from "./store.ts";
@@ -294,6 +295,15 @@ export interface ReviewRuntimeOptions {
 	authors: AuthorshipRegistry;
 	/** Reads the state of the task of the session. */
 	scope: ReviewScopeReader;
+	/**
+	 * The digest of the code of the workspace.
+	 *
+	 * The decision of the satisfaction is a fact of a moment: the code
+	 * that changed after the decision is not the code the decision was
+	 * made of. The runtime reads the digest of the code now and refuses
+	 * a review of a code that the decision does not know.
+	 */
+	codeDigest?: () => string;
 	/**
 	 * The workspace of the session.
 	 *
@@ -735,6 +745,8 @@ export class ReviewRuntime {
 	private readonly store: ReviewStore;
 	private readonly authors: AuthorshipRegistry;
 	private readonly scope: ReviewScopeReader;
+	/** The digest of the code of the workspace, when the caller reads it. */
+	private readonly codeDigest?: () => string;
 	private readonly workspace?: () => string | undefined;
 	private readonly sessionFamily?: () => string | undefined;
 	private readonly log: (message: string) => void;
@@ -825,6 +837,7 @@ export class ReviewRuntime {
 		this.store = options.store;
 		this.authors = options.authors;
 		this.scope = options.scope;
+		this.codeDigest = options.codeDigest;
 		this.workspace = options.workspace;
 		this.sessionFamily = options.sessionFamily;
 		this.log = options.log ?? (() => {});
@@ -1099,6 +1112,20 @@ export class ReviewRuntime {
 				`the writer is not satisfied yet: ${satisfaction.reason}`,
 				"satisfaction",
 			);
+		}
+		// The decision of the satisfaction is a fact of a moment: a code
+		// that changed after it is not the code the decision was made of.
+		// The review reads the code of the moment, so it may not read a
+		// code that the writer has changed since the decision.
+		if (satisfaction?.codeDigest) {
+			const current = this.codeDigest?.() ?? codeDigestOfRepository(workspace);
+			if (current !== satisfaction.codeDigest) {
+				return this.refuse(
+					request,
+					"the code changed after the decision of the satisfaction: the decision is read again",
+					"satisfaction",
+				);
+			}
 		}
 		const capture = captureScope(workspace, resolved.files, {
 			baselineFiles: source.baselineFiles,
