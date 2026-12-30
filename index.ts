@@ -11531,6 +11531,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, appendFi
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import { join, dirname } from "node:path";
 import { createRequire } from "node:module";
+import { validationItemOf } from "./harness/agent-communication/review/validation-item.ts";
 const require = createRequire(import.meta.url);
 
 // --- Harness Runtime State --------------------------------------------
@@ -12213,14 +12214,14 @@ export default async function (pi: ExtensionAPI) {
 	 * The item of the session that carries the validation of the task.
 	 *
 	 * The plan of the task is in the item of the test phase, and the
-	 * newest of them is the one that belongs to the work that runs.
+	 * item that still waits for work is the one that belongs to the
+	 * work that runs. The selection fails closed: a session with two
+	 * open plans has no known validation, and the run of one task may
+	 * not satisfy another one.
 	 */
 	const taskValidationItem = async (): Promise<SessionTodo | undefined> => {
 		const items = await readSessionTodos();
-		const withPlan = items.filter(
-			(item) => item.metadata?.validationPlan !== undefined,
-		);
-		return withPlan.length > 0 ? withPlan[withPlan.length - 1] : undefined;
+		return validationItemOf(items) as SessionTodo | undefined;
 	};
 
 	/**

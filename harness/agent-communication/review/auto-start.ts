@@ -158,7 +158,16 @@ export function evaluateSatisfaction(
 			...validation,
 		};
 	}
-	if (facts.validation.finalTierRequired && facts.validation.finalTierPending) {
+	if (!facts.validation.finalTierRequired) {
+		// A plan that asks for no final tier has no run that proves the
+		// code: the task is not satisfied, and the reason says why.
+		return {
+			satisfied: false,
+			reason: "the plan of the task asks for no final tier of the validation",
+			...validation,
+		};
+	}
+	if (facts.validation.finalTierPending) {
 		return {
 			satisfied: false,
 			reason: "the final tier of the validation is still pending",

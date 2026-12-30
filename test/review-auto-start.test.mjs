@@ -168,6 +168,22 @@ test("the decision refuses while the final tier is pending or did not pass", () 
 	assert.match(failed.reason, /did not pass/);
 });
 
+test("the decision refuses when the plan of the task asks for no final tier", () => {
+	// A plan without a final tier has no run that proves the code: the
+	// task waits, and the reason names the missing tier.
+	const decision = evaluateSatisfaction(
+		satisfiedFacts({
+			validation: {
+				finalTierRequired: false,
+				finalTierPending: false,
+				full: { status: "not-run" },
+			},
+		}),
+	);
+	assert.equal(decision.satisfied, false);
+	assert.match(decision.reason, /no final tier/);
+});
+
 test("the decision refuses when the code changed after the run of the final tier", () => {
 	const changed = evaluateSatisfaction(
 		satisfiedFacts({ codeDigest: "another-digest" }),
