@@ -11,6 +11,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
 	chmodSync,
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -192,6 +193,65 @@ test("an event that no channel took waits in the local file", async () => {
 	const event = JSON.parse(lines[0]);
 	assert.equal(event.kind, "review-round");
 	assert.equal(event.todo, "task-1");
+	rmSync(root, { recursive: true, force: true });
+});
+
+test("an event of a machine without a channel is not thrown away", async () => {
+	const root = mkdtempSync(join(tmpdir(), "agent-events-nochannel-"));
+	const spool = join(root, "events", "agent-events.ndjson");
+	const emitter = new AgentEventEmitter({
+		project: "pi-harness-runtime",
+		spoolPath: spool,
+	});
+	const result = await emitter.send({
+		kind: "review-round",
+		todo: "task-1",
+		round: 1,
+		summary: "The round is over.",
+		needsOwner: false,
+	});
+	assert.equal(result.delivered, 0);
+	assert.equal(result.failed, 0);
+	assert.equal(result.spooled, true, "the event waits in the local file");
+	const lines = readFileSync(spool, "utf8").trim().split("\n");
+	assert.equal(lines.length, 1);
+	const event = JSON.parse(lines[0]);
+	assert.equal(event.kind, "review-round");
+	assert.equal(event.todo, "task-1");
+	assert.equal(event.round, 1);
+	rmSync(root, { recursive: true, force: true });
+});
+
+test("an event that a channel took is not written in the local file twice", async () => {
+	const root = mkdtempSync(join(tmpdir(), "agent-events-mixed-"));
+	const spool = join(root, "events", "agent-events.ndjson");
+	const seen = [];
+	const emitter = new AgentEventEmitter({
+		project: "pi-harness-runtime",
+		channels: [
+			() => {
+				throw new Error("the server is down");
+			},
+			(event) => {
+				seen.push(event);
+			},
+		],
+		spoolPath: spool,
+	});
+	const result = await emitter.send({
+		kind: "review-round",
+		summary: "The round is over.",
+		needsOwner: false,
+	});
+	assert.equal(result.delivered, 1);
+	assert.equal(result.failed, 1);
+	assert.equal(result.spooled, false, "a channel took the event");
+	assert.equal(seen.length, 1);
+	assert.equal(
+		existsSync(spool),
+		false,
+		"the event is not written in the local file",
+	);
 	rmSync(root, { recursive: true, force: true });
 });
 

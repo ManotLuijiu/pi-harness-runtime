@@ -142,6 +142,11 @@ export class AgentEventEmitter {
 	 * A channel that fails does not stop the other channels, and the
 	 * failure does not leave the work: the event waits in the local file
 	 * when no channel took it.
+	 *
+	 * The rule holds for an emitter without a channel as well: the work
+	 * of the agent throws no event away. A machine without a channel
+	 * keeps the event in the local file, and the event goes out when a
+	 * channel is there.
 	 */
 	async send(input: AgentEventInput): Promise<AgentEventResult> {
 		const event = this.build(input);
@@ -160,7 +165,10 @@ export class AgentEventEmitter {
 				);
 			}
 		}
-		const spooled = delivered === 0 && failed > 0;
+		// The event waits in the local file when no channel took it: a
+		// channel that failed and a machine without a channel are the
+		// same case for the event, and neither of them throws it away.
+		const spooled = delivered === 0;
 		if (spooled) this.spool(event);
 		return { event, delivered, failed, spooled };
 	}

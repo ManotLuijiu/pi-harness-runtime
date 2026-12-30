@@ -24,11 +24,12 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import {
 	chmodSync,
 	mkdirSync,
 	mkdtempSync,
+	readFileSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
@@ -344,6 +345,175 @@ test("a review of the queue that fails comes back into the same entry", async ()
 			entries[0].id,
 			undefined,
 			"the entry keeps its identity",
+		);
+	} finally {
+		w.cleanup();
+	}
+});
+
+test("a poll of the automatic start does not change an entry that waits", () => {
+	const w = world();
+	try {
+		w.queue.add(entry({ workspace: w.repo.root }));
+		const before = w.queue.list()[0];
+		assert.equal(before.state, "waiting");
+		// The poll of the automatic start asks for the review again
+		// while the reviewer is away.
+		w.queue.add(
+			entry({
+				workspace: w.repo.root,
+				queuedAt: "2026-12-28T20:05:00.000Z",
+				reason: "the usage limit is used up",
+			}),
+		);
+		const after = w.queue.list()[0];
+		assert.equal(w.queue.list().length, 1, "the poll does not copy the entry");
+		assert.equal(after.state, "waiting", "the entry keeps waiting");
+		assert.equal(
+			after.attempts,
+			before.attempts,
+			"a poll is not a try: the wait between two tries grows with the tries",
+		);
+		assert.equal(
+			after.lastAttemptAt,
+			before.lastAttemptAt,
+			"the poll does not move the clock of the entry",
+		);
+	} finally {
+		w.cleanup();
+	}
+});
+
+test("a poll of the automatic start does not turn a running entry back into waiting", () => {
+	const w = world();
+	try {
+		const queued = w.queue.add(entry({ workspace: w.repo.root }));
+		w.queue.markRunning(queued.id);
+		w.queue.add(
+			entry({
+				workspace: w.repo.root,
+				queuedAt: "2026-12-28T20:05:00.000Z",
+			}),
+		);
+		const after = w.queue.list()[0];
+		assert.equal(
+			after.state,
+			"running",
+			"the entry whose review runs keeps running",
+		);
+		assert.equal(after.attempts, 0, "the poll is not a try");
+	} finally {
+		w.cleanup();
+	}
+});
+
+test("the poll of the automatic start leaves the entry of the queue alone", () => {
+	const w = world();
+	try {
+		// The reviewer failed twice: the tracker says that it is away.
+		w.availability.observe("codex", "blocked-auth-or-quota", "usage limit");
+		w.availability.observe("codex", "blocked-auth-or-quota", "usage limit");
+		const request = {
+			target: "codex",
+			scope: "chunk",
+			chunkId: "chunk-1",
+			requirements: "the task adds a value to the module",
+			workspace: w.repo.root,
+			sender: { agentId: "minimax", sessionId: "s1", generation: 1 },
+			automatic: true,
+		};
+		const first = w.review.start(request);
+		assert.equal(first.status, "refused", "the review waits for the reviewer");
+		const before = w.queue.list()[0];
+		assert.equal(w.queue.list().length, 1, "the review waits in the queue");
+		// The next poll of the automatic start asks again.
+		w.review.start(request);
+		const after = w.queue.list()[0];
+		assert.equal(w.queue.list().length, 1, "the poll does not copy the entry");
+		assert.equal(after.id, before.id, "the poll keeps the entry of the first poll");
+		assert.equal(after.state, "waiting");
+		assert.equal(
+			after.attempts,
+			before.attempts,
+			"the poll is not a try",
+		);
+		assert.equal(after.lastAttemptAt, before.lastAttemptAt);
+	} finally {
+		w.cleanup();
+	}
+});
+
+test("two sessions that write the queue at the same time lose nothing", async () => {
+	const w = world();
+	try {
+		// The file of the queue is shared by the sessions of the machine.
+		// The sessions write it at the same time, and every entry has to
+		// be there afterwards.
+		const script = join(w.home, "add-entry.mjs");
+		const module = new URL(
+			"../harness/agent-communication/review/queue.ts",
+			import.meta.url,
+		).href;
+		writeFileSync(
+			script,
+			`import { ReviewQueue } from ${JSON.stringify(module)};
+const [root, id] = process.argv.slice(2);
+const queue = new ReviewQueue(root);
+queue.add({
+	taskId: "task-" + id,
+	target: "codex",
+	scope: "chunk",
+	chunkId: "chunk-" + id,
+	requirements: "the task " + id,
+	workspace: root,
+	sender: { agentId: "minimax", sessionId: "s" + id, generation: 1 },
+	reason: "the reviewer is away",
+	queuedAt: new Date().toISOString(),
+});
+`,
+			"utf8",
+		);
+		const children = [1, 2, 3, 4].map((id) =>
+			spawn(process.execPath, [script, w.home, String(id)], {
+				stdio: "ignore",
+			}),
+		);
+		const codes = await Promise.all(
+			children.map(
+				(child) =>
+					new Promise((resolve) => {
+						child.on("exit", (code) => resolve(code));
+					}),
+			),
+		);
+		assert.deepEqual(codes, [0, 0, 0, 0], "every session wrote its entry");
+		const entries = w.queue.list();
+		assert.equal(entries.length, 4, "no entry is lost");
+		const chunks = entries.map((entry) => entry.chunkId).sort();
+		assert.deepEqual(
+			chunks,
+			["chunk-1", "chunk-2", "chunk-3", "chunk-4"],
+			"every entry of every session is there",
+		);
+	} finally {
+		w.cleanup();
+	}
+});
+
+test("a queue that cannot be read is not replaced", () => {
+	const w = world();
+	try {
+		const broken = "{ this is not a list of entries";
+		writeFileSync(w.queue.file, broken, "utf8");
+		assert.throws(
+			() => w.queue.add(entry({ workspace: w.repo.root })),
+			/cannot be read/,
+			"the session is told that the queue is broken",
+		);
+		assert.equal(
+			readFileSync(w.queue.file, "utf8"),
+			broken,
+			"the entries of the broken file are not lost",
 		);
 	} finally {
 		w.cleanup();

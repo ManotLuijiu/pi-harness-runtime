@@ -102,6 +102,20 @@ export interface SatisfactionDecision {
 	satisfied: boolean;
 	/** The reason, in one line. */
 	reason: string;
+	/**
+	 * The digest of the code the last run of the final tier measured.
+	 *
+	 * The digest is the fact that binds a run of the suites to a code:
+	 * a run without a digest says nothing about the code it measured.
+	 */
+	validatedDigest?: string;
+	/**
+	 * Whether the last run of the final tier passed.
+	 *
+	 * The fact is separate from the satisfaction: a task can be
+	 * unsatisfied for another reason and its validation still passed.
+	 */
+	validationPassed?: boolean;
 }
 
 /**
@@ -132,6 +146,7 @@ export function kindOfWorkItem(item: OpenWorkItem): string {
 export function evaluateSatisfaction(
 	facts: SatisfactionFacts,
 ): SatisfactionDecision {
+	const validation = validationFactsOf(facts);
 	const allowed = facts.allowedOpenKinds ?? DEFAULT_ALLOWED_OPEN_KINDS;
 	const open = facts.openWorkItems.filter(
 		(item) => !allowed.includes(kindOfWorkItem(item)),
@@ -140,46 +155,74 @@ export function evaluateSatisfaction(
 		return {
 			satisfied: false,
 			reason: `the work item "${open[0].subject}" is still open`,
+			...validation,
 		};
 	}
 	if (facts.validation.finalTierRequired && facts.validation.finalTierPending) {
 		return {
 			satisfied: false,
 			reason: "the final tier of the validation is still pending",
+			...validation,
 		};
 	}
 	if (!facts.finalRun || facts.finalRun.status !== "passed") {
 		return {
 			satisfied: false,
 			reason: "the last run of the final tier of the validation did not pass",
+			...validation,
 		};
 	}
 	if (!facts.finalRun.codeDigest) {
 		return {
 			satisfied: false,
 			reason: "the last run of the final tier does not name the code it measured",
+			...validation,
 		};
 	}
 	if (facts.finalRun.codeDigest !== facts.codeDigest) {
 		return {
 			satisfied: false,
 			reason: "the code changed after the last run of the final tier",
+			...validation,
 		};
 	}
 	if (facts.openFindings.length > 0) {
 		return {
 			satisfied: false,
 			reason: `the finding "${facts.openFindings[0]}" of the own reviewer is still open`,
+			...validation,
 		};
 	}
 	if (facts.running) {
 		return {
 			satisfied: false,
 			reason: "a test or a subagent still runs",
+			...validation,
 		};
 	}
 	return {
 		satisfied: true,
 		reason: "the work of the task is done and the code is validated",
+		...validation,
+	};
+}
+
+/**
+ * The facts of the validation of the task.
+ *
+ * The facts are the run of the final tier and the digest of the code it
+ * measured. They are facts of the run, and they do not depend on the
+ * other checks: a task that is unsatisfied for another reason still
+ * knows whether its suites passed and on which code.
+ */
+function validationFactsOf(facts: SatisfactionFacts): {
+	validatedDigest?: string;
+	validationPassed?: boolean;
+} {
+	const run = facts.finalRun;
+	if (!run) return { validationPassed: false };
+	return {
+		...(run.codeDigest ? { validatedDigest: run.codeDigest } : {}),
+		validationPassed: run.status === "passed",
 	};
 }

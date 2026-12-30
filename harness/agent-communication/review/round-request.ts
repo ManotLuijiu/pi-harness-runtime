@@ -62,8 +62,6 @@ export interface RoundInput {
 	previousRound?: number;
 	/** The files that changed since the last round. */
 	changedFiles: string[];
-	/** The patch of the change since the last round. */
-	patch: string;
 	/** The manifest of the change since the last round. */
 	manifest: string[];
 	/** The findings of the last round. */
@@ -98,6 +96,12 @@ function answerWords(answer: RoundAnswer): string {
  * question. The instruction of a later round names the change since the
  * last round and the answer to every finding, and it asks the reviewer
  * to judge the findings that are still open.
+ *
+ * The instruction carries no patch: the patch of the change since the last
+ * round is the patch of the review, and the limit of a patch applies to
+ * it. A second copy of that patch in the instruction would give the prompt
+ * of a round two patches, and the limit of a patch would apply to neither
+ * of them alone.
  */
 export function roundInstruction(input: RoundInput): string {
 	const lines: string[] = [];
@@ -120,9 +124,6 @@ export function roundInstruction(input: RoundInput): string {
 		lines.push("");
 		lines.push("The manifest of the change since the last round:");
 		lines.push(...(input.manifest.length > 0 ? input.manifest : ["  (the change is empty)"]));
-		lines.push("");
-		lines.push("The patch of the change since the last round:");
-		lines.push(input.patch.length > 0 ? input.patch : "  (the change is empty)");
 		lines.push("");
 		if (input.findings.length > 0) {
 			lines.push(`The findings of round ${previous} and the answer of the agent to each of them:`);

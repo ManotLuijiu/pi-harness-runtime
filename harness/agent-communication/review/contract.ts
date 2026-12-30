@@ -357,7 +357,8 @@ function isStringList(value: unknown): value is string[] {
  *
  * The files of the patch are the files the review was about: a finding
  * about a file that the reviewer did not read is not a finding of this
- * review.
+ * review. An empty list of files is a review about no file, and every
+ * finding of it names a file that was not read.
  */
 export function validateReviewReply(
 	text: string,
@@ -518,10 +519,14 @@ function readFindings(
 			problems.push(`finding ${findingId} has no proposed fix`);
 			continue;
 		}
-		if (scope.size > 0 && !scope.has(findingPath)) {
+		if (!scope.has(findingPath)) {
 			// The reviewer named a file it did not read: the finding
 			// cannot be checked and is kept out of the review. It is
 			// named, so that the reader knows that it was there.
+			//
+			// The set of the files is the set of the files the review
+			// was about, and an empty set is a review about no file:
+			// every finding of it names a file that was not read.
 			refused.push({ id: findingId, path: findingPath });
 			continue;
 		}

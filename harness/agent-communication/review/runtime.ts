@@ -55,8 +55,14 @@ import {
 	reviewContractInstruction,
 	validateReviewReply,
 } from "./contract.ts";
-import type { ReviewVerdict } from "./contract.ts";
+import type { ReviewFinding, ReviewVerdict } from "./contract.ts";
+import type { ChangedFile } from "./risk.ts";
+import type {
+	UnreviewedPushService,
+	UnreviewedPushVerdict,
+} from "./unreviewed-push.ts";
 import { contentDigest, hashText, scopeDigest } from "./digest.ts";
+import type { ScopedFileState } from "./digest.ts";
 import { excludeFromReview } from "./scope-filter.ts";
 import { splitPatchIntoParts } from "./parts.ts";
 import type { PatchPart } from "./parts.ts";
@@ -378,6 +384,17 @@ export interface ReviewRuntimeOptions {
 	 * lose it, and the reviews that wait run oldest first.
 	 */
 	queue?: ReviewQueue;
+	/**
+	 * The service of an unreviewed push.
+	 *
+	 * When the reviewer is away for more than six hours, or the time of
+	 * its return is unknown, the service decides whether the change may
+	 * go to `develop` without a reviewer. The service reads the world
+	 * and decides, the runtime asks it, and the runtime never pushes:
+	 * the push of a change is the work of the caller that owns the
+	 * commit.
+	 */
+	unreviewedPush?: UnreviewedPushService;
 }
 
 /**
@@ -496,6 +513,31 @@ function sameFiles(a: readonly string[], b: readonly string[]): boolean {	if (a.
 }
 
 /**
+ * The scope of a round of a review.
+ *
+ * The first round of a task reads the whole change of the task. A later
+ * round reads only the change since the round before it: the files whose
+ * content changed and the patch of those files. A round that reads the
+ * whole change again finds new things every time and never ends.
+ *
+ * The scope is resolved once per round: the parts of a split change read
+ * the same scope, and the baseline of the round is the round before it and
+ * never a part of the round that is running.
+ */
+interface ReviewRoundScope {
+	/** The files of the round. */
+	files: string[];
+	/** The patch of the files of the round, one entry per file. */
+	entries: { path: string; text: string }[];
+	/** The manifest of the change of the round. */
+	manifest: string[];
+	/** The instruction of the round. It carries no patch. */
+	instruction: string;
+	/** Whether the round reads a change since the round before it. */
+	later: boolean;
+}
+
+/**
  * The context of a running review.
  */
 interface ReviewContext {
@@ -517,6 +559,15 @@ interface ReviewContext {
 	checkpoint?: string;
 	/** The capture of the scope. */
 	captureFiles: string[];
+	/**
+	 * The scope of the round.
+	 *
+	 * The first round reads the whole change of the task. A later round
+	 * reads only the change since the round before it, and this is the
+	 * scope of that change: the files it names and the patch of those
+	 * files.
+	 */
+	roundScope: ReviewRoundScope;
 	/**
 	 * The copy of the workspace the reviewer reads.
 	 *
@@ -622,6 +673,46 @@ function indexSnapshotOf(
 	return snapshot ? { baselineIndex: snapshot } : {};
 }
 
+/**
+ * The whole attempt of a review.
+ *
+ * A change that is too large for one review is split into parts, and
+ * every part is a review of its own. The caller that asked for the
+ * review wants the verdict of the whole attempt: the verdict of the
+ * first part says nothing about the parts that follow it.
+ *
+ * The parts stay the durable truth in the store. The attempt is the
+ * answer that the caller reads, and every finding keeps the job of the
+ * part that named it, so that a repair can be recorded against the part
+ * that named it.
+ */
+export interface ReviewAttempt {
+	/** The job the caller asked for. */
+	jobId: string;
+	/** The task of the attempt. */
+	taskId: string;
+	/** The scope of the attempt. */
+	scopeId: string;
+	/** The round of the attempt, when it has one. */
+	round?: number;
+	/** The try of the round, when it has one. */
+	attempt?: string;
+	/** The state of the attempt: "completed" when every part is over. */
+	status: string;
+	/** The verdict of the whole attempt. */
+	verdict: ReviewVerdict;
+	/** The summary of the attempt. */
+	summary: string;
+	/** The parts of the attempt, in the order of the change. */
+	parts: ReviewRecord[];
+	/** The findings of every part, each with the job that named it. */
+	findings: { jobId: string; finding: ReviewFinding }[];
+	/** The files that every part covered. */
+	coveredFiles: string[];
+	/** The files that no part covered. */
+	undeliveredFiles: string[];
+}
+
 export class ReviewRuntime {
 	private readonly consult: AgentCommunicationRuntime;
 	private readonly store: ReviewStore;
@@ -683,6 +774,17 @@ export class ReviewRuntime {
 	/** The context of the reviews that run right now. */
 	private readonly contexts = new Map<string, ReviewContext>();
 	/**
+	 * The service of an unreviewed push.
+	 */
+	private readonly unreviewedPush?: UnreviewedPushService;
+	/**
+	 * The tasks the owner was asked about.
+	 *
+	 * One question per task is enough: the owner decides once, and the
+	 * task does not ask again while it waits for that answer.
+	 */
+	private readonly ownerQuestions = new Set<string>();
+	/**
 	 * The requirements of every scope that was reviewed.
 	 *
 	 * The digest of the requirements is kept, not the requirements: a
@@ -720,6 +822,105 @@ export class ReviewRuntime {
 		this.events = options.events;
 		this.availability = options.availability;
 		this.queue = options.queue;
+		this.unreviewedPush = options.unreviewedPush;
+	}
+
+	/**
+	 * The words of an absence of a reviewer.
+	 *
+	 * The reason names the reviewer and what the machine said about it.
+	 */
+	private absenceDiagnostic(target: string, detail?: string): string {
+		const base = `the reviewer ${target} is not available`;
+		return detail ? `${base}: ${detail}` : base;
+	}
+
+	/**
+	 * The summary of an absence of a reviewer.
+	 */
+	private absenceSummary(
+		target: string,
+		decision: UnreviewedPushVerdict,
+	): string {
+		const reasons = decision.reasons.join("; ");
+		return `The reviewer ${target} is not available: the change may go to develop without a review. ${reasons}`;
+	}
+
+	/**
+	 * The changed files of a change, as the classifier of the risk reads
+	 * them.
+	 *
+	 * The files are the files of the capture: the build output and the
+	 * lock files are part of the change, and the rules of the risk see
+	 * every file of the change.
+	 */
+	private changedFilesOf(capture: {
+		files: ScopedFileState[];
+	}): ChangedFile[] {
+		return capture.files.map((file) => ({
+			path: file.path,
+			status: file.kind,
+			added: file.additions,
+			removed: file.deletions,
+		}));
+	}
+
+	/**
+	 * The changed files of a review that is on record.
+	 *
+	 * The files of the scope are the files of the change the review was
+	 * about: the rules of the risk see every file of them.
+	 */
+	private changedFilesOfRecord(record: ReviewRecord): ChangedFile[] {
+		return (record.scopeFiles ?? []).map((path) => ({ path }));
+	}
+
+	/**
+	 * The decision of the machine about an unreviewed push.
+	 *
+	 * The service reads the world and decides. The runtime asks it and
+	 * keeps the answer: a decision is not a push, and the runtime never
+	 * pushes.
+	 */
+	private unreviewedDecisionOf(
+		todoId: string,
+		reason: string,
+		backAt: string | undefined,
+		files: readonly ChangedFile[],
+	): UnreviewedPushVerdict | undefined {
+		const service = this.unreviewedPush;
+		if (!service) return undefined;
+		return service.decide({
+			todoId,
+			target: "develop",
+			reason,
+			files,
+			...(backAt ? { backAt } : {}),
+		});
+	}
+
+	/**
+	 * The owner decides about a change that may not go.
+	 *
+	 * One question per task is enough: the owner decides once, and the
+	 * task does not ask again while it waits for that answer.
+	 */
+	private askOwner(
+		todoId: string,
+		reason: string,
+		decision: UnreviewedPushVerdict,
+	): void {
+		if (this.ownerQuestions.has(todoId)) return;
+		this.ownerQuestions.add(todoId);
+		this.log(
+			`[review] the change of ${todoId} waits for the owner: ${reason}`,
+		);
+		this.emit({
+			kind: "owner-question",
+			todo: todoId,
+			summary: `The reviewer is not available and the change may not go without a reviewer: ${reason}. ${decision.reasons.join("; ")}`,
+			needsOwner: true,
+		});
 	}
 
 	/**
@@ -913,7 +1114,36 @@ export class ReviewRuntime {
 			}
 			const state = this.availability?.of(request.target);
 			if (state?.unavailable === true && !request.queued) {
-				const reason = `the reviewer ${request.target} is not available`;
+				const reason = this.absenceDiagnostic(request.target, state.detail);
+				const decision = this.unreviewedDecisionOf(
+					source.taskId,
+					reason,
+					state.backAt,
+					this.changedFilesOf(capture),
+				);
+				if (decision && !decision.queued && !decision.allowed) {
+					// The conditions of the owner are not met: the owner
+					// decides about the change, and the task goes on.
+					this.askOwner(source.taskId, reason, decision);
+					return this.refuse(
+						request,
+						`${reason}: the owner decides`,
+						"reviewer",
+					);
+				}
+				if (decision && !decision.queued && decision.allowed) {
+					// The change may go to develop without a reviewer. The
+					// runtime does not push: the caller that owns the commit
+					// pushes it, and the service records the push.
+					this.log(
+						`[review] the change of ${source.taskId} may go to develop without a review: ${reason}`,
+					);
+					return this.refuse(
+						request,
+						`${reason}: the change may go to develop without a review`,
+						"reviewer",
+					);
+				}
 				const queued = this.queue
 					? this.queue.add({
 							taskId: source.taskId,
@@ -946,32 +1176,44 @@ export class ReviewRuntime {
 				);
 			}
 		}
+		// The scope of the round: the whole change of the task in the
+		// first round, and the change since the round before it in every
+		// round after it. A round that reads the whole change again
+		// finds new things every time and never ends.
+		//
+		// The scope is resolved once per round: the parts of a split
+		// change read the same scope, and the baseline of the round is
+		// the round before it and never a part of the round that runs.
+		const scope = this.roundScopeOf(source.taskId, round, capture);
 		// A change whose patch does not fit the limit is split into
 		// parts: a cut patch is a patch that the reviewer did not read,
 		// and a review that reads half a change says nothing about the
 		// change. The parts belong to one round of the task.
-		const parts = splitPatchIntoParts(
-			this.patchEntriesOf(capture),
-			this.patchLimit,
-		);
-		const first = parts[0];
-		if (!first) {
+		const parts = splitPatchIntoParts(scope.entries, this.patchLimit);
+		if (parts.length === 0 && !scope.later) {
 			return this.refuse(
 				request,
 				"the scope of the review has no change to review",
 				"scope",
 			);
 		}
+		// A later round whose change since the round before it is
+		// empty still runs: the round has to happen, or the rounds of
+		// the task never end and the rule of the owner never decides.
+		// The empty change is one part with nothing in it.
+		const reviewParts: PatchPart[] =
+			parts.length > 0 ? parts : [{ files: [], text: "", index: 1 }];
 		return this.runPart({
 			request,
 			source,
 			resolved,
 			capture,
+			scope,
 			workspace,
 			requirements,
-			part: first,
-			total: parts.length,
-			remaining: parts.slice(1),
+			part: reviewParts[0],
+			total: reviewParts.length,
+			remaining: reviewParts.slice(1),
 			round,
 			attempt: this.attemptOf(source.taskId, round),
 		});
@@ -1017,6 +1259,13 @@ export class ReviewRuntime {
 		source: ReviewScopeSource;
 		resolved: { scopeId: string; files: string[]; excluded: string[] };
 		capture: Awaited<ReturnType<typeof captureScope>>;
+		/**
+		 * The scope of the round.
+		 *
+		 * The scope is resolved once per round, and every part of a split
+		 * change reads the same scope.
+		 */
+		scope: ReviewRoundScope;
 		workspace: string;
 		requirements: string;
 		part: PatchPart;
@@ -1035,6 +1284,7 @@ export class ReviewRuntime {
 			source,
 			resolved,
 			capture,
+			scope,
 			workspace,
 			requirements,
 			part,
@@ -1135,7 +1385,11 @@ export class ReviewRuntime {
 		// The files whose patch was in the text that was sent: a review
 		// that was cut is a review of these files. The files of the
 		// other parts are read by the parts that follow.
-		const scopeFilePaths = capture.files.map((file) => file.path);
+		//
+		// The files of the round are the files of the change since the
+		// round before it: the files outside of them were read in that
+		// round, and they are not undelivered here.
+		const scopeFilePaths = scope.files;
 		const partPatches = (capture.patches ?? []).filter((entry) =>
 			part.files.includes(entry.path),
 		);
@@ -1187,7 +1441,10 @@ export class ReviewRuntime {
 			...(resolved.excluded.length > 0 ? { excluded: resolved.excluded } : {}),
 			...(round !== undefined && round !== null
 				? {
-						round: this.roundQuestion(round, source.taskId, capture),
+						// The instruction of the round carries no patch: the
+						// patch of the change is the patch of this part, and
+						// it is the only one.
+						round: scope.instruction,
 						roundNumber: round,
 					}
 				: {}),
@@ -1254,6 +1511,9 @@ export class ReviewRuntime {
 			...(request.question ? { question: request.question } : {}),
 			...(request.checkpoint ? { checkpoint: request.checkpoint } : {}),
 			captureFiles: files,
+			// The scope of the round: the files of the change since the
+			// round before it, and the patch of those files.
+			roundScope: scope,
 			withheld: capture.withheld ?? [],
 			notTextFiles: capture.notTextFiles ?? [],
 			deliveredFiles,
@@ -1606,6 +1866,33 @@ export class ReviewRuntime {
 			});
 			return;
 		}
+		const reason = this.absenceDiagnostic(record.target, state.detail);
+		const decision = this.unreviewedDecisionOf(
+			record.taskId,
+			reason,
+			state.backAt,
+			this.changedFilesOfRecord(record),
+		);
+		if (decision && !decision.queued) {
+			if (decision.allowed) {
+				// The change may go to develop without a reviewer. The
+				// runtime reports it and never pushes it.
+				this.log(
+					`[review] the change of ${record.taskId} may go to develop without a review: ${reason}`,
+				);
+				this.emit({
+					kind: "review-round",
+					todo: record.taskId,
+					...(record.round !== undefined ? { round: record.round } : {}),
+					summary: this.absenceSummary(record.target, decision),
+					needsOwner: false,
+				});
+				return;
+			}
+			// The conditions of the owner are not met: the owner decides.
+			this.askOwner(record.taskId, reason, decision);
+			return;
+		}
 		if (!this.queue) return;
 		const queued = this.queue.add({
 			taskId: record.taskId,
@@ -1673,18 +1960,21 @@ export class ReviewRuntime {
 					`[review] ${entry.target} is still not available: the queued review of ${entry.taskId} waits`,
 				);
 			}
-			this.queue.markAttempt(entry.id, new Date(now).toISOString());
-			const result = this.startQueuedReview(entry);
+			// The entry is taken under the lock of the queue: two
+			// sessions that poll at the same time do not start the same
+			// review twice, and the try of this one is counted here.
+			const claimed = this.queue.claim(entry.id, now);
+			if (!claimed) continue;
+			const result = this.startQueuedReview(claimed);
 			if (result.status === "running") {
 				// The entry stays in the queue while its review runs: a
 				// review that fails comes back into the queue, and a
 				// review that finishes takes the entry with it.
-				this.queue.markRunning(entry.id);
-				this.queuedJobs.set(result.jobId, entry.id);
+				this.queuedJobs.set(result.jobId, claimed.id);
 				started.push(result);
 				continue;
 			}
-			this.handleQueuedRefusal(entry, result);
+			this.handleQueuedRefusal(claimed, result);
 		}
 		return started;
 	}
@@ -1877,8 +2167,10 @@ export class ReviewRuntime {
 				validation = validateReviewReply(result.answer, {
 					// The files of the patch are the files the reviewer
 					// read: a finding about another file of the scope is
-					// not a finding of this review.
-					patchFiles: context.captureFiles,
+					// not a finding of this review. A later round reads the
+					// change since the round before it, and the files of that
+					// change are the files of the round.
+					patchFiles: context.roundScope.files,
 				});
 			} catch (error) {
 				// A validation that throws is a failure of the review: the
@@ -2084,6 +2376,10 @@ export class ReviewRuntime {
 				excluded: context.excludedFiles ?? [],
 			},
 			capture: context.capture as Awaited<ReturnType<typeof captureScope>>,
+			// The scope of the round is the scope that the round resolved,
+			// and not a scope resolved again: the parts of a round read the
+			// same change since the round before it.
+			scope: context.roundScope,
 			workspace: context.workspace,
 			requirements: context.requirements,
 			part: next,
@@ -2305,9 +2601,9 @@ export class ReviewRuntime {
 				(other) =>
 					other.taskId === record.taskId &&
 					other.round === record.round &&
-					(record.attempt === undefined ||
-						other.attempt === undefined ||
-						other.attempt === record.attempt),
+					// The try of the attempt: a record of an earlier try, or
+					// a record without a try, is not part of this attempt.
+					other.attempt === record.attempt,
 			);
 	}
 
@@ -2348,45 +2644,22 @@ export class ReviewRuntime {
 	}
 
 	/**
-	 * The verdict of the round of a task.
+	 * The verdict of a set of parts of a change.
 	 *
-	 * A change that is too large for one review is split into parts, and
-	 * every part is a review of its own. The gate holds one verdict, and
-	 * it is the verdict of the whole round: a part that asks for changes
-	 * is not overwritten by a later clean part. A round that is not over
-	 * yet is blocked, because the rest of the change is not read.
+	 * The parts of a change are read one after the other, and the gate
+	 * holds one verdict: a part that asks for changes is not overwritten
+	 * by a later clean part, and a change that is not read completely is
+	 * blocked.
 	 */
-	private aggregateOfRound(record: ReviewRecord): {
-		verdict: ReviewVerdict;
-		message: string;
-	} | undefined {
-		const payload = record.payload;
-		if (!payload) return undefined;
-		const round = record.round;
-		if (round === undefined) {
-			return { verdict: payload.verdict, message: payload.summary };
-		}
-		const parts = this.store
-			.list()
-			.filter(
-				(other) =>
-					other.taskId === record.taskId &&
-					other.round === round &&
-					// The records of the last try of the round: a try that
-					// failed is not part of the verdict of the try that
-					// came after it.
-					(record.attempt === undefined ||
-						other.attempt === undefined ||
-						other.attempt === record.attempt),
-			);
-		const total = Math.max(
-			...parts.map((other) => other.part?.total ?? 1),
-			1,
-		);
-		const finished = parts.filter(
+	private aggregateOfRecords(
+		records: readonly ReviewRecord[],
+		total: number,
+		fallback: string,
+	): { verdict: ReviewVerdict; message: string } {
+		const finished = records.filter(
 			(other) => other.status === "completed" && other.payload && !other.stale,
 		);
-		const failed = parts.filter((other) => other.status !== "completed");
+		const failed = records.filter((other) => other.status !== "completed");
 		const summaries = finished
 			.map((other) => other.payload?.summary ?? "")
 			.filter((summary) => summary.length > 0);
@@ -2413,8 +2686,46 @@ export class ReviewRuntime {
 							: "approved";
 		return {
 			verdict,
-			message: [...summaries, ...notes].join("\n").trim() || payload.summary,
+			message: [...summaries, ...notes].join("\n").trim() || fallback,
 		};
+	}
+
+	/**
+	 * The verdict of the round of a task.
+	 *
+	 * A change that is too large for one review is split into parts, and
+	 * every part is a review of its own. The gate holds one verdict, and
+	 * it is the verdict of the whole round: a part that asks for changes
+	 * is not overwritten by a later clean part. A round that is not over
+	 * yet is blocked, because the rest of the change is not read.
+	 */
+	private aggregateOfRound(record: ReviewRecord): {
+		verdict: ReviewVerdict;
+		message: string;
+	} | undefined {
+		const payload = record.payload;
+		if (!payload) return undefined;
+		const round = record.round;
+		if (round === undefined) {
+			return { verdict: payload.verdict, message: payload.summary };
+		}
+		const parts = this.store
+			.list()
+			.filter(
+				(other) =>
+					other.taskId === record.taskId &&
+					other.round === round &&
+					// The records of the last try of the round: a try that
+					// failed is not part of the verdict of the try that
+					// came after it, and a record without a try does not
+					// join a try that has one.
+					other.attempt === record.attempt,
+			);
+		const total = Math.max(
+			...parts.map((other) => other.part?.total ?? 1),
+			1,
+		);
+		return this.aggregateOfRecords(parts, total, payload.summary);
 	}
 
 	/**
@@ -2563,6 +2874,166 @@ export class ReviewRuntime {
 		const updated: ReviewRecord = { ...record, stale };
 		this.store.write(updated);
 		return updated;
+	}
+
+	/**
+	 * Wait for the whole attempt of a review.
+	 *
+	 * A change that is too large for one review is read in parts, and the
+	 * parts follow one another: the caller waits for the attempt, not
+	 * for the first part. The budget of the call covers every part that
+	 * is still running, and a change that is not read completely within
+	 * the budget is blocked: the attempt fails closed.
+	 */
+	async waitForAttempt(
+		jobId: string,
+		waitMs?: number,
+	): Promise<ReviewAttempt | undefined> {
+		const bound = waitMs ?? this.defaultWaitMs;
+		const deadline = this.now() + bound;
+		for (;;) {
+			const seed = this.store.read(jobId);
+			if (!seed) return undefined;
+			const parts = this.attemptParts(seed);
+			const total = seed.part?.total ?? 1;
+			if (this.attemptIsOver(parts, total)) {
+				return this.attemptSummary(seed, parts, total);
+			}
+			if (this.now() >= deadline) {
+				// The budget is over: the change was not read completely,
+				// and the attempt is blocked.
+				return this.attemptSummary(seed, parts, total);
+			}
+			await new Promise((resolve) => setTimeout(resolve, 50));
+		}
+	}
+
+	/**
+	 * The parts of the attempt of a review.
+	 *
+	 * The parts of one attempt share the task, the scope, the round, the
+	 * try and the digest of the change, and every part knows its place
+	 * in the split. A change that was not split has one part: itself.
+	 */
+	private attemptParts(seed: ReviewRecord): ReviewRecord[] {
+		const part = seed.part;
+		if (!part) return [seed];
+		const candidates = this.store.list().filter(
+			(other) =>
+				other.taskId === seed.taskId &&
+				other.scopeId === seed.scopeId &&
+				other.round === seed.round &&
+				other.attempt === seed.attempt &&
+				other.digest === seed.digest &&
+				other.part !== undefined &&
+				other.part.total === part.total,
+		);
+		const byIndex = new Map<number, ReviewRecord>();
+		for (const candidate of candidates) {
+			const index = candidate.part?.index ?? 1;
+			const current = byIndex.get(index);
+			if (current === undefined) {
+				byIndex.set(index, candidate);
+				continue;
+			}
+			byIndex.set(index, this.closestPart(seed, current, candidate));
+		}
+		return [...byIndex.values()].sort(
+			(a, b) => (a.part?.index ?? 1) - (b.part?.index ?? 1),
+		);
+	}
+
+	/**
+	 * The part of the try of the seed.
+	 *
+	 * Two tries of the same change carry the same digest, so the place of
+	 * a part in the time of the seed decides which try it belongs to:
+	 * the part that started at or after the seed, and the nearest such
+	 * part, is the part of the try of the seed.
+	 */
+	private closestPart(
+		seed: ReviewRecord,
+		first: ReviewRecord,
+		second: ReviewRecord,
+	): ReviewRecord {
+		const distance = (candidate: ReviewRecord): number =>
+			candidate.startedAt >= seed.startedAt
+				? candidate.startedAt - seed.startedAt
+				: Number.POSITIVE_INFINITY;
+		const distanceFirst = distance(first);
+		const distanceSecond = distance(second);
+		if (distanceFirst !== distanceSecond) {
+			return distanceFirst < distanceSecond ? first : second;
+		}
+		return first.startedAt >= second.startedAt ? first : second;
+	}
+
+	/**
+	 * Is the attempt over?
+	 *
+	 * The attempt is over when every part is over. A part that did not
+	 * finish ends the chain: no part follows it.
+	 */
+	private attemptIsOver(parts: readonly ReviewRecord[], total: number): boolean {
+		if (parts.some((other) => other.status === "running")) return false;
+		if (parts.length >= total) return true;
+		const last = parts[parts.length - 1];
+		return last !== undefined && last.status !== "completed";
+	}
+
+	/**
+	 * The attempt of a review, read from the records of its parts.
+	 */
+	private attemptSummary(
+		seed: ReviewRecord,
+		parts: readonly ReviewRecord[],
+		total: number,
+	): ReviewAttempt {
+		// The staleness of a part is a latch, and it is refreshed when
+		// the attempt is read: a part that became stale says so.
+		for (const part of parts) this.status(part.jobId);
+		const stored = this.attemptParts(seed);
+		const list = stored.length > 0 ? stored : [...parts];
+		const { verdict, message } = this.aggregateOfRecords(
+			list,
+			total,
+			seed.payload?.summary ?? "",
+		);
+		const findings: { jobId: string; finding: ReviewFinding }[] = [];
+		for (const other of list) {
+			for (const finding of other.payload?.findings ?? []) {
+				findings.push({ jobId: other.jobId, finding });
+			}
+		}
+		const covered = new Set<string>();
+		for (const other of list) {
+			for (const file of other.coveredFiles ?? []) covered.add(file);
+		}
+		const undelivered = new Set<string>();
+		for (const other of list) {
+			for (const file of other.undeliveredFiles ?? []) undelivered.add(file);
+		}
+		for (const file of covered) undelivered.delete(file);
+		const running = list.some((other) => other.status === "running");
+		const status = running
+			? "running"
+			: list.every((other) => other.status === "completed")
+				? "completed"
+				: "failed";
+		return {
+			jobId: seed.jobId,
+			taskId: seed.taskId,
+			scopeId: seed.scopeId,
+			round: seed.round,
+			attempt: seed.attempt,
+			status,
+			verdict,
+			summary: message,
+			parts: list,
+			findings,
+			coveredFiles: [...covered].sort(),
+			undeliveredFiles: [...undelivered].sort(),
+		};
 	}
 
 	/**
@@ -2797,7 +3268,7 @@ export class ReviewRuntime {
 		if (!workspace || !revision) return null;
 		try {
 			const scope = collectScope(workspace, revision, record.baselineFiles ?? {});
-			return [
+			const files = [
 				...new Set([
 					...scope.files,
 					...stagedFiles(
@@ -2807,6 +3278,10 @@ export class ReviewRuntime {
 					),
 				]),
 			];
+			// The same files as the scope of the review: the build output
+			// and the lock files are not part of the review, and they are
+			// not part of the comparison of the scope either.
+			return excludeFromReview(files).kept;
 		} catch {
 			return null;
 		}
@@ -2868,20 +3343,55 @@ export class ReviewRuntime {
 	}
 
 	/**
-	 * The question of the round.
+	 * The scope of a round.
 	 *
-	 * The first round asks the whole question. A later round asks about
-	 * the change since the round before it and about the findings of that
-	 * round, with the answer of the agent to each of them.
+	 * The first round of a task reads the whole change of the task. A
+	 * later round reads only the change since the round before it: the
+	 * files whose content changed and the patch of those files. A round
+	 * that reads the whole change again finds new things every time and
+	 * never ends.
+	 *
+	 * The scope is resolved once per round. The parts of a split change
+	 * read the same scope, and the baseline of the round is the round
+	 * before it and never a part of the round that is running: a part
+	 * that finished already carries the state of the files now, and a
+	 * baseline taken from it would name no change at all.
 	 */
-	private roundQuestion(
-		round: number,
+	private roundScopeOf(
 		taskId: string,
+		round: number | null | undefined,
 		capture: ScopeCapture,
-	): string {
-		const previous = this.lastRoundRecords(taskId);
-		const last = previous[0];
-		const changed = this.changedSince(last, capture);
+	): ReviewRoundScope {
+		const files = capture.files.map((file) => file.path);
+		const entries = this.patchEntriesOf(capture);
+		if (round === undefined || round === null) {
+			// The task has no rounds: the review reads the whole change.
+			return {
+				files,
+				entries,
+				manifest: capture.manifest,
+				instruction: "",
+				later: false,
+			};
+		}
+		if (round <= 1) {
+			return {
+				files,
+				entries,
+				manifest: capture.manifest,
+				instruction: roundInstruction({
+				round: 1,
+				changedFiles: [],
+				manifest: [],
+				findings: [],
+				answers: [],
+			}),
+				later: false,
+			};
+		}
+		const previous = this.previousRoundRecords(taskId, round);
+		const baseline = previous[0];
+		const delta = this.deltaSince(baseline, capture);
 		const findings: RoundFinding[] = previous.flatMap((record) =>
 			(record.payload?.findings ?? []).map((finding) => ({
 				id: finding.id,
@@ -2891,15 +3401,56 @@ export class ReviewRuntime {
 				fix: finding.fix,
 			})),
 		);
-		return roundInstruction({
+		return {
+			files: delta.files,
+			entries: delta.entries,
+			manifest: delta.manifest,
+			instruction: roundInstruction({
 			round,
-			...(last ? { previousRound: this.roundNumberOf(last) } : {}),
-			changedFiles: changed.files,
-			patch: changed.patch,
-			manifest: changed.manifest,
+			...(baseline?.round !== undefined
+				? { previousRound: baseline.round }
+				: baseline
+					? { previousRound: this.roundNumberOf(baseline) }
+					: {}),
+			changedFiles: delta.files,
+			manifest: delta.manifest,
 			findings,
 			answers: previous.flatMap((record) => this.answersOf(record.jobId)),
-		});
+			}),
+			later: true,
+		};
+	}
+
+	/**
+	 * The records of the round before the given one.
+	 *
+	 * The baseline of a later round is the state of the files at the end
+	 * of the round before it. The records of the round that is running
+	 * are not part of it: a part of that round already carries the state
+	 * of the files now, and a baseline taken from it would name no change
+	 * at all.
+	 */
+	private previousRoundRecords(taskId: string, round: number): ReviewRecord[] {
+		const records = this.store
+			.list()
+			.filter(
+				(record) =>
+					record.taskId === taskId &&
+					record.status === "completed" &&
+					record.payload !== undefined &&
+					record.round !== undefined &&
+					record.round < round,
+			)
+			.sort((a, b) => b.startedAt - a.startedAt);
+		const last = records[0];
+		if (!last) return [];
+		return records.filter(
+			(record) =>
+				record.round === last.round &&
+				(record.attempt === undefined ||
+					last.attempt === undefined ||
+					record.attempt === last.attempt),
+		);
 	}
 
 	/**
@@ -2950,15 +3501,20 @@ export class ReviewRuntime {
 	 * content changed are the change since that round. A round without
 	 * that state has no change since it that can be named, and the whole
 	 * change is the answer.
+	 *
+	 * The change is the files that changed and the patch of those files:
+	 * the patch is the text that the reviewer reads, and it is bounded
+	 * by the limit of a patch like every other patch.
 	 */
-	private changedSince(
+	private deltaSince(
 		record: ReviewRecord | undefined,
 		capture: ScopeCapture,
-	): { files: string[]; patch: string; manifest: string[] } {
+	): { files: string[]; entries: { path: string; text: string }[]; manifest: string[] } {
+		const entries = this.patchEntriesOf(capture);
 		if (!record?.fileStates) {
 			return {
 				files: capture.files.map((file) => file.path),
-				patch: capture.patch,
+				entries,
 				manifest: capture.manifest,
 			};
 		}
@@ -2966,14 +3522,14 @@ export class ReviewRuntime {
 		const changed = capture.files.filter((file) => before.get(file.path) !== file.worktree);
 		const paths = changed.map((file) => file.path);
 		const names = new Set(paths);
-		const patch = (capture.patches ?? [])
-			.filter((part) => names.has(part.path))
-			.map((part) => part.text)
-			.join("\n");
 		const manifest = capture.manifest.filter((line) =>
 			paths.some((path) => line === path || line.startsWith(`${path} `)),
 		);
-		return { files: paths, patch, manifest };
+		return {
+			files: paths,
+			entries: entries.filter((entry) => names.has(entry.path)),
+			manifest,
+		};
 	}
 
 	/**

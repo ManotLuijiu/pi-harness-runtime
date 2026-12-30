@@ -1,0 +1,364 @@
+/**
+ * The runtime and the path of an unreviewed push.
+ *
+ * The owner decided on 2026-12-28: when Codex is away for more than six
+ * hours, or the time is unknown, and the change is low risk, the change
+ * may go to `develop` without a reviewer. The rules of the runtime:
+ *
+ * - A known return within six hours keeps the review in the queue, and
+ *   the change waits for the reviewer.
+ * - An unknown return, or a later one, opens the path of the unreviewed
+ *   push, and the runtime says so.
+ * - A dangerous change never goes: the owner gets one question per task.
+ * - The runtime decides and reports. It never pushes, and a decision is
+ *   never a physical push: the record of a push is written by the
+ *   service, and it is never an approval.
+ */
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import {
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { AgentCommunicationRuntime } from "../harness/agent-communication/runtime.ts";
+import { JobStore } from "../harness/agent-communication/store.ts";
+import { AuthorshipRegistry } from "../harness/agent-communication/review/authorship.ts";
+import { ReviewRuntime } from "../harness/agent-communication/review/runtime.ts";
+import { ReviewStore } from "../harness/agent-communication/review/store.ts";
+import { AvailabilityTracker } from "../harness/agent-communication/review/availability.ts";
+import { ReviewQueue } from "../harness/agent-communication/review/queue.ts";
+import {
+	UNREVIEWED_WAIT_MS,
+	UnreviewedPushService,
+} from "../harness/agent-communication/review/unreviewed-push.ts";
+import {
+	UNREVIEWED_KIND,
+	UnreviewedPushStore,
+} from "../harness/agent-communication/review/unreviewed.ts";
+
+const NOW = Date.parse("2026-12-29T10:00:00.000Z");
+
+const LOW_RISK = { dangerous: false, reasons: [], files: 1, lines: 2 };
+const DANGEROUS = {
+	dangerous: true,
+	reasons: ["the change touches the rules of the review: harness/x.ts"],
+	files: 1,
+	lines: 2,
+};
+
+const SENDER = { agentId: "minimax", sessionId: "s1", generation: 1 };
+
+function temporary(prefix) {
+	const dir = mkdtempSync(join(tmpdir(), prefix));
+	return { dir, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+function git(root, args) {
+	return execFileSync("git", args, {
+		cwd: root,
+		encoding: "utf8",
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+}
+
+/**
+ * A repository with one commit, so that a change can be written into it.
+ */
+function repository() {
+	const home = temporary("unreviewed-runtime-repo-");
+	const root = join(home.dir, "workspace");
+	mkdirSync(join(root, "src"), { recursive: true });
+	git(root, ["init", "-q"]);
+	git(root, ["config", "user.email", "review@example.com"]);
+	git(root, ["config", "user.name", "review test"]);
+	writeFileSync(join(root, "src/app.ts"), "export const value = 1;\n");
+	git(root, ["add", "-A"]);
+	git(root, ["commit", "-q", "-m", "the state before the task"]);
+	const revision = git(root, ["rev-parse", "HEAD"]).trim();
+	return { root, revision, cleanup: () => home.cleanup() };
+}
+
+/**
+ * The world of the service.
+ */
+function world(overrides = {}) {
+	return {
+		validation: () => ({ digest: "digest-a", passed: true }),
+		pushDigest: () => "digest-a",
+		ownOpenFindings: () => 0,
+		codexRequestedChanges: () => false,
+		openUnreviewedPushes: () => 0,
+		risk: () => LOW_RISK,
+		...overrides,
+	};
+}
+
+/**
+ * A runtime with a service of an unreviewed push.
+ *
+ * The reviewer of the runtime is away: the tracker knows it after two
+ * tries, and the words of the machine name the time of the return.
+ */
+function runtime(options = {}) {
+	const repo = options.repo ?? repository();
+	const home = temporary("unreviewed-runtime-home-");
+	const store = new UnreviewedPushStore(home.dir);
+	const service = new UnreviewedPushService({
+		store,
+		world: world(options.world),
+		now: () => NOW,
+	});
+	const availability = new AvailabilityTracker();
+	const queue = new ReviewQueue(home.dir);
+	const events = [];
+	const review = new ReviewRuntime({
+		consult: new AgentCommunicationRuntime({
+			store: new JobStore(join(home.dir, "jobs")),
+			env: { ...process.env },
+			stagingRoot: join(home.dir, "staging"),
+			defaultTimeoutMs: 30_000,
+			maxTimeoutMs: 120_000,
+		}),
+		store: new ReviewStore(home.dir),
+		authors: new AuthorshipRegistry(home.dir),
+		scope: () => ({
+			taskId: options.taskId ?? "todos:1",
+			startRevision: repo.revision,
+			baselineFiles: {},
+			chunks: [{ id: "chunk-1", files: ["src/app.ts"] }],
+		}),
+		sessionFamily: () => "minimax",
+		defaultTimeoutMs: 30_000,
+		availability,
+		queue,
+		unreviewedPush: service,
+		events: (event) => {
+			events.push(event);
+		},
+		workspace: () => repo.root,
+	});
+	// The change of the task: the file of the scope differs from the
+	// state before the task.
+	writeFileSync(
+		join(repo.root, "src/app.ts"),
+		"export const value = 1;\nexport const extra = 2;\n",
+	);
+	return {
+		repo,
+		home,
+		review,
+		service,
+		store,
+		queue,
+		events,
+		availability,
+		cleanup: () => {
+			repo.cleanup();
+			home.cleanup();
+		},
+	};
+}
+
+/**
+ * A time in the words of the machine.
+ *
+ * The words of the machine name a whole second: the reader of the
+ * availability reads "2026-12-29T16:00:00Z" and not a fraction of a
+ * second, so the boundary of the six hours is the boundary of the
+ * seconds.
+ */
+function at(ms) {
+	return new Date(Math.floor(ms / 1000) * 1000)
+		.toISOString()
+		.replace(".000Z", "Z");
+}
+
+/**
+ * The reviewer is away and comes back at the given time.
+ *
+ * The tracker needs two tries before the reviewer counts as away, and
+ * the words of the machine name the time of the return.
+ */
+function away(availability, backAt) {
+	const detail = backAt
+		? `You've hit your usage limit. Try again at ${backAt}`
+		: "You've hit your usage limit. Try again later";
+	availability.observe("codex", "blocked-auth-or-quota", detail);
+	availability.observe("codex", "blocked-auth-or-quota", detail);
+	return availability.of("codex");
+}
+
+/**
+ * An automatic review of the task.
+ */
+function request(repo) {
+	return {
+		target: "codex",
+		scope: "chunk",
+		chunkId: "chunk-1",
+		requirements: "the task adds a value to the module",
+		workspace: repo.root,
+		sender: SENDER,
+		automatic: true,
+	};
+}
+
+test("a reviewer that is back in exactly six hours keeps the review in the queue", () => {
+	const ctx = runtime();
+	try {
+		const state = away(
+			ctx.availability,
+			at(NOW + UNREVIEWED_WAIT_MS),
+		);
+		assert.equal(state.unavailable, true, "the reviewer is away");
+		const started = ctx.review.start(request(ctx.repo));
+		assert.equal(started.status, "refused");
+		assert.match(started.diagnostic, /waits in the queue/);
+		assert.equal(ctx.queue.list().length, 1, "the review waits in the queue");
+		assert.equal(ctx.store.open().length, 0, "nothing was pushed");
+		assert.equal(
+			ctx.events.filter((event) => event.kind === "owner-question").length,
+			0,
+			"the owner is not asked",
+		);
+	} finally {
+		ctx.cleanup();
+	}
+});
+
+test("a return that is more than six hours away opens the unreviewed path", () => {
+	const ctx = runtime();
+	try {
+		// One second past the six hours: the wait is over.
+		away(ctx.availability, at(NOW + UNREVIEWED_WAIT_MS + 1000));
+		const started = ctx.review.start(request(ctx.repo));
+		assert.equal(started.status, "refused");
+		assert.match(started.diagnostic, /may go to develop without a review/);
+		assert.equal(ctx.store.open().length, 0, "the runtime records no push");
+		assert.equal(
+			ctx.events.filter((event) => event.kind === "owner-question").length,
+			0,
+			"the owner is not asked: the change may go",
+		);
+	} finally {
+		ctx.cleanup();
+	}
+});
+
+test("an unknown return time opens the unreviewed path", () => {
+	const ctx = runtime();
+	try {
+		away(ctx.availability, undefined);
+		const started = ctx.review.start(request(ctx.repo));
+		assert.equal(started.status, "refused");
+		assert.match(started.diagnostic, /may go to develop without a review/);
+		assert.equal(ctx.store.open().length, 0, "the runtime records no push");
+	} finally {
+		ctx.cleanup();
+	}
+});
+
+test("a dangerous change asks the owner once and never goes", () => {
+	const ctx = runtime({ world: { risk: () => DANGEROUS } });
+	try {
+		away(ctx.availability, undefined);
+		const started = ctx.review.start(request(ctx.repo));
+		assert.equal(started.status, "refused");
+		assert.match(started.diagnostic, /the owner decides/);
+		assert.equal(ctx.store.open().length, 0, "nothing was pushed");
+		const questions = ctx.events.filter(
+			(event) => event.kind === "owner-question",
+		);
+		assert.equal(questions.length, 1, "the owner is asked once");
+		assert.equal(questions[0].needsOwner, true);
+		assert.equal(questions[0].todo, "todos:1");
+		// A second refusal of the same task asks the owner again not:
+		// one question per task is enough.
+		const again = ctx.review.start(request(ctx.repo));
+		assert.equal(again.status, "refused");
+		assert.equal(
+			ctx.events.filter((event) => event.kind === "owner-question").length,
+			1,
+			"the owner is asked once per task",
+		);
+	} finally {
+		ctx.cleanup();
+	}
+});
+
+test("the runtime never emits a push event", () => {
+	const ctx = runtime();
+	try {
+		away(ctx.availability, undefined);
+		ctx.review.start(request(ctx.repo));
+		assert.equal(
+			ctx.events.filter((event) => event.kind === "pushed-unreviewed").length,
+			0,
+			"a decision is not a push",
+		);
+		assert.equal(
+			ctx.events.filter((event) => event.kind === "committed").length,
+			0,
+			"the runtime commits nothing",
+		);
+	} finally {
+		ctx.cleanup();
+	}
+});
+
+test("the service authorizes a push without pushing it", () => {
+	const repo = repository();
+	const home = temporary("unreviewed-push-remote-");
+	const remote = join(home.dir, "remote.git");
+	git(home.dir, ["init", "-q", "--bare", remote]);
+	git(repo.root, ["remote", "add", "origin", remote]);
+	writeFileSync(
+		join(repo.root, "src/app.ts"),
+		"export const value = 1;\nexport const extra = 2;\n",
+	);
+	git(repo.root, ["add", "-A"]);
+	git(repo.root, ["commit", "-q", "-m", "the change of the task"]);
+	const commit = git(repo.root, ["rev-parse", "HEAD"]).trim();
+	const store = new UnreviewedPushStore(home.dir);
+	const service = new UnreviewedPushService({
+		store,
+		world: world(),
+		now: () => NOW,
+	});
+	try {
+		const outcome = service.authorize({
+			todoId: "todos:1",
+			commit,
+			target: "develop",
+			reason: "the reviewer is not available: usage limit",
+			files: [{ path: "src/app.ts" }],
+		});
+		assert.equal(outcome.kind, "authorized");
+		// The service never pushes: the remote has no branch at all.
+		const refs = execFileSync(
+			"git",
+			["--git-dir", remote, "for-each-ref", "--format=%(refname)"],
+			{ encoding: "utf8" },
+		);
+		assert.equal(refs.trim(), "", "no push happened");
+		// The record is not an approval.
+		const records = store.open();
+		assert.equal(records.length, 1);
+		assert.equal(records[0].kind, UNREVIEWED_KIND);
+		assert.equal(records[0].status, "open");
+		assert.equal(records[0].commit, commit);
+		assert.notEqual(records[0].kind, "approved");
+		// The record lives outside the repository.
+		assert.ok(store.file.startsWith(home.dir));
+		assert.ok(readFileSync(store.file, "utf8").includes(commit));
+	} finally {
+		rmSync(home.dir, { recursive: true, force: true });
+		repo.cleanup();
+	}
+});

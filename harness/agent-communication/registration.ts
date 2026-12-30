@@ -30,7 +30,11 @@ import { codeDigestOfRepository } from "../code-digest.ts";
 import { AgentEventEmitter } from "../agent-events.ts";
 import { AvailabilityTracker } from "./review/availability.ts";
 import { ReviewQueue } from "./review/queue.ts";
-import { UnreviewedPushStore } from "./review/unreviewed.ts";
+import {
+	MAX_OPEN_UNREVIEWED_PUSHES,
+	UnreviewedPushStore,
+} from "./review/unreviewed.ts";
+import { UnreviewedPushService } from "./review/unreviewed-push.ts";
 import { harnessRoot } from "../harness-root.ts";
 import { classifyChange, type ChangedFile, type RiskVerdict } from "./review/risk.ts";
 import type {
@@ -155,6 +159,13 @@ export interface AgentCommunicationRegistration {
 	 */
 	classify?: (files: readonly ChangedFile[]) => RiskVerdict;
 	/**
+	 * The service of the pushes that no reviewer saw.
+	 *
+	 * The service decides and records. It never pushes: the caller that
+	 * owns the commit pushes it and names the commit here.
+	 */
+	unreviewedPush?: UnreviewedPushService;
+	/**
 	 * Who the session is.
 	 *
 	 * The write lane asks the worker with the same sender as the tools.
@@ -162,6 +173,25 @@ export interface AgentCommunicationRegistration {
 	sender: () => ConsultSender;
 	/** Stop every worker of the session. */
 	stop: () => Promise<void>;
+}
+
+/**
+ * The runtime of the reviews, or nothing.
+ *
+ * The service of an unreviewed push reads the runtime, and the runtime
+ * holds the service: the reference is filled after the runtime exists.
+ * A world that cannot read the runtime refuses the push instead of
+ * guessing that nothing is open.
+ */
+function runtimeOf(
+	review: ReviewRuntime | undefined,
+): ReviewRuntime {
+	if (!review) {
+		throw new Error(
+			"the runtime of the reviews is not there: the push of a change without a reviewer is refused",
+		);
+	}
+	return review;
 }
 
 /**
@@ -231,6 +261,60 @@ export function registerAgentCommunication(
 	// The records of the pushes that no reviewer saw: they live outside
 	// the repository, and a release waits while one of them is open.
 	const unreviewed = new UnreviewedPushStore(root);
+	// The state of the rounds of the tasks: the runtime counts the
+	// rounds of a task and the service of an unreviewed push reads the
+	// verdict of Codex of the same task. One store, one state.
+	const rounds = new RoundStore(root);
+	// The runtime of the reviews. The service of an unreviewed push
+	// reads the findings of the own reviewer and the decision of the
+	// satisfaction, and both live in the runtime: the reference is
+	// filled when the runtime exists.
+	let reviewRuntime: ReviewRuntime | undefined = options.review;
+	// The service of the pushes that no reviewer saw. It decides and it
+	// records, and it never pushes: the caller that owns the commit
+	// pushes it and names the commit.
+	const unreviewedPush = new UnreviewedPushService({
+		store: unreviewed,
+		log: options.log,
+		world: {
+			// The validation of the todo: the run of the final tier and
+			// the digest of the code it measured. The decision of the
+			// satisfaction holds both, and it belongs to the task.
+			validation: (todoId: string) => {
+				const decision = runtimeOf(reviewRuntime).satisfactionOf(todoId);
+				return {
+					digest: decision?.validatedDigest ?? "",
+					passed: decision?.validationPassed === true,
+				};
+			},
+			// The digest of the code that would be pushed: the files the
+			// repository has changed, in the same terms as the digest
+			// that the ledger recorded.
+			pushDigest: () =>
+				codeDigestOfRepository(canonicalWorkspace(options.workspace())),
+			// The findings of the own reviewer of the writer that are
+			// still open: they belong to the todo of the task.
+			ownOpenFindings: (todoId: string) =>
+				runtimeOf(reviewRuntime).openFindingsOf(todoId).length,
+			// Whether Codex already asked for changes on this todo: the
+			// verdict of the rounds of the task.
+			codexRequestedChanges: (todoId: string) =>
+				rounds.read(todoId).rounds.some(
+					(round) => round.verdict === "changes_requested",
+				),
+			// The pushes that wait for the review of Codex. A state that
+			// cannot be read is not an empty state: it refuses.
+			openUnreviewedPushes: () => {
+				const state = unreviewed.state();
+				if (state.unreadable) return MAX_OPEN_UNREVIEWED_PUSHES;
+				return state.open.length;
+			},
+			// The risk of the change: the lists come from
+			// `origin/develop`.
+			risk: (files: readonly ChangedFile[]) =>
+				classifyChange(canonicalWorkspace(options.workspace()), files),
+		},
+	});
 	// The reviews are part of the consultation: they reach the same CLIs
 	// of the machine, and the same switch opens them.
 	const review =
@@ -241,7 +325,7 @@ export function registerAgentCommunication(
 			authors: new AuthorshipRegistry(root),
 			// The state of the rounds of the tasks: it counts the rounds
 			// and refuses a fourth one.
-			rounds: new RoundStore(root),
+			rounds,
 			scope: options.scope ?? (() => undefined),
 			// The workspace of the session: the file of the queue of the
 			// reviews is shared by the sessions of the machine, so a
@@ -279,7 +363,12 @@ export function registerAgentCommunication(
 			// queue until the worker is back.
 			availability,
 			queue,
+			// The rule of the owner for a time without the reviewer: the
+			// runtime asks the service, and the service reads the world
+			// of the moment.
+			unreviewedPush,
 		});
+	reviewRuntime = review;
 	// The service that starts the review by itself.
 	const autoStart = options.satisfaction
 		? new ReviewAutoStarter({
@@ -323,6 +412,13 @@ export function registerAgentCommunication(
 		 * not lose them.
 		 */
 		unreviewed,
+		/**
+		 * The service of the pushes that no reviewer saw.
+		 *
+		 * The service decides and records, and it never pushes: the
+		 * caller that owns the commit pushes it and names the commit.
+		 */
+		unreviewedPush,
 		/**
 		 * The verdict of the classifier of the risk of a change.
 		 *
