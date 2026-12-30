@@ -24,6 +24,15 @@
  * that starts when a pull request is pushed runs before the checks of
  * that push exist.
  *
+ * The third gate is the review status of the candidate: the approval of
+ * the reviewer about the exact head commit of the pull request. The
+ * status is written by the machine of the owner, and it is the only
+ * place where the approval of a reviewer and the commit that is merged
+ * meet. A status that is missing, that has not finished, that failed,
+ * that is about another commit or that was not written by this harness
+ * holds the merge. The rule of the owner is not an approval: a
+ * candidate that carries it waits for the owner.
+ *
  * The script never runs the code of the pull request, and it never
  * prints a client name: it reads check names and conclusions, nothing
  * else. The check that holds the names does the reading.
@@ -35,10 +44,12 @@ import {
 	CI_CHECK,
 	SENSITIVE_TERMS_CHECK,
 	evaluateChecks,
+	fetchCheckRuns,
 	fetchPullRequest,
 	mergePullRequest,
 	waitForChecks,
 } from "./lib/github-checks.mjs";
+import { evaluateReleaseClearance } from "./lib/release-review-status.mjs";
 
 /** The checks that have to be green before a change is merged. */
 export const REQUIRED_CHECKS = [SENSITIVE_TERMS_CHECK, CI_CHECK];
@@ -62,9 +73,10 @@ export const MERGE_TARGETS = ["main"];
  * request and about its checks, so it can be tested without a network.
  *
  * @param {{evaluation: ReturnType<typeof evaluateChecks>,
- *   pullRequest: Record<string, any> | null, repository: string}} options
+ *   pullRequest: Record<string, any> | null, repository: string,
+ *   clearance?: ReturnType<typeof evaluateReleaseClearance>}} options
  */
-export function decideAutoMerge({ evaluation, pullRequest, repository, releaseBotLogin }) {
+export function decideAutoMerge({ evaluation, pullRequest, repository, releaseBotLogin, clearance }) {
 	if (!pullRequest) {
 		return { action: "skip", reasons: ["the pull request could not be read"] };
 	}
@@ -123,6 +135,17 @@ export function decideAutoMerge({ evaluation, pullRequest, repository, releaseBo
 			reasons.push(`${evaluation.pending.join(", ")} did not finish`);
 		}
 		return { action: "hold", reasons };
+	}
+	// The approval of the reviewer about the exact commit of the pull
+	// request. The status that is missing is not an approval, and the
+	// rule of the owner is not one either.
+	if (!clearance || !clearance.cleared) {
+		return {
+			action: "hold",
+			reasons: clearance?.reasons ?? [
+				"the review status of the candidate is missing",
+			],
+		};
 	}
 	return { action: "merge", reasons: ["every gate is green"] };
 }
@@ -236,7 +259,32 @@ async function main() {
 		// can only lead to a merge that GitHub then refuses.
 	}
 
-	const decision = decideAutoMerge({ evaluation, pullRequest, repository, releaseBotLogin });
+	// The review status of the candidate is read from the runs of the
+	// exact head commit. A state that cannot be read is not a clearance.
+	let clearance = null;
+	try {
+		const runs = await fetchCheckRuns({ repo: repository, sha: headSha, token });
+		clearance = evaluateReleaseClearance({ checkRuns: runs, sha: headSha });
+	} catch (error) {
+		clearance = {
+			cleared: false,
+			source: null,
+			reasons: [
+				`the review status of the candidate could not be read: ${
+					error && error.message ? error.message : String(error)
+				}`,
+			],
+			payload: null,
+		};
+	}
+
+	const decision = decideAutoMerge({
+		evaluation,
+		pullRequest,
+		repository,
+		releaseBotLogin,
+		clearance,
+	});
 	writeSummary(buildSummary({ decision, evaluation }));
 
 	for (const reason of decision.reasons) {

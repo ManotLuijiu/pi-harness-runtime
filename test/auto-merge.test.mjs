@@ -70,6 +70,23 @@ function greenChecks() {
 	];
 }
 
+/**
+ * The clearance of a candidate whose approval of the reviewer holds.
+ *
+ * The clearance is the reading of the review status of the exact
+ * commit of the pull request. A pull request without a clearance is not
+ * merged.
+ */
+function clearance(overrides = {}) {
+	return {
+		cleared: true,
+		source: "reviewer",
+		reasons: ["the status carries the approval of the reviewer"],
+		payload: null,
+		...overrides,
+	};
+}
+
 test("the gates are the two named checks", () => {
 	assert.deepEqual(REQUIRED_CHECKS, [SENSITIVE_TERMS_CHECK, CI_CHECK]);
 	assert.equal(SENSITIVE_TERMS_CHECK, "No sensitive terms");
@@ -520,8 +537,34 @@ test("a green pull request is merged", () => {
 		evaluation: evaluateChecks(greenChecks(), REQUIRED_CHECKS),
 		pullRequest: pullRequest(),
 		repository: "ManotLuijiu/pi-harness-runtime",
+		clearance: clearance(),
 	});
 	assert.equal(decision.action, "merge");
+});
+
+test("a pull request without the review status of the candidate is not merged", () => {
+	const decision = decideAutoMerge({
+		evaluation: evaluateChecks(greenChecks(), REQUIRED_CHECKS),
+		pullRequest: pullRequest(),
+		repository: "ManotLuijiu/pi-harness-runtime",
+	});
+	assert.equal(decision.action, "hold");
+	assert.match(decision.reasons.join(" "), /review status of the candidate is missing/);
+});
+
+test("a review status that does not clear the candidate holds the pull request", () => {
+	const decision = decideAutoMerge({
+		evaluation: evaluateChecks(greenChecks(), REQUIRED_CHECKS),
+		pullRequest: pullRequest(),
+		repository: "ManotLuijiu/pi-harness-runtime",
+		clearance: clearance({
+			cleared: false,
+			source: null,
+			reasons: ["the status of the candidate is about another commit"],
+		}),
+	});
+	assert.equal(decision.action, "hold");
+	assert.match(decision.reasons.join(" "), /another commit/);
 });
 
 test("release automation never merges human or unrelated third-party bot PRs", () => {
@@ -540,7 +583,7 @@ test("release automation never merges human or unrelated third-party bot PRs", (
 test("only the explicitly configured release App identity is trusted", () => {
 	const options = { evaluation: evaluateChecks(greenChecks(), REQUIRED_CHECKS),
 		pullRequest: pullRequest({ user: { login: "repository-release[bot]", type: "Bot" } }),
-		repository: "ManotLuijiu/pi-harness-runtime" };
+		repository: "ManotLuijiu/pi-harness-runtime", clearance: clearance() };
 	assert.equal(decideAutoMerge(options).action, "skip");
 	assert.equal(decideAutoMerge({ ...options, releaseBotLogin: "repository-release[bot]" }).action, "merge");
 });
@@ -651,6 +694,7 @@ test("the report names the checks and never the terms", () => {
 			evaluation: evaluateChecks(greenChecks(), REQUIRED_CHECKS),
 			pullRequest: pullRequest(),
 			repository: "ManotLuijiu/pi-harness-runtime",
+			clearance: clearance(),
 		}),
 		evaluation: evaluateChecks(greenChecks(), REQUIRED_CHECKS),
 	});

@@ -9,11 +9,40 @@ const sha = "a".repeat(40);
 const head = "b".repeat(40);
 const check = (name) => ({ name, status: "completed", conclusion: "success" });
 
+/**
+ * The review status of the candidate, as the machine of the owner wrote
+ * it: a check run of the exact commit of the release.
+ */
+const reviewStatus = (overrides = {}) => ({
+	name: "Release review status",
+	external_id: "pi-harness-runtime/release-review-status",
+	status: "completed",
+	conclusion: "success",
+	head_sha: head,
+	output: {
+		title: "the status",
+		summary: "the status",
+		text: JSON.stringify({
+			schema: 1,
+			sha: head,
+			digest: "c".repeat(64),
+			verdict: "approved",
+			source: "reviewer",
+			files: [],
+			at: "2026-12-30T00:00:00.000Z",
+			reason: null,
+			waitingUnreviewed: 0,
+			waitingOwnerReleases: 0,
+		}),
+	},
+	...overrides,
+});
+
 function fixture(overrides = {}) {
 	const state = {
 		manifest: { name: "pi-harness-runtime", version: "1.1.529" },
 		existing: null,
-		checks: [check("Tests"), check("No sensitive terms")],
+		checks: [check("Tests"), check("No sensitive terms"), reviewStatus()],
 		pr: { merged_at: "2026-01-01", merge_commit_sha: sha, base: { ref: "main" },
 			head: { ref: "develop", sha: head, repo: { full_name: repository } } },
 		...overrides,
@@ -74,6 +103,9 @@ for (const [title, overrides, reason] of [
 	["missing checks", { checks: [] }, /passing Tests/],
 	["a failed check", { checks: [check("No sensitive terms"), { ...check("Tests"), conclusion: "failure" }] }, /passing Tests/],
 	["a pending check", { checks: [check("No sensitive terms"), { ...check("Tests"), status: "in_progress", conclusion: null }] }, /passing Tests/],
+	["a missing review status", { checks: [check("Tests"), check("No sensitive terms")] }, /approval of the reviewer/],
+	["a failed review status", { checks: [check("Tests"), check("No sensitive terms"), reviewStatus({ conclusion: "failure" })] }, /approval of the reviewer/],
+	["a review status of another commit", { checks: [check("Tests"), check("No sensitive terms"), reviewStatus({ head_sha: "d".repeat(40) })] }, /approval of the reviewer/],
 	["main moving during the read", { moved: true }, /main moved/],
 	["an unreadable tag ref", { tagStatus: 403 }, /HTTP 403/],
 ]) {

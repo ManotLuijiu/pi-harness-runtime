@@ -1,5 +1,6 @@
 import { pathToFileURL } from "node:url";
 import { evaluateChecks, fetchCheckRuns, CI_CHECK, SENSITIVE_TERMS_CHECK } from "./lib/github-checks.mjs";
+import { evaluateReleaseClearance } from "./lib/release-review-status.mjs";
 
 /** Tag only the main commit produced by a tested, same-repository release PR. */
 export async function tagMainRelease({ repository, readToken, writeToken, fetchImpl = fetch }) {
@@ -51,6 +52,17 @@ export async function tagMainRelease({ repository, readToken, writeToken, fetchI
 	const checks = await fetchCheckRuns({ repo: repository, sha: release.head.sha, token: readToken, fetchImpl });
 	if (!evaluateChecks(checks, [CI_CHECK, SENSITIVE_TERMS_CHECK]).passed) {
 		throw new Error("the merged release head does not have passing Tests and No sensitive terms");
+	}
+	// The approval of the reviewer about the exact commit of the release.
+	// The tag publishes the package, so the commit it names has to carry
+	// the approval of a reviewer. A status that is missing, that has not
+	// finished, that failed or that is about another commit is no
+	// approval, and the rule of the owner is not one either.
+	const clearance = evaluateReleaseClearance({ checkRuns: checks, sha: release.head.sha });
+	if (!clearance.cleared) {
+		throw new Error(
+			`the merged release head does not carry the approval of the reviewer: ${clearance.reasons.join("; ")}`,
+		);
 	}
 	const current = await api("git/ref/heads/main");
 	if (current.object?.sha !== sha) throw new Error("main moved during preparation; retry the tag workflow");

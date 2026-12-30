@@ -15,7 +15,7 @@
  */
 
 import { readFile, writeFile } from "node:fs/promises";
-import { execSync } from "node:child_process";
+import { execFileSync, execSync } from "node:child_process";
 import { resolve, join } from "node:path";
 import {
 	existsSync,
@@ -770,6 +770,35 @@ async function main(): Promise<void> {
 			});
 		} catch {
 			console.error("The build or the package verification failed.");
+			process.exit(1);
+		}
+	}
+
+	// Step 6b: Publish the review status of the candidate.
+	//
+	// The merge and the tag of a candidate happen on a runner that
+	// cannot read the state of this machine: the approval of a reviewer
+	// lives in the blackboard of the project. The status of the
+	// candidate is therefore written where both can see it, as a check
+	// run of the exact commit that was pushed.
+	//
+	// The release stops when the candidate carries no approval of the
+	// reviewer. The rule of the owner is not an approval, and `main`
+	// belongs to the owner.
+	if (!isDryRun) {
+		console.log(
+			"\n🔎 Step 6b: Publishing the review status of the candidate...",
+		);
+		try {
+			execFileSync(
+				"bun",
+				[join(ROOT, "scripts", "publish-release-review-status.ts")],
+				{ cwd: ROOT, stdio: "inherit" },
+			);
+		} catch {
+			console.error(
+				"\n[release] The release is refused: the candidate carries no approval of the reviewer.\n",
+			);
 			process.exit(1);
 		}
 	}
