@@ -469,7 +469,13 @@ export function agentReviewTool(
 				};
 			}
 			const parts = attempt.parts;
-			if (parts.length === 1) {
+			// A change that was not split has one part: the answer of the
+			// review is the answer of the attempt. A change that was split
+			// has more than one part, also when the parts that follow are
+			// not over yet: the verdict of the first part says nothing
+			// about the change.
+			const total = parts[0]?.part?.total ?? parts.length;
+			if (total <= 1 && parts.length === 1) {
 				const record = parts[0];
 				if (record.status === "running") {
 					return {

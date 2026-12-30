@@ -365,6 +365,53 @@ test("the tool of the outside review returns the whole attempt", async () => {
 	}
 });
 
+test("the tool names the parts of a split change that is not over yet", async () => {
+	const repo = repository();
+	const fixture = makeReview({
+		scope: () =>
+			taskScope(repo.revision, ["src/app.ts", "src/other.ts", "src/third.ts"]),
+	});
+	try {
+		writeChange(repo);
+		writeAnswers(fixture);
+		// The second part takes longer than the budget of the call.
+		writeFileSync(fixture.codex + ".sleep.2", "5000", "utf8");
+		const tool = agentReviewTool({
+			runtime: fixture.review,
+			sender: () => SENDER,
+			workspace: () => repo.root,
+			waitMs: 200,
+		});
+		const result = await tool.execute("call-1", {
+			target: "codex",
+			scope: "chunk",
+			chunkId: "chunk-1",
+			requirements: "the task adds a value to the module",
+		});
+		const details = result.details;
+		assert.equal(details.status, "running", "the change is not read completely");
+		assert.equal(
+			details.verdict,
+			"blocked",
+			"a change that is not read completely is blocked",
+		);
+		assert.ok(
+			(details.parts?.length ?? 0) >= 1,
+			"the parts that ran are named",
+		);
+		const text = result.content[0].text;
+		assert.match(text, /Part 1 of 2/, "the parts of the change are named");
+		assert.match(
+			text,
+			/not read completely/,
+			"the tool says that the change was not read completely",
+		);
+	} finally {
+		fixture.cleanup();
+		rmSync(repo.root, { recursive: true, force: true });
+	}
+});
+
 test("an attempt that is not read completely is blocked", async () => {
 	const repo = repository();
 	const fixture = makeReview({
