@@ -71,30 +71,70 @@ export type WorkerOutcome = "answered" | "absent" | "unknown";
 const ABSENT_STATUSES = new Set(["blocked-auth-or-quota", "timed-out"]);
 
 /**
+ * The codes of the system that name a failure of the transport.
+ *
+ * A code is a fact of the machine and not a word of a sentence: it
+ * cannot appear by accident, and it names the reason even when it
+ * travels in a crash of the worker.
+ */
+const TRANSPORT_CODE =
+	/\bE(?:AI_AGAIN|NETDOWN|NETUNREACH|NOTFOUND|CONNREFUSED|CONNRESET|CONNABORTED|HOSTDOWN|HOSTUNREACH)\b/;
+
+/**
+ * The phrases that name a failure of the network.
+ *
+ * The phrase names the network itself. The word "network" alone names
+ * nothing: a crash of the worker that reads a property of that name is
+ * a crash, and a wrong reason opens the path of the unreviewed push.
+ */
+const NETWORK_PHRASE =
+	/network (?:is )?(?:unreachable|unavailable|error|failure|failed|down|offline|problem)|no network|\boffline\b|dns (?:lookup )?(?:error|failure|failed)|getaddrinfo|socket hang up|connection (?:refused|reset|failed|error|timed out)/i;
+
+/**
+ * Whether the words of the machine are a crash of the worker.
+ *
+ * A crash carries the name of an error of the language and the frames
+ * of a stack. A word of a crash says nothing about the worker: the
+ * worker may be there, and the owner has to decide what happens with
+ * the code. A code of the system and an explicit phrase are still read
+ * in a crash: the crash may carry the reason.
+ */
+const CRASH_SHAPE =
+	/(?:^|\n)\s*at\s+\S|\b(?:TypeError|ReferenceError|RangeError|SyntaxError|AssertionError|UnhandledPromiseRejection)\b/;
+
+/**
  * The reason of the words of the machine.
  */
 function reasonOf(status: string, diagnostic: string): UnavailabilityReason {
 	// A timeout is a timeout: the state of the job names it, and the
 	// words of the machine may be empty.
 	if (status === "timed-out") return "timeout";
-	if (/usage limit|quota|rate limit|allowance|too many requests|429/i.test(diagnostic)) {
-		return "usage-limit";
+	// The codes of the system name the reason themselves.
+	if (/\b429\b/.test(diagnostic)) return "usage-limit";
+	if (/\b401\b/.test(diagnostic)) return "not-signed-in";
+	if (TRANSPORT_CODE.test(diagnostic)) return "no-network";
+	if (/\bETIMEDOUT\b|\bESOCKETTIMEDOUT\b/.test(diagnostic)) return "timeout";
+	// The words of a crash say nothing about the worker, so the words
+	// that a sentence would carry are not read there.
+	if (!CRASH_SHAPE.test(diagnostic)) {
+		if (
+			/usage limit|rate limit|too many requests|\bquota\b|allowance (?:is )?(?:used|spent)/i.test(
+				diagnostic,
+			)
+		) {
+			return "usage-limit";
+		}
+		if (
+			/not signed in|sign[- ]?in (?:required|needed)|please log ?in|\blogin\b|\blogged in\b|unauthorized/i.test(
+				diagnostic,
+			)
+		) {
+			return "not-signed-in";
+		}
 	}
-	if (/not signed in|sign in|sign-in|login|logged in|unauthorized|401/i.test(diagnostic)) {
-		return "not-signed-in";
-	}
-	// The words of a network failure name the error of the socket or
-	// say that the machine is offline. The word "connection" alone says
-	// nothing: a crash that reads a property of a connection is a crash
-	// of the worker and not a missing network, and a wrong reason sends
-	// the change to the path of the unreviewed push.
-	if (
-		/network|offline|dns|enotfound|econnrefused|econnreset|eai_again|connection (?:refused|reset|failed|error|timed out)/i.test(
-			diagnostic,
-		)
-	) {
-		return "no-network";
-	}
+	// The phrases of the machine name the reason as well, and they name
+	// it in a crash too: the phrase names the network itself.
+	if (NETWORK_PHRASE.test(diagnostic)) return "no-network";
 	if (/timed out|timeout|timed-out|did not answer|no answer/i.test(diagnostic)) {
 		return "timeout";
 	}
@@ -142,6 +182,15 @@ const TIME_LEADS = [
 ];
 
 /**
+ * The zones that may follow the time of the words of the machine.
+ *
+ * The zone belongs to the time: a time whose zone is dropped is read
+ * in the zone of the machine, and the reader of the availability may
+ * not move the boundary of the six hours by the offset of the machine.
+ */
+const ZONE_AFTER = /^\s*(?:[uU][tT][cC]|[gG][mM][tT]|Z|[+-]\d{2}:?\d{2}|[A-Z]{2,5})/;
+
+/**
  * The time of the return, when the words of the machine name one.
  *
  * A time that cannot be read is unknown: the words may name a date of
@@ -160,7 +209,16 @@ export function backAtOf(diagnostic: string): string | undefined {
 		for (const pattern of TIME_PATTERNS) {
 			const found = pattern.exec(rest);
 			if (!found) continue;
-			const parsed = Date.parse(normalizeDate(found[0].trim()));
+			// The zone that follows the time belongs to the time: the
+			// words of the machine name it in words ("UTC", "PST"), and
+			// dropping it moves the time by the offset of the machine.
+			const zone = ZONE_AFTER.exec(
+				rest.slice(found.index + found[0].length),
+			);
+			const time = found[0].trim();
+			const parsed = Date.parse(
+				normalizeDate(zone ? `${time} ${zone[0].trim()}` : time),
+			);
 			if (Number.isNaN(parsed)) continue;
 			return new Date(parsed).toISOString();
 		}

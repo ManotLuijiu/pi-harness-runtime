@@ -203,6 +203,73 @@ test("a crash that reads a connection is not a missing network", () => {
 	);
 });
 
+test("a crash that reads a network is not a missing network", () => {
+	// The word "network" alone names nothing: a crash of the worker
+	// that reads a property of that name is a crash, and the owner
+	// decides what happens with the code.
+	assert.equal(
+		availabilityOf("failed", "TypeError: Cannot read properties of undefined (reading 'network')").reason,
+		"unknown",
+	);
+	assert.equal(
+		outcomeOf("failed", "TypeError: Cannot read properties of undefined (reading 'network')"),
+		"unknown",
+		"a crash is not an absence of the worker",
+	);
+	// The code of the system names the reason even in a crash.
+	assert.equal(
+		availabilityOf("failed", "Error: connect ECONNREFUSED 127.0.0.1:443\n    at Socket.onError").reason,
+		"no-network",
+		"the code of the socket names the network",
+	);
+	// A phrase that names the network itself is read in every word.
+	assert.equal(
+		availabilityOf("failed", "the request failed: network unreachable").reason,
+		"no-network",
+	);
+	assert.equal(
+		availabilityOf("failed", "the request failed: the network is down").reason,
+		"no-network",
+	);
+	// Two crashes that read a property do not make the worker away.
+	const tracker = new AvailabilityTracker();
+	tracker.observe("codex", "failed", "TypeError: Cannot read properties of undefined (reading 'network')");
+	tracker.observe("codex", "failed", "TypeError: Cannot read properties of undefined (reading 'network')");
+	assert.equal(
+		tracker.isUnavailable("codex"),
+		false,
+		"a crash of the worker is not a missing worker",
+	);
+});
+
+test("the zone of the named time of the return is kept", () => {
+	// The words of the machine name the zone in words: dropping it
+	// moves the time by the offset of the machine, and the offset of
+	// the machine moved the boundary of the six hours.
+	assert.equal(
+		backAtOf("You've hit your usage limit. Try again at Dec 29th, 2026 2:00 AM UTC"),
+		"2026-12-29T02:00:00.000Z",
+		"the zone of the named time is read",
+	);
+	assert.equal(
+		backAtOf("You've hit your usage limit. Try again at Dec 29th, 2026 2:00 AM EST"),
+		"2026-12-29T07:00:00.000Z",
+		"the zone of the named time is read",
+	);
+	assert.equal(
+		backAtOf("You've hit your usage limit. Try again at 29 December 2026 2:00 AM UTC"),
+		"2026-12-29T02:00:00.000Z",
+		"the zone of the named time is read",
+	);
+	// A time without a zone stays the time of the machine.
+	const local = backAtOf("You've hit your usage limit. Try again at Dec 29th, 2026 2:00 AM");
+	assert.equal(
+		Date.parse(local),
+		Date.parse("Dec 29, 2026 2:00 AM"),
+		"the time without a zone is the time of the machine",
+	);
+});
+
 test("the zone of the time of the return is kept", () => {
 	// The fraction of a second and the zone belong to the time: a time
 	// whose zone is dropped is read in the zone of the machine.
