@@ -153,6 +153,68 @@ export function decideByOwnerRule(findings: readonly OwnerRuleFinding[]): OwnerR
 }
 
 /**
+ * What the rule of the owner decides about the last round of a task.
+ *
+ * The decision has three answers: the code may be released, the owner
+ * decides, or there is nothing to decide because the reviewer approved
+ * the code.
+ */
+export type OwnerRuleDecision =
+	| { action: "none"; reason: string; findings: OwnerRuleFinding[] }
+	| { action: "release"; reason: string; findings: OwnerRuleFinding[] }
+	| { action: "escalate"; reason: string; findings: OwnerRuleFinding[] };
+
+/**
+ * The rule of the owner about the last round of a task.
+ *
+ * The order of the checks is the rule itself:
+ *
+ * - A stale round comes first. A stale round is about a code that is not
+ *   there any more, and an approval of such a code is about a code that
+ *   nobody reviewed, so the owner decides.
+ * - An approved round needs no rule: there is nothing left to decide,
+ *   and an approval is not a release.
+ * - A blocked round did not read the change completely, so what is still
+ *   open is not known and the owner decides.
+ * - Everything else is decided by the fields of the reviewer.
+ *
+ * The findings of the earlier rounds that nobody resolved are carried
+ * into the decision: a finding of the first round that the last round
+ * forgot is still open.
+ */
+export function decideOwnerRuleForRound(
+	round: RoundRecord,
+	carried: readonly OwnerRuleFinding[] = [],
+): OwnerRuleDecision {
+	const findings = [...carried, ...round.findings];
+	if (round.stale) {
+		return {
+			action: "escalate",
+			reason:
+				"the code changed while the reviewer was reading it, so nobody reviewed the code that would be committed",
+			findings,
+		};
+	}
+	if (round.verdict === "approved") {
+		return {
+			action: "none",
+			reason:
+				"the reviewer approved the code, so there is nothing left to decide",
+			findings: [],
+		};
+	}
+	if (round.verdict === "blocked") {
+		return {
+			action: "escalate",
+			reason:
+				"the third round did not read the change completely, so the owner decides",
+			findings,
+		};
+	}
+	return decideByOwnerRule(findings);
+}
+
+/**
  * One round of a task.
  */
 export interface RoundRecord {

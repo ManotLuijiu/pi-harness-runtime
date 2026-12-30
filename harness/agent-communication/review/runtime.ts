@@ -70,7 +70,7 @@ import { splitPatchIntoParts } from "./parts.ts";
 import type { PatchPart } from "./parts.ts";
 import { ReviewStore, type FindingDisposition, type ReviewRecord } from "./store.ts";
 import {
-	decideByOwnerRule,
+	decideOwnerRuleForRound,
 	MAX_REVIEW_ROUNDS,
 	OWNER_RULE_BRANCH,
 	RoundStore,
@@ -2716,38 +2716,61 @@ export class ReviewRuntime {
 		if (state.release || state.escalation) return;
 		const round = state.rounds.find((entry) => entry.round === MAX_REVIEW_ROUNDS);
 		if (!round) return;
-		// The reviewer approved the code: there is nothing left to
-		// decide, and an approval is not a release.
-		if (round.verdict === "approved") return;
-		const findings = round.findings;
-		// A stale round is about a code that is not there any more: a
-		// fix that was made after the last review was not reviewed.
-		if (round.stale) {
-			this.escalateToOwner(
-				taskId,
-				round,
-				"the code changed while the reviewer was reading it, so nobody reviewed the code that would be committed",
-				findings,
-			);
+		// The findings of the earlier rounds that nobody resolved are
+		// still open: the third round that forgot them does not close
+		// them.
+		const carried = this.unresolvedEarlierFindings(taskId, MAX_REVIEW_ROUNDS);
+		const decision = decideOwnerRuleForRound(round, carried);
+		// Nothing to decide: the reviewer approved the code, and an
+		// approval is not a release.
+		if (decision.action === "none") return;
+		if (decision.action === "release") {
+			this.releaseByOwnerRule(taskId, round, decision.reason, decision.findings);
 			return;
 		}
-		// A blocked round did not read the change completely, so what is
-		// still open is not known.
-		if (round.verdict === "blocked") {
-			this.escalateToOwner(
-				taskId,
-				round,
-				"the third round did not read the change completely, so the owner decides",
-				findings,
-			);
-			return;
+		this.escalateToOwner(taskId, round, decision.reason, decision.findings);
+	}
+
+	/**
+	 * The findings of the earlier rounds that nobody resolved.
+	 *
+	 * A finding of an earlier round that the agent never answered stays
+	 * open, and a later round that does not repeat it does not close it:
+	 * a later round reads the change since the round before it, so a
+	 * file that did not change is not read again. The rule of the owner
+	 * sees those findings, because a task with an open crash of the
+	 * first round is not released by a third round that forgot it.
+	 *
+	 * The answer of the agent belongs to the job that delivered the
+	 * finding, so the answer about a finding of another round never
+	 * closes this one. A finding that the last round repeats is judged
+	 * by that round, so it is not carried twice. A stale round is about
+	 * a code that is not there any more, so its findings do not block.
+	 */
+	private unresolvedEarlierFindings(
+		taskId: string,
+		round: number,
+	): OwnerRuleFinding[] {
+		const state = this.rounds?.read(taskId);
+		if (!state) return [];
+		const current = state.rounds.find((entry) => entry.round === round);
+		const judged = new Set((current?.findings ?? []).map((entry) => entry.id));
+		const carried: OwnerRuleFinding[] = [];
+		for (const entry of state.rounds) {
+			if (entry.round >= round) continue;
+			if (entry.stale === true) continue;
+			for (const finding of entry.findings) {
+				if (judged.has(finding.id)) continue;
+				const disposition = this.answersOf(entry.jobId).find(
+					(answer) => answer.findingId === finding.id,
+				)?.disposition;
+				if (disposition !== undefined && disposition !== "needs_check") {
+					continue;
+				}
+				carried.push(finding);
+			}
 		}
-		const outcome = decideByOwnerRule(findings);
-		if (outcome.action === "release") {
-			this.releaseByOwnerRule(taskId, round, outcome.reason, outcome.findings);
-			return;
-		}
-		this.escalateToOwner(taskId, round, outcome.reason, outcome.findings);
+		return carried;
 	}
 
 	/**

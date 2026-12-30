@@ -43,7 +43,10 @@ import { JobStore } from "../harness/agent-communication/store.ts";
 import { AuthorshipRegistry } from "../harness/agent-communication/review/authorship.ts";
 import { ReviewRuntime } from "../harness/agent-communication/review/runtime.ts";
 import { ReviewStore } from "../harness/agent-communication/review/store.ts";
-import { RoundStore } from "../harness/agent-communication/review/rounds.ts";
+import {
+	decideOwnerRuleForRound,
+	RoundStore,
+} from "../harness/agent-communication/review/rounds.ts";
 import {
 	ownerReleaseOf,
 	writeOwnerReleaseToGate,
@@ -168,14 +171,14 @@ function ownerPayload(overrides = {}) {
  *
  * The third round is the one the rule of the owner decides about.
  */
-function seededRounds(home) {
+function seededRounds(home, options = {}) {
 	const rounds = new RoundStore(home.dir);
 	rounds.recordRound(TASK, {
 		round: 1,
 		jobId: "job-of-round-1",
 		digest: "digest-of-round-1",
 		verdict: "changes_requested",
-		findings: [],
+		findings: options.findings ?? [],
 		at: 1_700_000_000_000,
 	});
 	rounds.recordRound(TASK, {
@@ -186,6 +189,17 @@ function seededRounds(home) {
 		findings: [],
 		at: 1_700_000_001_000,
 	});
+	if (options.third) {
+		rounds.recordRound(TASK, {
+			round: 3,
+			jobId: "job-of-round-3",
+			digest: "digest-of-round-3",
+			verdict: "changes_requested",
+			findings: [],
+			at: 1_700_000_002_000,
+			...options.third,
+		});
+	}
 	return rounds;
 }
 
@@ -219,7 +233,10 @@ function makeReview(repo, home, options = {}) {
 		consult,
 		store: new ReviewStore(home.dir),
 		authors: new AuthorshipRegistry(home.dir),
-		rounds: seededRounds(home),
+		rounds: seededRounds(home, {
+			findings: options.seedFindings ?? [],
+			...(options.seedThirdRound ? { third: options.seedThirdRound } : {}),
+		}),
 		scope: () => ({
 			taskId: TASK,
 			startRevision: repo.revision,
@@ -673,4 +690,253 @@ test("a release whose digest of the code is unknown releases nothing", () => {
 		decision.reasons.some((reason) => reason.includes("digest")),
 		`the reason names the digest: ${decision.reasons.join("; ")}`,
 	);
+});
+
+test("a blocker of an earlier round that nobody resolved still blocks the release", async () => {
+	const repo = repository();
+	const home = temporary("owner-rule-home-");
+	const fixture = makeReview(repo, home, {
+		seedFindings: [
+			{
+				id: "F7",
+				severity: "high",
+				impact: "crash",
+				comparedWithDevelop: "worse",
+				evidence: "the change drops the value that the caller asked for",
+			},
+		],
+	});
+	try {
+		await runThirdRound(fixture, repo);
+
+		const state = new RoundStore(home.dir).read(TASK);
+		assert.ok(
+			state.escalation,
+			"the owner decides: the crash of the first round is still open",
+		);
+		assert.equal(state.release, undefined, "nothing is released");
+		assert.ok(
+			state.escalation.reason.includes("F7"),
+			"the escalation names the finding of the earlier round",
+		);
+		assert.ok(
+			state.escalation.findings.some((finding) => finding.id === "F7"),
+			"the escalation carries the finding of the earlier round",
+		);
+		assert.equal(
+			gateStatus(repo)?.release,
+			undefined,
+			"the gate holds no release",
+		);
+		const asked = fixture.events.filter((event) => event.kind === "owner-question");
+		assert.equal(asked.length, 1, "the owner is asked");
+		assert.equal(asked[0].needsOwner, true);
+	} finally {
+		fixture.cleanup();
+		home.cleanup();
+		repo.cleanup();
+	}
+});
+
+test("a finding of an earlier round that the agent answered does not block the release", async () => {
+	const repo = repository();
+	const home = temporary("owner-rule-home-");
+	const fixture = makeReview(repo, home, {
+		seedFindings: [
+			{
+				id: "F7",
+				severity: "low",
+				impact: "other",
+				comparedWithDevelop: "not-worse",
+				evidence: "the change names a value in a way that reads oddly",
+			},
+		],
+	});
+	try {
+		// The agent answered the finding of the first round: nobody
+		// waits for it any more, so it does not block the release.
+		new ReviewStore(home.dir).writeDisposition({
+			jobId: "job-of-round-1",
+			findingId: "F7",
+			path: "src/app.ts",
+			evidence: "the change names a value in a way that reads oddly",
+			issueKey: "src/app.ts::the change names a value in a way that reads oddly",
+			disposition: "rejected",
+			at: 1_700_000_003_000,
+		});
+
+		await runThirdRound(fixture, repo);
+
+		const state = new RoundStore(home.dir).read(TASK);
+		assert.ok(state.release, "the rule released the code");
+		assert.equal(state.escalation, undefined, "an answered finding does not block");
+		assert.equal(
+			state.release.findings.length,
+			1,
+			"the release names the open findings",
+		);
+		assert.equal(state.release.findings[0].id, "F1");
+	} finally {
+		fixture.cleanup();
+		home.cleanup();
+		repo.cleanup();
+	}
+});
+
+test("a stale approval of the third round escalates and never releases", async () => {
+	const repo = repository();
+	const home = temporary("owner-rule-home-");
+	const fixture = makeReview(repo, home, {
+		wait: true,
+		payload: {
+			verdict: "approved",
+			summary: "The change of the task is good.",
+			coverage: ["src/app.ts"],
+			limitations: ["The reviewer did not run the tests."],
+			findings: [],
+		},
+	});
+	try {
+		writeFileSync(join(repo.root, "src/app.ts"), "export const value = 2;\n");
+		const started = fixture.review.start({
+			target: "codex",
+			scope: "chunk",
+			chunkId: "chunk-1",
+			requirements: "the change of the task",
+			workspace: repo.root,
+			sender: SENDER,
+		});
+		assert.equal(started.status, "running");
+		// The code changes while the reviewer reads it: the approval is
+		// about a code that is not there any more.
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		writeFileSync(join(repo.root, "src/app.ts"), "export const value = 3;\n");
+		writeFileSync(`${fixture.cli}.go`, "go\n");
+		const record = await fixture.review.wait(started.jobId, 30_000);
+		assert.equal(
+			record?.status,
+			"completed",
+			record?.diagnostic ?? "the review did not finish",
+		);
+		assert.equal(record?.stale, true, "the edit of the scope makes the review stale");
+		assert.equal(
+			record?.payload?.verdict,
+			"approved",
+			"the reviewer approved the code",
+		);
+
+		const state = new RoundStore(home.dir).read(TASK);
+		assert.equal(state.rounds.length, 3, "the third round is recorded");
+		assert.equal(state.rounds[2].stale, true, "the round knows that it is stale");
+		assert.ok(
+			state.escalation,
+			"a stale approval is about a code that nobody reviewed, so the owner decides",
+		);
+		assert.ok(
+			state.escalation.reason.includes("the code changed while the reviewer was reading it"),
+			"the escalation names the staleness of the round",
+		);
+		assert.equal(state.release, undefined, "nothing is released");
+		assert.equal(
+			gateStatus(repo)?.release,
+			undefined,
+			"the gate holds no release",
+		);
+		const asked = fixture.events.filter((event) => event.kind === "owner-question");
+		assert.equal(asked.length, 1, "the owner is asked about the stale round");
+		assert.equal(asked[0].needsOwner, true);
+	} finally {
+		fixture.cleanup();
+		home.cleanup();
+		repo.cleanup();
+	}
+});
+
+test("the rule of the owner reads the staleness before the approval", () => {
+	const staleApproval = decideOwnerRuleForRound({
+		round: 3,
+		jobId: "job-of-round-3",
+		digest: "digest-of-round-3",
+		verdict: "approved",
+		findings: [],
+		at: 1_700_000_002_000,
+		stale: true,
+	});
+	assert.equal(
+		staleApproval.action,
+		"escalate",
+		"an approval of a code that changed is about a code that nobody reviewed",
+	);
+	assert.ok(
+		staleApproval.reason.includes("the code changed while the reviewer was reading it"),
+		"the escalation names the staleness of the round",
+	);
+
+	const cleanApproval = decideOwnerRuleForRound({
+		round: 3,
+		jobId: "job-of-round-3",
+		digest: "digest-of-round-3",
+		verdict: "approved",
+		findings: [],
+		at: 1_700_000_002_000,
+	});
+	assert.equal(
+		cleanApproval.action,
+		"none",
+		"an approval that is not stale needs no rule",
+	);
+
+	const blocked = decideOwnerRuleForRound({
+		round: 3,
+		jobId: "job-of-round-3",
+		digest: "digest-of-round-3",
+		verdict: "blocked",
+		findings: [],
+		at: 1_700_000_002_000,
+	});
+	assert.equal(
+		blocked.action,
+		"escalate",
+		"a round that did not read the change completely needs the owner",
+	);
+});
+
+test("the comparison of the reviewer reaches the decision of the owner", async () => {
+	const repo = repository();
+	const home = temporary("owner-rule-home-");
+	const fixture = makeReview(repo, home, {
+		payload: ownerPayload({
+			findings: [
+				{
+					id: "F1",
+					severity: "low",
+					path: "src/app.ts",
+					line: 1,
+					evidence: "export const value = 2;",
+					fix: "Return the value that the caller asked for.",
+					impact: "other",
+					comparedWithDevelop: "worse",
+				},
+			],
+		}),
+	});
+	try {
+		await runThirdRound(fixture, repo);
+
+		const state = new RoundStore(home.dir).read(TASK);
+		assert.ok(state.escalation, "the owner decides");
+		assert.ok(
+			state.escalation.reason.includes("worse"),
+			"the escalation names the comparison of the reviewer",
+		);
+		assert.ok(
+			!state.escalation.reason.includes("the impact is"),
+			"the impact of the finding does not block the release",
+		);
+		assert.equal(state.release, undefined, "nothing is released");
+	} finally {
+		fixture.cleanup();
+		home.cleanup();
+		repo.cleanup();
+	}
 });
