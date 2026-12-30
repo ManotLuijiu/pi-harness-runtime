@@ -32,6 +32,13 @@
  * One work item of the task.
  */
 export interface OpenWorkItem {
+	/**
+	 * The id of the item, when the list has one.
+	 *
+	 * The id is what tells the item of the test phase of the task
+	 * apart from another item of the same kind.
+	 */
+	id?: number;
 	/** The subject of the item, in the imperative. */
 	subject: string;
 	/**
@@ -48,16 +55,51 @@ export interface OpenWorkItem {
  * The state of the validation of the task.
  *
  * The shape is the part of the state of the ledger that the decision
- * reads: the plan, the final tier and its state.
+ * reads: the plan, the final tier and its state. The three states of
+ * the validation are three different shapes, because a task without a
+ * plan is not a task whose plan asks for no final tier, and a task
+ * whose validation is not known is not a task whose validation failed.
  */
-export interface SatisfactionValidation {
-	/** Whether the plan of the task requires a final tier. */
-	finalTierRequired: boolean;
-	/** Whether the final tier is still pending. */
-	finalTierPending: boolean;
-	/** The state of the final tier. */
-	full: { status: string };
-}
+export type SatisfactionValidation =
+	| {
+			/** The task carries a plan of a validation. */
+			kind: "planned";
+			/**
+			 * The id of the item that carries the plan of the task.
+			 *
+			 * The item of the test phase may stay open while the
+			 * suites run: the validation facts carry the truth about
+			 * it, so it does not block the decision.
+			 */
+			itemId?: number;
+			/** Whether the plan of the task requires a final tier. */
+			finalTierRequired: boolean;
+			/** Whether the final tier is still pending. */
+			finalTierPending: boolean;
+			/** The state of the final tier. */
+			full: { status: string };
+	  }
+	| {
+			/**
+			 * The task carries no plan of a validation.
+			 *
+			 * A run of the test suite proves the code of such a task.
+			 */
+			kind: "planless";
+			/** The state of the run of the test suite, when there was one. */
+			full: { status: string };
+	  }
+	| {
+			/**
+			 * The validation of the task is not known.
+			 *
+			 * More than one plan, or more than one run, could belong
+			 * to the task, so the task waits.
+			 */
+			kind: "unknown";
+			/** Why the validation of the task is not known. */
+			reason: string;
+	  };
 
 /**
  * The last run of the final tier.
@@ -65,6 +107,8 @@ export interface SatisfactionValidation {
 export interface FinalRun {
 	/** The state of the run. */
 	status: string;
+	/** The tier of the run. */
+	tier?: string;
 	/** The digest of the code the run measured. */
 	codeDigest?: string;
 }
@@ -157,7 +201,9 @@ export function evaluateSatisfaction(
 	const validation = validationFactsOf(facts);
 	const allowed = facts.allowedOpenKinds ?? DEFAULT_ALLOWED_OPEN_KINDS;
 	const open = facts.openWorkItems.filter(
-		(item) => !allowed.includes(kindOfWorkItem(item)),
+		(item) =>
+			!allowed.includes(kindOfWorkItem(item)) &&
+			!isValidationItemOfTask(item, facts.validation),
 	);
 	if (open.length > 0) {
 		return {
@@ -166,42 +212,21 @@ export function evaluateSatisfaction(
 			...validation,
 		};
 	}
-	if (!facts.validation.finalTierRequired) {
-		// A plan that asks for no final tier has no run that proves the
-		// code: the task is not satisfied, and the reason says why.
+	if (facts.validation.kind === "unknown") {
+		// The validation of the task is not known: more than one plan or
+		// more than one run could belong to it, so the task waits.
 		return {
 			satisfied: false,
-			reason: "the plan of the task asks for no final tier of the validation",
+			reason: facts.validation.reason,
 			...validation,
 		};
 	}
-	if (facts.validation.finalTierPending) {
-		return {
-			satisfied: false,
-			reason: "the final tier of the validation is still pending",
-			...validation,
-		};
-	}
-	if (!facts.finalRun || facts.finalRun.status !== "passed") {
-		return {
-			satisfied: false,
-			reason: "the last run of the final tier of the validation did not pass",
-			...validation,
-		};
-	}
-	if (!facts.finalRun.codeDigest) {
-		return {
-			satisfied: false,
-			reason: "the last run of the final tier does not name the code it measured",
-			...validation,
-		};
-	}
-	if (facts.finalRun.codeDigest !== facts.codeDigest) {
-		return {
-			satisfied: false,
-			reason: "the code changed after the last run of the final tier",
-			...validation,
-		};
+	if (facts.validation.kind === "planned") {
+		const refusal = plannedRefusal(facts, facts.validation, validation);
+		if (refusal) return refusal;
+	} else {
+		const refusal = planlessRefusal(facts, validation);
+		if (refusal) return refusal;
 	}
 	if (facts.openFindings.length > 0) {
 		return {
@@ -222,6 +247,133 @@ export function evaluateSatisfaction(
 		reason: "the work of the task is done and the code is validated",
 		...validation,
 	};
+}
+
+/**
+ * The refusal of a task that carries a plan of a validation.
+ *
+ * The plan asks for a final tier, the final tier has to be run, and
+ * the run has to have measured the code that is now.
+ */
+function plannedRefusal(
+	facts: SatisfactionFacts,
+	planned: Extract<SatisfactionValidation, { kind: "planned" }>,
+	validation: {
+		validatedDigest?: string;
+		validationPassed?: boolean;
+		codeDigest?: string;
+	},
+): SatisfactionDecision | undefined {
+	if (!planned.finalTierRequired) {
+		// A plan that asks for no final tier has no run that proves the
+		// code: the task is not satisfied, and the reason says why.
+		return {
+			satisfied: false,
+			reason: "the plan of the task asks for no final tier of the validation",
+			...validation,
+		};
+	}
+	if (planned.finalTierPending) {
+		return {
+			satisfied: false,
+			reason: "the final tier of the validation is still pending",
+			...validation,
+		};
+	}
+	if (!facts.finalRun || facts.finalRun.status !== "passed") {
+		return {
+			satisfied: false,
+			reason: "the last run of the final tier of the validation did not pass",
+			...validation,
+		};
+	}
+	if (!facts.finalRun.codeDigest) {
+		return {
+			satisfied: false,
+			reason:
+				"the last run of the final tier does not name the code it measured",
+			...validation,
+		};
+	}
+	if (facts.finalRun.codeDigest !== facts.codeDigest) {
+		return {
+			satisfied: false,
+			reason: "the code changed after the last run of the final tier",
+			...validation,
+		};
+	}
+	return undefined;
+}
+
+/**
+ * The refusal of a task that carries no plan of a validation.
+ *
+ * A task without a plan is proved by a run of the test suite, and the
+ * run has to be the run of the suite that measured the code that is
+ * now.
+ */
+function planlessRefusal(
+	facts: SatisfactionFacts,
+	validation: {
+		validatedDigest?: string;
+		validationPassed?: boolean;
+		codeDigest?: string;
+	},
+): SatisfactionDecision | undefined {
+	if (!facts.finalRun) {
+		return {
+			satisfied: false,
+			reason:
+				"the task carries no plan of a validation and no run of the test suite passed",
+			...validation,
+		};
+	}
+	if (facts.finalRun.tier !== "full") {
+		return {
+			satisfied: false,
+			reason: "the run that proves the code is not a run of the test suite",
+			...validation,
+		};
+	}
+	if (facts.finalRun.status !== "passed") {
+		return {
+			satisfied: false,
+			reason: "the run of the test suite did not pass",
+			...validation,
+		};
+	}
+	if (!facts.finalRun.codeDigest) {
+		return {
+			satisfied: false,
+			reason: "the run of the test suite does not name the code it measured",
+			...validation,
+		};
+	}
+	if (facts.finalRun.codeDigest !== facts.codeDigest) {
+		return {
+			satisfied: false,
+			reason: "the code changed after the run of the test suite",
+			...validation,
+		};
+	}
+	return undefined;
+}
+
+/**
+ * Is the work item the validation item of the task?
+ *
+ * The item of the test phase may stay open while the suites run. The
+ * validation facts carry the truth about it, so the item of the test
+ * phase of the task does not block the decision. Every other item
+ * blocks it as before.
+ */
+function isValidationItemOfTask(
+	item: OpenWorkItem,
+	validation: SatisfactionValidation,
+): boolean {
+	if (validation.kind !== "planned") return false;
+	if (validation.itemId === undefined || item.id === undefined) return false;
+	return item.id === validation.itemId;
 }
 
 /**

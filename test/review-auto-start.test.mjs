@@ -121,7 +121,12 @@ function reviewPayload() {
 function satisfiedFacts(overrides = {}) {
 	return {
 		openWorkItems: [],
-		validation: { finalTierRequired: true, finalTierPending: false, full: { status: "passed" } },
+		validation: {
+			kind: "planned",
+			finalTierRequired: true,
+			finalTierPending: false,
+			full: { status: "passed" },
+		},
 		finalRun: { status: "passed", codeDigest: "digest-of-the-code" },
 		codeDigest: "digest-of-the-code",
 		openFindings: [],
@@ -155,7 +160,12 @@ test("the decision allows the review and the commit to stay open", () => {
 test("the decision refuses while the final tier is pending or did not pass", () => {
 	const pending = evaluateSatisfaction(
 		satisfiedFacts({
-			validation: { finalTierRequired: true, finalTierPending: true, full: { status: "not-run" } },
+			validation: {
+				kind: "planned",
+				finalTierRequired: true,
+				finalTierPending: true,
+				full: { status: "not-run" },
+			},
 		}),
 	);
 	assert.equal(pending.satisfied, false);
@@ -174,6 +184,7 @@ test("the decision refuses when the plan of the task asks for no final tier", ()
 	const decision = evaluateSatisfaction(
 		satisfiedFacts({
 			validation: {
+				kind: "planned",
 				finalTierRequired: false,
 				finalTierPending: false,
 				full: { status: "not-run" },
@@ -182,6 +193,118 @@ test("the decision refuses when the plan of the task asks for no final tier", ()
 	);
 	assert.equal(decision.satisfied, false);
 	assert.match(decision.reason, /no final tier/);
+});
+
+test("the item of the test phase of the task may stay open", () => {
+	// The item of the test phase stays open while the suites run, and
+	// the validation facts carry the truth about it.
+	const decision = evaluateSatisfaction(
+		satisfiedFacts({
+			validation: {
+				kind: "planned",
+				itemId: 7,
+				finalTierRequired: true,
+				finalTierPending: false,
+				full: { status: "passed" },
+			},
+			openWorkItems: [{ id: 7, subject: "[TEST] Validate the change", kind: "test" }],
+		}),
+	);
+	assert.equal(decision.satisfied, true, decision.reason);
+});
+
+test("an item of the test phase of another task still blocks the review", () => {
+	const decision = evaluateSatisfaction(
+		satisfiedFacts({
+			validation: {
+				kind: "planned",
+				itemId: 7,
+				finalTierRequired: true,
+				finalTierPending: false,
+				full: { status: "passed" },
+			},
+			openWorkItems: [{ id: 9, subject: "[TEST] Validate the change", kind: "test" }],
+		}),
+	);
+	assert.equal(decision.satisfied, false);
+	assert.match(decision.reason, /is still open/);
+});
+
+test("a task without a plan is proved by a run of the test suite", () => {
+	const decision = evaluateSatisfaction(
+		satisfiedFacts({
+			validation: { kind: "planless", full: { status: "passed" } },
+			finalRun: {
+				status: "passed",
+				tier: "full",
+				codeDigest: "digest-of-the-code",
+			},
+		}),
+	);
+	assert.equal(decision.satisfied, true, decision.reason);
+});
+
+test("a task without a plan waits for a run of the test suite", () => {
+	const missing = evaluateSatisfaction(
+		satisfiedFacts({
+			validation: { kind: "planless", full: { status: "not-run" } },
+			finalRun: undefined,
+		}),
+	);
+	assert.equal(missing.satisfied, false);
+	assert.match(missing.reason, /no run of the test suite passed/);
+
+	const failed = evaluateSatisfaction(
+		satisfiedFacts({
+			validation: { kind: "planless", full: { status: "failed" } },
+			finalRun: {
+				status: "failed",
+				tier: "full",
+				codeDigest: "digest-of-the-code",
+			},
+		}),
+	);
+	assert.equal(failed.satisfied, false);
+	assert.match(failed.reason, /run of the test suite did not pass/);
+
+	const fast = evaluateSatisfaction(
+		satisfiedFacts({
+			validation: { kind: "planless", full: { status: "passed" } },
+			finalRun: {
+				status: "passed",
+				tier: "fast",
+				codeDigest: "digest-of-the-code",
+			},
+		}),
+	);
+	assert.equal(fast.satisfied, false);
+	assert.match(fast.reason, /not a run of the test suite/);
+
+	const changed = evaluateSatisfaction(
+		satisfiedFacts({
+			validation: { kind: "planless", full: { status: "passed" } },
+			finalRun: {
+				status: "passed",
+				tier: "full",
+				codeDigest: "digest-of-another-code",
+			},
+		}),
+	);
+	assert.equal(changed.satisfied, false);
+	assert.match(changed.reason, /code changed after the run of the test suite/);
+});
+
+test("a task whose validation is not known waits", () => {
+	const decision = evaluateSatisfaction(
+		satisfiedFacts({
+			validation: {
+				kind: "unknown",
+				reason: "more than one open plan of the session could belong to the task",
+			},
+		}),
+	);
+	assert.equal(decision.satisfied, false);
+	assert.match(decision.reason, /more than one open plan/);
 });
 
 test("the decision refuses when the code changed after the run of the final tier", () => {
@@ -264,6 +387,7 @@ function makeStarter(fixture, repo, facts = {}) {
 		openWorkItems: async () => facts.openWorkItems ?? [],
 		validation: async () =>
 			facts.validation ?? {
+				kind: "planned",
 				finalTierRequired: true,
 				finalTierPending: false,
 				full: { status: "passed" },
@@ -348,6 +472,7 @@ test("the decision of the satisfaction is made after the requirements are read",
 			scope: () => ({ taskId: "task-under-test" }),
 			openWorkItems: async () => [],
 			validation: async () => ({
+				kind: "planned",
 				finalTierRequired: true,
 				finalTierPending: false,
 				full: { status: "passed" },

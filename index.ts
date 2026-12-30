@@ -11531,7 +11531,8 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, appendFi
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import { join, dirname } from "node:path";
 import { createRequire } from "node:module";
-import { validationItemOf } from "./harness/agent-communication/review/validation-item.ts";
+import { validationSelectionOf } from "./harness/agent-communication/review/validation-item.ts";
+import { codeDigestOfRepository } from "./harness/code-digest.ts";
 const require = createRequire(import.meta.url);
 
 // --- Harness Runtime State --------------------------------------------
@@ -12211,17 +12212,41 @@ export default async function (pi: ExtensionAPI) {
 	};
 
 	/**
-	 * The item of the session that carries the validation of the task.
+	 * The selection of the validation of the task.
 	 *
 	 * The plan of the task is in the item of the test phase, and the
-	 * item that still waits for work is the one that belongs to the
-	 * work that runs. The selection fails closed: a session with two
-	 * open plans has no known validation, and the run of one task may
-	 * not satisfy another one.
+	 * ledger holds the runs of that plan. The item that carries the
+	 * plan of the work that runs is the open one, and the item of a
+	 * task that is done is the one whose last run of the final tier
+	 * measured the code that is now. A task that carries no plan is
+	 * proved by a run of the test suite that measured the code that is
+	 * now.
+	 *
+	 * The selection fails closed: a session with two open plans has no
+	 * known validation, and the run of one task may not satisfy another
+	 * one.
 	 */
-	const taskValidationItem = async (): Promise<SessionTodo | undefined> => {
+	const taskValidationSelection = async () => {
 		const items = await readSessionTodos();
-		return validationItemOf(items) as SessionTodo | undefined;
+		const ledger = sharedState.validationLedger as
+			| import("./packages/jev-judge/dist/validation-ledger.js").ValidationLedger
+			| null
+			| undefined;
+		const runs = ledger
+			? ledger.read().map((run) => ({
+					itemId: run.itemId,
+					tier: run.tier,
+					status: run.status,
+					...(run.codeDigest ? { codeDigest: run.codeDigest } : {}),
+				}))
+			: [];
+		const digest = codeDigestOfRepository(
+			canonicalWorkspace(activeExtensionContext?.cwd ?? process.cwd()),
+		);
+		return {
+			ledger,
+			selection: validationSelectionOf(items, runs, digest),
+		};
 	};
 
 	/**
@@ -12232,8 +12257,9 @@ export default async function (pi: ExtensionAPI) {
 	 * same request.
 	 */
 	const taskRequirements = async (): Promise<string> => {
-		const item = await taskValidationItem();
-		if (!item) return "";
+		const { selection } = await taskValidationSelection();
+		if (selection.kind !== "planned") return "";
+		const item = selection.item as SessionTodo;
 		return [item.subject, item.description].filter(Boolean).join("\n\n");
 	};
 
@@ -12263,6 +12289,7 @@ export default async function (pi: ExtensionAPI) {
 						(item) => item.status === "pending" || item.status === "in_progress",
 					)
 					.map((item) => ({
+						id: item.id,
 						subject: item.subject ?? "",
 						...(typeof item.metadata?.kind === "string"
 							? { kind: item.metadata.kind }
@@ -12270,13 +12297,21 @@ export default async function (pi: ExtensionAPI) {
 					}));
 			},
 			validation: async () => {
-				const ledger = sharedState.validationLedger as
-					| import("./packages/jev-judge/dist/validation-ledger.js").ValidationLedger
-					| null
-					| undefined;
-				const item = await taskValidationItem();
-				if (!ledger || !item) {
+				const { ledger, selection } = await taskValidationSelection();
+				if (selection.kind === "ambiguous") {
+					return { kind: "unknown", reason: selection.reason };
+				}
+				if (selection.kind === "planless") {
 					return {
+						kind: "planless",
+						full: { status: selection.run?.status ?? "not-run" },
+					};
+				}
+				const item = selection.item;
+				if (!ledger) {
+					return {
+						kind: "planned",
+						itemId: item.id,
 						finalTierRequired: false,
 						finalTierPending: false,
 						full: { status: "not-run" },
@@ -12284,22 +12319,32 @@ export default async function (pi: ExtensionAPI) {
 				}
 				const state = ledger.stateFor(item as never);
 				return {
+					kind: "planned",
+					itemId: item.id,
 					finalTierRequired: state.finalTierRequired,
 					finalTierPending: state.finalTierPending,
 					full: { status: state.full.status },
 				};
 			},
 			finalRun: async () => {
-				const ledger = sharedState.validationLedger as
-					| import("./packages/jev-judge/dist/validation-ledger.js").ValidationLedger
-					| null
-					| undefined;
-				const item = await taskValidationItem();
-				if (!ledger || !item) return undefined;
+				const { ledger, selection } = await taskValidationSelection();
+				if (selection.kind === "ambiguous") return undefined;
+				if (selection.kind === "planless") {
+					const run = selection.run;
+					if (!run) return undefined;
+					return {
+						status: run.status,
+						tier: run.tier,
+						...(run.codeDigest ? { codeDigest: run.codeDigest } : {}),
+					};
+				}
+				const item = selection.item;
+				if (!ledger) return undefined;
 				const run = ledger.latestFor(item.id, "full");
 				if (!run) return undefined;
 				return {
 					status: run.status,
+					tier: run.tier,
 					...(run.codeDigest ? { codeDigest: run.codeDigest } : {}),
 				};
 			},
