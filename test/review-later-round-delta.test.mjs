@@ -321,7 +321,7 @@ test("the round 2 reads the change since round 1 and not the whole change of the
 		);
 		// The findings of the last round and the answer of the agent stay.
 		assert.match(prompt, /The findings of round 1 and the answer of the agent/);
-		assert.match(prompt, /the agent: confirmed and fixed/);
+		assert.match(prompt, /the agent: confirmed: the finding is a defect/);
 	} finally {
 		fixture.cleanup();
 		home.cleanup();
@@ -424,6 +424,85 @@ test("a change that is too large is split into parts of one round, and every par
 				"the patch of the part obeys the limit of a patch",
 			);
 		}
+	} finally {
+		fixture.cleanup();
+		home.cleanup();
+		repo.cleanup();
+	}
+});
+
+test("the answers of two parts of a round stay with their own finding", async () => {
+	const repo = repository();
+	const home = temporary("later-round-home-");
+	const fixture = makeReview(repo, home, reviewPayload());
+	try {
+		// The first round is small: one file of the scope changes.
+		writeFileSync(join(repo.root, "src/app.ts"), "export const value = 2;\n");
+		const first = startReview(fixture, repo);
+		const firstRecord = await fixture.review.wait(first.jobId, 30_000);
+		assert.equal(firstRecord?.status, "completed", firstRecord?.diagnostic ?? "");
+		assert.equal(firstRecord?.round, 1);
+
+		// The change since round 1 does not fit in one patch: the file is
+		// read in two slices, and both slices name their finding F1.
+		writeBigFile(repo.root, "src/app.ts", "alpha", 6000);
+		const second = startReview(fixture, repo);
+		assert.equal(second.status, "running");
+		const records = await waitForReviews(new ReviewStore(home.dir), 3);
+		const parts = records
+			.filter((record) => record.round === 2)
+			.sort((left, right) => left.startedAt - right.startedAt);
+		assert.equal(parts.length, 2, "the file of the round is read in two slices");
+		for (const part of parts) {
+			assert.equal(part.status, "completed", part.diagnostic ?? "");
+			assert.equal(part.payload?.findings[0]?.id, "F1", "both parts name F1");
+		}
+
+		// The agent answers the finding of every part, and the two
+		// answers are not the same.
+		for (const [index, part] of parts.entries()) {
+			const outcome = await fixture.review.disposeFinding(
+				{
+					jobId: part.jobId,
+					findingId: "F1",
+					disposition: index === 0 ? "confirmed" : "rejected",
+					note:
+						index === 0
+							? "the answer of the first part"
+							: "the answer of the second part",
+					check: {
+						path: "src/app.ts",
+						line: 1,
+						result: "defect",
+						note: "the check of the part",
+					},
+					subject: "Repair the file of the part",
+				},
+				async () => ({ ok: true, todoId: 1 }),
+			);
+			assert.equal(outcome.ok, true, JSON.stringify(outcome));
+		}
+
+		// The third round names the findings of round 2, and every finding
+		// carries the answer of the job that delivered it.
+		const third = startReview(fixture, repo);
+		assert.equal(third.status, "running");
+		const thirdRecord = await fixture.review.wait(third.jobId, 30_000);
+		assert.equal(thirdRecord?.status, "completed", thirdRecord?.diagnostic ?? "");
+		assert.equal(thirdRecord?.round, 3);
+		const prompt = fixture.prompt(3);
+		assert.match(prompt, /the answer of the first part/);
+		assert.match(prompt, /the answer of the second part/);
+		// The answer of one part is not under the finding of the other one.
+		const firstAnswer = prompt.indexOf("the answer of the first part");
+		const secondAnswer = prompt.indexOf("the answer of the second part");
+		assert.ok(firstAnswer !== -1 && secondAnswer !== -1, "both answers are in the prompt");
+		const between = prompt.slice(firstAnswer, secondAnswer);
+		assert.doesNotMatch(
+			between,
+			/the agent: rejected/,
+			"the answer of the second part is not under the finding of the first one",
+		);
 	} finally {
 		fixture.cleanup();
 		home.cleanup();

@@ -31,6 +31,14 @@ export interface RoundFinding {
 	evidence: string;
 	/** The proposed repair. */
 	fix: string;
+	/**
+	 * The answer of the agent to this finding.
+	 *
+	 * The answer belongs to the finding of the job that delivered it:
+	 * two parts of a split change may name their findings with the same
+	 * id, and the answer of one of them is not the answer of the other.
+	 */
+	answer?: RoundAnswer;
 }
 
 /**
@@ -64,19 +72,20 @@ export interface RoundInput {
 	changedFiles: string[];
 	/** The manifest of the change since the last round. */
 	manifest: string[];
-	/** The findings of the last round. */
+	/** The findings of the last round, each with the answer to it. */
 	findings: RoundFinding[];
-	/** The answers of the agent to the findings of the last round. */
-	answers: RoundAnswer[];
 }
 
 /**
  * The words of an answer.
  */
 function answerWords(answer: RoundAnswer): string {
+	// A confirmation says that the finding is a defect. It is not a
+	// proof that the defect is repaired, and the reviewer is told what
+	// the agent knows.
 	const disposition =
 		answer.disposition === "confirmed"
-			? "confirmed and fixed"
+			? "confirmed: the finding is a defect"
 			: answer.disposition === "rejected"
 				? "rejected: the code is right there"
 				: "not checked yet";
@@ -129,10 +138,9 @@ export function roundInstruction(input: RoundInput): string {
 			lines.push(`The findings of round ${previous} and the answer of the agent to each of them:`);
 			for (const finding of input.findings) {
 				lines.push(`  ${finding.id} (${finding.severity}, ${finding.path}): ${finding.evidence}`);
-				const answer = input.answers.find((entry) => entry.findingId === finding.id);
 				lines.push(
-					answer
-						? `    the agent: ${answerWords(answer)}`
+					finding.answer
+						? `    the agent: ${answerWords(finding.answer)}`
 						: "    the agent: the finding was not checked yet",
 				);
 			}

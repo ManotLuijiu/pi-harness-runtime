@@ -3575,7 +3575,6 @@ export class ReviewRuntime {
 				changedFiles: [],
 				manifest: [],
 				findings: [],
-				answers: [],
 			}),
 				later: false,
 				priorFindings: [],
@@ -3584,15 +3583,24 @@ export class ReviewRuntime {
 		const previous = this.previousRoundRecords(taskId, round);
 		const baseline = previous[0];
 		const delta = this.deltaSince(baseline, capture);
-		const findings: RoundFinding[] = previous.flatMap((record) =>
-			(record.payload?.findings ?? []).map((finding) => ({
-				id: finding.id,
-				severity: finding.severity,
-				path: finding.path,
-				evidence: finding.evidence,
-				fix: finding.fix,
-			})),
-		);
+		// The answer of the agent belongs to the finding of the job that
+		// delivered it: two parts of a split change may name their
+		// findings with the same id, and the answer of one of them is not
+		// the answer of the other one.
+		const findings: RoundFinding[] = previous.flatMap((record) => {
+			const answers = this.answersOf(record.jobId);
+			return (record.payload?.findings ?? []).map((finding) => {
+				const answer = answers.find((entry) => entry.findingId === finding.id);
+				return {
+					id: finding.id,
+					severity: finding.severity,
+					path: finding.path,
+					evidence: finding.evidence,
+					fix: finding.fix,
+					...(answer ? { answer } : {}),
+				};
+			});
+		});
 		return {
 			files: delta.files,
 			entries: delta.entries,
@@ -3607,7 +3615,6 @@ export class ReviewRuntime {
 			changedFiles: delta.files,
 			manifest: delta.manifest,
 			findings,
-			answers: previous.flatMap((record) => this.answersOf(record.jobId)),
 			}),
 			later: true,
 			priorFindings: findings.map((finding) => ({

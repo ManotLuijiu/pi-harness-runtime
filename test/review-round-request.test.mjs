@@ -42,6 +42,7 @@ import { AuthorshipRegistry } from "../harness/agent-communication/review/author
 import { ReviewRuntime } from "../harness/agent-communication/review/runtime.ts";
 import { ReviewStore } from "../harness/agent-communication/review/store.ts";
 import { RoundStore } from "../harness/agent-communication/review/rounds.ts";
+import { roundInstruction } from "../harness/agent-communication/review/round-request.ts";
 
 function temporary(prefix) {
 	const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -243,7 +244,7 @@ test("the request of round 2 names the findings of round 1, the answers and the 
 		assert.match(prompt, /src\/app\.ts/);
 		assert.match(prompt, /The findings of round 1 and the answer of the agent/);
 		assert.match(prompt, /F1 \(high, src\/app\.ts\)/);
-		assert.match(prompt, /the agent: confirmed and fixed/);
+		assert.match(prompt, /the agent: confirmed: the finding is a defect/);
 		assert.match(prompt, /the change since the last round/);
 		// The patch of the change since round 1 carries the repair.
 		assert.match(prompt, /export const fixed = true;/);
@@ -252,6 +253,56 @@ test("the request of round 2 names the findings of round 1, the answers and the 
 		home.cleanup();
 		repo.cleanup();
 	}
+});
+
+test("the answer of a finding belongs to the finding of the job that delivered it", () => {
+	// Two parts of a split change may name their findings with the same
+	// id. The answer of one of them is not the answer of the other one.
+	const instruction = roundInstruction({
+		round: 2,
+		previousRound: 1,
+		changedFiles: ["src/app.ts", "src/other.ts"],
+		manifest: [],
+		findings: [
+			{
+				id: "F1",
+				severity: "high",
+				path: "src/app.ts",
+				evidence: "the finding of the first part",
+				fix: "repair the first part",
+				answer: {
+					findingId: "F1",
+					disposition: "confirmed",
+					note: "the answer of the first part",
+				},
+			},
+			{
+				id: "F1",
+				severity: "high",
+				path: "src/other.ts",
+				evidence: "the finding of the second part",
+				fix: "repair the second part",
+				answer: {
+					findingId: "F1",
+					disposition: "rejected",
+					note: "the answer of the second part",
+				},
+			},
+		],
+	});
+	assert.match(
+		instruction,
+		/the agent: confirmed: the finding is a defect - the answer of the first part/,
+		"the first finding carries the answer of its own job",
+	);
+	assert.match(
+		instruction,
+		/the agent: rejected: the code is right there - the answer of the second part/,
+		"the second finding carries the answer of its own job",
+	);
+	// A confirmation is a confirmation: it is not a proof that the defect
+	// is repaired.
+	assert.doesNotMatch(instruction, /confirmed and fixed/);
 });
 
 test("the request of round 3 asks for the two fields of the rule of the owner", async () => {
