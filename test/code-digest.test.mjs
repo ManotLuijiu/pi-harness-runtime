@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	changedPathsOfRepository,
+	codeDigestOfCommit,
 	codeDigestOfPaths,
 	digestOfScope,
 	hashOfFileContent,
@@ -187,4 +188,33 @@ test("the script records the digest of the code of the run", () => {
 	assert.ok(record.codeDigest.length === 64, "the digest is a sha256 of the scope");
 	assert.deepEqual(record.codeFiles, [scope]);
 	rmSync(root, { recursive: true, force: true });
+});
+
+test("the digest of a commit is the digest of the code that the commit carries", () => {
+	const root = gitRepo();
+	try {
+		writeFileSync(join(root, "a.ts"), "export const a = 1;\n");
+		execFileSync("git", ["add", "-A"], { cwd: root });
+		execFileSync("git", ["commit", "-q", "-m", "first"], { cwd: root });
+		const commit = execFileSync("git", ["rev-parse", "HEAD"], {
+			cwd: root,
+			encoding: "utf8",
+		}).trim();
+		const committed = codeDigestOfCommit(root, commit, ["a.ts"]);
+		// The worktree holds another code than the commit: the digest of
+		// the commit stays the digest of the committed code.
+		writeFileSync(join(root, "a.ts"), "export const a = 2;\n");
+		assert.equal(
+			codeDigestOfCommit(root, commit, ["a.ts"]),
+			committed,
+			"the commit carries the code it was committed with",
+		);
+		assert.notEqual(
+			codeDigestOfPaths(root, ["a.ts"]),
+			committed,
+			"the worktree holds another code",
+		);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
 });

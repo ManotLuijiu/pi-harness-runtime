@@ -38,6 +38,7 @@ function world(overrides = {}) {
 	return {
 		validation: () => ({ digest: "digest-a", passed: true }),
 		pushDigest: () => "digest-a",
+		pushDigestOfCommit: () => "digest-a",
 		ownOpenFindings: () => 0,
 		codexRequestedChanges: () => false,
 		openUnreviewedPushes: () => 0,
@@ -152,13 +153,49 @@ test("the suites have to pass on exactly the code that is pushed", () => {
 	} finally {
 		cleanup(red.root);
 	}
-	const other = service({ world: { pushDigest: () => "digest-b" } });
+	// The code of the commit is not the code that the suites measured:
+	// the push does not go.
+	const other = service({
+		world: { pushDigestOfCommit: () => "digest-b" },
+	});
 	try {
 		const outcome = other.service.authorize(request());
 		assert.equal(outcome.kind, "refused");
 		assert.match(outcome.reasons.join(" "), /digests differ/);
 	} finally {
 		cleanup(other.root);
+	}
+});
+
+test("the push is judged on the code of the commit and not on the worktree", () => {
+	// The worktree holds a code that the suites never measured, and the
+	// commit carries the code that they measured: the push goes, because
+	// the commit is what the branch receives.
+	const good = service({
+		world: {
+			pushDigest: () => "digest-worktree",
+			pushDigestOfCommit: () => "digest-a",
+		},
+	});
+	try {
+		const outcome = good.service.authorize(request());
+		assert.equal(outcome.kind, "authorized");
+	} finally {
+		cleanup(good.root);
+	}
+	// The commit carries another code: the push does not go.
+	const bad = service({
+		world: {
+			pushDigest: () => "digest-a",
+			pushDigestOfCommit: () => "digest-other",
+		},
+	});
+	try {
+		const outcome = bad.service.authorize(request());
+		assert.equal(outcome.kind, "refused");
+		assert.match(outcome.reasons.join(" "), /digests differ/);
+	} finally {
+		cleanup(bad.root);
 	}
 });
 

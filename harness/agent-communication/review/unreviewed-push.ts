@@ -64,8 +64,21 @@ export interface UnreviewedPushWorld {
 	validation(todoId: string): { digest: string; passed: boolean };
 	/**
 	 * The digest of the code that would be pushed.
+	 *
+	 * It is the digest of the worktree, and it is a preview: the code
+	 * of a commit is the code of its tree, and the tree is not the
+	 * worktree.
 	 */
 	pushDigest(): string;
+	/**
+	 * The digest of the code that a commit carries, over the paths of
+	 * the change.
+	 *
+	 * The caller owns the commit and names it, so the authorization is
+	 * made of the code that is pushed and not of the code that the
+	 * worktree happens to hold.
+	 */
+	pushDigestOfCommit(commit: string, paths: readonly string[]): string;
 	/**
 	 * The open findings of the own reviewer of the writer.
 	 *
@@ -271,10 +284,22 @@ export class UnreviewedPushService {
 	 */
 	private factsOf(request: UnreviewedPushDecisionRequest): UnreviewedFacts {
 		const validation = this.world.validation(request.todoId);
+		// A push names its commit, and the code of the push is the code
+		// of the tree of that commit. A decision is made before the
+		// commit exists, and it reads the worktree: it is a preview of
+		// the push, and the authorization reads the commit itself.
+		const named = request as UnreviewedPushDecisionRequest & { commit?: string };
+		const commit = typeof named.commit === "string" ? named.commit : undefined;
 		return {
 			validationDigest: validation.digest,
 			validationPassed: validation.passed,
-			pushDigest: this.world.pushDigest(),
+			pushDigest:
+				commit === undefined
+					? this.world.pushDigest()
+					: this.world.pushDigestOfCommit(
+							commit,
+							request.files.map((file) => file.path),
+						),
 			ownOpenFindings: this.world.ownOpenFindings(request.todoId),
 			codexRequestedChanges: this.world.codexRequestedChanges(request.todoId),
 			openUnreviewedPushes: this.world.openUnreviewedPushes(),

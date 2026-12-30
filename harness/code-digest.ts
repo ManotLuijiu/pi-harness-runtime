@@ -152,6 +152,54 @@ export function codeDigestOfRepository(root: string): string {
 }
 
 /**
+ * The hash of the content of a file at a revision.
+ *
+ * The content comes from the tree of the revision and not from the
+ * worktree: a commit names the code that it carries, and the worktree
+ * may hold something else already.
+ */
+export function hashOfFileAtRevision(
+	root: string,
+	revision: string,
+	path: string,
+): string | undefined {
+	try {
+		const content = execFileSync("git", ["-C", root, "show", `${revision}:${path}`], {
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "ignore"],
+			maxBuffer: 64 * 1024 * 1024,
+		});
+		return createHash("sha256").update(content).digest("hex");
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * The digest of the code that a commit carries, over the given paths.
+ *
+ * The paths are the scope of the run of the validation, so the digest
+ * of the commit and the digest of the validation can be compared: the
+ * same files, the same function, two moments. A commit that does not
+ * exist, or a path that the commit does not carry, has no digest.
+ */
+export function codeDigestOfCommit(
+	root: string,
+	commit: string,
+	paths: readonly string[],
+): string {
+	const entries: CodeScopeEntry[] = [];
+	for (const path of paths) {
+		const relativePath = toRelativePath(root, path);
+		if (!relativePath || isBuildOutputPath(relativePath)) continue;
+		const hash = hashOfFileAtRevision(root, commit, relativePath);
+		if (hash === undefined) continue;
+		entries.push({ path: relativePath, hash });
+	}
+	return digestOfScope(entries);
+}
+
+/**
  * The path of a file, relative to the root, with POSIX separators.
  *
  * A relative path is relative to the root, not to the working

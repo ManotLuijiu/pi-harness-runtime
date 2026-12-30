@@ -91,6 +91,7 @@ function world(overrides = {}) {
 	return {
 		validation: () => ({ digest: "digest-a", passed: true }),
 		pushDigest: () => "digest-a",
+		pushDigestOfCommit: () => "digest-a",
 		ownOpenFindings: () => 0,
 		codexRequestedChanges: () => false,
 		openUnreviewedPushes: () => 0,

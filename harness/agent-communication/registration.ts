@@ -26,7 +26,7 @@ import { JobStore } from "./store.ts";
 import type { AgentCommunicationToolOptions } from "./tools.ts";
 import type { ConsultSender } from "./types.ts";
 import { ReviewAutoStarter } from "./review/auto-starter.ts";
-import { codeDigestOfRepository } from "../code-digest.ts";
+import { codeDigestOfCommit, codeDigestOfRepository } from "../code-digest.ts";
 import { AgentEventEmitter } from "../agent-events.ts";
 import { AvailabilityTracker } from "./review/availability.ts";
 import { ReviewQueue } from "./review/queue.ts";
@@ -292,6 +292,15 @@ export function registerAgentCommunication(
 			// that the ledger recorded.
 			pushDigest: () =>
 				codeDigestOfRepository(canonicalWorkspace(options.workspace())),
+			// The digest of the code that a commit carries: the push
+			// carries the tree of the commit, and the tree is not the
+			// worktree.
+			pushDigestOfCommit: (commit: string, paths: readonly string[]) =>
+				codeDigestOfCommit(
+					canonicalWorkspace(options.workspace()),
+					commit,
+					paths,
+				),
 			// The findings of the own reviewer of the writer that are
 			// still open: they belong to the todo of the task.
 			ownOpenFindings: (todoId: string) =>
