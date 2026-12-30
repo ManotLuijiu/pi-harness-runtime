@@ -407,6 +407,14 @@ export interface ReviewVerdictMeta {
 	digest: string;
 	/** The words of the reviewer. */
 	message?: string;
+	/**
+	 * The scope of the review the verdict comes from.
+	 *
+	 * The scope tells the reader of the gate how far the verdict
+	 * reaches: an approval of a part of the task is not an approval of
+	 * the whole task.
+	 */
+	scopeId?: string;
 }
 
 /**
@@ -2633,6 +2641,7 @@ export class ReviewRuntime {
 				jobId: record.jobId,
 				digest,
 				message: aggregate.message,
+				...(record.scopeId ? { scopeId: record.scopeId } : {}),
 			});
 		} catch (error) {
 			this.log(

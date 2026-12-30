@@ -97,6 +97,14 @@ export interface WriteReviewStatus {
 	/** The digest of the code the verdict is about. */
 	verdictDigest?: string;
 	/**
+	 * The scope of the review the verdict comes from.
+	 *
+	 * An approval of a part of the task is not an approval of the
+	 * project: the files outside the part were never read. The scope
+	 * tells the reader of the gate how far the approval reaches.
+	 */
+	verdictScope?: string;
+	/**
 	 * A release by the rule of the owner.
 	 *
 	 * The release is not a verdict: the reviewer did not approve the

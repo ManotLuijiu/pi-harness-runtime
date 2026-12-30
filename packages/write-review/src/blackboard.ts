@@ -143,6 +143,7 @@ export class WriteReviewBlackboard {
 			source?: VerdictSource;
 			jobId?: string;
 			digest?: string;
+			scope?: string;
 		},
 	): void {
 		if (!this.status) return;
@@ -151,6 +152,7 @@ export class WriteReviewBlackboard {
 		if (meta?.source) this.status.verdictSource = meta.source;
 		if (meta?.jobId) this.status.verdictJobId = meta.jobId;
 		if (meta?.digest) this.status.verdictDigest = meta.digest;
+		if (meta?.scope) this.status.verdictScope = meta.scope;
 
 		switch (verdict) {
 			case "approved":

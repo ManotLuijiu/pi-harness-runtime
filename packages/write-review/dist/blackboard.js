@@ -133,6 +133,8 @@ export class WriteReviewBlackboard {
             this.status.verdictJobId = meta.jobId;
         if (meta?.digest)
             this.status.verdictDigest = meta.digest;
+        if (meta?.scope)
+            this.status.verdictScope = meta.scope;
         switch (verdict) {
             case "approved":
                 this.status.phase = "approved";

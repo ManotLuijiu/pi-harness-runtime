@@ -338,7 +338,13 @@ export function registerAgentCommunication(
 			// review: the code copies it, and the agent has no tool that
 			// writes it.
 			gate: (verdict, meta) => {
-				writeVerdictToGate(options.workspace(), verdict, meta);
+				// The scope of the review travels with the verdict: an
+				// approval of a part of the task does not approve the
+				// whole task.
+				writeVerdictToGate(options.workspace(), verdict, {
+					...meta,
+					...(meta.scopeId ? { scope: meta.scopeId } : {}),
+				});
 			},
 			// A release by the rule of the owner reaches the gate of the
 			// write review beside the verdict of the reviewer: it is

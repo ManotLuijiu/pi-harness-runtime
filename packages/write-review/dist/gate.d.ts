@@ -19,9 +19,21 @@ export interface GateResult {
     message?: string;
 }
 /**
- * Check if build is allowed
+ * The scope of a review that is about the whole task.
+ *
+ * A review of a part of the task is about that part: the files outside
+ * of it were never read, and its approval does not approve the project.
  */
-export declare function checkBuildGate(command: string, blackboard: WriteReviewBlackboard): GateResult;
+export declare const WHOLE_TASK_SCOPE = "task-diff";
+/**
+ * Check if build is allowed
+ *
+ * An approval is about the code it was given for: the digest of the
+ * candidate has to be the digest of the approval, and the scope of the
+ * approval has to be the whole task. An approval of another candidate or
+ * of another scope is not an approval of this build.
+ */
+export declare function checkBuildGate(command: string, blackboard: WriteReviewBlackboard, candidateDigest?: string): GateResult;
 /**
  * Format gate rejection message
  */

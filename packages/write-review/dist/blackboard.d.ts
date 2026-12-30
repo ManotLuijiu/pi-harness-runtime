@@ -54,6 +54,7 @@ export declare class WriteReviewBlackboard {
         source?: VerdictSource;
         jobId?: string;
         digest?: string;
+        scope?: string;
     }): void;
     /**
      * Record a release by the rule of the owner.

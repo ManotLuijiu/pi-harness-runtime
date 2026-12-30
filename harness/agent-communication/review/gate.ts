@@ -29,6 +29,14 @@ export interface GateVerdict {
 	digest: string;
 	/** The words of the reviewer. */
 	message?: string;
+	/**
+	 * The scope of the review the verdict comes from.
+	 *
+	 * An approval of a part of the task is not an approval of the
+	 * project: the files outside the part were never read. The scope
+	 * tells the reader of the gate how far the approval reaches.
+	 */
+	scope?: string;
 }
 
 /**
@@ -61,6 +69,7 @@ export function writeVerdictToGate(
 		source: "reviewer",
 		jobId: meta.jobId,
 		digest: meta.digest,
+		...(meta.scope ? { scope: meta.scope } : {}),
 	});
 }
 

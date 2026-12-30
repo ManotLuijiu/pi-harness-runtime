@@ -34,9 +34,21 @@ export function isBuildCommand(command) {
     return BUILD_COMMANDS.some((cmd) => lower.includes(cmd.toLowerCase()));
 }
 /**
- * Check if build is allowed
+ * The scope of a review that is about the whole task.
+ *
+ * A review of a part of the task is about that part: the files outside
+ * of it were never read, and its approval does not approve the project.
  */
-export function checkBuildGate(command, blackboard) {
+export const WHOLE_TASK_SCOPE = "task-diff";
+/**
+ * Check if build is allowed
+ *
+ * An approval is about the code it was given for: the digest of the
+ * candidate has to be the digest of the approval, and the scope of the
+ * approval has to be the whole task. An approval of another candidate or
+ * of another scope is not an approval of this build.
+ */
+export function checkBuildGate(command, blackboard, candidateDigest) {
     if (!isBuildCommand(command)) {
         return { allowed: true };
     }
@@ -46,6 +58,25 @@ export function checkBuildGate(command, blackboard) {
         return { allowed: true };
     }
     if (status.phase === "approved") {
+        if (status.verdictScope &&
+            status.verdictScope !== WHOLE_TASK_SCOPE) {
+            return {
+                allowed: false,
+                reason: "REVIEW_SCOPE",
+                currentPhase: status.phase,
+                message: `Build blocked. The approval is about "${status.verdictScope}" and not about the whole task.`,
+            };
+        }
+        if (candidateDigest &&
+            status.verdictDigest &&
+            candidateDigest !== status.verdictDigest) {
+            return {
+                allowed: false,
+                reason: "REVIEW_STALE",
+                currentPhase: status.phase,
+                message: "Build blocked. The approval is about another version of the code.",
+            };
+        }
         return {
             allowed: true,
             currentPhase: status.phase,

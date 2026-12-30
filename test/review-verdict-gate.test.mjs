@@ -50,6 +50,7 @@ import {
 	AGENT_REVIEW_DISPOSITION_TOOL,
 } from "../harness/agent-communication/review/tools.ts";
 import { WriteReviewBlackboard } from "../packages/write-review/dist/index.js";
+import { checkBuildGate } from "../packages/write-review/dist/index.js";
 
 function temporary(prefix) {
 	const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -223,6 +224,69 @@ test("the verdict of the reviewer reaches the gate of the project", async () => 
 		assert.equal(status.verdictJobId, started.jobId);
 		assert.ok(status.verdictDigest, "the gate names the code the verdict is about");
 		assert.equal(status.phase, "changes_requested");
+	} finally {
+		fixture.cleanup();
+		home.cleanup();
+		repo.cleanup();
+	}
+});
+
+test("an approval of a part of the task does not approve the project", async () => {
+	const repo = repository();
+	const home = temporary("verdict-gate-home-");
+	const fixture = makeReview(repo, home);
+	try {
+		writeFileSync(join(repo.root, "src/app.ts"), "export const value = 2;\n");
+		const started = fixture.review.start({
+			target: "codex",
+			scope: "chunk",
+			chunkId: "chunk-1",
+			requirements: "the change of the task",
+			workspace: repo.root,
+			sender: SENDER,
+		});
+		assert.equal(started.status, "running");
+		const record = await fixture.review.wait(started.jobId, 30_000);
+		assert.equal(record?.status, "completed", record?.diagnostic ?? "the review did not finish");
+
+		const blackboard = new WriteReviewBlackboard(repo.root);
+		blackboard.load();
+		// The approval of the chunk is copied as it is, and the scope
+		// travels with it: the reader of the gate knows how far the
+		// approval reaches.
+		blackboard.setVerdict("approved", "the chunk is fine", {
+			source: "reviewer",
+			jobId: started.jobId,
+			digest: "digest-of-the-chunk",
+			scope: "chunk-1",
+		});
+		const status = gateStatus(repo);
+		assert.equal(status.verdict, "approved", "the verdict is copied");
+		assert.equal(status.verdictScope, "chunk-1", "the gate names the scope of the verdict");
+
+		const blocked = checkBuildGate("npm run build", blackboard);
+		assert.equal(blocked.allowed, false, "a build waits for the approval of the whole task");
+		assert.equal(blocked.reason, "REVIEW_SCOPE");
+
+		// The approval of the whole task with the digest of the code of
+		// the moment allows the build.
+		blackboard.setVerdict("approved", "the task is fine", {
+			source: "reviewer",
+			jobId: started.jobId,
+			digest: "digest-of-the-code",
+			scope: "task-diff",
+		});
+		const allowed = checkBuildGate("npm run build", blackboard, "digest-of-the-code");
+		assert.equal(allowed.allowed, true, "the approval of the whole task allows the build");
+
+		// An approval of another version of the code does not allow it.
+		const stale = checkBuildGate(
+			"npm run build",
+			blackboard,
+			"digest-of-another-code",
+		);
+		assert.equal(stale.allowed, false, "an approval of another code does not allow the build");
+		assert.equal(stale.reason, "REVIEW_STALE");
 	} finally {
 		fixture.cleanup();
 		home.cleanup();
