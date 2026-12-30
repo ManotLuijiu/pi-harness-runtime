@@ -359,6 +359,34 @@ test("the tool of the outside review returns the whole attempt", async () => {
 			/never close a task and they never approve anything/,
 			"the findings stay data",
 		);
+		// The detail of every part is named: the summary, the coverage
+		// and the limitations of the part, and not only the union of
+		// them.
+		assert.match(
+			text,
+			/summary: The part of the change has a defect\./,
+			"the summary of the part is named",
+		);
+		assert.match(
+			text,
+			/summary: The part of the change is sound\./,
+			"the summary of the second part is named",
+		);
+		assert.match(
+			text,
+			/\s+- src\/app\.ts/,
+			"the coverage of the part is named",
+		);
+		assert.match(
+			text,
+			/The reviewer did not run the tests\./,
+			"the limitation of the part is named",
+		);
+		assert.match(
+			text,
+			/outstanding:\n\s+- src\/third\.ts/,
+			"the files that the part did not carry are named",
+		);
 	} finally {
 		fixture.cleanup();
 		rmSync(repo.root, { recursive: true, force: true });
@@ -492,6 +520,91 @@ test("an attempt that is not read completely is blocked", async () => {
 			attempt.verdict,
 			"blocked",
 			"a change that is not read completely is blocked",
+		);
+	} finally {
+		fixture.cleanup();
+		rmSync(repo.root, { recursive: true, force: true });
+	}
+});
+
+test("the response of an attempt names the files that the review left out", async () => {
+	const repo = repository();
+	const fixture = makeReview({
+		scope: () =>
+			taskScope(repo.revision, [
+				"src/app.ts",
+				"src/other.ts",
+				"src/third.ts",
+				"dist/build.js",
+			]),
+	});
+	try {
+		writeChange(repo);
+		writeAnswers(fixture);
+		const tool = agentReviewTool({
+			runtime: fixture.review,
+			sender: () => SENDER,
+			workspace: () => repo.root,
+			waitMs: 30_000,
+		});
+		const result = await tool.execute("call-1", {
+			target: "codex",
+			scope: "chunk",
+			chunkId: "chunk-1",
+			requirements: "the task adds a value to the module",
+		});
+		const text = result.content[0].text;
+		// The build output is not read, and the response says so: a
+		// reader of the review knows what it did not cover.
+		assert.match(text, /excluded:/, "the excluded files are named");
+		assert.match(text, /dist\/build\.js/, "the excluded file is named");
+	} finally {
+		fixture.cleanup();
+		rmSync(repo.root, { recursive: true, force: true });
+	}
+});
+
+test("the response of an attempt names the reason of a blocked part", async () => {
+	const repo = repository();
+	const fixture = makeReview({
+		scope: () =>
+			taskScope(repo.revision, ["src/app.ts", "src/other.ts", "src/third.ts"]),
+	});
+	try {
+		writeChange(repo);
+		writeAnswers(fixture);
+		// The second part is blocked: the reader of the response has to
+		// know why the part did not answer.
+		writeFileSync(
+			fixture.codex + ".answer.2",
+			codexAnswer(
+				reviewPayload({
+					verdict: "blocked",
+					summary: "The part of the change could not be read.",
+					coverage: ["src/third.ts"],
+					findings: [],
+					reason: "the reviewer could not read the file of the part",
+				}),
+			),
+			"utf8",
+		);
+		const tool = agentReviewTool({
+			runtime: fixture.review,
+			sender: () => SENDER,
+			workspace: () => repo.root,
+			waitMs: 30_000,
+		});
+		const result = await tool.execute("call-1", {
+			target: "codex",
+			scope: "chunk",
+			chunkId: "chunk-1",
+			requirements: "the task adds a value to the module",
+		});
+		const text = result.content[0].text;
+		assert.match(
+			text,
+			/reason: the reviewer could not read the file of the part/,
+			"the blocked reason of the part is named",
 		);
 	} finally {
 		fixture.cleanup();

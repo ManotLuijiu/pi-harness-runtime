@@ -280,6 +280,20 @@ export function reviewText(
 }
 
 /**
+ * Name a list of the part of a review.
+ *
+ * The list is named under its own label, so that a reader knows what it
+ * is: the coverage of a part is not the coverage of the attempt, and a
+ * file that the policy held back is not a file the change was not read
+ * of.
+ */
+function pushList(lines: string[], label: string, entries: readonly string[] | undefined): void {
+	if (!entries || entries.length === 0) return;
+	lines.push(`  ${label}:`);
+	for (const entry of entries) lines.push(`    - ${entry}`);
+}
+
+/**
  * The text of a whole attempt of a review.
  *
  * A change that is too large for one review is read in parts, and the
@@ -313,6 +327,25 @@ export function attemptText(
 				`${part.payload ? ` verdict=${part.payload.verdict}` : ""}` +
 				`${part.stale ? " (stale)" : ""}`,
 		);
+		// The detail of every part is named: a reader that resumes a
+		// timed-out attempt has to know what each part read, what it
+		// could not read and why it says so.
+		if (part.payload?.summary) {
+			lines.push(`  summary: ${part.payload.summary}`);
+		}
+		pushList(lines, "coverage", part.payload?.coverage);
+		pushList(lines, "limitations", part.payload?.limitations);
+		if (part.payload?.reason) {
+			lines.push(`  reason: ${part.payload.reason}`);
+		}
+		if (part.diagnostic) {
+			lines.push(`  diagnostic: ${part.diagnostic}`);
+		}
+		pushList(lines, "problems", part.problems);
+		pushList(lines, "excluded", part.excludedFiles);
+		pushList(lines, "withheld", part.withheld);
+		pushList(lines, "uncovered", part.uncovered);
+		pushList(lines, "outstanding", part.undeliveredFiles);
 	}
 	if (attempt.status === "running") {
 		const running = attempt.parts.find((part) => part.status === "running");
@@ -329,26 +362,8 @@ export function attemptText(
 		);
 		for (const path of attempt.undeliveredFiles) lines.push(`  - ${path}`);
 	}
-	const summaries: string[] = [];
-	const coverage: string[] = [];
-	const limitations: string[] = [];
-	for (const part of attempt.parts) {
-		if (!part.payload) continue;
-		summaries.push(part.payload.summary);
-		coverage.push(...part.payload.coverage);
-		limitations.push(...part.payload.limitations);
-	}
-	if (summaries.length > 0) {
-		lines.push("");
-		lines.push(`Summary: ${summaries.join(" ")}`);
-	}
-	if (coverage.length > 0) {
-		lines.push("Coverage:");
-		for (const entry of coverage) lines.push(`  - ${entry}`);
-	}
-	if (limitations.length > 0) {
-		lines.push("Limitations:");
-		for (const entry of limitations) lines.push(`  - ${entry}`);
+	if (attempt.summary) {
+		lines.push(`Summary of the attempt: ${attempt.summary}`);
 	}
 	lines.push(`Findings (${attempt.findings.length}):`);
 	for (const { jobId, finding } of attempt.findings) {
