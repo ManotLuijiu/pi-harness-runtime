@@ -554,14 +554,17 @@ interface ReviewRoundScope {
 	/** Whether the round reads a change since the round before it. */
 	later: boolean;
 	/**
-	 * The ids of the findings of the earlier rounds.
+	 * The findings of the earlier rounds: the id of the finding and the
+	 * file it was about.
 	 *
 	 * A later round carries those findings forward and judges them
 	 * again, and the file of such a finding is often not in the change
-	 * of the later round. The id says that the reviewer judged a
-	 * finding that an earlier round read.
+	 * of the later round. The id and the file say that the reviewer
+	 * judged a finding that an earlier round read: the file is part of
+	 * the identity, because the ids of the findings of the different
+	 * rounds may collide.
 	 */
-	priorFindingIds: string[];
+	priorFindings: { id: string; path: string }[];
 }
 
 /**
@@ -2232,7 +2235,7 @@ export class ReviewRuntime {
 					// carries them forward and judges them again, and
 					// their files are often not in the change of this
 					// round.
-					priorFindingIds: context.roundScope.priorFindingIds,
+					priorFindings: context.roundScope.priorFindings,
 				});
 			} catch (error) {
 				// A validation that throws is a failure of the review: the
@@ -3516,7 +3519,7 @@ export class ReviewRuntime {
 				manifest: capture.manifest,
 				instruction: "",
 				later: false,
-				priorFindingIds: [],
+				priorFindings: [],
 			};
 		}
 		if (round <= 1) {
@@ -3532,7 +3535,7 @@ export class ReviewRuntime {
 				answers: [],
 			}),
 				later: false,
-				priorFindingIds: [],
+				priorFindings: [],
 			};
 		}
 		const previous = this.previousRoundRecords(taskId, round);
@@ -3564,7 +3567,10 @@ export class ReviewRuntime {
 			answers: previous.flatMap((record) => this.answersOf(record.jobId)),
 			}),
 			later: true,
-			priorFindingIds: findings.map((finding) => finding.id),
+			priorFindings: findings.map((finding) => ({
+				id: finding.id,
+				path: finding.path,
+			})),
 		};
 	}
 

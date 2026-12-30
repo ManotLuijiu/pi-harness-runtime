@@ -362,7 +362,20 @@ function isStringList(value: unknown): value is string[] {
  */
 export function validateReviewReply(
 	text: string,
-	options: { patchFiles: readonly string[]; priorFindingIds?: readonly string[] },
+	options: {
+		patchFiles: readonly string[];
+		/**
+		 * The findings of the earlier rounds: the id of the finding and
+		 * the file it was about.
+		 *
+		 * A later round carries the findings of the earlier rounds
+		 * forward and judges them again. The id alone does not name the
+		 * finding: the ids of the findings of the different rounds may
+		 * collide, and a finding of another file that borrows the id of
+		 * a carried one is not the finding that was carried.
+		 */
+		priorFindings?: readonly { id: string; path: string }[];
+	},
 ): ReviewValidation {
 	const problems: string[] = [];
 	const parsed = extractJsonObject(text);
@@ -411,7 +424,7 @@ export function validateReviewReply(
 		options.patchFiles,
 		problems,
 		refused,
-		options.priorFindingIds ?? [],
+		options.priorFindings ?? [],
 	);
 	// The verdict has to agree with the findings it carries. A finding
 	// that was refused is a finding the reviewer made: the verdict may
@@ -463,7 +476,7 @@ function readFindings(
 	patchFiles: readonly string[],
 	problems: string[],
 	refused: { id: string; path: string }[],
-	priorFindingIds: readonly string[] = [],
+	priorFindings: readonly { id: string; path: string }[] = [],
 ): ReviewFinding[] {
 	if (value === undefined) {
 		problems.push("the review has no findings: it must be a list, empty when there are none");
@@ -477,9 +490,19 @@ function readFindings(
 	// The findings of the earlier rounds: a later round carries them
 	// forward and judges them again, and the file of such a finding is
 	// often not in the change of the later round. The id of the finding
-	// says that the reviewer judged a finding that an earlier round
-	// read, so it is a finding of this review.
-	const prior = new Set(priorFindingIds);
+	// and the file it was about say that the reviewer judged a finding
+	// that an earlier round read, so it is a finding of this review.
+	//
+	// The file is part of the identity: the ids of the findings of the
+	// different rounds may collide, and a finding of another file that
+	// borrows the id of a carried one is not the finding that was
+	// carried.
+	const prior = new Map<string, string[]>();
+	for (const finding of priorFindings) {
+		const paths = prior.get(finding.id) ?? [];
+		paths.push(finding.path);
+		prior.set(finding.id, paths);
+	}
 	const findings: ReviewFinding[] = [];
 	const seen = new Set<string>();
 	for (const [index, entry] of value.entries()) {
@@ -532,7 +555,8 @@ function readFindings(
 			problems.push(`finding ${findingId} has no proposed fix`);
 			continue;
 		}
-		if (!scope.has(findingPath) && !prior.has(findingId)) {
+		const carriedPaths = prior.get(findingId) ?? [];
+		if (!scope.has(findingPath) && !carriedPaths.includes(findingPath)) {
 			// The reviewer named a file it did not read: the finding
 			// cannot be checked and is kept out of the review. It is
 			// named, so that the reader knows that it was there.

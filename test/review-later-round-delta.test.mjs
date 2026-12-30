@@ -552,6 +552,72 @@ test("a finding of an earlier round that the reviewer judges again is kept", asy
 	}
 });
 
+test("a finding of an earlier round that borrows its id and names another file is refused", async () => {
+	const repo = repository();
+	const home = temporary("later-round-home-");
+	const fixture = makeReview(repo, home, reviewPayload());
+	try {
+		writeFileSync(join(repo.root, "src/app.ts"), "export const value = 2;\n");
+		writeFileSync(join(repo.root, "src/other.ts"), "export const other = 1;\n");
+		// The first round finds something in a file.
+		fixture.answer(
+			reviewPayload({
+				findings: [
+					{
+						id: "F1",
+						severity: "high",
+						path: "src/other.ts",
+						line: 1,
+						evidence: "export const other = 1;",
+						fix: "Repair the other file.",
+					},
+				],
+			}),
+		);
+		const first = startReview(fixture, repo);
+		const firstRecord = await fixture.review.wait(first.jobId, 30_000);
+		assert.equal(firstRecord?.status, "completed", firstRecord?.diagnostic ?? "");
+		assert.equal(firstRecord?.round, 1);
+
+		// The agent repairs another file, so the change of the second round
+		// does not hold the file of the finding.
+		writeFileSync(
+			join(repo.root, "src/app.ts"),
+			"export const value = 2;\nexport const fixed = true;\n",
+		);
+		// The reviewer of the second round borrows the id of the finding
+		// of the first round and names a file that neither round read:
+		// the id alone does not carry the finding.
+		fixture.answer(
+			reviewPayload({
+				findings: [
+					{
+						id: "F1",
+						severity: "high",
+						path: "src/third.ts",
+						line: 1,
+						evidence: "export const third = 3;",
+						fix: "Repair the third file.",
+					},
+				],
+			}),
+		);
+		const second = startReview(fixture, repo);
+		const secondRecord = await fixture.review.wait(second.jobId, 30_000);
+		assert.equal(secondRecord?.status, "completed", secondRecord?.diagnostic ?? "");
+		assert.equal(secondRecord?.round, 2);
+		// The finding is refused: the file it names was never read.
+		assert.deepEqual(secondRecord?.refusedFindings ?? [], [
+			{ id: "F1", path: "src/third.ts" },
+		]);
+		assert.equal(secondRecord?.payload?.findings.length, 0);
+	} finally {
+		fixture.cleanup();
+		home.cleanup();
+		repo.cleanup();
+	}
+});
+
 test("a round whose change since the round before it is empty still runs, and it refuses every finding", async () => {
 	const repo = repository();
 	const home = temporary("later-round-home-");
