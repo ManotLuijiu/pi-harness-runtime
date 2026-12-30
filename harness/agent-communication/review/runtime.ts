@@ -425,6 +425,14 @@ export interface ReviewVerdictMeta {
 	 * the whole task.
 	 */
 	scopeId?: string;
+	/**
+	 * The files the review read.
+	 *
+	 * The files are the code the verdict is about, so the reader of the
+	 * gate can tell whether the code of the build is still the code of
+	 * the approval.
+	 */
+	files?: string[];
 }
 
 /**
@@ -2705,6 +2713,9 @@ export class ReviewRuntime {
 				digest,
 				message: aggregate.message,
 				...(record.scopeId ? { scopeId: record.scopeId } : {}),
+				...(record.coveredFiles && record.coveredFiles.length > 0
+					? { files: [...record.coveredFiles] }
+					: {}),
 			});
 		} catch (error) {
 			this.log(

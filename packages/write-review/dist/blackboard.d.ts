@@ -4,7 +4,7 @@
  * File-based coordination between writer and reviewer agents.
  * Location: {project}/.write-review/status.json
  */
-import type { WriteReviewStatus, ReviewPhase, Verdict, VerdictSource, OwnerRelease, PingPongDecisionSnapshot } from "./types.js";
+import type { WriteReviewStatus, ReviewPhase, Verdict, VerdictSource, OwnerRelease, PartVerdict, PingPongDecisionSnapshot } from "./types.js";
 export declare class WriteReviewBlackboard {
     private readonly projectPath;
     private readonly dir;
@@ -49,13 +49,35 @@ export declare class WriteReviewBlackboard {
      * The verdict of the reviewer is copied by the code and never
      * written by the agent: the source, the job of the review and the
      * digest of the code say where the verdict comes from.
+     *
+     * The verdict and its provenance are written together: a verdict
+     * that names no job and no digest has no provenance, and never the
+     * provenance of an earlier verdict.
+     *
+     * A verdict about a part of the task is not the decision of the
+     * project. The part was read, the project was not, so the verdict
+     * of the part is recorded beside the decision of the project and
+     * never replaces it.
      */
     setVerdict(verdict: Verdict, message?: string, meta?: {
         source?: VerdictSource;
         jobId?: string;
         digest?: string;
         scope?: string;
+        files?: string[];
     }): void;
+    /**
+     * The verdicts of the parts of the task, keyed by their scope.
+     */
+    getPartVerdicts(): Record<string, PartVerdict>;
+    /**
+     * Write the provenance of a verdict, and clear what is not there.
+     *
+     * The fields that the caller leaves out are removed: a verdict
+     * without a digest has no digest, and never the digest of an
+     * earlier verdict.
+     */
+    private setProvenance;
     /**
      * Record a release by the rule of the owner.
      *
@@ -95,6 +117,12 @@ export declare class WriteReviewBlackboard {
     getPath(): string;
     /**
      * Reset to idle
+     *
+     * The reset clears the decision of the project: the verdict, its
+     * provenance, the files it was about, the verdicts of the parts and
+     * the release of the owner. A state that keeps them belongs to the
+     * work that is done, and the work that starts again has no
+     * decision yet.
      */
     reset(): void;
     /**
@@ -107,6 +135,10 @@ export declare class WriteReviewBlackboard {
      * Matches the pi-lens pattern: persistent artifact encountered naturally.
      */
     toMarkdown(): string;
+    /**
+     * The lines of the verdicts of the parts of the task.
+     */
+    private partVerdictLines;
     /**
      * Extract file paths from a fenced code block string.
      * Looks for common patterns: ```path/to/file

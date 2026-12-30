@@ -17,6 +17,8 @@
 
 import { WriteReviewBlackboard } from "../../../packages/write-review/dist/index.js";
 import type { OwnerRelease, Verdict } from "../../../packages/write-review/dist/index.js";
+import { resolveProjectRoot } from "../../../packages/write-review/dist/index.js";
+import { codeDigestOfPaths } from "../../code-digest.ts";
 import type { ReleaseRecord } from "./rounds.ts";
 
 /**
@@ -37,6 +39,14 @@ export interface GateVerdict {
 	 * tells the reader of the gate how far the approval reaches.
 	 */
 	scope?: string;
+	/**
+	 * The files the review read.
+	 *
+	 * The build of the project is a build of these files, so the gate
+	 * names them and the reader of the gate can tell whether the code
+	 * of the build is still the code of the approval.
+	 */
+	files?: string[];
 }
 
 /**
@@ -58,18 +68,34 @@ function blackboardOf(projectPath: string): WriteReviewBlackboard {
  * The verdict is copied: the gate records where it comes from, so that a
  * reader knows that it is the verdict of the reviewer and not a decision
  * of the agent.
+ *
+ * The verdict is written to the project of the gate reader: the reader
+ * looks for the gate in the root of the repository, so a verdict that is
+ * written somewhere else is a verdict that the reader never sees.
+ *
+ * The digest of the approval is the digest of the files the review read.
+ * It is the digest of the code, not the fingerprint of the review
+ * input, so that the reader of the gate can compute the digest of the
+ * same files and tell whether the code of the build is still the code
+ * of the approval.
  */
 export function writeVerdictToGate(
 	projectPath: string,
 	verdict: Verdict,
 	meta: GateVerdict,
 ): void {
-	const blackboard = blackboardOf(projectPath);
+	const root = resolveProjectRoot(projectPath);
+	const blackboard = blackboardOf(root);
+	const files = meta.files;
+	const digest = files
+		? codeDigestOfPaths(root, files)
+		: meta.digest;
 	blackboard.setVerdict(verdict, meta.message, {
 		source: "reviewer",
 		jobId: meta.jobId,
-		digest: meta.digest,
+		digest,
 		...(meta.scope ? { scope: meta.scope } : {}),
+		...(files ? { files: [...files] } : {}),
 	});
 }
 

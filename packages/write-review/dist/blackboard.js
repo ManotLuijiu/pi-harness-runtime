@@ -6,6 +6,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { join } from "path";
+import { WHOLE_TASK_SCOPE } from "./types.js";
 const DEFAULT_DIR = ".write-review";
 const STATUS_FILE = "status.json";
 export class WriteReviewBlackboard {
@@ -121,20 +122,46 @@ export class WriteReviewBlackboard {
      * The verdict of the reviewer is copied by the code and never
      * written by the agent: the source, the job of the review and the
      * digest of the code say where the verdict comes from.
+     *
+     * The verdict and its provenance are written together: a verdict
+     * that names no job and no digest has no provenance, and never the
+     * provenance of an earlier verdict.
+     *
+     * A verdict about a part of the task is not the decision of the
+     * project. The part was read, the project was not, so the verdict
+     * of the part is recorded beside the decision of the project and
+     * never replaces it.
      */
     setVerdict(verdict, message, meta) {
         if (!this.status)
             return;
+        const scope = meta?.scope;
+        if (scope !== undefined && scope !== WHOLE_TASK_SCOPE) {
+            this.status.partVerdicts = {
+                ...(this.status.partVerdicts ?? {}),
+                [scope]: {
+                    verdict,
+                    ...(message ? { message } : {}),
+                    ...(meta?.jobId ? { jobId: meta.jobId } : {}),
+                    ...(meta?.digest ? { digest: meta.digest } : {}),
+                    at: new Date().toISOString(),
+                },
+            };
+            this.save();
+            return;
+        }
         this.status.verdict = verdict;
         this.status.verdictMessage = message;
-        if (meta?.source)
-            this.status.verdictSource = meta.source;
-        if (meta?.jobId)
-            this.status.verdictJobId = meta.jobId;
-        if (meta?.digest)
-            this.status.verdictDigest = meta.digest;
-        if (meta?.scope)
-            this.status.verdictScope = meta.scope;
+        // The decision of the project covers the parts: the whole task
+        // was read, so the verdicts of the parts are answered by it.
+        this.status.partVerdicts = undefined;
+        this.setProvenance({
+            verdictSource: meta?.source,
+            verdictJobId: meta?.jobId,
+            verdictDigest: meta?.digest,
+            verdictScope: scope ?? WHOLE_TASK_SCOPE,
+            verdictFiles: meta?.files,
+        });
         switch (verdict) {
             case "approved":
                 this.status.phase = "approved";
@@ -149,6 +176,44 @@ export class WriteReviewBlackboard {
                 break;
         }
         this.save();
+    }
+    /**
+     * The verdicts of the parts of the task, keyed by their scope.
+     */
+    getPartVerdicts() {
+        return this.status?.partVerdicts ?? {};
+    }
+    /**
+     * Write the provenance of a verdict, and clear what is not there.
+     *
+     * The fields that the caller leaves out are removed: a verdict
+     * without a digest has no digest, and never the digest of an
+     * earlier verdict.
+     */
+    setProvenance(fields) {
+        if (!this.status)
+            return;
+        const status = this.status;
+        if (fields.verdictSource === undefined)
+            delete status.verdictSource;
+        else
+            status.verdictSource = fields.verdictSource;
+        if (fields.verdictJobId === undefined)
+            delete status.verdictJobId;
+        else
+            status.verdictJobId = fields.verdictJobId;
+        if (fields.verdictDigest === undefined)
+            delete status.verdictDigest;
+        else
+            status.verdictDigest = fields.verdictDigest;
+        if (fields.verdictScope === undefined)
+            delete status.verdictScope;
+        else
+            status.verdictScope = fields.verdictScope;
+        if (fields.verdictFiles === undefined)
+            delete status.verdictFiles;
+        else
+            status.verdictFiles = fields.verdictFiles;
     }
     /**
      * Record a release by the rule of the owner.
@@ -214,6 +279,12 @@ export class WriteReviewBlackboard {
     }
     /**
      * Reset to idle
+     *
+     * The reset clears the decision of the project: the verdict, its
+     * provenance, the files it was about, the verdicts of the parts and
+     * the release of the owner. A state that keeps them belongs to the
+     * work that is done, and the work that starts again has no
+     * decision yet.
      */
     reset() {
         if (!this.status)
@@ -227,6 +298,15 @@ export class WriteReviewBlackboard {
         this.status.blockedAt = undefined;
         this.status.codeFiles = undefined;
         this.status.changesRequested = undefined;
+        this.setProvenance({
+            verdictSource: undefined,
+            verdictJobId: undefined,
+            verdictDigest: undefined,
+            verdictScope: undefined,
+            verdictFiles: undefined,
+        });
+        this.status.partVerdicts = undefined;
+        this.status.release = undefined;
         this.save();
     }
     /**
@@ -244,7 +324,7 @@ export class WriteReviewBlackboard {
     toMarkdown() {
         if (!this.status)
             return "No active write-review session.";
-        const { phase, iteration, verdict, verdictMessage, codeFiles, changesRequested, } = this.status;
+        const { phase, iteration, verdict, verdictMessage, codeFiles, changesRequested, partVerdicts, } = this.status;
         const verdictIcon = verdict === "approved"
             ? "✅"
             : verdict === "blocked"
@@ -276,7 +356,18 @@ export class WriteReviewBlackboard {
                 lines.push(`- ${change}`);
             }
         }
+        const parts = Object.entries(partVerdicts ?? {});
+        if (parts.length > 0) {
+            lines.push(``, `### Verdicts of the Parts`);
+            lines.push(...this.partVerdictLines(parts));
+        }
         return lines.join("\n");
+    }
+    /**
+     * The lines of the verdicts of the parts of the task.
+     */
+    partVerdictLines(parts) {
+        return parts.map(([scope, part]) => `- ${scope}: ${part.verdict}`);
     }
     /**
      * Extract file paths from a fenced code block string.

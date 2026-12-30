@@ -36,5 +36,14 @@ export declare function getWriteReviewHints(projectPath: string): {
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 export declare function injectWriterInstructions(pi: ExtensionAPI, config?: {
     debug?: boolean;
+    /**
+     * The digest of the code a build would make.
+     *
+     * The build of the project is a build of the files of the
+     * approval, so the reader of the gate asks the caller for the
+     * digest of these files. The caller knows how the digest of
+     * the code is made; the gate only compares the two sides.
+     */
+    candidateDigest?: (files: string[]) => string;
 }): void;
 //# sourceMappingURL=injection.d.ts.map

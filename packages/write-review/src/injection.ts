@@ -4,24 +4,17 @@
  * Adds write-review hints to the agent's system prompt.
  */
 
-import { existsSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { checkBuildGate } from "./gate.js";
+import { resolveProjectRoot } from "./project-root.js";
 
 /**
  * Find the project root (directory containing .git)
+ *
+ * The reader of the gate and the writer of the gate have to mean the
+ * same project, so both of them use the same search.
  */
 function findProjectRoot(startPath: string): string {
-  let dir = startPath;
-  // Limit traversal to prevent infinite loops
-  for (let i = 0; i < 20; i++) {
-    if (existsSync(join(dir, ".git"))) {
-      return dir;
-    }
-    const parent = dirname(dir);
-    if (parent === dir) break; // Reached filesystem root
-    dir = parent;
-  }
-  return startPath; // Fallback to start path
+  return resolveProjectRoot(startPath);
 }
 
 /**
@@ -119,7 +112,18 @@ import { getPingPongEventBus, PingPongEvent } from "./event-bus.js";
 
 export function injectWriterInstructions(
 	pi: ExtensionAPI,
-	config?: { debug?: boolean },
+	config?: {
+		debug?: boolean;
+		/**
+		 * The digest of the code a build would make.
+		 *
+		 * The build of the project is a build of the files of the
+		 * approval, so the reader of the gate asks the caller for the
+		 * digest of these files. The caller knows how the digest of
+		 * the code is made; the gate only compares the two sides.
+		 */
+		candidateDigest?: (files: string[]) => string;
+	},
 ): void {
 	let currentProject: string | null = null;
 	let blackboard: ReturnType<typeof createBlackboard> | null = null;
@@ -179,30 +183,26 @@ export function injectWriterInstructions(
 		const result = event as { result?: { content?: string } };
 		const content = result.result?.content ?? "";
 
-		// Check for build commands
-		const buildCommands = [
-			"bench build",
-			"npm run build",
-			"yarn build",
-			"pnpm build",
-			"bun run build",
-			"make build",
-			"gradle build",
-			"dotnet build",
-			"cargo build",
-		];
-		const isBuild = buildCommands.some((cmd) => content.includes(cmd));
+		if (!blackboard) return;
 
-		if (isBuild && blackboard) {
-			const status = blackboard.load();
-			if (status && status.phase !== "approved") {
-				result.result!.content =
-					content +
-					"\n\n" +
-					"⚠️ BUILD BLOCKED - Review not approved yet.\n" +
-					`Current phase: ${status.phase}\n` +
-					"Wait for APPROVED verdict before building.";
-			}
+		// The decision of the gate is the same decision everywhere: the
+		// scope of the approval has to be the whole task, and the
+		// digest of the candidate has to be the digest of the code the
+		// approval was made of.
+		const status = blackboard.load();
+		const files = status?.verdictFiles ?? [];
+		const candidateDigest = config?.candidateDigest
+			? config.candidateDigest(files)
+			: undefined;
+		const decision = checkBuildGate(content, blackboard, candidateDigest);
+
+		if (!decision.allowed) {
+			result.result!.content =
+				content +
+				"\n\n" +
+				"⚠️ BUILD BLOCKED - Review not approved yet.\n" +
+				`${decision.message}\n` +
+				"Wait for APPROVED verdict before building.";
 		}
 	});
 

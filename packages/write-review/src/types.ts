@@ -5,6 +5,33 @@
  */
 
 /**
+ * The scope of a review that is about the whole task.
+ *
+ * A review of a part of the task is about that part: the files outside
+ * of it were never read, and its approval does not approve the project.
+ */
+export const WHOLE_TASK_SCOPE = "task-diff";
+
+/**
+ * The verdict of a part of the task.
+ *
+ * A part was read, the project was not: the verdict of a part is
+ * recorded beside the decision of the project and never replaces it.
+ */
+export interface PartVerdict {
+	/** The verdict of the reviewer of the part. */
+	verdict: Verdict;
+	/** The words of the reviewer. */
+	message?: string;
+	/** The job of the review the verdict comes from. */
+	jobId?: string;
+	/** The digest of the code the verdict is about. */
+	digest?: string;
+	/** When the verdict was recorded. */
+	at: string;
+}
+
+/**
  * Review phases
  */
 export type ReviewPhase =
@@ -61,6 +88,15 @@ export interface OwnerRelease {
 	at: string;
 	/** The commit that carries the release, when it is known. */
 	commit?: string;
+	/**
+	 * The digest of the code the release was made of.
+	 *
+	 * The release is about a code: it names the digest of the code
+	 * that the owner saw, so that a reader knows which code it covers.
+	 */
+	digest?: string;
+	/** The task the release belongs to. */
+	taskId?: string;
 }
 
 export interface PingPongDecisionSnapshot {
@@ -104,6 +140,21 @@ export interface WriteReviewStatus {
 	 * tells the reader of the gate how far the approval reaches.
 	 */
 	verdictScope?: string;
+	/**
+	 * The files the verdict is about.
+	 *
+	 * The build of the project is a build of these files, so the gate
+	 * reads the digest of these files to know whether the code of the
+	 * build is still the code of the approval.
+	 */
+	verdictFiles?: string[];
+	/**
+	 * The verdicts of the parts of the task, keyed by their scope.
+	 *
+	 * A part is not the project: the verdict of a part never replaces
+	 * the decision of the project, and it is kept beside it.
+	 */
+	partVerdicts?: Record<string, PartVerdict>;
 	/**
 	 * A release by the rule of the owner.
 	 *

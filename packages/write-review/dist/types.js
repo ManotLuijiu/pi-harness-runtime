@@ -4,6 +4,13 @@
  * State machine for two-agent write-review coordination.
  */
 /**
+ * The scope of a review that is about the whole task.
+ *
+ * A review of a part of the task is about that part: the files outside
+ * of it were never read, and its approval does not approve the project.
+ */
+export const WHOLE_TASK_SCOPE = "task-diff";
+/**
  * Agent roles
  */
 export const AGENT_ROLES = {

@@ -59,6 +59,7 @@ export function cleanupOldReviews(projectPath: string): number {
 // Re-export all public APIs
 export * from "./types.js";
 export * from "./blackboard.js";
+export * from "./project-root.js";
 export * from "./trigger.js";
 export * from "./injection.js";
 export * from "./gate.js";

@@ -3,6 +3,7 @@
  *
  * Blocks build commands until review is approved.
  */
+import { WHOLE_TASK_SCOPE } from "./types.js";
 /**
  * Commands that trigger build gate
  */
@@ -39,14 +40,15 @@ export function isBuildCommand(command) {
  * A review of a part of the task is about that part: the files outside
  * of it were never read, and its approval does not approve the project.
  */
-export const WHOLE_TASK_SCOPE = "task-diff";
+export { WHOLE_TASK_SCOPE };
 /**
  * Check if build is allowed
  *
- * An approval is about the code it was given for: the digest of the
- * candidate has to be the digest of the approval, and the scope of the
- * approval has to be the whole task. An approval of another candidate or
- * of another scope is not an approval of this build.
+ * An approval is about the code it was given for: the scope of the
+ * approval has to be the whole task, and the digest of the candidate
+ * has to be the digest of the code the approval was made of. An
+ * approval of another candidate or of another scope is not an approval
+ * of this build, and an approval that names no code approves nothing.
  */
 export function checkBuildGate(command, blackboard, candidateDigest) {
     if (!isBuildCommand(command)) {
@@ -57,37 +59,63 @@ export function checkBuildGate(command, blackboard, candidateDigest) {
         // No review session - allow build
         return { allowed: true };
     }
-    if (status.phase === "approved") {
-        if (status.verdictScope &&
-            status.verdictScope !== WHOLE_TASK_SCOPE) {
-            return {
-                allowed: false,
-                reason: "REVIEW_SCOPE",
-                currentPhase: status.phase,
-                message: `Build blocked. The approval is about "${status.verdictScope}" and not about the whole task.`,
-            };
-        }
-        if (candidateDigest &&
-            status.verdictDigest &&
-            candidateDigest !== status.verdictDigest) {
-            return {
-                allowed: false,
-                reason: "REVIEW_STALE",
-                currentPhase: status.phase,
-                message: "Build blocked. The approval is about another version of the code.",
-            };
-        }
+    if (status.phase !== "approved") {
         return {
-            allowed: true,
+            allowed: false,
+            reason: "REVIEW_NOT_APPROVED",
             currentPhase: status.phase,
-            message: "Build allowed - review approved.",
+            message: `Build blocked. Current review phase: ${status.phase}. Wait for "APPROVED" verdict.`,
+        };
+    }
+    if (status.verdictScope !== WHOLE_TASK_SCOPE) {
+        return {
+            allowed: false,
+            reason: "REVIEW_SCOPE",
+            currentPhase: status.phase,
+            message: `Build blocked. The approval is about "${status.verdictScope ?? "an unnamed scope"}" and not about the whole task.`,
+        };
+    }
+    // A part that asks for changes keeps the project from being built:
+    // the decision of the project is answered by the parts, and the
+    // answer of a part is not an approval.
+    const parts = Object.entries(status.partVerdicts ?? {});
+    const refused = parts.find(([, part]) => part.verdict !== "approved");
+    if (refused) {
+        return {
+            allowed: false,
+            reason: "REVIEW_NOT_APPROVED",
+            currentPhase: status.phase,
+            message: `Build blocked. The review of the part "${refused[0]}" asks for changes.`,
+        };
+    }
+    if (!status.verdictDigest) {
+        return {
+            allowed: false,
+            reason: "REVIEW_UNVERIFIED",
+            currentPhase: status.phase,
+            message: "Build blocked. The approval does not name the code it was made of.",
+        };
+    }
+    if (!candidateDigest) {
+        return {
+            allowed: false,
+            reason: "REVIEW_UNVERIFIED",
+            currentPhase: status.phase,
+            message: "Build blocked. The build does not name the code it would build.",
+        };
+    }
+    if (candidateDigest !== status.verdictDigest) {
+        return {
+            allowed: false,
+            reason: "REVIEW_STALE",
+            currentPhase: status.phase,
+            message: "Build blocked. The approval is about another version of the code.",
         };
     }
     return {
-        allowed: false,
-        reason: "REVIEW_NOT_APPROVED",
+        allowed: true,
         currentPhase: status.phase,
-        message: `Build blocked. Current review phase: ${status.phase}. Wait for "APPROVED" verdict.`,
+        message: "Build allowed - review approved.",
     };
 }
 /**

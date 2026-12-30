@@ -5,6 +5,7 @@
  */
 import type { WriteReviewBlackboard } from "./blackboard.js";
 import type { WriteReviewStatus } from "./types.js";
+import { WHOLE_TASK_SCOPE } from "./types.js";
 /**
  * Check if a command is a build command
  */
@@ -24,14 +25,15 @@ export interface GateResult {
  * A review of a part of the task is about that part: the files outside
  * of it were never read, and its approval does not approve the project.
  */
-export declare const WHOLE_TASK_SCOPE = "task-diff";
+export { WHOLE_TASK_SCOPE };
 /**
  * Check if build is allowed
  *
- * An approval is about the code it was given for: the digest of the
- * candidate has to be the digest of the approval, and the scope of the
- * approval has to be the whole task. An approval of another candidate or
- * of another scope is not an approval of this build.
+ * An approval is about the code it was given for: the scope of the
+ * approval has to be the whole task, and the digest of the candidate
+ * has to be the digest of the code the approval was made of. An
+ * approval of another candidate or of another scope is not an approval
+ * of this build, and an approval that names no code approves nothing.
  */
 export declare function checkBuildGate(command: string, blackboard: WriteReviewBlackboard, candidateDigest?: string): GateResult;
 /**

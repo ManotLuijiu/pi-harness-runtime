@@ -11053,7 +11053,17 @@ async function initSkillsSyncHint(): Promise<void> {
 async function initWriteReview(pi: ExtensionAPI): Promise<void> {
 	try {
 		const mod = await import("./packages/write-review/dist/index.js");
-		mod.injectWriterInstructions(pi);
+		mod.injectWriterInstructions(pi, {
+			// The digest of the code a build would make: the gate of the
+			// write review compares it with the digest of the approval,
+			// and both sides have to be the digest of the same files.
+			candidateDigest: (files: string[]) => {
+				const root = mod.resolveProjectRoot(
+					activeExtensionContext?.cwd ?? process.cwd(),
+				);
+				return codeDigestOfPaths(root, files);
+			},
+		});
 	} catch {
 		// write-review not available
 	}
@@ -11532,7 +11542,7 @@ import { truncateToWidth } from "@earendil-works/pi-tui";
 import { join, dirname } from "node:path";
 import { createRequire } from "node:module";
 import { validationSelectionOf } from "./harness/agent-communication/review/validation-item.ts";
-import { codeDigestOfRepository } from "./harness/code-digest.ts";
+import { codeDigestOfPaths, codeDigestOfRepository } from "./harness/code-digest.ts";
 const require = createRequire(import.meta.url);
 
 // --- Harness Runtime State --------------------------------------------

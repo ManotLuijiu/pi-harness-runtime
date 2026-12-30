@@ -24,6 +24,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
 	chmodSync,
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -49,8 +50,9 @@ import {
 	AGENT_REVIEW_TOOL,
 	AGENT_REVIEW_DISPOSITION_TOOL,
 } from "../harness/agent-communication/review/tools.ts";
-import { WriteReviewBlackboard } from "../packages/write-review/dist/index.js";
+import { WriteReviewBlackboard, createBlackboard } from "../packages/write-review/dist/index.js";
 import { checkBuildGate } from "../packages/write-review/dist/index.js";
+import { codeDigestOfPaths } from "../harness/code-digest.ts";
 
 function temporary(prefix) {
 	const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -188,7 +190,10 @@ function makeReview(repo, home, options = {}) {
 		sessionFamily: () => "minimax",
 		defaultTimeoutMs: 30_000,
 		gate: (verdict, meta) => {
-			writeVerdictToGate(repo.root, verdict, meta);
+			writeVerdictToGate(repo.root, verdict, {
+				...meta,
+				...(meta.scopeId ? { scope: meta.scopeId } : {}),
+			});
 		},
 	});
 	return { consult, review, cleanup: () => clis.cleanup() };
@@ -207,8 +212,7 @@ test("the verdict of the reviewer reaches the gate of the project", async () => 
 		writeFileSync(join(repo.root, "src/app.ts"), "export const value = 2;\n");
 		const started = fixture.review.start({
 			target: "codex",
-			scope: "chunk",
-			chunkId: "chunk-1",
+			scope: "task-diff",
 			requirements: "the change of the task",
 			workspace: repo.root,
 			sender: SENDER,
@@ -261,12 +265,12 @@ test("an approval of a part of the task does not approve the project", async () 
 			scope: "chunk-1",
 		});
 		const status = gateStatus(repo);
-		assert.equal(status.verdict, "approved", "the verdict is copied");
-		assert.equal(status.verdictScope, "chunk-1", "the gate names the scope of the verdict");
+		assert.equal(status.partVerdicts?.["chunk-1"]?.verdict, "approved", "the verdict of the part is kept");
+		assert.notEqual(status.phase, "approved", "a part does not approve the project");
 
 		const blocked = checkBuildGate("npm run build", blackboard);
 		assert.equal(blocked.allowed, false, "a build waits for the approval of the whole task");
-		assert.equal(blocked.reason, "REVIEW_SCOPE");
+		assert.equal(blocked.reason, "REVIEW_NOT_APPROVED");
 
 		// The approval of the whole task with the digest of the code of
 		// the moment allows the build.
@@ -349,7 +353,10 @@ function print() { process.stdout.write(fs.readFileSync(self + ".answer", "utf8"
 		sessionFamily: () => "minimax",
 		defaultTimeoutMs: 30_000,
 		gate: (verdict, meta) => {
-			writeVerdictToGate(repo.root, verdict, meta);
+			writeVerdictToGate(repo.root, verdict, {
+				...meta,
+				...(meta.scopeId ? { scope: meta.scopeId } : {}),
+			});
 		},
 	});
 	try {
@@ -425,6 +432,160 @@ test("the status of the gate is readable as a file of the project", () => {
 		);
 		assert.equal(raw.verdict, "blocked");
 		assert.equal(raw.verdictSource, "reviewer");
+	} finally {
+		repo.cleanup();
+	}
+});
+
+test("an approval without a candidate digest is refused", () => {
+	const repo = repository();
+	try {
+		const blackboard = createBlackboard(repo.root);
+		blackboard.setVerdict("approved", "the task is fine", {
+			source: "reviewer",
+			jobId: "job-1",
+			digest: "digest-of-the-code",
+			scope: "task-diff",
+		});
+
+		// The build that does not name the code it would build is not
+		// covered by the approval.
+		const withoutCandidate = checkBuildGate("npm run build", blackboard);
+		assert.equal(withoutCandidate.allowed, false, "a build without a candidate waits");
+		assert.equal(withoutCandidate.reason, "REVIEW_UNVERIFIED");
+
+		// The approval that names no code approves no code.
+		blackboard.setVerdict("approved", "the task is fine", {
+			source: "reviewer",
+			jobId: "job-2",
+		});
+		const withoutApproval = checkBuildGate(
+			"npm run build",
+			blackboard,
+			"digest-of-the-code",
+		);
+		assert.equal(withoutApproval.allowed, false, "an approval without a digest approves nothing");
+		assert.equal(withoutApproval.reason, "REVIEW_UNVERIFIED");
+	} finally {
+		repo.cleanup();
+	}
+});
+
+test("a new verdict replaces the provenance of the earlier one", () => {
+	const repo = repository();
+	try {
+		const blackboard = createBlackboard(repo.root);
+		blackboard.setVerdict("approved", "the task is fine", {
+			source: "reviewer",
+			jobId: "job-1",
+			digest: "digest-of-the-code",
+			scope: "task-diff",
+			files: ["src/app.ts"],
+		});
+		const first = gateStatus(repo);
+		assert.equal(first?.verdictJobId, "job-1");
+		assert.equal(first?.verdictDigest, "digest-of-the-code");
+		assert.deepEqual(first?.verdictFiles, ["src/app.ts"]);
+
+		// A verdict that names no job and no digest has no provenance,
+		// and never the provenance of an earlier verdict.
+		blackboard.setVerdict("changes_requested", "the task is not fine");
+		const second = gateStatus(repo);
+		assert.equal(second?.verdict, "changes_requested");
+		assert.equal(second?.verdictJobId, undefined, "the job of the earlier verdict is gone");
+		assert.equal(second?.verdictDigest, undefined, "the digest of the earlier verdict is gone");
+		assert.equal(
+			second?.verdictScope,
+			"task-diff",
+			"the scope of the new verdict is the whole task",
+		);
+		assert.equal(second?.verdictFiles, undefined, "the files of the earlier verdict are gone");
+	} finally {
+		repo.cleanup();
+	}
+});
+
+test("the reset of the gate clears the decision and its provenance", () => {
+	const repo = repository();
+	try {
+		const blackboard = createBlackboard(repo.root);
+		blackboard.setVerdict("approved", "the task is fine", {
+			source: "reviewer",
+			jobId: "job-1",
+			digest: "digest-of-the-code",
+			scope: "task-diff",
+			files: ["src/app.ts"],
+		});
+		blackboard.reset();
+		const status = gateStatus(repo);
+		assert.equal(status?.phase, "idle");
+		assert.equal(status?.verdict, undefined, "the decision is gone");
+		assert.equal(status?.verdictDigest, undefined, "the digest of the decision is gone");
+		assert.equal(status?.verdictJobId, undefined, "the job of the decision is gone");
+		assert.equal(status?.release, undefined, "the release of the owner is gone");
+	} finally {
+		repo.cleanup();
+	}
+});
+
+test("the verdict is written in the project root of the gate reader", () => {
+	const repo = repository();
+	try {
+		// A session that works in a directory of the project writes the
+		// verdict where the reader of the gate looks for it: in the
+		// root of the project.
+		const inside = join(repo.root, "src");
+		writeVerdictToGate(inside, "approved", {
+			jobId: "job-1",
+			digest: "digest-of-the-code",
+		});
+		const atRoot = JSON.parse(
+			readFileSync(join(repo.root, ".write-review", "status.json"), "utf8"),
+		);
+		assert.equal(atRoot.verdict, "approved", "the gate of the project holds the verdict");
+		assert.equal(
+			existsSync(join(inside, ".write-review", "status.json")),
+			false,
+			"the gate is not written in a directory of the project",
+		);
+	} finally {
+		repo.cleanup();
+	}
+});
+
+test("the digest of the approval is the digest of the files the review read", () => {
+	const repo = repository();
+	try {
+		writeFileSync(join(repo.root, "src/app.ts"), "export const value = 2;\n");
+		writeVerdictToGate(repo.root, "approved", {
+			jobId: "job-1",
+			digest: "the-fingerprint-of-the-review-input",
+			files: ["src/app.ts"],
+		});
+		const status = gateStatus(repo);
+		const expected = codeDigestOfPaths(repo.root, ["src/app.ts"]);
+		assert.equal(status?.verdictDigest, expected, "the gate names the digest of the code");
+		assert.notEqual(status?.verdictDigest, "the-fingerprint-of-the-review-input");
+
+		// The build of the same code is allowed, the build of another
+		// code is not.
+		const blackboard = new WriteReviewBlackboard(repo.root);
+		blackboard.load();
+		const allowed = checkBuildGate(
+			"npm run build",
+			blackboard,
+			codeDigestOfPaths(repo.root, ["src/app.ts"]),
+		);
+		assert.equal(allowed.allowed, true, "the build of the approved code is allowed");
+
+		writeFileSync(join(repo.root, "src/app.ts"), "export const value = 3;\n");
+		const stale = checkBuildGate(
+			"npm run build",
+			blackboard,
+			codeDigestOfPaths(repo.root, ["src/app.ts"]),
+		);
+		assert.equal(stale.allowed, false, "the build of another code waits");
+		assert.equal(stale.reason, "REVIEW_STALE");
 	} finally {
 		repo.cleanup();
 	}
