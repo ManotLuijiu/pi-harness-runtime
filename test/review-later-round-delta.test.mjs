@@ -289,10 +289,11 @@ test("the round 2 reads the change since round 1 and not the whole change of the
 		);
 		assert.equal(outcome.ok, true, JSON.stringify(outcome));
 
-		// The repair: only one file of the scope changes.
+		// The repair: only one file of the scope changes, and the repair
+		// removes a line and adds one.
 		writeFileSync(
 			join(repo.root, "src/app.ts"),
-			"export const value = 2;\nexport const fixed = true;\n",
+			"export const value = 3;\nexport const fixed = true;\n",
 		);
 
 		const second = startReview(fixture, repo);
@@ -309,8 +310,14 @@ test("the round 2 reads the change since round 1 and not the whole change of the
 		assert.doesNotMatch(prompt, /src\/other\.ts/);
 		// The change of that file is not in the prompt either.
 		assert.doesNotMatch(prompt, /export const other = 1;/);
-		// The repair is in the patch that was delivered.
+		// The repair is in the patch that was delivered: the line that it
+		// added and the line that it put in place of the old one are both
+		// named, and the line that it took away is named as well.
 		assert.match(prompt, /export const fixed = true;/);
+		const delta = patchOf(prompt);
+		assert.match(delta, /^\+export const fixed = true;$/m);
+		assert.match(delta, /^\+export const value = 3;$/m);
+		assert.match(delta, /^-export const value = 1;$/m);
 		// One patch only: the instruction of the round carries none.
 		assert.doesNotMatch(prompt, /The patch of the change since the last round:/);
 		assert.equal(countOf(prompt, "The patch of the change:"), 1);
@@ -368,6 +375,9 @@ test("the round 3 reads the change since round 2", async () => {
 		// because the reviewer judges whether it is fixed.
 		assert.doesNotMatch(patchOf(prompt), /src\/app\.ts/);
 		assert.doesNotMatch(prompt, /export const fixed = true;/);
+		// The repair of round 3 is in the patch that was delivered.
+		const delta = patchOf(prompt);
+		assert.match(delta, /^\+export const repaired = true;$/m);
 		assert.match(prompt, /F1 \(high, src\/app\.ts\)/);
 		assert.equal(countOf(prompt, "The patch of the change:"), 1);
 		assert.ok(patchOf(prompt).length <= DEFAULT_PATCH_LIMIT + 2000);

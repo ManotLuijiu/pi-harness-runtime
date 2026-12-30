@@ -20,7 +20,7 @@ import { AuthorshipRegistry } from "./review/authorship.ts";
 import { ReviewRuntime } from "./review/runtime.ts";
 import { RoundStore } from "./review/rounds.ts";
 import type { ReviewScopeReader } from "./review/runtime.ts";
-import { writeVerdictToGate, ownerReleaseOf, writeOwnerReleaseToGate } from "./review/gate.ts";
+import { writeReviewVerdictToGate, ownerReleaseOf, writeOwnerReleaseToGate } from "./review/gate.ts";
 import { ReviewStore } from "./review/store.ts";
 import { JobStore } from "./store.ts";
 import type { AgentCommunicationToolOptions } from "./tools.ts";
@@ -420,11 +420,10 @@ export function registerAgentCommunication(
 			gate: (verdict, meta) => {
 				// The scope of the review travels with the verdict: an
 				// approval of a part of the task does not approve the
-				// whole task.
-				writeVerdictToGate(options.workspace(), verdict, {
-					...meta,
-					...(meta.scopeId ? { scope: meta.scopeId } : {}),
-				});
+				// whole task. The writer of the gate is the production
+				// one, so the tests of the gate read what the
+				// registration writes.
+				writeReviewVerdictToGate(options.workspace(), verdict, meta);
 			},
 			// A release by the rule of the owner reaches the gate of the
 			// write review beside the verdict of the reviewer: it is

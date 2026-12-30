@@ -106,6 +106,19 @@ function codexAnswer(payload) {
 }
 
 /**
+ * The lines of a file that is larger than the limit.
+ *
+ * The lines are the ones of the file, so a test can say which of them
+ * the reviewer read.
+ */
+function addedLines(count) {
+	return Array.from(
+		{ length: count },
+		(_, index) => `export const line${index} = ${index};`,
+	);
+}
+
+/**
  * A review that passes every rule of the contract.
  */
 function reviewPayload(overrides = {}) {
@@ -308,12 +321,7 @@ test("a file that is larger than the limit is read in slices", async () => {
 		// reviewer never read.
 		writeFileSync(
 			join(repo.root, "src/other.ts"),
-			"export const other = 1;\n" +
-				Array.from(
-					{ length: 40 },
-					(_, index) => `export const line${index} = ${index};`,
-				).join("\n") +
-				"\n",
+			`export const other = 1;\n${addedLines(40).join("\n")}\n`,
 		);
 		for (const run of [1, 2, 3, 4, 5, 6]) {
 			writeFileSync(
@@ -353,6 +361,18 @@ test("a file that is larger than the limit is read in slices", async () => {
 		const attempt = await fixture.review.waitForAttempt(started.jobId, 30_000);
 		assert.equal(attempt.verdict, "approved");
 		assert.deepEqual(attempt.undeliveredFiles, []);
+		// Every line of the change reached a part: the tail of a file
+		// that is larger than the limit is not cut off.
+		const prompts = Array.from({ length: total }, (_, index) =>
+			fixture.promptOf(index + 1),
+		).join("\n");
+		for (const line of addedLines(40)) {
+			assert.equal(
+				prompts.split(line).length - 1,
+				1,
+				`the line "${line}" reached exactly one part`,
+			);
+		}
 	} finally {
 		fixture.cleanup();
 		rmSync(repo.root, { recursive: true, force: true });
@@ -375,11 +395,12 @@ test("a change that is too large is read in parts that share one round", async (
 			join(repo.root, "src/app.ts"),
 			"export const value = 1;\nexport const extra = 2;\n",
 		);
+		// The patch of the file fits the limit of 1300, and the two
+		// files together do not: the change is read in two parts and not
+		// in slices of one file.
 		writeFileSync(
 			join(repo.root, "src/other.ts"),
-			"export const other = 1;\n" +
-				Array.from({ length: 40 }, (_, index) => `export const line${index} = ${index};`).join("\n") +
-				"\n",
+			`export const other = 1;\n${addedLines(40).join("\n")}\n`,
 		);
 		writeFileSync(
 			fixture.codex + ".answer.1",
@@ -436,6 +457,10 @@ test("a change that is too large is read in parts that share one round", async (
 		// Every part names the part it read.
 		assert.match(fixture.promptOf(1), /part 1 of 2/);
 		assert.match(fixture.promptOf(2), /part 2 of 2/);
+		// Every part reads one whole file: the change was split, and no
+		// file was cut into slices.
+		assert.deepEqual(first.coveredFiles, ["src/app.ts"]);
+		assert.deepEqual(second.coveredFiles, ["src/other.ts"]);
 	} finally {
 		fixture.cleanup();
 		rmSync(repo.root, { recursive: true, force: true });
@@ -456,11 +481,12 @@ test("the gate receives the verdict of the whole round", async () => {
 			join(repo.root, "src/app.ts"),
 			"export const value = 1;\nexport const extra = 2;\n",
 		);
+		// The patch of every file fits the limit, and the two of them
+		// together do not: the change is read in two parts and not in
+		// slices of one file.
 		writeFileSync(
 			join(repo.root, "src/other.ts"),
-			"export const other = 1;\n" +
-				Array.from({ length: 40 }, (_, index) => `export const line${index} = ${index};`).join("\n") +
-				"\n",
+			`export const other = 1;\n${addedLines(18).join("\n")}\n`,
 		);
 		// The first part asks for a change, the second one approves.
 		writeFileSync(
@@ -523,11 +549,12 @@ test("a part that does not finish blocks the approval of the change", async () =
 			join(repo.root, "src/app.ts"),
 			"export const value = 1;\nexport const extra = 2;\n",
 		);
+		// The patch of every file fits the limit, and the two of them
+		// together do not: the change is read in two parts and not in
+		// slices of one file.
 		writeFileSync(
 			join(repo.root, "src/other.ts"),
-			"export const other = 1;\n" +
-				Array.from({ length: 40 }, (_, index) => `export const line${index} = ${index};`).join("\n") +
-				"\n",
+			`export const other = 1;\n${addedLines(18).join("\n")}\n`,
 		);
 		// The first part approves, the second one answers in prose.
 		writeFileSync(

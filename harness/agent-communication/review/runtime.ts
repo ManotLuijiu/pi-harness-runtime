@@ -1259,13 +1259,6 @@ export class ReviewRuntime {
 				"capture",
 			);
 		}
-		if (capture.files.length === 0) {
-			return this.refuse(
-				request,
-				"the scope of the review has no change to review",
-				"scope",
-			);
-		}
 		const requirements = (request.requirements ?? "").trim();
 		// The review that the harness starts by itself reads code that
 		// nobody read yet: the code of a task that was reviewed already
@@ -1346,6 +1339,18 @@ export class ReviewRuntime {
 					"reviewed",
 				);
 			}
+		}
+		// A change whose files are all left out of the review has no
+		// change to review. The automatic path above has already decided
+		// about such a change: the rules of the risk see the files that
+		// the review leaves out, and the owner decides about a change
+		// that may not go.
+		if (capture.files.length === 0) {
+			return this.refuse(
+				request,
+				"the scope of the review has no change to review",
+				"scope",
+			);
 		}
 		// The scope of the round: the whole change of the task in the
 		// first round, and the change since the round before it in every

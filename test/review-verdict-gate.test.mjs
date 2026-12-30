@@ -39,7 +39,10 @@ import { JobStore } from "../harness/agent-communication/store.ts";
 import { AuthorshipRegistry } from "../harness/agent-communication/review/authorship.ts";
 import { ReviewRuntime } from "../harness/agent-communication/review/runtime.ts";
 import { ReviewStore } from "../harness/agent-communication/review/store.ts";
-import { writeVerdictToGate } from "../harness/agent-communication/review/gate.ts";
+import {
+	writeVerdictToGate,
+	writeReviewVerdictToGate,
+} from "../harness/agent-communication/review/gate.ts";
 import {
 	AGENT_CONSULT_TOOL,
 	AGENT_JOB_CANCEL_TOOL,
@@ -49,6 +52,7 @@ import {
 import {
 	AGENT_REVIEW_TOOL,
 	AGENT_REVIEW_DISPOSITION_TOOL,
+	agentReviewDispositionTool,
 } from "../harness/agent-communication/review/tools.ts";
 import { WriteReviewBlackboard, createBlackboard } from "../packages/write-review/dist/index.js";
 import { checkBuildGate } from "../packages/write-review/dist/index.js";
@@ -190,10 +194,9 @@ function makeReview(repo, home, options = {}) {
 		sessionFamily: () => "minimax",
 		defaultTimeoutMs: 30_000,
 		gate: (verdict, meta) => {
-			writeVerdictToGate(repo.root, verdict, {
-				...meta,
-				...(meta.scopeId ? { scope: meta.scopeId } : {}),
-			});
+			// The production path of the gate: the scope of the review
+			// travels with the verdict.
+			writeReviewVerdictToGate(repo.root, verdict, meta);
 		},
 	});
 	return { consult, review, cleanup: () => clis.cleanup() };
@@ -353,10 +356,9 @@ function print() { process.stdout.write(fs.readFileSync(self + ".answer", "utf8"
 		sessionFamily: () => "minimax",
 		defaultTimeoutMs: 30_000,
 		gate: (verdict, meta) => {
-			writeVerdictToGate(repo.root, verdict, {
-				...meta,
-				...(meta.scopeId ? { scope: meta.scopeId } : {}),
-			});
+			// The production path of the gate: the scope of the review
+			// travels with the verdict.
+			writeReviewVerdictToGate(repo.root, verdict, meta);
 		},
 	});
 	try {
@@ -401,6 +403,154 @@ test("the agent has no tool that writes a verdict", () => {
 			!name.includes("verdict") && !name.includes("blackboard") && !name.includes("gate"),
 			`the tool ${name} writes a verdict`,
 		);
+	}
+});
+
+test("an attempted verdict write through the tools of the agent changes nothing", async () => {
+	const repo = repository();
+	const home = temporary("verdict-gate-home-");
+	const fixture = makeReview(repo, home);
+	try {
+		writeFileSync(join(repo.root, "src/app.ts"), "export const value = 2;\n");
+		const started = fixture.review.start({
+			target: "codex",
+			scope: "task-diff",
+			requirements: "the change of the task",
+			workspace: repo.root,
+			sender: SENDER,
+		});
+		assert.equal(started.status, "running");
+		const record = await fixture.review.wait(started.jobId, 30_000);
+		assert.equal(
+			record?.status,
+			"completed",
+			record?.diagnostic ?? "the review did not finish",
+		);
+		const before = gateStatus(repo);
+		assert.equal(before?.verdict, "changes_requested");
+		assert.equal(before?.verdictSource, "reviewer");
+
+		// The agent tries to change the verdict through the tool that
+		// answers about a finding of a review.
+		const tool = agentReviewDispositionTool({
+			runtime: fixture.review,
+			sender: () => SENDER,
+			workspace: () => repo.root,
+		});
+		await tool.execute(
+			"call-1",
+			{
+				jobId: started.jobId,
+				findingId: "F1",
+				disposition: "confirmed",
+				note: "the value is not the one the caller asked for",
+				check: {
+					path: "src/app.ts",
+					line: 1,
+					result: "defect",
+					note: "the constant is 1 and the caller wants 2",
+				},
+				subject: "Return the value that the caller asked for",
+			},
+		);
+
+		// The verdict of the gate and its provenance are the ones of the
+		// reviewer: an answer about a finding approves nothing.
+		const after = gateStatus(repo);
+		assert.equal(after?.verdict, before?.verdict, "the verdict did not change");
+		assert.equal(
+			after?.verdictSource,
+			before?.verdictSource,
+			"the source of the verdict did not change",
+		);
+		assert.equal(
+			after?.verdictJobId,
+			before?.verdictJobId,
+			"the job of the verdict did not change",
+		);
+		assert.equal(
+			after?.verdictDigest,
+			before?.verdictDigest,
+			"the digest of the verdict did not change",
+		);
+	} finally {
+		fixture.cleanup();
+		home.cleanup();
+		repo.cleanup();
+	}
+});
+
+test("an approval through the production path keeps its scope and its digest", async () => {
+	// A chunk approval and an approval of the whole task: both go
+	// through the production writer of the gate, so a scope that is
+	// lost on the way is lost here too.
+	for (const scope of ["chunk", "task-diff"]) {
+		const repo = repository();
+		const home = temporary("verdict-gate-home-");
+		const fixture = makeReview(repo, home, {
+			payload: { verdict: "approved", findings: [] },
+		});
+		try {
+			writeFileSync(join(repo.root, "src/app.ts"), "export const value = 2;\n");
+			const started = fixture.review.start({
+				target: "codex",
+				scope,
+				...(scope === "chunk" ? { chunkId: "chunk-1" } : {}),
+				requirements: "the change of the task",
+				workspace: repo.root,
+				sender: SENDER,
+			});
+			assert.equal(started.status, "running");
+			const record = await fixture.review.wait(started.jobId, 30_000);
+			assert.equal(
+				record?.status,
+				"completed",
+				record?.diagnostic ?? "the review did not finish",
+			);
+
+			const status = gateStatus(repo);
+			if (scope === "chunk") {
+				// An approval of a part of the task is the verdict of
+				// that part: it never approves the project.
+				const part = status?.partVerdicts?.["chunk-1"];
+				assert.equal(part?.verdict, "approved");
+				assert.ok(part?.digest, "the gate names the code of the verdict");
+				assert.equal(status?.verdict, undefined, "the project is not approved");
+			} else {
+				assert.equal(status?.verdict, "approved");
+				assert.equal(
+					status?.verdictScope,
+					"task-diff",
+					"the gate holds the scope of the review",
+				);
+				assert.ok(status?.verdictDigest, "the gate names the code of the verdict");
+			}
+
+			// The gate approves the code that the review read.
+			const blackboard = new WriteReviewBlackboard(repo.root);
+			const current = codeDigestOfPaths(repo.root, ["src/app.ts"]);
+			const gate = checkBuildGate("npm run build", blackboard, current);
+			assert.equal(
+				gate.allowed,
+				scope === "task-diff",
+				`the build of the project follows the verdict of the scope: ${gate.reason}`,
+			);
+
+			// The gate does not approve code that changed after the review.
+			writeFileSync(join(repo.root, "src/app.ts"), "export const value = 3;\n");
+			const edited = codeDigestOfPaths(repo.root, ["src/app.ts"]);
+			assert.notEqual(edited, current, "the code of the candidate changed");
+			const afterEdit = checkBuildGate("npm run build", blackboard, edited);
+			assert.equal(
+				afterEdit.allowed,
+				false,
+				"the gate approves code that the review did not read",
+			);
+		} finally {
+			fixture.cleanup();
+			home.cleanup();
+			repo.cleanup();
+		}
 	}
 });
 

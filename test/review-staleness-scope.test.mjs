@@ -170,7 +170,9 @@ function makeReview(repo, home, options = {}) {
 						taskId: "task-under-test",
 						startRevision: repo.revision,
 						baselineFiles: {},
-						chunks: [{ id: "chunk-1", files: ["src/app.ts"] }],
+						chunks: [
+						{ id: "chunk-1", files: ["src/app.ts", "bun.lock"] },
+					],
 					},
 		sessionFamily: () => "minimax",
 		defaultTimeoutMs: 30_000,
@@ -204,10 +206,27 @@ test("a review of the whole task is not stale when only an excluded file changed
 		);
 		// The session moves on to another task while the reviewer reads.
 		fixture.state.moved = true;
+		// The lock file changes again while the reviewer reads it: the
+		// file is not part of the review, so the change is not a change
+		// of the input of the review.
+		writeFileSync(
+			join(repo.root, "bun.lock"),
+			'{"lockfileVersion":1,"packages":{"a":{}}}\n',
+		);
 		writeFileSync(`${fixture.cli}.go`, "go\n");
 
 		const record = await fixture.review.wait(started.jobId, 30_000);
 		assert.equal(record?.status, "completed", record?.diagnostic ?? "the review did not finish");
+		// The captured scope leaves the lock file out on both sides of
+		// the comparison.
+		assert.ok(
+			record?.excludedFiles?.includes("bun.lock"),
+			"the lock file is not read by the review",
+		);
+		assert.ok(
+			!(record?.scopeFiles ?? []).includes("bun.lock"),
+			"the lock file is not part of the scope of the review",
+		);
 		assert.notEqual(record?.stale, true, "the lock file made the review stale");
 	} finally {
 		fixture.cleanup();

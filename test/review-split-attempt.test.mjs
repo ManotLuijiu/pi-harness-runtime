@@ -441,6 +441,39 @@ test("a change whose slice was not read is not approved", async () => {
 			/Part 2 of \d+ job=\S+ failed/,
 			"the tool names the slice that did not finish",
 		);
+		// The worker of the slice that was read supplied a valid
+		// approval: the attempt is blocked because a slice was not read
+		// and not because the answer of the worker was refused.
+		const attempt = await fixture.review.waitForAttempt(
+			result.details.jobId,
+			30_000,
+		);
+		assert.ok(attempt, "the attempt is read");
+		const first = attempt.parts[0];
+		assert.equal(first?.status, "completed", "the first slice was read");
+		assert.equal(
+			first?.payload?.verdict,
+			"approved",
+			"the worker supplied a valid approval",
+		);
+		assert.deepEqual(
+			first?.payload?.findings,
+			[],
+			"the approval of the worker carries no finding",
+		);
+		// The file was read in the slice that was answered, and the
+		// attempt is still blocked: a slice that was not read keeps the
+		// change from being approved.
+		assert.ok(
+			attempt.coveredFiles.includes("src/app.ts"),
+			"the file that was read is named",
+		);
+		assert.equal(attempt.verdict, "blocked", "the attempt is not approved");
+		assert.notEqual(
+			attempt.parts[1]?.status,
+			"completed",
+			"the slice that was not read did not finish",
+		);
 	} finally {
 		fixture.cleanup();
 		rmSync(repo.root, { recursive: true, force: true });
@@ -457,7 +490,7 @@ test("the tool names the parts of a split change that is not over yet", async ()
 		writeChange(repo);
 		writeAnswers(fixture);
 		// The second part takes longer than the budget of the call.
-		writeFileSync(fixture.codex + ".sleep.2", "5000", "utf8");
+		writeFileSync(fixture.codex + ".sleep.2", "1000", "utf8");
 		const tool = agentReviewTool({
 			runtime: fixture.review,
 			sender: () => SENDER,
@@ -488,6 +521,13 @@ test("the tool names the parts of a split change that is not over yet", async ()
 			/not read completely/,
 			"the tool says that the change was not read completely",
 		);
+		// The review that is still running is over before the fixtures
+		// are removed: a worker that runs on may lose its answer file.
+		const over = await fixture.review.waitForAttempt(
+			details.jobId,
+			30_000,
+		);
+		assert.ok(over, "the attempt is over");
 	} finally {
 		fixture.cleanup();
 		rmSync(repo.root, { recursive: true, force: true });
@@ -504,7 +544,7 @@ test("an attempt that is not read completely is blocked", async () => {
 		writeChange(repo);
 		writeAnswers(fixture);
 		// The second part takes longer than the budget of the call.
-		writeFileSync(fixture.codex + ".sleep.2", "5000", "utf8");
+		writeFileSync(fixture.codex + ".sleep.2", "1000", "utf8");
 		const started = fixture.review.start(request(repo));
 		assert.equal(started.status, "running");
 		// The second part has started, and it is still running.
@@ -521,6 +561,11 @@ test("an attempt that is not read completely is blocked", async () => {
 			"blocked",
 			"a change that is not read completely is blocked",
 		);
+		// The review that is still running is over before the fixtures
+		// are removed: a worker that runs on may lose its answer file.
+		const over = await fixture.review.waitForAttempt(started.jobId, 30_000);
+		assert.ok(over, "the attempt is over");
+		assert.notEqual(over.status, "running", "the attempt is over");
 	} finally {
 		fixture.cleanup();
 		rmSync(repo.root, { recursive: true, force: true });

@@ -41,6 +41,10 @@ import {
 	UNREVIEWED_KIND,
 	UnreviewedPushStore,
 } from "../harness/agent-communication/review/unreviewed.ts";
+import {
+	classifyRisk,
+	parseRiskLists,
+} from "../harness/agent-communication/review/risk.ts";
 
 const NOW = Date.parse("2026-12-29T10:00:00.000Z");
 
@@ -213,6 +217,17 @@ function runtime(options = {}) {
 }
 
 /**
+ * The lists of the classifier of the risk, as the machine reads them.
+ */
+function machineRiskLists() {
+	const text = readFileSync(
+		join(process.cwd(), "harness/agent-communication/review/risk-lists.json"),
+		"utf8",
+	);
+	return parseRiskLists(text);
+}
+
+/**
  * A time in the words of the machine.
  *
  * The words of the machine name a whole second: the reader of the
@@ -339,6 +354,34 @@ test("a dangerous change asks the owner once and never goes", () => {
 	}
 });
 
+test("a change of a lock file alone asks the owner once and never goes", () => {
+	// The change of the task is the lock file and nothing else. A lock
+	// file is not read by a reviewer, but it is a change of the
+	// dependencies of the machine, and the rules of the risk see it.
+	const ctx = runtime({
+		files: ["bun.lock"],
+		world: { risk: (files) => classifyRisk(files, machineRiskLists()) },
+	});
+	try {
+		writeFileSync(
+			join(ctx.repo.root, "bun.lock"),
+			'{"lockfileVersion":1,"packages":{"a":{}}}\n',
+		);
+		away(ctx.availability, undefined);
+		const started = ctx.review.start(request(ctx.repo));
+		assert.equal(started.status, "refused");
+		assert.match(started.diagnostic, /the owner decides/);
+		assert.equal(ctx.store.open().length, 0, "nothing was pushed");
+		const questions = ctx.events.filter(
+			(event) => event.kind === "owner-question",
+		);
+		assert.equal(questions.length, 1, "the owner is asked once");
+		assert.equal(questions[0].needsOwner, true);
+	} finally {
+		ctx.cleanup();
+	}
+});
+
 test("the risk of the change sees the files that the review leaves out", () => {
 	// A lock file is not read by a reviewer, but it is a change of the
 	// dependencies of the machine, and the rules of the risk have to see
@@ -399,6 +442,72 @@ test("the runtime authorizes a push and the record waits for the confirmation", 
 		// The caller owns the push and confirms that it happened.
 		assert.equal(ctx.review.confirmUnreviewedPush("abc1234"), true);
 		assert.equal(ctx.store.confirmed().length, 1);
+	} finally {
+		ctx.cleanup();
+	}
+});
+
+test("the push of an authorized change goes to develop and the record matches it", () => {
+	// A local bare remote: the push of the caller is a real push, and
+	// the ref of the remote is the fact that the push happened. The
+	// message to the owner belongs to the card of Telegram and not to
+	// this plan.
+	const ctx = runtime();
+	try {
+		const bare = join(ctx.home.dir, "remote.git");
+		git(ctx.repo.root, ["init", "-q", "--bare", bare]);
+		git(ctx.repo.root, ["remote", "add", "origin", bare]);
+		git(ctx.repo.root, ["checkout", "-q", "-b", "develop"]);
+		git(ctx.repo.root, ["add", "-A"]);
+		git(ctx.repo.root, ["commit", "-q", "-m", "the change of the task"]);
+		const commit = git(ctx.repo.root, ["rev-parse", "HEAD"]).trim();
+
+		const outcome = ctx.review.authorizeUnreviewedPush({
+			todoId: "todos:1",
+			commit,
+			reason: "the reviewer is not available: usage limit",
+		});
+		assert.equal(outcome.kind, "authorized");
+		assert.equal(ctx.store.open().length, 1, "the record waits for the push");
+		assert.equal(ctx.store.confirmed().length, 0, "the push did not happen yet");
+
+		// The caller owns the push: the runtime never pushes.
+		git(ctx.repo.root, ["push", "-q", "origin", "develop"]);
+		const remote = git(bare, ["rev-parse", "develop"]).trim();
+		assert.equal(remote, commit, "the remote has the exact commit of the change");
+
+		assert.equal(ctx.review.confirmUnreviewedPush(commit), true);
+		const released = ctx.store.confirmed();
+		assert.equal(released.length, 1, "the record of the push is released");
+		assert.equal(released[0].kind, UNREVIEWED_KIND, "the record is never an approval");
+		assert.equal(released[0].commit, commit, "the record names the commit");
+		assert.ok(released[0].digest, "the record names the code that went");
+		assert.equal(released[0].todoId, "todos:1");
+	} finally {
+		ctx.cleanup();
+	}
+});
+
+test("a push that failed leaves no released record", () => {
+	const ctx = runtime();
+	try {
+		// There is no remote: the push of the caller fails.
+		const outcome = ctx.review.authorizeUnreviewedPush({
+			todoId: "todos:1",
+			commit: ctx.repo.revision,
+			reason: "the reviewer is not available: usage limit",
+		});
+		assert.equal(outcome.kind, "authorized");
+		assert.throws(() => git(ctx.repo.root, ["push", "-q", "origin", "develop"]));
+
+		// The push did not happen: nothing is released, and the record
+		// waits for the push that may come.
+		assert.equal(
+			ctx.store.confirmed().length,
+			0,
+			"a record of a push that failed was released",
+		);
+		assert.equal(ctx.store.open().length, 1, "the record waits");
 	} finally {
 		ctx.cleanup();
 	}

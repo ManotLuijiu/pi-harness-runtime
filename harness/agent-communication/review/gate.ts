@@ -100,6 +100,36 @@ export function writeVerdictToGate(
 }
 
 /**
+ * Write the verdict of a reviewer into the gate of the project.
+ *
+ * This is the path of the production: the registration of the harness
+ * and the tests of the gate use this one writer, so a scope or a digest
+ * that is lost on the way is lost everywhere and never only in a test.
+ *
+ * The scope of the review travels with the verdict: an approval of a
+ * part of the task is not an approval of the whole task.
+ */
+export function writeReviewVerdictToGate(
+	projectPath: string,
+	verdict: Verdict,
+	meta: {
+		jobId: string;
+		digest: string;
+		message?: string;
+		scopeId?: string;
+		files?: string[];
+	},
+): void {
+	writeVerdictToGate(projectPath, verdict, {
+		jobId: meta.jobId,
+		digest: meta.digest,
+		...(meta.message !== undefined ? { message: meta.message } : {}),
+		...(meta.scopeId ? { scope: meta.scopeId } : {}),
+		...(meta.files ? { files: [...meta.files] } : {}),
+	});
+}
+
+/**
  * The shape of the gate for a release by the rule of the owner.
  *
  * The record of the rounds is the record of the harness: it holds the

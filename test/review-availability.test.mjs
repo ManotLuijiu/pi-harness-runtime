@@ -28,7 +28,10 @@ import {
 	backAtOf,
 	outcomeOf,
 } from "../harness/agent-communication/review/availability.ts";
-import { ReviewQueue } from "../harness/agent-communication/review/queue.ts";
+import {
+	QUEUE_RETRY_BASE_MS,
+	ReviewQueue,
+} from "../harness/agent-communication/review/queue.ts";
 import { AgentCommunicationRuntime } from "../harness/agent-communication/runtime.ts";
 import { JobStore } from "../harness/agent-communication/store.ts";
 import { AuthorshipRegistry } from "../harness/agent-communication/review/authorship.ts";
@@ -314,38 +317,59 @@ test("the queue waits outside the repository and runs the oldest first", () => {
 		backAt: "2026-12-29T02:00:00.000Z",
 		queuedAt: "2026-12-28T20:00:00.000Z",
 	};
+	// The older entry is added first, so that the order of the queue
+	// cannot come from the order of the insertion.
+	queue.add({
+		...entry,
+		chunkId: "chunk-2",
+		backAt: undefined,
+		queuedAt: "2026-12-28T19:00:00.000Z",
+	});
 	queue.add(entry);
 	// The same review is one entry.
 	queue.add({ ...entry, queuedAt: "2026-12-28T21:00:00.000Z" });
-	assert.equal(queue.list().length, 1);
+	assert.equal(
+		queue.list().filter((item) => item.chunkId === "chunk-1").length,
+		1,
+		"the same review is one entry",
+	);
+	assert.equal(queue.list().length, 2, "the two reviews are two entries");
 	// The file is outside the repository.
 	assert.ok(queue.file.startsWith(root));
 	assert.ok(readFileSync(queue.file, "utf8").includes("task-1"));
-	// The entry is due when the time of the return has passed.
-	assert.equal(queue.due(Date.parse("2026-12-28T22:00:00.000Z")).length, 0);
-	assert.equal(queue.due(Date.parse("2026-12-29T03:00:00.000Z")).length, 1);
 	// An entry without a time waits a bounded time and is tried again:
 	// the time of the worker is unknown, and the review still has to run
 	// when the worker is back.
-	queue.add({ ...entry, chunkId: "chunk-2", backAt: undefined });
 	assert.equal(
-		queue.due(Date.parse("2026-12-28T20:00:30.000Z")).length,
+		queue.due(Date.parse("2026-12-28T19:00:30.000Z")).length,
 		0,
 		"the entry waits before it is tried again",
 	);
 	assert.equal(
-		queue.due(Date.parse("2026-12-28T20:02:00.000Z")).length,
+		queue.due(Date.parse("2026-12-28T19:02:00.000Z")).length,
 		1,
 		"the entry without a time is tried again",
 	);
+	// The entry with a time of return is due when that time has passed.
 	assert.equal(
-		queue.due(Date.parse("2030-01-01T00:00:00.000Z")).length,
+		queue.due(Date.parse("2026-12-28T22:00:00.000Z")).length,
+		1,
+		"only the entry without a time of return is due",
+	);
+	assert.equal(
+		queue.due(Date.parse("2026-12-29T03:00:00.000Z")).length,
 		2,
 		"both entries are due",
 	);
+	// The oldest entry comes first, and the order is not the order of
+	// the insertion.
+	const due = queue.due(Date.parse("2030-01-01T00:00:00.000Z"));
+	assert.equal(due.length, 2);
+	assert.equal(due[0].chunkId, "chunk-2", "the oldest entry comes first");
+	assert.equal(due[1].chunkId, "chunk-1");
 	// The oldest entry comes first.
 	const oldest = queue.list()[0];
-	assert.equal(oldest.chunkId, "chunk-1");
+	assert.equal(oldest.chunkId, "chunk-2", "the oldest entry is first");
 	queue.remove(oldest.id);
 	assert.equal(queue.list().length, 1);
 	rmSync(root, { recursive: true, force: true });
@@ -356,7 +380,14 @@ test("a queued review runs when the reviewer is back", async () => {
 	const home = mkdtempSync(join(tmpdir(), "review-queued-home-"));
 	const clis = mkdtempSync(join(tmpdir(), "review-queued-cli-"));
 	const codex = standIn(clis, "codex");
-	const env = { ...process.env, PATH: `${clis}:${process.env.PATH ?? ""}` };
+	// The stand-in of the reviewer is named: the resolution of the
+	// binary prefers CODEX_BIN, so a test that inherits it may send its
+	// prompt to a real Codex.
+	const env = {
+		...process.env,
+		PATH: `${clis}:${process.env.PATH ?? ""}`,
+		CODEX_BIN: codex,
+	};
 	const consult = new AgentCommunicationRuntime({
 		store: new JobStore(home),
 		env,
@@ -425,10 +456,23 @@ test("a queued review runs when the reviewer is back", async () => {
 			}),
 			"utf8",
 		);
-		// The entry runs when the time of the return has passed.
-		const started = review.runDueReviews(
-			Date.parse("2027-01-01T00:00:00.000Z"),
+		// The entry runs when the time of the return has passed and the
+		// wait of the retry has elapsed. The time is read from the entry
+		// itself, so the test does not depend on the clock of the
+		// machine.
+		const entry = queue.list()[0];
+		assert.ok(entry, "the entry waits in the queue");
+		const dueAt =
+			Math.max(
+				entry.backAt ? Date.parse(entry.backAt) : 0,
+				Date.parse(entry.queuedAt) + QUEUE_RETRY_BASE_MS,
+			) + 1_000;
+		assert.equal(
+			review.runDueReviews(dueAt - 2_000).length,
+			0,
+			"the entry waits before it is due",
 		);
+		const started = review.runDueReviews(dueAt);
 		assert.equal(started.length, 1, "the queued review started");
 		const record = await review.wait(started[0].jobId, 30_000);
 		assert.equal(record.status, "completed");

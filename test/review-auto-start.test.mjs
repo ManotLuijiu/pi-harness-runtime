@@ -466,6 +466,11 @@ test("the decision of the satisfaction is made after the requirements are read",
 	try {
 		writeFileSync(join(repo.root, "src/app.ts"), "export const value = 2;\n");
 		let requirementsRead = false;
+		let digest = "digest-of-the-code";
+		let releaseRequirements = () => {};
+		const requirementsPending = new Promise((resolve) => {
+			releaseRequirements = resolve;
+		});
 		const starter = new ReviewAutoStarter({
 			review: fixture.review,
 			workspace: () => repo.root,
@@ -481,21 +486,34 @@ test("the decision of the satisfaction is made after the requirements are read",
 				status: "passed",
 				codeDigest: "digest-of-the-code",
 			}),
-			codeDigest: () => "digest-of-the-code",
+			codeDigest: () => digest,
 			openFindings: () => [],
 			running: () => false,
 			sender: () => SENDER,
-			requirements: () => {
+			requirements: async () => {
+				await requirementsPending;
 				requirementsRead = true;
 				return "the change of the task";
 			},
 		});
-		const decision = await starter.decide("task-under-test");
-		assert.equal(decision.satisfied, true);
-		// The decision was made after the requirements were read.
-		const outcome = await starter.startIfSatisfied();
-		assert.equal(outcome.started, true, outcome.reason);
+		const started = starter.startIfSatisfied();
+		// The code of the task changes while the requirements are read.
+		digest = "digest-of-another-code";
+		releaseRequirements();
+		const outcome = await started;
 		assert.ok(requirementsRead, "the requirements were read");
+		// The decision was made after the requirements were read, so it
+		// reads the code of the moment and not the code of before.
+		assert.equal(
+			outcome.started,
+			false,
+			"the decision reads the code of the moment",
+		);
+		assert.match(
+			outcome.reason ?? "",
+			/code changed after the last run/,
+			"the decision names the code that changed",
+		);
 	} finally {
 		fixture.cleanup();
 		home.cleanup();
@@ -566,6 +584,14 @@ test("a review that is asked by hand is allowed when the decision allows it", as
 			sender: SENDER,
 		});
 		assert.equal(started.status, "running");
+		// The review is over before the fixtures are removed: a worker
+		// that runs on may lose its answer file.
+		const record = await fixture.review.wait(started.jobId, 30_000);
+		assert.equal(
+			record?.status,
+			"completed",
+			record?.diagnostic ?? "the review did not finish",
+		);
 	} finally {
 		fixture.cleanup();
 		home.cleanup();

@@ -233,7 +233,12 @@ const LATER = Date.parse("2027-01-01T00:00:00.000Z");
 test("a review of another task waits for its own session", () => {
 	const w = world();
 	try {
-		w.queue.add(entry({ taskId: "task-of-another-session" }));
+		// The workspace is the workspace of the task: only the task id
+		// differs, so the entry is excluded by the task and not by the
+		// workspace.
+		w.queue.add(
+			entry({ taskId: "task-of-another-session", workspace: w.repo.root }),
+		);
 		const started = w.review.runDueReviews(LATER);
 		assert.equal(started.length, 0, "the review of another task does not run");
 		assert.equal(
@@ -348,16 +353,33 @@ test("a review of the queue that fails comes back into the same entry", async ()
 			"utf8",
 		);
 		w.queue.add(entry({ workspace: w.repo.root }));
+		const before = w.queue.list()[0];
 		const started = w.review.runDueReviews(LATER);
 		assert.equal(started.length, 1, "the queued review starts");
-		await w.review.wait(started[0].jobId, 30_000);
+		const record = await w.review.wait(started[0].jobId, 30_000);
+		assert.equal(
+			record?.status,
+			"blocked-auth-or-quota",
+			"the worker failed because its quota is used up",
+		);
+		assert.match(
+			record?.diagnostic ?? "",
+			/usage limit/i,
+			"the failure names the usage limit",
+		);
 		const entries = w.queue.list();
 		assert.equal(entries.length, 1, "the entry is not lost");
 		assert.equal(entries[0].state, "waiting", "the entry waits for the next try");
-		assert.notEqual(
-			entries[0].id,
-			undefined,
-			"the entry keeps its identity",
+		assert.equal(entries[0].id, before.id, "the entry keeps its identity");
+		assert.equal(
+			entries[0].queuedAt,
+			before.queuedAt,
+			"the entry keeps the time of its queueing",
+		);
+		assert.equal(
+			entries[0].attempts,
+			(before.attempts ?? 0) + 1,
+			"the try is counted",
 		);
 	} finally {
 		w.cleanup();
