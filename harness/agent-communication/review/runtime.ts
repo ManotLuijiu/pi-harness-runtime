@@ -858,29 +858,39 @@ export class ReviewRuntime {
 	 * The changed files of a change, as the classifier of the risk reads
 	 * them.
 	 *
-	 * The files are the files of the capture: the build output and the
-	 * lock files are part of the change, and the rules of the risk see
-	 * every file of the change.
+	 * The files are the files of the capture and the files that the
+	 * scope left out: a lock file is a change of the dependencies of the
+	 * machine, and the rules of the risk see every file of the change.
+	 * The files that were left out are named with their path alone: they
+	 * do not count for the size of the change.
 	 */
-	private changedFilesOf(capture: {
-		files: ScopedFileState[];
-	}): ChangedFile[] {
-		return capture.files.map((file) => ({
-			path: file.path,
-			status: file.kind,
-			added: file.additions,
-			removed: file.deletions,
-		}));
+	private changedFilesOf(
+		capture: { files: ScopedFileState[] },
+		excluded: readonly string[] = [],
+	): ChangedFile[] {
+		return [
+			...capture.files.map((file) => ({
+				path: file.path,
+				status: file.kind,
+				added: file.additions,
+				removed: file.deletions,
+			})),
+			...excluded.map((path) => ({ path })),
+		];
 	}
 
 	/**
 	 * The changed files of a review that is on record.
 	 *
 	 * The files of the scope are the files of the change the review was
-	 * about: the rules of the risk see every file of them.
+	 * about, and the files that the scope left out are part of it too:
+	 * the rules of the risk see every file of them.
 	 */
 	private changedFilesOfRecord(record: ReviewRecord): ChangedFile[] {
-		return (record.scopeFiles ?? []).map((path) => ({ path }));
+		return [
+			...(record.scopeFiles ?? []).map((path) => ({ path })),
+			...(record.excludedFiles ?? []).map((path) => ({ path })),
+		];
 	}
 
 	/**
@@ -1127,7 +1137,7 @@ export class ReviewRuntime {
 					source.taskId,
 					reason,
 					state.backAt,
-					this.changedFilesOf(capture),
+					this.changedFilesOf(capture, resolved.excluded),
 				);
 				if (decision && !decision.queued && !decision.allowed) {
 					// The conditions of the owner are not met: the owner

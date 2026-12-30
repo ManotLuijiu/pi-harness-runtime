@@ -131,7 +131,9 @@ function runtime(options = {}) {
 			taskId: options.taskId ?? "todos:1",
 			startRevision: repo.revision,
 			baselineFiles: {},
-			chunks: [{ id: "chunk-1", files: ["src/app.ts"] }],
+			chunks: [
+				{ id: "chunk-1", files: options.files ?? ["src/app.ts"] },
+			],
 		}),
 		sessionFamily: () => "minimax",
 		defaultTimeoutMs: 30_000,
@@ -287,6 +289,32 @@ test("a dangerous change asks the owner once and never goes", () => {
 			1,
 			"the owner is asked once per task",
 		);
+	} finally {
+		ctx.cleanup();
+	}
+});
+
+test("the risk of the change sees the files that the review leaves out", () => {
+	// A lock file is not read by a reviewer, but it is a change of the
+	// dependencies of the machine, and the rules of the risk have to see
+	// it. The scope leaves it out of the review; the risk must not.
+	const seen = [];
+	const ctx = runtime({
+		files: ["src/app.ts", "bun.lock"],
+		world: {
+			risk: (files) => {
+				seen.push(files);
+				return DANGEROUS;
+			},
+		},
+	});
+	try {
+		away(ctx.availability, undefined);
+		ctx.review.start(request(ctx.repo));
+		assert.equal(seen.length, 1, "the risk was asked");
+		const paths = seen[0].map((file) => file.path);
+		assert.ok(paths.includes("bun.lock"), "the lock file is in the risk");
+		assert.ok(paths.includes("src/app.ts"), "the source is in the risk");
 	} finally {
 		ctx.cleanup();
 	}
