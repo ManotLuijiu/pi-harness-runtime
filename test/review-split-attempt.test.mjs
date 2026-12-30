@@ -365,6 +365,57 @@ test("the tool of the outside review returns the whole attempt", async () => {
 	}
 });
 
+test("a change whose file was cut is not approved", async () => {
+	const repo = repository();
+	const fixture = makeReview({
+		scope: () => taskScope(repo.revision, ["src/app.ts"]),
+	});
+	try {
+		// The change of the file is bigger than the limit of a patch: the
+		// reviewer never reads the whole of it.
+		writeFileSync(
+			join(repo.root, "src/app.ts"),
+			`${Array.from(
+				{ length: 200 },
+				(_, line) => `export const value_${line} = ${line};`,
+			).join("\n")}\n`,
+		);
+		writeFileSync(
+			fixture.codex + ".answer",
+			codexAnswer(
+				reviewPayload({
+					verdict: "approved",
+					coverage: ["src/app.ts"],
+				}),
+			),
+		);
+		const tool = agentReviewTool({
+			runtime: fixture.review,
+			sender: () => SENDER,
+			workspace: () => repo.root,
+		});
+		const result = await tool.execute("call-1", {
+			target: "codex",
+			scope: "chunk",
+			chunkId: "chunk-1",
+			requirements: "the task adds a value to the module",
+		});
+		assert.equal(
+			result.details.verdict,
+			"blocked",
+			"a change that was not read completely is not approved",
+		);
+		assert.match(
+			result.content[0].text,
+			/not read completely/,
+			"the tool says that the change was not read completely",
+		);
+	} finally {
+		fixture.cleanup();
+		rmSync(repo.root, { recursive: true, force: true });
+	}
+});
+
 test("the tool names the parts of a split change that is not over yet", async () => {
 	const repo = repository();
 	const fixture = makeReview({

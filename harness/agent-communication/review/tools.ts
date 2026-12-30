@@ -477,6 +477,10 @@ export function agentReviewTool(
 			const total = parts[0]?.part?.total ?? parts.length;
 			if (total <= 1 && parts.length === 1) {
 				const record = parts[0];
+				// The verdict of the attempt is the verdict of the change:
+				// a change whose file was cut was not read completely,
+				// and the answer of the worker does not approve it.
+				const verdict = attempt.verdict;
 				if (record.status === "running") {
 					return {
 						content: [
@@ -496,17 +500,21 @@ export function agentReviewTool(
 					content: [
 						{
 							type: "text",
-							text: reviewText(
-								record,
-								options.runtime.dispositionsOf(record.jobId),
-							),
+							text:
+								reviewText(
+									record,
+									options.runtime.dispositionsOf(record.jobId),
+								) +
+								(verdict !== record.payload?.verdict
+									? `\nThe change was not read completely: the verdict of the attempt is ${verdict}.`
+									: ""),
 						},
 					],
 					details: {
 						jobId: record.jobId,
 						status: record.status,
 						target: record.target,
-						verdict: record.payload?.verdict,
+						verdict,
 						independence: record.independence,
 						stale: record.stale,
 					},

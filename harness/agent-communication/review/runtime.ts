@@ -2664,6 +2664,15 @@ export class ReviewRuntime {
 			.map((other) => other.payload?.summary ?? "")
 			.filter((summary) => summary.length > 0);
 		const notes: string[] = [];
+		// The files of the change that no part read: a change that was not
+		// read completely is not approved, also when every part that ran
+		// was clean.
+		const unread = this.unreadFilesOf(records);
+		if (unread.length > 0) {
+			notes.push(
+				`${unread.length} file(s) of the change were not read: the change was not read completely`,
+			);
+		}
 		if (failed.length > 0) {
 			notes.push(
 				`${failed.length} part(s) of the change did not finish: the change was not read completely`,
@@ -2683,7 +2692,9 @@ export class ReviewRuntime {
 						? "blocked"
 						: finished.length < total
 							? "blocked"
-							: "approved";
+							: unread.length > 0
+								? "blocked"
+								: "approved";
 		return {
 			verdict,
 			message: [...summaries, ...notes].join("\n").trim() || fallback,
@@ -2726,6 +2737,34 @@ export class ReviewRuntime {
 			1,
 		);
 		return this.aggregateOfRecords(parts, total, payload.summary);
+	}
+
+	/**
+	 * The files of the change that no part read.
+	 *
+	 * A file whose patch was cut is a file the reviewer never saw: the
+	 * change was not read completely, and the round may not approve it.
+	 * A file that is not text and a file that the policy of the
+	 * consultation held back are named in the record and shown to the
+	 * reviewer: they are disclosed, and they do not block the round.
+	 */
+	private unreadFilesOf(records: readonly ReviewRecord[]): string[] {
+		const scope = new Set<string>();
+		const covered = new Set<string>();
+		const notText = new Set<string>();
+		const withheld = new Set<string>();
+		for (const other of records) {
+			for (const file of other.scopeFiles ?? []) scope.add(file);
+			for (const file of other.coveredFiles ?? []) covered.add(file);
+			for (const file of other.notTextFiles ?? []) notText.add(file);
+			for (const file of other.withheld ?? []) withheld.add(file);
+		}
+		return [...scope]
+			.filter(
+				(file) =>
+					!covered.has(file) && !notText.has(file) && !withheld.has(file),
+			)
+			.sort();
 	}
 
 	/**
@@ -3009,11 +3048,20 @@ export class ReviewRuntime {
 		for (const other of list) {
 			for (const file of other.coveredFiles ?? []) covered.add(file);
 		}
-		const undelivered = new Set<string>();
+		// The files of the change that no part of the attempt read: the
+		// files of the parts that did not run yet and the file whose
+		// patch was cut. A file that is not text and a file that the
+		// policy held back are disclosed in the record of the part, and
+		// they are not files the change was not read of.
+		const undelivered = new Set<string>(this.unreadFilesOf(list));
 		for (const other of list) {
 			for (const file of other.undeliveredFiles ?? []) undelivered.add(file);
 		}
 		for (const file of covered) undelivered.delete(file);
+		for (const other of list) {
+			for (const file of other.notTextFiles ?? []) undelivered.delete(file);
+			for (const file of other.withheld ?? []) undelivered.delete(file);
+		}
 		const running = list.some((other) => other.status === "running");
 		const status = running
 			? "running"
