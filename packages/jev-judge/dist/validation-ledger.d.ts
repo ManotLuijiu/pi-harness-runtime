@@ -66,9 +66,60 @@ export interface ValidationRunRecord {
      * covers cannot be compared with anything.
      */
     codeFiles?: string[];
+    /**
+     * The workspace the run measured.
+     *
+     * The ledger is shared by every workspace of the machine, and the
+     * digest of the code of one workspace says nothing about the code of
+     * another one.
+     */
+    workspace?: string;
+    /**
+     * The session that ran the tier.
+     *
+     * The ids of the items are session-local, so the run 42 of one
+     * session and the run 42 of another session are two different runs.
+     * The session says which run is which.
+     */
+    sessionId?: string;
+    /**
+     * The workflow the run belongs to.
+     *
+     * The workflow is the task: a session that runs a second task gets a
+     * new workflow, and the run of the first task is not the run of the
+     * second one.
+     */
+    workflowId?: string;
     /** Free-form note (e.g. "5 of 320 tests failed"). */
     note?: string;
 }
+/**
+ * The identity of the work a run belongs to.
+ *
+ * A run is evidence of the work of the session that recorded it, and of
+ * nothing else. Every field that the identity names has to be equal in
+ * the run and in the identity: a run that names no session belongs to no
+ * session, and a run of no session is evidence of nothing.
+ */
+export interface ValidationIdentity {
+    /** The workspace of the work. */
+    workspace?: string;
+    /** The session that ran the tier. */
+    sessionId?: string;
+    /** The workflow the run belongs to. */
+    workflowId?: string;
+}
+/**
+ * Does a run belong to the work of an identity?
+ *
+ * The comparison is strict: a field that the identity names and the run
+ * does not is a mismatch, not a match.
+ *
+ * @param {ValidationRunRecord} run
+ * @param {ValidationIdentity} identity
+ * @returns {boolean}
+ */
+export declare function runMatchesIdentity(run: ValidationRunRecord, identity: ValidationIdentity): boolean;
 /**
  * Aggregated validation state of a todo item.
  */
@@ -125,21 +176,25 @@ export declare class ValidationLedger {
     read(): ValidationRunRecord[];
     /**
      * Every run recorded for one todo item.
+     *
+     * An identity narrows the runs to the ones of that work: the ledger
+     * is shared by every session of the machine, and the ids of the
+     * items are session-local.
      */
-    runsFor(itemId: number): ValidationRunRecord[];
+    runsFor(itemId: number, identity?: ValidationIdentity): ValidationRunRecord[];
     /**
      * The latest run of one tier for one todo item.
      */
-    latestFor(itemId: number, tier: ValidationTierKind): ValidationRunRecord | undefined;
+    latestFor(itemId: number, tier: ValidationTierKind, identity?: ValidationIdentity): ValidationRunRecord | undefined;
     /**
      * The aggregated validation state of a todo item.
      */
-    stateFor(item: TodoItem | null | undefined): ValidationState;
+    stateFor(item: TodoItem | null | undefined, identity?: ValidationIdentity): ValidationState;
     /**
      * True when the item must not be completed yet because its final tier is
      * still pending.
      */
-    isFinalTierPending(item: TodoItem | null | undefined): boolean;
+    isFinalTierPending(item: TodoItem | null | undefined, identity?: ValidationIdentity): boolean;
     private append;
     private rotateIfNeeded;
 }

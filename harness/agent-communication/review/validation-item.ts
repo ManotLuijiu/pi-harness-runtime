@@ -55,6 +55,29 @@ export interface ValidationRunFact {
 	status: string;
 	/** The digest of the code the run measured. */
 	codeDigest?: string;
+	/** The workspace the run measured. */
+	workspace?: string;
+	/** The session that ran the tier. */
+	sessionId?: string;
+	/** The workflow the run belongs to. */
+	workflowId?: string;
+}
+
+/**
+ * The identity of the task that the runs are compared with.
+ *
+ * The ledger of the runs is shared by every session of the machine, and
+ * the ids of the items are session-local: the run 42 of one session and
+ * the run 42 of another session are two different runs. The identity
+ * says which run belongs to the work of the task.
+ */
+export interface ValidationTaskIdentity {
+	/** The workspace the task works in. */
+	workspace?: string;
+	/** The session that runs the task. */
+	sessionId?: string;
+	/** The workflow the task belongs to. */
+	workflowId?: string;
 }
 
 /**
@@ -108,17 +131,72 @@ export function finalRunOf(
 }
 
 /**
+ * Is the identity of a task known?
+ *
+ * The workspace says where the work is, and the workflow says which work
+ * it is. The session says who ran the tier. A task whose identity is
+ * not known cannot attribute the runs of the shared ledger to it, so the
+ * runs of another task may not prove its code.
+ *
+ * @param {ValidationTaskIdentity | undefined} identity
+ * @returns {boolean}
+ */
+export function identityIsKnown(
+	identity: ValidationTaskIdentity | undefined,
+): boolean {
+	return (
+		typeof identity?.workspace === "string" &&
+		identity.workspace !== "" &&
+		typeof identity?.workflowId === "string" &&
+		identity.workflowId !== ""
+	);
+}
+
+/**
+ * Does a run belong to the work of an identity?
+ *
+ * The comparison is strict: a field that the identity names and the run
+ * does not is a mismatch, not a match. A run of no session is a run of
+ * no session.
+ *
+ * @param {ValidationRunFact} run
+ * @param {ValidationTaskIdentity} identity
+ * @returns {boolean}
+ */
+export function runBelongsTo(
+	run: ValidationRunFact,
+	identity: ValidationTaskIdentity,
+): boolean {
+	if (identity.workspace !== undefined && run.workspace !== identity.workspace) {
+		return false;
+	}
+	if (identity.sessionId !== undefined && run.sessionId !== identity.sessionId) {
+		return false;
+	}
+	if (identity.workflowId !== undefined && run.workflowId !== identity.workflowId) {
+		return false;
+	}
+	return true;
+}
+
+/**
  * The selection of the validation of the task.
  *
  * The order of the rules is the order of the trust: the plan that is
  * open is the plan of the work that runs, the plan whose run measured
  * the code that is now is the plan of a task that is done, and a task
  * without any plan is proved by a run of the test suite.
+ *
+ * The runs are evidence of the work of the task only when they belong to
+ * its identity. A caller that names no identity asks for the runs of
+ * every session, and a caller that names an identity that is not known
+ * gets no evidence at all: the task waits.
  */
 export function validationSelectionOf(
 	items: readonly ValidationPlanItem[],
 	runs: readonly ValidationRunFact[],
 	codeDigest: string | undefined,
+	identity?: ValidationTaskIdentity,
 ): ValidationSelection {
 	const plans = items.filter(carriesValidationPlan);
 	const open = plans.filter(isOpenItem);
@@ -132,8 +210,19 @@ export function validationSelectionOf(
 				"more than one open plan of the session could belong to the task: the validation of the task is not known",
 		};
 	}
+	if (identity !== undefined && !identityIsKnown(identity)) {
+		return {
+			kind: "ambiguous",
+			reason:
+				"the identity of the task is not known: the runs of the ledger cannot be attributed to it",
+		};
+	}
+	const own =
+		identity === undefined
+			? runs
+			: runs.filter((run) => runBelongsTo(run, identity));
 	const bound = plans.filter((item) => {
-		const run = finalRunOf(item, runs);
+		const run = finalRunOf(item, own);
 		return run !== undefined && run.codeDigest === codeDigest;
 	});
 	if (bound.length === 1) {
@@ -146,7 +235,7 @@ export function validationSelectionOf(
 				"more than one plan of the session measured the code that is now: the validation of the task is not known",
 		};
 	}
-	const matching = runs.filter(
+	const matching = own.filter(
 		(run) => run.tier === FINAL_TIER && run.codeDigest === codeDigest,
 	);
 	if (matching.length === 0) {

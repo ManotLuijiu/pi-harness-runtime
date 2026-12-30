@@ -196,6 +196,10 @@ test("the script records the digest of the code of the run", () => {
 			root,
 			"--candidate",
 			candidatePath,
+			"--session",
+			"session-1",
+			"--workflow",
+			"workflow-1",
 		],
 		{
 			cwd: repoRoot,

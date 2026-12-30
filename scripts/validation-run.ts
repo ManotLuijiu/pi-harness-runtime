@@ -43,6 +43,7 @@
 import { ValidationLedger, parseDurationMs } from "../packages/jev-judge/dist/index.js";
 import { centralInfo, initCentralLogging } from "../packages/logging/dist/index.js";
 import { changedPathsOfRepository, codeScopeOfPaths } from "../harness/code-digest.ts";
+import { readTaskIdentity } from "../harness/agent-communication/review/task-identity.ts";
 import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 
@@ -60,6 +61,8 @@ interface CliOptions {
 	codeDigest?: string;
 	codePaths?: string[];
 	workspace?: string;
+	sessionId?: string;
+	workflowId?: string;
 	capture: boolean;
 	out?: string;
 	candidate?: string;
@@ -80,6 +83,8 @@ Options:
   --label <text>     Human label of the tier
   --subject <text>   Subject of the todo item
   --workspace <dir>  The workspace under test (default: the current directory)
+  --session <id>     The session that runs the tier (default: the published identity)
+  --workflow <id>    The workflow the task belongs to (default: the published identity)
   --capture          Capture the candidate of the workspace and stop
   --out <file>       Where the capture is written (with --capture)
   --candidate <file> The capture of the candidate that ran (with a record)
@@ -89,6 +94,13 @@ Options:
 
 A run that passed and names no candidate is refused: capture the code before
 the test with --capture and name it with --candidate.
+
+A run that passed and names no identity is refused as well. The ledger of the
+runs is shared by every session of the machine, and the ids of the items are
+session-local: a run is evidence of the work of a task only when it names the
+workspace, the session and the workflow it belongs to. The harness publishes
+the identity of its task; --session and --workflow name it by hand when the
+harness did not publish it.
 `;
 
 /**
@@ -197,6 +209,16 @@ function parseArgs(argv: string[]): CliOptions | null {
 				if (value !== undefined) options.workspace = value;
 				break;
 			}
+			case "--session": {
+				const value = readValue(arg);
+				if (value !== undefined) options.sessionId = value;
+				break;
+			}
+			case "--workflow": {
+				const value = readValue(arg);
+				if (value !== undefined) options.workflowId = value;
+				break;
+			}
 			case "--capture":
 				options.capture = true;
 				break;
@@ -262,6 +284,29 @@ function canonicalWorkspace(path: string): string {
 function workspaceOf(options: CliOptions): string {
 	const named = options.workspace ?? process.env.PI_VALIDATION_WORKSPACE;
 	return canonicalWorkspace(named && named.length > 0 ? named : process.cwd());
+}
+
+/**
+ * The identity of the run: the session that ran the tier and the workflow
+ * the task belongs to.
+ *
+ * The caller names them, the environment names them, and the harness
+ * publishes them for the workspace of the run. The published identity of
+ * another workspace is never read.
+ */
+function identityOf(
+	options: CliOptions,
+	workspace: string,
+): { sessionId?: string; workflowId?: string } {
+	const published = readTaskIdentity(workspace);
+	const session =
+		options.sessionId ?? process.env.PI_VALIDATION_SESSION ?? published?.sessionId;
+	const workflow =
+		options.workflowId ?? process.env.PI_VALIDATION_WORKFLOW ?? published?.workflowId;
+	return {
+		...(typeof session === "string" && session.length > 0 ? { sessionId: session } : {}),
+		...(typeof workflow === "string" && workflow.length > 0 ? { workflowId: workflow } : {}),
+	};
 }
 
 /**
@@ -434,6 +479,22 @@ function main(): void {
 		return;
 	}
 
+	// The identity of the run: a run that passed and names no identity
+	// says nothing about the work of a task, because the ledger is shared
+	// by every session of the machine and the ids of the items are
+	// session-local.
+	const identity = identityOf(options, workspace);
+	if (
+		options.status === "passed" &&
+		(identity.sessionId === undefined || identity.workflowId === undefined)
+	) {
+		process.stderr.write(
+			"a run that passed names no identity: name the session and the workflow with --session and --workflow, or let the harness publish the identity of its task\n",
+		);
+		process.exit(EXIT_REFUSED);
+		return;
+	}
+
 	const ledger = new ValidationLedger({
 		onRecord: (record) => {
 			centralInfo("validation", "tier.run", `${record.tier} tier ${record.status}`, {
@@ -459,13 +520,17 @@ function main(): void {
 		exitCode: options.exitCode,
 		...(codeDigest ? { codeDigest } : {}),
 		...(codeFiles ? { codeFiles } : {}),
+		workspace,
+		...(identity.sessionId ? { sessionId: identity.sessionId } : {}),
+		...(identity.workflowId ? { workflowId: identity.workflowId } : {}),
 		note: options.note,
 	});
 
 	process.stdout.write(
 		`recorded ${options.tier} run for item ${options.itemId}: ${options.status}` +
 			`${record?.durationMs !== undefined ? ` (${record.durationMs}ms)` : ""}` +
-			`${codeDigest ? ` code ${codeDigest.slice(0, 12)}` : " without a candidate"}\n` +
+			`${codeDigest ? ` code ${codeDigest.slice(0, 12)}` : " without a candidate"}` +
+			`${identity.sessionId && identity.workflowId ? ` of ${identity.workflowId}` : ""}\n` +
 			(excluded.length > 0 ? `excluded from the scope: ${excluded.join(", ")}\n` : "") +
 			`ledger: ${ledger.filePath}\n`,
 	);

@@ -23,6 +23,28 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSy
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { parseValidationPlan, summarizeValidationState, } from "./validation-plan.js";
+/**
+ * Does a run belong to the work of an identity?
+ *
+ * The comparison is strict: a field that the identity names and the run
+ * does not is a mismatch, not a match.
+ *
+ * @param {ValidationRunRecord} run
+ * @param {ValidationIdentity} identity
+ * @returns {boolean}
+ */
+export function runMatchesIdentity(run, identity) {
+    if (identity.workspace !== undefined && run.workspace !== identity.workspace) {
+        return false;
+    }
+    if (identity.sessionId !== undefined && run.sessionId !== identity.sessionId) {
+        return false;
+    }
+    if (identity.workflowId !== undefined && run.workflowId !== identity.workflowId) {
+        return false;
+    }
+    return true;
+}
 const DEFAULT_MAX_BYTES = 5 * 1024 * 1024;
 /**
  * Default location of the ledger.
@@ -59,6 +81,7 @@ function copyOptionalFields(record, out) {
         out.exitCode = record.exitCode;
     }
     copyCodeFields(record, out);
+    copyIdentityFields(record, out);
     if (typeof record.note === "string")
         out.note = record.note;
 }
@@ -77,6 +100,23 @@ function copyCodeFields(record, out) {
     const files = record.codeFiles.filter((file) => typeof file === "string");
     if (files.length > 0)
         out.codeFiles = files;
+}
+/**
+ * Copy the fields that name the work the run belongs to.
+ *
+ * The three are copied together: an identity that names a session
+ * without a workflow is not an identity of a task.
+ */
+function copyIdentityFields(record, out) {
+    if (typeof record.workspace === "string" && record.workspace) {
+        out.workspace = record.workspace;
+    }
+    if (typeof record.sessionId === "string" && record.sessionId) {
+        out.sessionId = record.sessionId;
+    }
+    if (typeof record.workflowId === "string" && record.workflowId) {
+        out.workflowId = record.workflowId;
+    }
 }
 /**
  * Parse one ledger line. Returns `null` for malformed lines.
@@ -165,6 +205,12 @@ export class ValidationLedger {
             record.codeDigest = input.codeDigest;
         if (input.codeFiles !== undefined)
             record.codeFiles = input.codeFiles;
+        if (input.workspace !== undefined)
+            record.workspace = input.workspace;
+        if (input.sessionId !== undefined)
+            record.sessionId = input.sessionId;
+        if (input.workflowId !== undefined)
+            record.workflowId = input.workflowId;
         if (input.note !== undefined)
             record.note = input.note;
         try {
@@ -196,15 +242,20 @@ export class ValidationLedger {
     }
     /**
      * Every run recorded for one todo item.
+     *
+     * An identity narrows the runs to the ones of that work: the ledger
+     * is shared by every session of the machine, and the ids of the
+     * items are session-local.
      */
-    runsFor(itemId) {
-        return this.read().filter((run) => run.itemId === itemId);
+    runsFor(itemId, identity) {
+        return this.read().filter((run) => run.itemId === itemId &&
+            (identity === undefined || runMatchesIdentity(run, identity)));
     }
     /**
      * The latest run of one tier for one todo item.
      */
-    latestFor(itemId, tier) {
-        const runs = this.runsFor(itemId).filter((run) => run.tier === tier);
+    latestFor(itemId, tier, identity) {
+        const runs = this.runsFor(itemId, identity).filter((run) => run.tier === tier);
         if (runs.length === 0)
             return undefined;
         // The ledger is append-only: with an equal timestamp the later run wins.
@@ -213,17 +264,17 @@ export class ValidationLedger {
     /**
      * The aggregated validation state of a todo item.
      */
-    stateFor(item) {
+    stateFor(item, identity) {
         const plan = parseValidationPlan(item);
-        const runs = item?.id === undefined ? [] : this.runsFor(item.id);
+        const runs = item?.id === undefined ? [] : this.runsFor(item.id, identity);
         return summarizeValidationState(plan, runs);
     }
     /**
      * True when the item must not be completed yet because its final tier is
      * still pending.
      */
-    isFinalTierPending(item) {
-        return this.stateFor(item).finalTierPending;
+    isFinalTierPending(item, identity) {
+        return this.stateFor(item, identity).finalTierPending;
     }
     append(record) {
         const dir = dirname(this.path);

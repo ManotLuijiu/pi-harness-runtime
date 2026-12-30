@@ -913,6 +913,50 @@ const pendingActions = createPendingActionRegistry();
 let activeSessionId = "";
 
 /**
+ * The identity of the task of the session.
+ *
+ * The ledger of the runs is shared by every session of the machine, and
+ * the ids of the items are session-local: the run 42 of one session and
+ * the run 42 of another session are two different runs. The identity
+ * says which run belongs to the work of this task.
+ */
+function currentTaskIdentity():
+	| { workspace: string; sessionId: string; workflowId: string }
+	| undefined {
+	const runtime = sharedState.twoPhaseRuntime as
+		| { getState?: () => { taskId: string; workflowId?: string } }
+		| null
+		| undefined;
+	const state = runtime?.getState?.();
+	const workflowId = state?.workflowId ?? state?.taskId;
+	const workspace = canonicalWorkspace(activeExtensionContext?.cwd ?? process.cwd());
+	const sessionId = activeSessionId || "";
+	if (!workspace || !sessionId || !workflowId) return undefined;
+	return { workspace, sessionId, workflowId };
+}
+
+/**
+ * Publish the identity of the task of the session.
+ *
+ * The recorder of the runs runs in the shell of the agent, and the shell
+ * knows nothing about the session that runs it. The published identity is
+ * how a run names the task it belongs to.
+ */
+function publishTaskIdentity(): void {
+	const identity = currentTaskIdentity();
+	if (!identity) return;
+	try {
+		writeTaskIdentity(identity);
+	} catch (error) {
+		logToFile(
+			"[agent-communication]",
+			"the identity of the task could not be published:",
+			oneLineError(error),
+		);
+	}
+}
+
+/**
  * Has the trace of the session already seen its start?
  *
  * The first session of the process is a start, and every session after it
@@ -4526,6 +4570,9 @@ function captureSessionScope(ctx: ExtensionContext, sessionId: string): void {
 	}
 	_piSessionId = sessionId;
 	activeSessionId = sessionId;
+	// The identity of the task is published for the recorder of the runs:
+	// a run names the task it belongs to.
+	publishTaskIdentity();
 	// The owner of the request that was running in this session is
 	// restored: a session that is resumed continues the request that was
 	// running in it, and an advisory that waits in the queue of that
@@ -11542,6 +11589,7 @@ import { truncateToWidth } from "@earendil-works/pi-tui";
 import { join, dirname } from "node:path";
 import { createRequire } from "node:module";
 import { validationSelectionOf } from "./harness/agent-communication/review/validation-item.ts";
+import { writeTaskIdentity } from "./harness/agent-communication/review/task-identity.ts";
 import { codeDigestOfPaths, codeDigestOfRepository } from "./harness/code-digest.ts";
 const require = createRequire(import.meta.url);
 
@@ -12242,12 +12290,16 @@ export default async function (pi: ExtensionAPI) {
 			| import("./packages/jev-judge/dist/validation-ledger.js").ValidationLedger
 			| null
 			| undefined;
+		const identity = currentTaskIdentity();
 		const runs = ledger
 			? ledger.read().map((run) => ({
 					itemId: run.itemId,
 					tier: run.tier,
 					status: run.status,
 					...(run.codeDigest ? { codeDigest: run.codeDigest } : {}),
+					...(run.workspace ? { workspace: run.workspace } : {}),
+					...(run.sessionId ? { sessionId: run.sessionId } : {}),
+					...(run.workflowId ? { workflowId: run.workflowId } : {}),
 				}))
 			: [];
 		const digest = codeDigestOfRepository(
@@ -12255,7 +12307,8 @@ export default async function (pi: ExtensionAPI) {
 		);
 		return {
 			ledger,
-			selection: validationSelectionOf(items, runs, digest),
+			identity,
+			selection: validationSelectionOf(items, runs, digest, identity),
 		};
 	};
 
@@ -12307,7 +12360,7 @@ export default async function (pi: ExtensionAPI) {
 					}));
 			},
 			validation: async () => {
-				const { ledger, selection } = await taskValidationSelection();
+				const { ledger, selection, identity } = await taskValidationSelection();
 				if (selection.kind === "ambiguous") {
 					return { kind: "unknown", reason: selection.reason };
 				}
@@ -12327,7 +12380,7 @@ export default async function (pi: ExtensionAPI) {
 						full: { status: "not-run" },
 					};
 				}
-				const state = ledger.stateFor(item as never);
+				const state = ledger.stateFor(item as never, identity);
 				return {
 					kind: "planned",
 					itemId: item.id,
@@ -12337,7 +12390,7 @@ export default async function (pi: ExtensionAPI) {
 				};
 			},
 			finalRun: async () => {
-				const { ledger, selection } = await taskValidationSelection();
+				const { ledger, selection, identity } = await taskValidationSelection();
 				if (selection.kind === "ambiguous") return undefined;
 				if (selection.kind === "planless") {
 					const run = selection.run;
@@ -12350,7 +12403,7 @@ export default async function (pi: ExtensionAPI) {
 				}
 				const item = selection.item;
 				if (!ledger) return undefined;
-				const run = ledger.latestFor(item.id, "full");
+				const run = ledger.latestFor(item.id, "full", identity);
 				if (!run) return undefined;
 				return {
 					status: run.status,
@@ -12395,6 +12448,7 @@ export default async function (pi: ExtensionAPI) {
 				| undefined;
 			const state = runtime?.getState?.();
 			if (!state) return undefined;
+			publishTaskIdentity();
 			return {
 				taskId: state.taskId,
 				// The workflow of the task: the authorship of a task
@@ -12452,6 +12506,7 @@ export default async function (pi: ExtensionAPI) {
 		if (registration.autoStart) {
 			const starter = registration.autoStart;
 			autoStartTimer = setInterval(() => {
+				publishTaskIdentity();
 				void starter
 					.startIfSatisfied()
 					.then((outcome) => {

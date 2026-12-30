@@ -107,6 +107,8 @@ A task with a cheap tier and an expensive tier MUST use the cheap tier while the
 
    The digest of the candidate names the content of the files of the scope, and the same digest is computed again later: two equal digests mean that the code did not change between the test and the comparison. A run that passed and names no candidate is **refused**: a green result without the code it measured says nothing about the code. The scope resolves against the workspace under test (`--workspace`, else `PI_VALIDATION_WORKSPACE`, else the current directory), and a path that the scope cannot cover is refused and named, so a scope that lost a file never becomes a digest that looks complete.
 
+   A run that passed and names no **identity** is refused as well. The ledger is shared by every session of the machine, and the ids of the items are session-local: the run 42 of one session and the run 42 of another session are two different runs. A run is evidence of the work of a task only when it names the workspace, the session and the workflow it belongs to. The harness publishes the identity of its task (`~/.pi-harness-runtime/logs/task-identity/`), and the recorder reads it; `--session <id>` and `--workflow <id>` name it by hand when the harness published nothing.
+
    The ledger is plain NDJSON under `~/.pi-harness-runtime/logs/validation-runs.jsonl` (inspectable with `tail` or `jq`) and every record is mirrored into the central logging pipeline. The harness reads it to know which tier already passed, so an unreported run looks like a run that never happened.
 
 **What the harness does with the plan:**

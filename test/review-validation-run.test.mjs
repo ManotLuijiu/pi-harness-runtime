@@ -27,6 +27,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { codeDigestOfRepository } from "../harness/code-digest.ts";
+import { writeTaskIdentity } from "../harness/agent-communication/review/task-identity.ts";
 import { parseLedgerContent } from "../packages/jev-judge/dist/validation-ledger.js";
 
 const repoRoot = fileURLToPath(new URL("..", import.meta.url));
@@ -52,11 +53,30 @@ function workspaceWithChange(prefix) {
  * Run the recorder and report how it ended.
  */
 function recorder(args, options = {}) {
+	const env = { ...process.env };
+	if (options.ledger) env.PI_VALIDATION_LEDGER = options.ledger;
+	// The home of the run decides where the identity of the task is read
+	// from, so a test never reads the identity of the machine.
+	if (options.home) env.HOME = options.home;
 	return spawnSync("bun", [script, ...args], {
 		cwd: options.cwd ?? repoRoot,
 		encoding: "utf8",
-		env: { ...process.env, PI_VALIDATION_LEDGER: options.ledger },
+		env,
 	});
+}
+
+/**
+ * Publish the identity of a task in the home of a test.
+ */
+function publishIdentity(home, identity) {
+	const before = process.env.HOME;
+	process.env.HOME = home;
+	try {
+		return writeTaskIdentity(identity);
+	} finally {
+		if (before === undefined) delete process.env.HOME;
+		else process.env.HOME = before;
+	}
 }
 
 /**
@@ -98,6 +118,10 @@ test("the recorded digest is the digest of the candidate that ran, not of the wo
 				candidate,
 				"--workspace",
 				workspace,
+				"--session",
+				"session-1",
+				"--workflow",
+				"workflow-1",
 			],
 			{ ledger },
 		);
@@ -105,6 +129,9 @@ test("the recorded digest is the digest of the candidate that ran, not of the wo
 
 		const run = runsOf(ledger)[0];
 		assert.equal(run.status, "passed");
+		assert.equal(run.sessionId, "session-1");
+		assert.equal(run.workflowId, "workflow-1");
+		assert.equal(run.workspace, workspace);
 		assert.equal(run.codeDigest, capturedDigest);
 		assert.notEqual(
 			run.codeDigest,
@@ -158,6 +185,10 @@ test("the scope of the code resolves against the workspace under test and not ag
 				candidate,
 				"--workspace",
 				workspace,
+				"--session",
+				"session-1",
+				"--workflow",
+				"workflow-1",
 			],
 			{ ledger, cwd: repoRoot },
 		);
@@ -224,6 +255,73 @@ test("a run that passed and names no candidate is refused", () => {
 		assert.match(done.stderr, /candidate/);
 		assert.equal(runsOf(ledger).length, 0, "a refused run is not recorded");
 	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("a run that passed and names no identity is refused", () => {
+	const home = tempDir("validation-identity-");
+	const ledger = join(home, "runs.jsonl");
+	const workspace = workspaceWithChange("validation-no-identity-");
+	try {
+		const done = recorder(
+			[
+				"--item",
+				"84",
+				"--tier",
+				"full",
+				"--status",
+				"passed",
+				"--code-digest",
+				"a".repeat(64),
+				"--workspace",
+				workspace,
+			],
+			{ ledger, home },
+		);
+		assert.notEqual(done.status, 0, "the run was refused");
+		assert.match(done.stderr, /identity/);
+		assert.equal(runsOf(ledger).length, 0, "a refused run is not recorded");
+	} finally {
+		rmSync(workspace, { recursive: true, force: true });
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("the published identity of the workspace names the run", () => {
+	const home = tempDir("validation-published-");
+	const ledger = join(home, "runs.jsonl");
+	const workspace = workspaceWithChange("validation-published-");
+	try {
+		const published = publishIdentity(home, {
+			workspace,
+			sessionId: "session-9",
+			workflowId: "workflow-9",
+		});
+		assert.equal(published, true, "the identity was published");
+
+		const done = recorder(
+			[
+				"--item",
+				"84",
+				"--tier",
+				"full",
+				"--status",
+				"passed",
+				"--code-digest",
+				"a".repeat(64),
+				"--workspace",
+				workspace,
+			],
+			{ ledger, home },
+		);
+		assert.equal(done.status, 0, done.stderr);
+		const run = runsOf(ledger)[0];
+		assert.equal(run.sessionId, "session-9");
+		assert.equal(run.workflowId, "workflow-9");
+		assert.equal(run.workspace, workspace);
+	} finally {
+		rmSync(workspace, { recursive: true, force: true });
 		rmSync(home, { recursive: true, force: true });
 	}
 });

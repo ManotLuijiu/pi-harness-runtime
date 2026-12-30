@@ -78,8 +78,75 @@ export interface ValidationRunRecord {
 	 * covers cannot be compared with anything.
 	 */
 	codeFiles?: string[];
+	/**
+	 * The workspace the run measured.
+	 *
+	 * The ledger is shared by every workspace of the machine, and the
+	 * digest of the code of one workspace says nothing about the code of
+	 * another one.
+	 */
+	workspace?: string;
+	/**
+	 * The session that ran the tier.
+	 *
+	 * The ids of the items are session-local, so the run 42 of one
+	 * session and the run 42 of another session are two different runs.
+	 * The session says which run is which.
+	 */
+	sessionId?: string;
+	/**
+	 * The workflow the run belongs to.
+	 *
+	 * The workflow is the task: a session that runs a second task gets a
+	 * new workflow, and the run of the first task is not the run of the
+	 * second one.
+	 */
+	workflowId?: string;
 	/** Free-form note (e.g. "5 of 320 tests failed"). */
 	note?: string;
+}
+
+/**
+ * The identity of the work a run belongs to.
+ *
+ * A run is evidence of the work of the session that recorded it, and of
+ * nothing else. Every field that the identity names has to be equal in
+ * the run and in the identity: a run that names no session belongs to no
+ * session, and a run of no session is evidence of nothing.
+ */
+export interface ValidationIdentity {
+	/** The workspace of the work. */
+	workspace?: string;
+	/** The session that ran the tier. */
+	sessionId?: string;
+	/** The workflow the run belongs to. */
+	workflowId?: string;
+}
+
+/**
+ * Does a run belong to the work of an identity?
+ *
+ * The comparison is strict: a field that the identity names and the run
+ * does not is a mismatch, not a match.
+ *
+ * @param {ValidationRunRecord} run
+ * @param {ValidationIdentity} identity
+ * @returns {boolean}
+ */
+export function runMatchesIdentity(
+	run: ValidationRunRecord,
+	identity: ValidationIdentity,
+): boolean {
+	if (identity.workspace !== undefined && run.workspace !== identity.workspace) {
+		return false;
+	}
+	if (identity.sessionId !== undefined && run.sessionId !== identity.sessionId) {
+		return false;
+	}
+	if (identity.workflowId !== undefined && run.workflowId !== identity.workflowId) {
+		return false;
+	}
+	return true;
 }
 
 /**
@@ -141,6 +208,7 @@ function copyOptionalFields(record: Record<string, unknown>, out: ValidationRunR
 		out.exitCode = record.exitCode;
 	}
 	copyCodeFields(record, out);
+	copyIdentityFields(record, out);
 	if (typeof record.note === "string") out.note = record.note;
 }
 
@@ -157,6 +225,27 @@ function copyCodeFields(record: Record<string, unknown>, out: ValidationRunRecor
 	if (!Array.isArray(record.codeFiles)) return;
 	const files = record.codeFiles.filter((file): file is string => typeof file === "string");
 	if (files.length > 0) out.codeFiles = files;
+}
+
+/**
+ * Copy the fields that name the work the run belongs to.
+ *
+ * The three are copied together: an identity that names a session
+ * without a workflow is not an identity of a task.
+ */
+function copyIdentityFields(
+	record: Record<string, unknown>,
+	out: ValidationRunRecord,
+): void {
+	if (typeof record.workspace === "string" && record.workspace) {
+		out.workspace = record.workspace;
+	}
+	if (typeof record.sessionId === "string" && record.sessionId) {
+		out.sessionId = record.sessionId;
+	}
+	if (typeof record.workflowId === "string" && record.workflowId) {
+		out.workflowId = record.workflowId;
+	}
 }
 
 /**
@@ -239,6 +328,9 @@ export class ValidationLedger {
 		if (input.exitCode !== undefined) record.exitCode = input.exitCode;
 		if (input.codeDigest !== undefined) record.codeDigest = input.codeDigest;
 		if (input.codeFiles !== undefined) record.codeFiles = input.codeFiles;
+		if (input.workspace !== undefined) record.workspace = input.workspace;
+		if (input.sessionId !== undefined) record.sessionId = input.sessionId;
+		if (input.workflowId !== undefined) record.workflowId = input.workflowId;
 		if (input.note !== undefined) record.note = input.note;
 
 		try {
@@ -268,16 +360,28 @@ export class ValidationLedger {
 
 	/**
 	 * Every run recorded for one todo item.
+	 *
+	 * An identity narrows the runs to the ones of that work: the ledger
+	 * is shared by every session of the machine, and the ids of the
+	 * items are session-local.
 	 */
-	runsFor(itemId: number): ValidationRunRecord[] {
-		return this.read().filter((run) => run.itemId === itemId);
+	runsFor(itemId: number, identity?: ValidationIdentity): ValidationRunRecord[] {
+		return this.read().filter(
+			(run) =>
+				run.itemId === itemId &&
+				(identity === undefined || runMatchesIdentity(run, identity)),
+		);
 	}
 
 	/**
 	 * The latest run of one tier for one todo item.
 	 */
-	latestFor(itemId: number, tier: ValidationTierKind): ValidationRunRecord | undefined {
-		const runs = this.runsFor(itemId).filter((run) => run.tier === tier);
+	latestFor(
+		itemId: number,
+		tier: ValidationTierKind,
+		identity?: ValidationIdentity,
+	): ValidationRunRecord | undefined {
+		const runs = this.runsFor(itemId, identity).filter((run) => run.tier === tier);
 		if (runs.length === 0) return undefined;
 		// The ledger is append-only: with an equal timestamp the later run wins.
 		return runs.reduce((a, b) => (a.ts > b.ts ? a : b));
@@ -286,9 +390,13 @@ export class ValidationLedger {
 	/**
 	 * The aggregated validation state of a todo item.
 	 */
-	stateFor(item: TodoItem | null | undefined): ValidationState {
+	stateFor(
+		item: TodoItem | null | undefined,
+		identity?: ValidationIdentity,
+	): ValidationState {
 		const plan = parseValidationPlan(item);
-		const runs = item?.id === undefined ? [] : this.runsFor(item.id);
+		const runs =
+			item?.id === undefined ? [] : this.runsFor(item.id, identity);
 		return summarizeValidationState(plan, runs);
 	}
 
@@ -296,8 +404,11 @@ export class ValidationLedger {
 	 * True when the item must not be completed yet because its final tier is
 	 * still pending.
 	 */
-	isFinalTierPending(item: TodoItem | null | undefined): boolean {
-		return this.stateFor(item).finalTierPending;
+	isFinalTierPending(
+		item: TodoItem | null | undefined,
+		identity?: ValidationIdentity,
+	): boolean {
+		return this.stateFor(item, identity).finalTierPending;
 	}
 
 	private append(record: ValidationRunRecord): void {
