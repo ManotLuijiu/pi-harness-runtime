@@ -3384,29 +3384,56 @@ export class ReviewRuntime {
 	/**
 	 * The findings of the own reviewer of a task that are still open.
 	 *
-	 * A finding of the last round of the task is open when the agent did
-	 * not decide about it, or when the decision says that it is not
-	 * checked yet. A confirmed finding is closed by its repair, and the
-	 * repair is a work item of the task.
+	 * A finding is open when the agent did not decide about it, or when
+	 * the decision says that it is not checked yet. A confirmed finding
+	 * is closed by its repair, and the repair is a work item of the task.
+	 *
+	 * Every round of the task counts: a finding of an earlier round that
+	 * nobody answered stays open, and a later round that does not repeat
+	 * it does not close it. The answer of the agent belongs to the job
+	 * that delivered the finding, so the answer about a finding of
+	 * another round never closes this one.
 	 */
 	openFindingsOf(taskId: string): string[] {
-		const records = this.lastRoundRecords(taskId);
+		const records = this.completedRecordsOf(taskId);
 		if (records.length === 0) return [];
-		const decided = new Map(
-			records.flatMap((record) =>
-				this.answersOf(record.jobId).map((answer) => [
-					answer.findingId,
-					answer.disposition,
-				]),
-			),
-		);
+		const decided = new Map<string, string>();
+		for (const record of records) {
+			for (const answer of this.answersOf(record.jobId)) {
+				decided.set(`${record.jobId}#${answer.findingId}`, answer.disposition);
+			}
+		}
 		return records
-			.flatMap((record) => record.payload?.findings ?? [])
+			.flatMap((record) =>
+				(record.payload?.findings ?? []).map((finding) => ({
+					jobId: record.jobId,
+					id: finding.id,
+				})),
+			)
 			.filter((finding) => {
-				const disposition = decided.get(finding.id);
+				const disposition = decided.get(`${finding.jobId}#${finding.id}`);
 				return disposition === undefined || disposition === "needs_check";
 			})
 			.map((finding) => finding.id);
+	}
+
+	/**
+	 * The records of the reviews of a task that are over and carry a
+	 * review.
+	 *
+	 * The records are ordered by the time they started, so that the
+	 * order of the findings follows the order of the rounds.
+	 */
+	private completedRecordsOf(taskId: string): ReviewRecord[] {
+		return this.store
+			.list()
+			.filter(
+				(record) =>
+					record.taskId === taskId &&
+					record.status === "completed" &&
+					record.payload !== undefined,
+			)
+			.sort((a, b) => a.startedAt - b.startedAt);
 	}
 
 	/**
@@ -3514,38 +3541,6 @@ export class ReviewRuntime {
 		return records.filter(
 			(record) =>
 				record.round === last.round &&
-				(record.attempt === undefined ||
-					last.attempt === undefined ||
-					record.attempt === last.attempt),
-		);
-	}
-
-	/**
-	 * The records of the last round of a task.
-	 *
-	 * The last round is the last review of the task that finished and
-	 * carries a review: a review that failed has no findings and no
-	 * answer to them. A round that was split has several records, and
-	 * every part of it belongs to the round: the findings of the first
-	 * part are as open as the findings of the last one.
-	 */
-	private lastRoundRecords(taskId: string): ReviewRecord[] {
-		const records = this.store
-			.list()
-			.filter(
-				(record) =>
-					record.taskId === taskId &&
-					record.status === "completed" &&
-					record.payload !== undefined,
-			)
-			.sort((a, b) => b.startedAt - a.startedAt);
-		const last = records[0];
-		if (!last) return [];
-		const round = last.round;
-		if (round === undefined) return [last];
-		return records.filter(
-			(record) =>
-				record.round === round &&
 				(record.attempt === undefined ||
 					last.attempt === undefined ||
 					record.attempt === last.attempt),
