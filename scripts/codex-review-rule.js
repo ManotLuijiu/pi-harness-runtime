@@ -136,7 +136,8 @@ function readRuleFile(path) {
 export function replaceRuleFile(path, expected, next, allowed = () => true) {
 	const temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
 	try {
-		const mode = expected === "" ? 0o600 : statSync(path).mode & 0o777;
+		// An empty file that is there keeps its mode too: a group may share it.
+		const mode = (statSync(path, { throwIfNoEntry: false })?.mode ?? 0o600) & 0o777;
 		writeFileSync(temporary, next, { mode });
 		// The umask narrows the mode of a new file, so the mode is set again.
 		chmodSync(temporary, mode);

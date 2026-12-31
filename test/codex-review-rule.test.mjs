@@ -66,6 +66,18 @@ test("the text of the user stays byte for byte the same, also after ten runs", a
 	}
 });
 
+test("an empty file keeps its mode, and a new file is private", (t) => {
+	const f = fixture(t);
+	assert.equal(applyReviewRule({ configHome: f.configHome, home: f.home }).status, "written");
+	assert.equal(statSync(f.path).mode & 0o777, 0o600);
+
+	const shared = fixture(t);
+	writeFileSync(shared.path, "");
+	chmodSync(shared.path, 0o660);
+	assert.equal(applyReviewRule({ configHome: shared.configHome, home: shared.home }).status, "written");
+	assert.equal(statSync(shared.path).mode & 0o777, 0o660);
+});
+
 test("a rule of the user with our heading gets no second copy", (t) => {
 	const f = fixture(t);
 	for (const text of [
