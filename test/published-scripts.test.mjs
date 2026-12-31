@@ -93,7 +93,6 @@ test("the manifest publishes the runtime scripts", { timeout: TEST_TIMEOUT_MS },
 		"scripts/codex-result.ts",
 		"scripts/codex-status.ts",
 		"scripts/codex.js",
-		"scripts/copy-plugins.js",
 		"scripts/sync-skills.ts",
 		"scripts/sync-to-qdrant.ts",
 	]);
@@ -112,17 +111,6 @@ test("importing a published script does not run the program", { timeout: TEST_TI
 	}
 });
 
-test("importing the plugin copy does not write into the home directory", { timeout: TEST_TIMEOUT_MS }, () => {
-	const home = scratchHome();
-	const result = importScript("scripts/copy-plugins.js", home);
-	assert.equal(result.status, 0, result.output);
-	assert.equal(
-		existsSync(join(home, ".config", "herdr", "plugins")),
-		false,
-		"the import copied the plugin into the home directory",
-	);
-});
-
 test("importing the skill sync does not write into the home directory", { timeout: TEST_TIMEOUT_MS }, () => {
 	const home = scratchHome();
 	const result = importScript("scripts/sync-skills.ts", home);
@@ -131,18 +119,6 @@ test("importing the skill sync does not write into the home directory", { timeou
 		existsSync(join(home, ".pi-harness-runtime", "skills")),
 		false,
 		"the import synced skills into the home directory",
-	);
-});
-
-test("the plugin copy still runs as a program", { timeout: TEST_TIMEOUT_MS }, () => {
-	const home = scratchHome();
-	const result = runScript("scripts/copy-plugins.js", [], home);
-	assert.equal(result.status, 0, result.output);
-	assert.match(result.output, /Done!/);
-	assert.equal(
-		existsSync(join(home, ".config", "herdr", "plugins", "herdr-clipboard")),
-		true,
-		"the program did not copy the plugin",
 	);
 });
 

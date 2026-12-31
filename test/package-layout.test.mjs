@@ -1,17 +1,12 @@
 /**
- * The published package must carry the plugin and the package's own skill,
+ * The published package must carry the package's own skill,
  * and it must not carry a private skill payload or a local state directory.
  *
- * The history of this repository shipped three things it should not ship:
+ * The history of this repository shipped two things it should not ship:
  *
- *   1. the `.pi/` directory (per-machine extension state and private skills),
+ *   1. the `.pi/` directory (per-machine extension state and private skills), and
  *   2. the private skill payloads (skill content lives in the user's own
- *      Qdrant collection and in the installation-local skill store), and
- *   3. the plugin, which was read from `.pi/plugins/` - a directory that is
- *      not committed, so the plugin only reached an installation when the
- *      release happened to run on a machine that had it.
- *
- * The plugin now lives in `plugins/`, which is committed and published.
+ *      Qdrant collection and in the installation-local skill store).
  *
  * `skills/harness-runtime/` stays: it is the skill of the package itself, it
  * is written for every user of the package, and it is public content.
@@ -90,19 +85,11 @@ const BROWSER_RUNTIME_DEPENDENCIES = [
 	"harness/browser/shoulder.ts",
 ];
 
-/** The plugin files the package must ship. */
-const REQUIRED_PLUGIN_FILES = [
-	"plugins/herdr-clipboard/herdr-plugin.toml",
-	"plugins/herdr-clipboard/paste.sh",
-	"plugins/herdr-clipboard/start-bridge.sh",
-	"plugins/herdr-clipboard/tmux-watch.sh",
-];
-
 /**
  * The scripts the published package ships.
  *
  * A script is a program, and a program is only published when the runtime
- * needs it: the postinstall copies the plugin, the skills package spawns the
+ * needs it: the skills package spawns the
  * sync script, the skill hints name the qdrant sync, and the clipboard login
  * names the gist poller. The Codex commands manage the bridge and handoffs.
  * The release orchestration, the npm cleanup
@@ -110,7 +97,6 @@ const REQUIRED_PLUGIN_FILES = [
  * repository.
  */
 const REQUIRED_RUNTIME_SCRIPTS = [
-	"scripts/copy-plugins.js",
 	"scripts/sync-skills.ts",
 	"scripts/sync-to-qdrant.ts",
 	"scripts/gist-poll.sh",
@@ -257,13 +243,9 @@ function publishedFiles() {
 	return publishedFileList;
 }
 
-test("the package allowlist ships the plugin and the package's own skill", () => {
+test("the package allowlist ships the package's own skill", () => {
 	const files = manifest.files ?? [];
 
-	assert.ok(
-		files.some((entry) => entry === "/plugins/**/*" || entry === "plugins/**/*"),
-		"the plugin directory must be in the files allowlist",
-	);
 	for (const dir of PACKAGE_SKILL_DIRS) {
 		assert.ok(
 			files.some(
@@ -343,26 +325,12 @@ test("the package's own skill is tracked with the files it needs", () => {
 	}
 });
 
-test("the plugin is tracked with every file it needs", () => {
-	const tracked = new Set(trackedFiles());
-	for (const required of REQUIRED_PLUGIN_FILES) {
-		assert.ok(tracked.has(required), `${required} must be tracked`);
-		assert.ok(existsSync(join(ROOT, required)), `${required} must exist`);
-	}
-});
-
-test("the postinstall copies the plugin from the committed directory", () => {
-	const script = readFileSync(join(ROOT, "scripts", "copy-plugins.js"), "utf8");
-	assert.match(
-		script,
-		/join\(__dirname,\s*"\.\.",\s*"plugins"\)/,
-		"the copy script must read from the plugins/ directory",
-	);
-	assert.doesNotMatch(
-		script,
-		/"\.pi"/,
-		"the copy script must not read from the .pi directory",
-	);
+test("the package installs nothing for herdr", () => {
+	// The harness does not use herdr any more, and its postinstall used to
+	// overwrite the herdr configuration of the user.
+	assert.doesNotMatch(manifest.scripts?.postinstall ?? "", /herdr|copy-plugins/);
+	const files = publishedFiles();
+	assert.deepEqual(files.filter((file) => file.startsWith("plugins/") || file === "config.toml.example"), []);
 });
 
 test("the postinstall chains the automatic Codex setup under its guards", () => {
@@ -461,9 +429,9 @@ test("the published tarball carries no duplicate package, no test and no nested 
 	);
 });
 
-test("the published tarball still ships the skill and the plugin", { timeout: 60_000 }, () => {
+test("the published tarball still ships the skill", { timeout: 60_000 }, () => {
 	const files = new Set(publishedFiles());
-	for (const required of [...REQUIRED_SKILL_FILES, ...REQUIRED_PLUGIN_FILES]) {
+	for (const required of REQUIRED_SKILL_FILES) {
 		assert.ok(files.has(required), `${required} must be in the tarball`);
 	}
 });

@@ -58,7 +58,7 @@ interface Problem {
 		| "missing-tarball"
 		| "missing-package"
 		| "forbidden-path"
-		| "missing-plugin"
+		| "missing-skill"
 		| "sensitive-content"
 		| "undeclared-dependency"
 		| "esm-require"
@@ -74,20 +74,17 @@ const runtimeImports = new Map<string, { file: string; specifier: string; target
  * The scripts the published package ships.
  *
  * A script is a program, and a program is only published when the runtime
- * needs it. The postinstall copies the plugin, the skills package spawns
- * the sync script, the skill hints name the qdrant sync, and the clipboard
- * login names the gist poller. The Codex commands configure the MCP bridge,
+ * needs it. The skills package spawns the sync script, the skill hints
+ * name the qdrant sync, and the clipboard login names the gist poller. The Codex commands configure the MCP bridge,
  * publish a document, and read the state, the result and the blackboard of
  * the exchange.
- * The automatic setup is the piece the postinstall chains after the plugin
- * copy: it registers the bridge in the Codex configuration of the user, so
- * the script that runs it has to ship with the package.
+ * The automatic setup is the piece the postinstall runs: it registers the
+ * bridge in the Codex configuration of the user, so the script that runs it has to ship with the package.
  * Everything else in `scripts/` belongs to the repository:
  * the release orchestration, the npm cleanup tooling, the type checker and
  * the test and debug programs.
  */
 const REQUIRED_RUNTIME_SCRIPTS = [
-	"scripts/copy-plugins.js",
 	"scripts/sync-skills.ts",
 	"scripts/sync-to-qdrant.ts",
 	"scripts/gist-poll.sh",
@@ -213,17 +210,6 @@ function isForbiddenSkillPath(path: string): boolean {
 	return !PACKAGE_SKILL_DIRS.some((dir) => path.startsWith(dir));
 }
 
-/** The plugin directory that ships with the package. */
-const PLUGIN_DIR = "plugins";
-
-/** The files a shipped herdr plugin must contain. */
-const REQUIRED_PLUGIN_FILES = [
-	"plugins/herdr-clipboard/herdr-plugin.toml",
-	"plugins/herdr-clipboard/paste.sh",
-	"plugins/herdr-clipboard/start-bridge.sh",
-	"plugins/herdr-clipboard/tmux-watch.sh",
-];
-
 function listFiles(dir: string, filter: (file: string) => boolean): string[] {
 	if (!existsSync(dir)) return [];
 	const out: string[] = [];
@@ -263,7 +249,7 @@ const SIDE_EFFECT_IMPORT = /(?:^|\n)\s*import\s*["']([^"']+)["']/g;
 
 /**
  * The published package must not carry a skill payload or a local state
- * directory, and it must carry the plugin that the postinstall copies.
+ * directory.
  *
  * The check runs on the git index, because that is what the release commits
  * and what npm packs from.
@@ -295,19 +281,10 @@ function checkPackageLayout(): void {
 		}
 	}
 
-	for (const required of REQUIRED_PLUGIN_FILES) {
-		if (!files.includes(required)) {
-			problems.push({
-				kind: "missing-plugin",
-				detail: `${required} is not tracked - the plugin would not ship`,
-			});
-		}
-	}
-
 	for (const required of REQUIRED_SKILL_FILES) {
 		if (!files.includes(required)) {
 			problems.push({
-				kind: "missing-plugin",
+				kind: "missing-skill",
 				detail: `${required} is not tracked - the package would not ship that skill`,
 			});
 		}
@@ -318,7 +295,7 @@ function checkPackageLayout(): void {
 		for (const entryPoint of entryPoints) {
 			if (!files.includes(entryPoint)) {
 				problems.push({
-					kind: "missing-plugin",
+					kind: "missing-skill",
 					detail: `${entryPoint} is not tracked - ${skill} tells an installed agent to run it`,
 				});
 			}
@@ -394,30 +371,6 @@ function checkSensitiveContent(files: string[]): void {
 		problems.push({
 			kind: "sensitive-content",
 			detail: `${unreadable} published file(s) could not be read, so the sensitive content scan did not cover them`,
-		});
-	}
-}
-
-/**
- * The postinstall copies the plugin from the package root.
- *
- * When the source directory moved to `plugins/` the copy script kept its
- * old path, and the plugin silently stopped being installed.
- */
-function checkPluginCopySource(): void {
-	const script = join(ROOT, "scripts", "copy-plugins.js");
-	if (!existsSync(script)) {
-		problems.push({
-			kind: "missing-plugin",
-			detail: "scripts/copy-plugins.js is missing - the plugin would not be installed",
-		});
-		return;
-	}
-	const source = readFileSync(script, "utf8");
-	if (!source.includes(`"${PLUGIN_DIR}"`)) {
-		problems.push({
-			kind: "missing-plugin",
-			detail: `scripts/copy-plugins.js does not read from the ${PLUGIN_DIR}/ directory`,
 		});
 	}
 }
@@ -968,19 +921,10 @@ function inspectTarball(files: string[]): void {
 		}
 	}
 
-	for (const required of REQUIRED_PLUGIN_FILES) {
-		if (!files.includes(required)) {
-			problems.push({
-				kind: "missing-plugin",
-				detail: `${required} is not in the tarball`,
-			});
-		}
-	}
-
 	for (const required of REQUIRED_SKILL_FILES) {
 		if (!files.includes(required)) {
 			problems.push({
-				kind: "missing-plugin",
+				kind: "missing-skill",
 				detail: `${required} is not in the tarball`,
 			});
 		}
@@ -992,7 +936,7 @@ function inspectTarball(files: string[]): void {
 		for (const entryPoint of entryPoints) {
 			if (!files.includes(entryPoint)) {
 				problems.push({
-					kind: "missing-plugin",
+					kind: "missing-skill",
 					detail: `${entryPoint} is not in the tarball - ${skill} tells an installed agent to run it`,
 				});
 			}
@@ -1015,7 +959,6 @@ function inspectTarball(files: string[]): void {
 }
 
 checkPackageLayout();
-checkPluginCopySource();
 checkPackageEntries();
 checkStaleOutputs();
 

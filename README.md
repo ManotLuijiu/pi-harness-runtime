@@ -56,35 +56,6 @@ The `reverse-engineer-anything` skill (via `rea-agents`) enables reverse enginee
 
 Requires Pi v0.37.3+.
 
-### Headless Server Setup (herdr clipboard bridge)
-
-If running on a **headless server** via herdr SSH, install the clipboard bridge plugin to enable copy/paste between server and local machine:
-
-```bash
-# 1. Link the plugin (already included in this package)
-cd ~/.config/herdr/plugins
-ln -s ~/.config/herdr/plugins/moocoding.clipboard-bridge moocoding.clipboard-bridge 2>/dev/null || true
-
-# 2. Add keybindings to ~/.config/herdr/config.toml
-cat >> ~/.config/herdr/config.toml << 'EOF'
-
-[[keys.command]]
-key = "prefix+y"
-type = "plugin_action"
-command = "moocoding.clipboard-bridge.copy"
-description = "Copy selected text via bridge"
-
-[[keys.command]]
-key = "prefix+p"
-type = "plugin_action"
-command = "moocoding.clipboard-bridge.paste"
-description = "Paste from clipboard bridge"
-EOF
-
-# 3. Reload herdr config
-herdr server reload-config
-```
-
 ### todo-bd-sync (Auto Task Tracker)
 
 Automatic two-way sync between rpiv-todo overlay and bd issue tracker.
@@ -1399,55 +1370,7 @@ EOF
 
 ---
 
-## herdr Integration (Clipboard Bridge)
-
-> **⚠️ This only applies when using herdr.dev**
->
-> If you're using a normal terminal (iTerm2, Terminal.app, etc.), clipboard works fine — no special setup needed.
-
-When running on a **headless server via herdr.dev**, clipboard operations need special setup because:
-
-- herdr's `copy_on_select` uses OSC52 which fails in VS Code's integrated terminal PTY
-- UTF-8 box-drawing characters (`┌─┐│└`) get corrupted to garbled text
-- Server-side clipboard tools (`xclip`, `wl-copy`) don't exist
-
-### Quick Setup
-
-```bash
-# Copy the example config (includes clipboard bridge keybinding)
-cp config.toml.example ~/.config/herdr/config.toml
-
-# Reload herdr config
-herdr server reload-config
-```
-
-### Usage
-
-1. **Select text** with mouse in herdr terminal
-2. Press **`prefix+y`** (prefix is `ctrl+b` by default)
-3. Text is copied via the bridge to your local clipboard
-
-### How It Works
-
-```
-Select text in herdr
-        ↓
-Press prefix+y (plugin action)
-        ↓
-~/.herdr-clipboard (bridge file)
-        ↓
-SSH reverse tunnel or tmux buffer
-        ↓
-Your local machine clipboard
-```
-
-### Files
-
-| File | Purpose |
-| ------ | --------- |
-| `config.toml.example` | Template for `~/.config/herdr/config.toml` |
-| `~/.herdr-clipboard` | Bridge file between herdr and clipboard |
-| `~/.config/herdr/plugins/moocoding.clipboard-bridge/` | herdr plugin |
+## Notifications
 
 ### LINE Notification Setup
 
